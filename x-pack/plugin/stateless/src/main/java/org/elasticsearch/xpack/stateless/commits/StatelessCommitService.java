@@ -80,6 +80,7 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
+import org.elasticsearch.xpack.stateless.engine.SegmentsExtraInfos;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.recovery.HollowShardRecoveryState;
@@ -708,7 +709,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
      */
     @Nullable
     TimestampFieldValueRange readTimestampFieldValueRange(ShardCommitState commitState, StatelessCommitRef reference) {
-        return commitState.readTimestampFieldValueRangeAcrossAdditionalSegments(reference);
+        return commitState.readSegmentsExtraInfos(reference).timestampFieldValueRange();
     }
 
     public void onCommitCreation(StatelessCommitRef reference) {
@@ -739,7 +740,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             final VirtualBatchedCompoundCommit virtualBcc;
             final Optional<IndexShardRoutingTable> shardRoutingTable = shardRoutingFinder.apply(shardId);
             // reads the timestamp field value range outside the commit state synchronized block (because this does blocking IO)
-            var timestampFieldValueRange = readTimestampFieldValueRange(commitState, reference);
+            var timestampFieldValueRange = commitState.readSegmentsExtraInfos(reference).timestampFieldValueRange();
             synchronized (commitState) {
                 // Have to check under lock before creating vbcc to ensure that the shard has not closed.
                 if (commitState.isClosed()) {
@@ -2005,10 +2006,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         }
 
         /**
-         * Reads the value range for the `@timestamp` field, for the commit's new additional segments,
-         * from the underlying lucene directory of the passed-in commit.
+         * Reads the value range for the `@timestamp` field, and the files of the merged segments, for the commit's new additional
+         * segments, from the underlying lucene directory of the passed-in commit.
          */
-        private @Nullable TimestampFieldValueRange readTimestampFieldValueRangeAcrossAdditionalSegments(StatelessCommitRef reference) {
+        private SegmentsExtraInfos readSegmentsExtraInfos(StatelessCommitRef reference) {
             assert Thread.holdsLock(this) == false : "This method does file IO so better avoid holding locks";
             var additionalSegmentNames = reference.getAdditionalFiles()
                 .stream()
@@ -2016,7 +2017,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 .map(IndexFileNames::stripExtension)
                 .collect(Collectors.toUnmodifiableSet());
             try {
-                return IndexEngine.readTimestampFieldValueRangeAcrossSegments(
+                return IndexEngine.readSegmentsExtraInfos(
                     reference.getIndexCommit(),
                     additionalSegmentNames,
                     mappingLookupSupplier.get().getTimestampFieldType()

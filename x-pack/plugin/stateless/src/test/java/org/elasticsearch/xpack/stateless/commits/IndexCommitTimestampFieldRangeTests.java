@@ -21,9 +21,11 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoDeletionPolicy;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SoftDeletesDirectoryReaderWrapper;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -52,6 +54,7 @@ import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
+import org.elasticsearch.xpack.stateless.engine.SegmentsExtraInfos;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
 
@@ -67,7 +70,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitTests.deserializeBatchedCompoundCommit;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
 
@@ -421,10 +426,126 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
             // the per segment values are what the commit based function combines
             var commit = DirectoryReader.listCommits(directory).getFirst();
             assertThat(
-                IndexEngine.readTimestampFieldValueRangeAcrossSegments(commit, segmentNames, timestampFieldType),
+                IndexEngine.readSegmentsExtraInfos(commit, segmentNames, timestampFieldType).timestampFieldValueRange(),
                 equalTo(IndexEngine.toTimestampFieldValueRange(values.minValue(), values.maxValue(), timestampFieldType))
             );
         }
+    }
+
+    public void testFilesOfMergedSegmentsAreReported() throws Exception {
+        IndexMode indexMode = randomFrom(IndexMode.availableModes());
+        DocumentMapper mapper = getDocumentMapper(indexMode);
+        var timestampFieldType = mapper.mappers().getTimestampFieldType();
+        boolean useCFS = randomBoolean();
+        var indexWriterConfig = getIndexWriterConfig(useCFS, false);
+        // unlike the other tests, this one needs a merge, which is only triggered explicitly
+        var mergePolicy = new TieredMergePolicy();
+        mergePolicy.setNoCFSRatio(useCFS ? 1.0D : 0.0D);
+        mergePolicy.setMaxCFSSegmentSizeMB(useCFS ? Double.POSITIVE_INFINITY : 0.0D);
+        indexWriterConfig.setMergePolicy(mergePolicy);
+
+        try (Directory directory = newDirectory()) {
+            long minTimestamp = Long.MAX_VALUE;
+            long maxTimestamp = Long.MIN_VALUE;
+            SegmentCommitInfo mergedSegment;
+            String flushedSegmentName;
+            try (IndexWriter indexWriter = new IndexWriter(directory, indexWriterConfig)) {
+                // two flushed segments that are merged into a single one
+                for (int i = 0; i < 2; i++) {
+                    long timestamp = randomLongBetween(10_000L, 1_000_000L);
+                    addDocWithTimestamp(indexWriter, mapper, indexMode, i, timestamp);
+                    minTimestamp = Math.min(minTimestamp, timestamp);
+                    maxTimestamp = Math.max(maxTimestamp, timestamp);
+                    indexWriter.flush();
+                }
+                indexWriter.forceMerge(1);
+                indexWriter.commit();
+                try (var reader = DirectoryReader.open(indexWriter)) {
+                    assertThat(reader.leaves().size(), equalTo(1));
+                    mergedSegment = Lucene.segmentReader(reader.leaves().get(0).reader()).getSegmentInfo();
+                }
+
+                // a segment that is flushed, and not the result of a merge
+                long timestamp = randomLongBetween(10_000L, 1_000_000L);
+                addDocWithTimestamp(indexWriter, mapper, indexMode, 2, timestamp);
+                minTimestamp = Math.min(minTimestamp, timestamp);
+                maxTimestamp = Math.max(maxTimestamp, timestamp);
+                indexWriter.flush();
+                indexWriter.commit();
+                try (var reader = DirectoryReader.open(indexWriter)) {
+                    assertThat(reader.leaves().size(), equalTo(2));
+                    flushedSegmentName = reader.leaves()
+                        .stream()
+                        .map(leaf -> Lucene.segmentReader(leaf.reader()).getSegmentInfo().info.name)
+                        .filter(name -> name.equals(mergedSegment.info.name) == false)
+                        .findFirst()
+                        .orElseThrow();
+                }
+            }
+
+            var commit = DirectoryReader.listCommits(directory).getLast();
+            var mergedFiles = Set.copyOf(mergedSegment.files());
+            long mergedFilesSizeInBytes = 0L;
+            for (var mergedFile : mergedFiles) {
+                mergedFilesSizeInBytes += directory.fileLength(mergedFile);
+            }
+            assertThat(mergedFilesSizeInBytes, greaterThan(0L));
+            var allSegmentNames = Set.of(mergedSegment.info.name, flushedSegmentName);
+
+            // all the files of the merged segment are reported with their total size, and none of the flushed segment
+            var infos = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, timestampFieldType);
+            assertThat(infos.mergedSegmentFiles(), equalTo(mergedFiles));
+            assertThat(infos.mergedSegmentFilesSizeInBytes(), equalTo(mergedFilesSizeInBytes));
+            assertThat(infos.timestampFieldValueRange(), equalTo(new TimestampFieldValueRange(minTimestamp, maxTimestamp)));
+
+            // only the segments of the subset are considered
+            var flushedOnly = IndexEngine.readSegmentsExtraInfos(commit, Set.of(flushedSegmentName), timestampFieldType);
+            assertThat(flushedOnly.mergedSegmentFiles(), empty());
+            assertThat(flushedOnly.mergedSegmentFilesSizeInBytes(), equalTo(0L));
+            var mergedOnly = IndexEngine.readSegmentsExtraInfos(commit, Set.of(mergedSegment.info.name), timestampFieldType);
+            assertThat(mergedOnly.mergedSegmentFiles(), equalTo(mergedFiles));
+            assertThat(mergedOnly.mergedSegmentFilesSizeInBytes(), equalTo(mergedFilesSizeInBytes));
+
+            // the files and their size are reported even if there is no timestamp field
+            var withoutTimestampField = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, null);
+            assertNull(withoutTimestampField.timestampFieldValueRange());
+            assertThat(withoutTimestampField.mergedSegmentFiles(), equalTo(mergedFiles));
+            assertThat(withoutTimestampField.mergedSegmentFilesSizeInBytes(), equalTo(mergedFilesSizeInBytes));
+
+            // nothing to read
+            assertThat(IndexEngine.readSegmentsExtraInfos(commit, Set.of(), timestampFieldType), equalTo(SegmentsExtraInfos.EMPTY));
+        }
+    }
+
+    public void testNoFilesAreReportedWithoutMerge() throws Exception {
+        IndexMode indexMode = randomFrom(IndexMode.availableModes());
+        DocumentMapper mapper = getDocumentMapper(indexMode);
+        var timestampFieldType = mapper.mappers().getTimestampFieldType();
+        try (Directory directory = newDirectory()) {
+            Set<String> segmentNames = new HashSet<>();
+            try (IndexWriter indexWriter = new IndexWriter(directory, getIndexWriterConfig(randomBoolean(), false))) {
+                final int numSegments = between(1, 3);
+                for (int i = 0; i < numSegments; i++) {
+                    addDocWithTimestamp(indexWriter, mapper, indexMode, i, randomLongBetween(10_000L, 1_000_000L));
+                    indexWriter.flush();
+                }
+                indexWriter.commit();
+            }
+            var commit = DirectoryReader.listCommits(directory).getLast();
+            for (var segmentCommitInfo : Lucene.readSegmentInfos(commit)) {
+                segmentNames.add(segmentCommitInfo.info.name);
+            }
+            var infos = IndexEngine.readSegmentsExtraInfos(commit, segmentNames, timestampFieldType);
+            assertNotNull(infos.timestampFieldValueRange());
+            assertThat(infos.mergedSegmentFiles(), empty());
+            assertThat(infos.mergedSegmentFilesSizeInBytes(), equalTo(0L));
+        }
+    }
+
+    private void addDocWithTimestamp(IndexWriter indexWriter, DocumentMapper mapper, IndexMode indexMode, int i, long timestamp)
+        throws IOException {
+        String docId = indexMode == IndexMode.TIME_SERIES ? TimeSeriesRoutingHashFieldMapper.encode(i) : "docId" + i;
+        indexWriter.addDocument(mapper.parse(source(docId, b -> b.field("@timestamp", timestamp), null)).rootDoc());
     }
 
     public void testTimestampFieldValuesAreConvertedToMillis() {
@@ -491,11 +612,8 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
                 }
 
                 assertNull(
-                    IndexEngine.readTimestampFieldValueRangeAcrossSegments(
-                        commit,
-                        subsetSegmentNames,
-                        mapper.mappers().getTimestampFieldType()
-                    )
+                    IndexEngine.readSegmentsExtraInfos(commit, subsetSegmentNames, mapper.mappers().getTimestampFieldType())
+                        .timestampFieldValueRange()
                 );
             }
         }
@@ -603,11 +721,8 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
             .filter(luceneFileName -> Objects.equals(LuceneFilesExtensions.fromFile(luceneFileName), LuceneFilesExtensions.SI))
             .map(IndexFileNames::stripExtension)
             .collect(Collectors.toUnmodifiableSet());
-        var timestampFieldValueRange = IndexEngine.readTimestampFieldValueRangeAcrossSegments(
-            currentIndexCommit,
-            subsetSegmentNames,
-            timestampFieldType
-        );
+        var timestampFieldValueRange = IndexEngine.readSegmentsExtraInfos(currentIndexCommit, subsetSegmentNames, timestampFieldType)
+            .timestampFieldValueRange();
         if (subsetSegmentNames.isEmpty()) {
             assertNull(timestampFieldValueRange);
         } else {
@@ -629,11 +744,8 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
             .filter(luceneFileName -> Objects.equals(LuceneFilesExtensions.fromFile(luceneFileName), LuceneFilesExtensions.SI))
             .map(IndexFileNames::stripExtension)
             .collect(Collectors.toUnmodifiableSet());
-        return IndexEngine.readTimestampFieldValueRangeAcrossSegments(
-            reference.getIndexCommit(),
-            additionalSegmentNames,
-            mappingLookup.getTimestampFieldType()
-        );
+        return IndexEngine.readSegmentsExtraInfos(reference.getIndexCommit(), additionalSegmentNames, mappingLookup.getTimestampFieldType())
+            .timestampFieldValueRange();
     }
 
     private void assertCFSSegments(IndexCommit indexCommit, boolean usesCFS) throws IOException {

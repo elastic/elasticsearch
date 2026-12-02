@@ -91,6 +91,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -283,24 +284,30 @@ public class IndexEngine extends InternalEngine {
     }
 
     /**
-     * Reads the value range for the field with the date mapping type {@param timestampFieldMappedType} from the underlying
-     * lucene directory {@code indexCommit#getDirectory}.
+     * Reads, from the underlying lucene directory {@code indexCommit#getDirectory}, the value range for the field with the date mapping
+     * type {@param timestampFieldMappedType} and the files, and their total size, of the segments that were created by a merge.
      * It only considers a subset of the segments (i.e. {@param subsetSegmentNames}) among those reachable from the
      * {@code indexCommit#getSegmentsFileName} commit file.
      * Note that soft deletes, which are persisted in generational files, are not considered (unless all docs in a particular
      * segment are deleted, which un-references the segment internally).
+     * The value range is {@code null} when {@param timestampFieldMappedType} is {@code null}, but the merged segments are still reported.
      */
-    public static @Nullable TimestampFieldValueRange readTimestampFieldValueRangeAcrossSegments(
+    public static SegmentsExtraInfos readSegmentsExtraInfos(
         IndexCommit indexCommit,
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType
     ) throws IOException {
-        if (timestampFieldMappedType == null || subsetSegmentNames.isEmpty()) {
-            return null;
+        if (subsetSegmentNames.isEmpty()) {
+            return SegmentsExtraInfos.EMPTY;
         }
+
         long minTimestampValue = Long.MAX_VALUE;
         long maxTimestampValue = Long.MIN_VALUE;
-        boolean found = false;
+        boolean timestampExists = false;
+
+        long mergedSegmentFilesSizeInBytes = 0L;
+        final Set<String> mergedSegmentFiles = new HashSet<>();
+
         final var segmentInfos = Lucene.readSegmentInfos(indexCommit);
         if (Assertions.ENABLED) {
             Set<String> allSegmentNames = StreamSupport.stream(segmentInfos.spliterator(), false)
@@ -325,23 +332,30 @@ public class IndexEngine extends InternalEngine {
             if (subsetSegmentNames.contains(segmentCommitInfo.info.name) == false) {
                 continue;
             }
+            var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
+            if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
+                mergedSegmentFilesSizeInBytes += segmentCommitInfo.sizeInBytes();
+                mergedSegmentFiles.addAll(segmentCommitInfo.files());
+            }
+            if (timestampFieldMappedType == null) {
+                continue;
+            }
             final var segmentValues = readTimestampFieldValuesOfSegment(
                 indexCommit.getDirectory(),
                 segmentCommitInfo,
                 timestampFieldMappedType
             );
             if (segmentValues != null) {
-                found = true;
+                timestampExists = true;
                 minTimestampValue = Math.min(minTimestampValue, segmentValues.minValue());
                 maxTimestampValue = Math.max(maxTimestampValue, segmentValues.maxValue());
             }
         }
         // found already means min <= max today. The extra check keeps a future bug from failing the commit.
-        if (found && minTimestampValue <= maxTimestampValue) {
-            return toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType);
-        } else {
-            return null;
-        }
+        final TimestampFieldValueRange timestampFieldValueRange = timestampExists && minTimestampValue <= maxTimestampValue
+            ? toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType)
+            : null;
+        return new SegmentsExtraInfos(timestampFieldValueRange, mergedSegmentFiles, mergedSegmentFilesSizeInBytes);
     }
 
     /**

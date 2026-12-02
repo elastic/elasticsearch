@@ -262,6 +262,7 @@ public class EsqlDatafeedQueryValidator {
      * on the time column name, so a computed column that is not a field of the source extracts no rows. {@code DESCRIBE} cannot tell
      * that case from a computed column named like a source field, so the probe asks ES|QL to keep the name from the sources
      * {@code DESCRIBE} resolved. Without an index expression for every cluster the probe would guess the sources, so it is skipped.
+     * {@code DESCRIBE} requests execution metadata for every query, so a local-only query also reports its index expression.
      */
     @Nullable
     private static String sourceProbeQuery(EsqlQueryResponse response, String timeField, @Nullable String datafeedId) {
@@ -309,7 +310,7 @@ public class EsqlDatafeedQueryValidator {
             headers,
             projectRouting,
             List.of(new EsqlQueryParam("timeField", timeField, IDENTIFIER)),
-            ExecutionMetadata.CCS_ONLY,
+            ExecutionMetadata.NEVER,
             ActionListener.wrap(probeResponse -> listener.onResponse(remoteSources), e -> {
                 Throwable cause = ExceptionsHelper.unwrapCause(e);
                 if (cause instanceof ElasticsearchException esException
@@ -353,7 +354,7 @@ public class EsqlDatafeedQueryValidator {
             headers,
             projectRouting,
             describeParams(timeField, summaryCountField),
-            ExecutionMetadata.CCS_ONLY,
+            ExecutionMetadata.ALWAYS,
             listener
         );
     }

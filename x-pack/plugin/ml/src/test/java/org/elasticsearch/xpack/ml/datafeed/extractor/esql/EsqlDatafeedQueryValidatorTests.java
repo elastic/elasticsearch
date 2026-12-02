@@ -354,7 +354,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             harness.capturedQuery,
             equalTo(ESQL_QUERY + "\n| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2")
         );
-        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.CCS_ONLY));
+        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.ALWAYS));
     }
 
     public void testValidateAtStartGivenSkippedClustersWithoutColumnsShouldFail() {
@@ -492,7 +492,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             harness.capturedQuery,
             equalTo(ESQL_QUERY + "\n| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2")
         );
-        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.CCS_ONLY));
+        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.ALWAYS));
         assertThat(harness.capturedParams, equalTo(describeParams("@timestamp", "@timestamp")));
     }
 

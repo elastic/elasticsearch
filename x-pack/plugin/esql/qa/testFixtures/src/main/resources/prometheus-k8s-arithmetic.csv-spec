@@ -306,6 +306,7 @@ required_capability: fix_ts_block_loader_passthrough_aliasing
 PROMQL index=prometheus-k8s step=1h result=(network.eth0.tx / 1000 or network.eth0.rx / 1000)
 | EVAL result = ROUND(result, 6)
 | SORT _timeseries, step;
+warningRegex:Column name \[_timeseries\] starts with \[_\], which is reserved for internal columns
 
 step:datetime            | _timeseries:keyword                                                                | result:double
 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"   | 1.149

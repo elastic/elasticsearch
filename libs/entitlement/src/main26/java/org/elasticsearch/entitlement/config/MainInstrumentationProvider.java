@@ -24,6 +24,7 @@ public class MainInstrumentationProvider implements InstrumentationConfig {
             new L10nInstrumentation(),
             new NetworkInstrumentation(),
             new PathInstrumentation(),
+            new ReflectionInstrumentation(),
             new SecurityInstrumentation(),
             new SelectorProviderInstrumentation(),
             new SystemInstrumentation(),

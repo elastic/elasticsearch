@@ -15,6 +15,8 @@ import org.elasticsearch.entitlement.rules.function.Call2;
 import org.elasticsearch.entitlement.rules.function.CheckMethod;
 
 import java.io.File;
+import java.lang.reflect.AccessibleObject;
+import java.lang.reflect.Member;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.file.OpenOption;
@@ -31,6 +33,9 @@ import java.util.Set;
  * security policies on sensitive operations.
  */
 public class Policies {
+
+    // Classes that can read and write any memory and that modules do not protect from plugins.
+    private static final Set<String> RESTRICTED_PRIVATE_ACCESS_CLASSES = Set.of("sun.misc.Unsafe", "jdk.internal.misc.Unsafe");
 
     /**
      * Returns a no-op check method that performs no entitlement checks.
@@ -249,6 +254,50 @@ public class Policies {
      */
     public static CheckMethod loadingNativeLibraries() {
         return (callingClass, policyChecker) -> policyChecker.checkLoadingNativeLibraries(callingClass);
+    }
+
+    /**
+     * Returns a check method for getting private access to a class.
+     * <p>
+     * Most classes are protected by their module. The two {@code Unsafe} classes are not.
+     * The package of {@code sun.misc.Unsafe} is open to all code, and our JVM options open the
+     * package of {@code jdk.internal.misc.Unsafe} to all non-modular code. They can read and
+     * write any memory, so they need the same entitlement as native code. All other classes
+     * pass without a check.
+     *
+     * @param target the class being accessed
+     * @return a check method that verifies entitlement for private access to the class
+     */
+    public static CheckMethod privateAccess(Class<?> target) {
+        return target != null && RESTRICTED_PRIVATE_ACCESS_CLASSES.contains(target.getName()) ? loadingNativeLibraries() : empty();
+    }
+
+    /**
+     * Returns a check method for getting private access to a field, method or constructor.
+     *
+     * @param target the member being accessed
+     * @return a check method that verifies entitlement for private access to the member's class
+     * @see #privateAccess(Class)
+     */
+    public static CheckMethod privateAccess(AccessibleObject target) {
+        return target instanceof Member member ? privateAccess(member.getDeclaringClass()) : empty();
+    }
+
+    /**
+     * Returns a check method for getting private access to several fields, methods or constructors.
+     *
+     * @param targets the members being accessed
+     * @return a check method that verifies entitlement for private access to each member's class
+     * @see #privateAccess(Class)
+     */
+    public static CheckMethod privateAccess(AccessibleObject[] targets) {
+        CheckMethod check = empty();
+        if (targets != null) {
+            for (AccessibleObject target : targets) {
+                check = check.and(privateAccess(target));
+            }
+        }
+        return check;
     }
 
     /**

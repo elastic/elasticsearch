@@ -1,0 +1,4 @@
+ALL-UNNAMED:
+  # Parquet bloom filters hash values with a shaded copy of zero-allocation-hashing.
+  # Its UnsafeAccess class opens the private theUnsafe field of sun.misc.Unsafe and has no fallback.
+  - load_native_libraries

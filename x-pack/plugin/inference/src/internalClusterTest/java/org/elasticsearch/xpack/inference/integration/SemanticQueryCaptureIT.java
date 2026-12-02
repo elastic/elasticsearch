@@ -30,6 +30,7 @@ import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
@@ -189,7 +190,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
         // Enable query capture and search again
         plugin.enabled = true;
         SearchRequest request = new SearchRequest(INDEX_NAME).source(new SearchSourceBuilder().query(query));
-        String originalQuery = request.source().toString(QueryCaptureContext.FORMAT_PARAMS);
+        String originalQuery = request.source().toString(ToXContent.EMPTY_PARAMS);
         assertResponse(client().search(request), response -> assertEquals(1, response.getHits().getHits().length));
 
         assertThat(plugin.captures, hasSize(1));
@@ -245,7 +246,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
                         if (rewritten instanceof KnnVectorQueryBuilder knn) {
                             plugin.captures.add(
                                 new CapturedSearch(
-                                    context.getQuery(),
+                                    context.getQuery(ToXContent.EMPTY_PARAMS),
                                     context.isSuccess(),
                                     Map.of(),
                                     knn.queryVector() == null ? null : knn.queryVector().asFloatVector().clone(),
@@ -263,7 +264,13 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
                         results.forEach((id, result) -> copiedResults.put(id, copyResult(result)));
                         // Never retain the borrowed context, response, or query builders after the callback returns.
                         plugin.captures.add(
-                            new CapturedSearch(context.getQuery(), context.isSuccess(), Map.copyOf(copiedResults), null, false)
+                            new CapturedSearch(
+                                context.getQuery(ToXContent.EMPTY_PARAMS),
+                                context.isSuccess(),
+                                Map.copyOf(copiedResults),
+                                null,
+                                false
+                            )
                         );
                     }
                 }

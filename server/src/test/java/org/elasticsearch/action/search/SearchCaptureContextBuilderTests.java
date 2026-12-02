@@ -17,6 +17,7 @@ import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.List;
 import java.util.Map;
@@ -28,7 +29,7 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
             new SearchSourceBuilder().query(new MatchQueryBuilder("semantic", "query text"))
         );
         var builder = newBuilder(request);
-        String originalQuery = builder.build(new IllegalStateException()).getQuery();
+        String originalQuery = builder.build(new IllegalStateException()).getQuery(ToXContent.EMPTY_PARAMS);
         var vectorQuery = new KnnVectorQueryBuilder("semantic.embeddings", new float[] { 1.0f, 2.0f }, 1, 10, null, null, null);
         var rewrittenSource = new SearchSourceBuilder().query(vectorQuery);
         builder.captureRewrittenSource(rewrittenSource);
@@ -38,7 +39,7 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
         try {
             SearchCaptureContext context = builder.build(response);
             assertTrue(context.isSuccess());
-            assertEquals(originalQuery, context.getQuery());
+            assertEquals(originalQuery, context.getQuery(ToXContent.EMPTY_PARAMS));
             assertSame(vectorQuery, context.getRewrittenSource().query());
             assertNotSame(rewrittenSource, context.getRewrittenSource());
         } finally {
@@ -70,7 +71,7 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
         try {
             var context = builder.build(response);
             assertNull(context.getRewrittenSource());
-            assertEquals("{}", context.getQuery());
+            assertEquals("{}", context.getQuery(ToXContent.EMPTY_PARAMS));
         } finally {
             response.decRef();
         }

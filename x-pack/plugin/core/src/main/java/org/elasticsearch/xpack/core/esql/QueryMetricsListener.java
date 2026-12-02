@@ -122,23 +122,6 @@ public interface QueryMetricsListener {
     String BYTES_READ = "bytes_read";
 
     /**
-     * The CPU times whose sum is the CPU a query that read federated sources is billed for: planning, split discovery, execution
-     * and reading.
-     */
-    List<String> CPU_COMPONENTS = List.of(PLANNING_CPU_NANOS, SPLIT_DISCOVERY_CPU_NANOS, CPU_NANOS, READ_CPU_NANOS);
-
-    /**
-     * The total CPU of a query: the sum of its {@link #CPU_COMPONENTS}, a missing one counting as zero.
-     */
-    static long totalCpuNanos(Map<String, Long> metrics) {
-        long total = 0;
-        for (String component : CPU_COMPONENTS) {
-            total += metrics.getOrDefault(component, 0L);
-        }
-        return total;
-    }
-
-    /**
      * A query succeeded. Called by the default implementation of {@link #onQueryCompleted(Outcome, Map)}, and only for queries that
      * succeeded.
      */

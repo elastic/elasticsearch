@@ -57,6 +57,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.index.mapper.DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -73,6 +74,7 @@ import static org.hamcrest.Matchers.startsWith;
 
 @LuceneTestCase.SuppressCodecs("*") // require production codecs
 public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
+    private static final String PROMQL_QUERY_TIME = "2024-05-10T00:01:00Z";
 
     public void testEmpty() {
         Settings settings = Settings.builder().put("mode", "time_series").putList("routing_path", List.of("host")).build();
@@ -1533,6 +1535,22 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 assertInfo(index, QueryBuilders.rangeQuery("@timestamp").gte("now-1d").lte("now"), "new_metric");
                 assertInfo(index, timestampRange(now - TimeValue.timeValueMinutes(30).millis(), now + 60_000), "new_metric");
 
+                // A WHERE on @timestamp asks for a time range the same way that the request filter does
+                long fiveHoursAgo = now - TimeValue.timeValueHours(5).millis();
+                long twoAndAHalfHoursAgo = now - TimeValue.timeValueMinutes(150).millis();
+                assertInfoWhere(index, timestampWhere(fiveHoursAgo, twoAndAHalfHoursAgo), null, "old_metric");
+                assertInfoWhere(index, timestampWhere(now - TimeValue.timeValueHours(4).millis(), now + 60_000), null, "new_metric");
+                // Without an end the range ends now, and without a start it goes back further than the cap
+                assertInfoWhere(index, "@timestamp >= NOW() - 4 hours", null, "new_metric");
+                assertInfoWhere(index, "@timestamp <= \"" + Instant.ofEpochMilli(twoAndAHalfHoursAgo) + "\"", null, "old_metric");
+                // With a request filter too, the range is the one that both allow
+                assertInfoWhere(
+                    index,
+                    timestampWhere(fiveHoursAgo, twoAndAHalfHoursAgo),
+                    timestampRange(now - TimeValue.timeValueHours(6).millis(), now + 60_000),
+                    "old_metric"
+                );
+
                 EsqlQueryRequest request = new EsqlQueryRequest();
                 request.query("TS " + index + " | METRICS_INFO");
                 request.profile(true);
@@ -1560,10 +1578,18 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             .lte(Instant.ofEpochMilli(toMillis).toString());
     }
 
+    private static String timestampWhere(long fromMillis, long toMillis) {
+        return "@timestamp >= \"" + Instant.ofEpochMilli(fromMillis) + "\" AND @timestamp <= \"" + Instant.ofEpochMilli(toMillis) + "\"";
+    }
+
     private void assertInfo(String index, QueryBuilder filter, String... metrics) {
+        assertInfoWhere(index, null, filter, metrics);
+    }
+
+    private void assertInfoWhere(String index, String where, QueryBuilder filter, String... metrics) {
         for (String command : List.of("METRICS_INFO", "TS_INFO")) {
             EsqlQueryRequest request = new EsqlQueryRequest();
-            request.query("TS " + index + " | " + command);
+            request.query("TS " + index + (where == null ? "" : " | WHERE " + where) + " | " + command);
             if (filter != null) {
                 request.filter(filter);
             }
@@ -1576,6 +1602,58 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 }
             }
         }
+    }
+
+    /** Removing the metric name from the output must not merge histogram families before their quantiles. */
+    public void testPromqlHistogramMetricNameIsAnInternalGroupingDependency() {
+        String index = "promql-histogram-families";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "__name__",
+                    "type=keyword,time_series_dimension=true",
+                    "le",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        ensureGreen(index);
+        indexHistogramSample(index, "m1", "1", 2.0);
+        indexHistogramSample(index, "m1", "+Inf", 4.0);
+        indexHistogramSample(index, "m2", "1", 6.0);
+        indexHistogramSample(index, "m2", "+Inf", 8.0);
+        refresh(index);
+        String query = "PROMQL index="
+            + index
+            + " start=\""
+            + PROMQL_QUERY_TIME
+            + "\" end=\""
+            + PROMQL_QUERY_TIME
+            + "\" step=1m result=(histogram_quantile(0.5,sum by(le,__name__,cluster)(tx))) | KEEP result";
+        // m1: target count 2 in a bucket of count 2 gives 1. m2: target 4 in a bucket of count 6 gives 2/3.
+        try (EsqlQueryResponse response = run(query)) {
+            assertThat(EsqlTestUtils.getValuesList(response), containsInAnyOrder(List.of(1.0), List.of(2.0 / 3.0)));
+        }
+    }
+
+    private void indexHistogramSample(String index, String name, String le, double tx) {
+        client().prepareIndex(index)
+            .setSource("@timestamp", PROMQL_QUERY_TIME, "cluster", "prod", "host", "a", "__name__", name, "le", le, "tx", tx)
+            .get();
     }
 
     private static double round(double value) {

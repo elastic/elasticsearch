@@ -1,0 +1,5 @@
+area: Columnar
+issues: []
+pr: 168033
+summary: Use the skip index of ColumNAR long columns for field stats
+type: bug

@@ -449,7 +449,7 @@ The following [static](docs-content://deploy-manage/stack-settings.md#static-clu
 :   Automata larger than this are not cached. Defaults to `2mb`.
 
 `wildcard.automaton_cache.expire_after_access`
-:   Automata that were not used for this long are not used again and are removed by a later insert, for example `1d`. Defaults to `-1`, which keeps them until the cache needs the space.
+:   Automata that were not used for this long are not used again, for example `1d`. Defaults to `-1`, which keeps them until the cache needs the space. `0` also turns the expiry off.
 
 Cached automata are not charged to a [circuit breaker](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md), and queries are still charged for the automata they use. The cache holds about `wildcard.automaton_cache.max_bytes` of heap (the size of each entry is estimated). When it is full, it drops the automata that were used least recently to make room for new ones. The cache works best when it is large enough for all the patterns your queries use: once it is clearly smaller than that set, entries are evicted and rebuilt repeatedly, and the benefit shrinks. Automata that were not used for `wildcard.automaton_cache.expire_after_access` are not used again, so the automata of deleted or changed queries stop taking up space. Set the `org.elasticsearch.xpack.wildcard.mapper.WildcardAutomatonCache` logger to `DEBUG` to log the number of entries, the bytes used and the hit and miss counts and the number of evicted entries every minute.
 

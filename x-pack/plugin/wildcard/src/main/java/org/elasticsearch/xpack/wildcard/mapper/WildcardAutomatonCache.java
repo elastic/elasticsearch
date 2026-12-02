@@ -38,7 +38,7 @@ import java.util.function.Supplier;
  * <p>
  * The cache is bounded by {@code max_bytes} and evicts the least recently used entries when an insert would exceed it. It is
  * a {@link Cache}, which promotes an entry in its LRU list under one lock on every hit. Optionally, entries that were not used
- * for {@code expire_after_access} are not served and are removed by the next insert, so that automata of deleted or edited
+ * for {@code expire_after_access} are not served, and the cache frees them as it is used, so that automata of deleted or edited
  * queries do not linger. Values above {@code max_entry_bytes} are not cached, so that a few huge automata cannot push out many
  * small ones.
  * <p>
@@ -70,8 +70,8 @@ public final class WildcardAutomatonCache {
 
     private static final Logger logger = LogManager.getLogger(WildcardAutomatonCache.class);
     private static final TimeValue STATS_LOG_INTERVAL = TimeValue.timeValueSeconds(60);
-    /** Rough cost of a map node and a key record, on top of the key's strings. */
-    private static final long ENTRY_OVERHEAD_BYTES = 128;
+    /** Rough cost of the entry in the {@link Cache}, its map node, the {@link Entry} and the key record, on top of the key's strings. */
+    static final long ENTRY_OVERHEAD_BYTES = 256;
 
     /** Key for the "regexp matches everything" check in {@link WildcardFieldMapper.WildcardFieldType#regexpQuery}. */
     record RegexpMatchesAll(String pattern, int syntaxFlags, int matchFlags, int maxDeterminizedStates) {}
@@ -184,6 +184,15 @@ public final class WildcardAutomatonCache {
 
     long evictions() {
         return entries == null ? 0 : entries.stats().getEvictions();
+    }
+
+    long maxEntryBytes() {
+        return maxEntryBytes;
+    }
+
+    /** The idle time after which entries expire, or a value that is not positive if they never do. */
+    long expireAfterAccessNanos() {
+        return entries == null ? -1 : entries.getExpireAfterAccessNanos();
     }
 
     long maxBytes() {

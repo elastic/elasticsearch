@@ -254,11 +254,14 @@ public class WildcardFieldMapper extends FieldMapper {
         final IndexMode indexMode;
         final IndexVersion indexCreatedVersion;
         final boolean storeIgnoredFieldsInBinaryDocValues;
-        /** The node's automaton cache, if enabled. The supplier is read per query: the node creates the cache after the parser. */
+        /**
+         * The node's automaton cache (a no-op one when it is off). The supplier is read per query, because the node creates
+         * the cache after the parser.
+         */
         final Supplier<WildcardAutomatonCache> automatonCache;
 
         public Builder(final String name, IndexVersion indexVersionCreated) {
-            this(name, indexVersionCreated, () -> null);
+            this(name, indexVersionCreated, () -> WildcardAutomatonCache.NOOP);
         }
 
         Builder(final String name, IndexVersion indexVersionCreated, Supplier<WildcardAutomatonCache> automatonCache) {

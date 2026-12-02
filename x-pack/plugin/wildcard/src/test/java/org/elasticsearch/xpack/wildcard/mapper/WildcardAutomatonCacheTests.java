@@ -341,16 +341,17 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
     }
 
     public void testLeastRecentlyUsedEntriesAreEvicted() {
-        // an entry weighs 128 + 2 * key length + its size: 1,130 bytes here, so 8 entries fit in 10,000
+        // an entry weighs ENTRY_OVERHEAD_BYTES + 2 * key length + its size: 1,200 bytes here, so 8 entries fit in 10,000
+        long valueBytes = 1_200 - WildcardAutomatonCache.ENTRY_OVERHEAD_BYTES - 4;
         WildcardAutomatonCache cache = new WildcardAutomatonCache(10_000, 10_000);
         for (int i = 0; i < 8; i++) {
-            put(cache, "k" + i, 1_000 - 2);
+            put(cache, "k" + i, valueBytes);
         }
         assertThat(cache.size(), equalTo(8));
         assertThat(cache.evictions(), equalTo(0L));
 
         assertTrue(isCached(cache, "k0")); // k0 is now the most recently used, k1 the least
-        put(cache, "k8", 1_000 - 2);
+        put(cache, "k8", valueBytes);
 
         assertThat(cache.evictions(), equalTo(1L));
         assertThat(cache.bytes(), lessThanOrEqualTo(10_000L));
@@ -363,25 +364,120 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20, TimeValue.timeValueMillis(20));
         put(cache, "k", 100);
         safeSleep(200);
-        // the expired entry is removed by the next insert
+        // the expired entry is removed by the next insert; whether the new entry is still there later depends on the timing
         put(cache, "other", 100);
         assertThat(cache.size(), equalTo(1));
         assertThat(cache.evictions(), equalTo(1L));
-        assertTrue(isCached(cache, "other"));
         assertFalse("an entry that was not used within the timeout is not served", isCached(cache, "k"));
     }
 
-    public void testEntriesDoNotExpireByDefault() {
-        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
-        put(cache, "k", 100);
-        safeSleep(50);
-        assertTrue(isCached(cache, "k"));
+    public void testNodeSettingsConfigureTheCache() {
+        Settings.Builder settings = Settings.builder().put("wildcard.automaton_cache.max_bytes", "3mb");
+        WildcardAutomatonCache defaults = WildcardAutomatonCache.create(settings.build());
+        assertThat(defaults.maxBytes(), equalTo(3L << 20));
+        assertThat(defaults.maxEntryBytes(), equalTo(2L << 20));
+        assertThat("entries do not expire by default", defaults.expireAfterAccessNanos(), lessThanOrEqualTo(0L));
+
+        settings.put("wildcard.automaton_cache.max_entry_bytes", "1mb").put("wildcard.automaton_cache.expire_after_access", "1d");
+        WildcardAutomatonCache configured = WildcardAutomatonCache.create(settings.build());
+        assertThat(configured.maxEntryBytes(), equalTo(1L << 20));
+        assertThat(configured.expireAfterAccessNanos(), equalTo(TimeValue.timeValueDays(1).nanos()));
     }
 
-    public void testExpiryIsConfiguredByTheNodeSettings() {
-        Settings settings = Settings.builder().put("wildcard.automaton_cache.expire_after_access", "1d").build();
-        assertThat(WildcardAutomatonCache.EXPIRE_AFTER_ACCESS.get(settings), equalTo(TimeValue.timeValueDays(1)));
-        assertThat(WildcardAutomatonCache.EXPIRE_AFTER_ACCESS.get(Settings.EMPTY), equalTo(TimeValue.MINUS_ONE));
+    public void testEntryLargerThanTheWholeCacheIsRejected() {
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1_000, 1 << 20);
+        put(cache, "k", 2_000);
+        assertThat(cache.size(), equalTo(0));
+        assertThat(cache.tooLargeRejections(), equalTo(1L));
+    }
+
+    /**
+     * Queries that differ in exactly one input of an automaton must not share an entry, so the cache holds one entry per
+     * distinct query and serves each of them again. A key that left an input out would merge two of them.
+     */
+    public void testQueriesThatDifferInOneInputHaveTheirOwnEntries() {
+        List<Function<WildcardAutomatonCache, Query>> queries = new ArrayList<>();
+        for (boolean caseInsensitive : new boolean[] { false, true }) {
+            queries.add(
+                cache -> BinaryDvConfirmedQuery.fromWildcardQuery(
+                    Queries.ALL_DOCS_INSTANCE,
+                    "f",
+                    "*ab*",
+                    caseInsensitive,
+                    false,
+                    BREAKER,
+                    cache
+                )
+            );
+        }
+        queries.add(
+            cache -> BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "f", "*ac*", false, false, BREAKER, cache)
+        );
+        // the base regexp, and one variation of each of its inputs
+        for (Object[] regexp : new Object[][] {
+            { "ab.*", RegExp.ALL, 0, 10_000 },
+            { "ac.*", RegExp.ALL, 0, 10_000 },
+            { "ab.*", RegExp.NONE, 0, 10_000 },
+            { "ab.*", RegExp.ALL, RegExp.CASE_INSENSITIVE, 10_000 },
+            { "ab.*", RegExp.ALL, 0, 20_000 } }) {
+            queries.add(
+                cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
+                    Queries.ALL_DOCS_INSTANCE,
+                    "f",
+                    (String) regexp[0],
+                    (int) regexp[1],
+                    (int) regexp[2],
+                    (int) regexp[3],
+                    false,
+                    BREAKER,
+                    cache
+                )
+            );
+        }
+        // the base fuzzy query, and one variation of each of its inputs
+        for (Object[] fuzzy : new Object[][] {
+            { "abc", 1, 0, true },
+            { "abd", 1, 0, true },
+            { "abc", 2, 0, true },
+            { "abc", 1, 1, true },
+            { "abc", 1, 0, false } }) {
+            queries.add(cache -> {
+                String term = (String) fuzzy[0];
+                FuzzyQuery query = new FuzzyQuery(new Term("f", term), (int) fuzzy[1], (int) fuzzy[2], 50, (boolean) fuzzy[3]);
+                return BinaryDvConfirmedQuery.fromFuzzyQuery(Queries.ALL_DOCS_INSTANCE, "f", term, query, false, BREAKER, cache);
+            });
+        }
+
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        for (var query : queries) {
+            query.apply(cache);
+        }
+        assertThat(cache.size(), equalTo(queries.size()));
+        assertThat(cache.hits(), equalTo(0L));
+        for (var query : queries) {
+            query.apply(cache);
+        }
+        assertThat(cache.size(), equalTo(queries.size()));
+        assertThat(cache.hits(), equalTo((long) queries.size()));
+    }
+
+    /** Same for the check whether a regexp matches everything, which the field type makes before it builds the query. */
+    public void testRegexpsThatDifferInOneInputHaveTheirOwnMatchesAllEntries() {
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        MappedFieldType fieldType = new WildcardFieldMapper.Builder("field", IndexVersion.current(), () -> cache).build(
+            MapperBuilderContext.root(false, false)
+        ).fieldType();
+        int[][] variations = {
+            { RegExp.ALL, 0, 10_000 },
+            { RegExp.NONE, 0, 10_000 },
+            { RegExp.ALL, RegExp.CASE_INSENSITIVE, 10_000 },
+            { RegExp.ALL, 0, 20_000 } };
+        for (int[] v : variations) {
+            fieldType.regexpQuery("ab.*", v[0], v[1], v[2], null, WildcardFieldMapperTests.MOCK_CONTEXT);
+        }
+        // each variation caches the answer to the check and the automaton of the query
+        assertThat(cache.size(), equalTo(2 * variations.length));
+        assertThat(cache.hits(), equalTo(0L));
     }
 
     public void testBytesStayWithinTheBudgetWhileEvicting() {

@@ -1503,7 +1503,7 @@ public class EsqlSession {
 
     /**
      * Records the names of the datasets a query reads, and of their data sources, for the query log. Called once the datasets are
-     * resolved, and so before analysis, so that a query that fails later in planning still logs what it named.
+     * resolved, and so before analysis, so that a query that fails later in planning still has what it named.
      */
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {

@@ -1,5 +1,5 @@
 ---
-# Keys of maps: what a query does not return, and what it rejects. See MapKeys for the contract.
+# Keys of maps: when a name under a map is a column, and when it is unknown. See MapLike for the rule.
 setup:
   - requires:
       test_runner_features: [ capabilities ]
@@ -29,35 +29,35 @@ setup:
           - { "id": "2", "attrs": { "host": "c" } }
 
 ---
-'reading a key in an expression does not create a column':
+'naming a key makes it a column':
   - do:
       esql.query:
         body:
-          query: 'FROM flat | WHERE attrs.host == "a" | LIMIT 10'
-  - length: { columns: 2 }
+          query: 'FROM flat | WHERE attrs.host == "a" | KEEP id, attrs* | LIMIT 10'
+  - match: { columns: [ { name: id, type: keyword }, { name: attrs, type: flattened }, { name: attrs.host, type: keyword } ] }
   - length: { values: 1 }
 
 ---
-'KEEP of the map alone closes it':
+'a key is read from a map that a KEEP kept':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | KEEP id, attrs | WHERE attrs.host == "a" | KEEP id, attrs.host | LIMIT 10'
+  - match: { columns: [ { name: id, type: keyword }, { name: attrs.host, type: keyword } ] }
+  - match: { values: [ [ "1", "a" ] ] }
+
+---
+'a key is unknown after a DROP of its map':
   - do:
       catch: bad_request
       esql.query:
         body:
-          query: 'FROM flat | KEEP id, attrs | WHERE attrs.host == "a" | LIMIT 10'
+          query: 'FROM flat | DROP attrs | WHERE attrs.host == "a" | LIMIT 10'
   - match: { error.type: verification_exception }
   - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
 
 ---
-'DROP of the map names one node, its children stay':
-  - do:
-      esql.query:
-        body:
-          query: 'FROM flat | DROP attrs | WHERE attrs.host == "a" | LIMIT 10'
-  - length: { columns: 1 }
-  - length: { values: 1 }
-
----
-'DROP of the tree removes the children':
+'a key is unknown after a DROP of its map and what is under it':
   - do:
       catch: bad_request
       esql.query:
@@ -67,11 +67,19 @@ setup:
   - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
 
 ---
-'a key that a DROP names is no longer readable':
+'a key is unknown after a RENAME of its map':
   - do:
       catch: bad_request
       esql.query:
         body:
-          query: 'FROM flat | DROP attrs.host | WHERE attrs.host == "a" | LIMIT 10'
+          query: 'FROM flat | RENAME attrs AS a | KEEP attrs.host | LIMIT 10'
   - match: { error.type: verification_exception }
   - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'a DROP of a key leaves the map as it is':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | DROP attrs.host | WHERE attrs.host == "a" | KEEP id, attrs.host | LIMIT 10'
+  - match: { values: [ [ "1", "a" ] ] }

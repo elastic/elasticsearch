@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
+import org.elasticsearch.xpack.esql.analysis.MapLike;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
@@ -533,7 +535,50 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         for (Map.Entry<UnresolvedAttribute, Attribute> entry : maps.entrySet()) {
             transformed = answerAtSource(transformed, entry.getKey(), entry.getValue(), load, onViewNullFill, context);
         }
+        // A column that is map-like in some of its indices and something else in others has no value to read a child from. Its
+        // source can still answer, each index for itself, so the name only stays unmapped when the source has nothing to add.
+        for (UnresolvedAttribute ua : List.copyOf(unresolved)) {
+            Attribute map = mapInSomeIndices(ua, scope);
+            if (map != null) {
+                LogicalPlan answered = answerAtSource(transformed, ua, map, load, onViewNullFill, context);
+                if (answered != transformed) {
+                    transformed = answered;
+                    unresolved.remove(ua);
+                }
+            }
+        }
         return transformed;
+    }
+
+    /**
+     * The most specific column of {@code scope} whose name is a prefix of {@code name} and that is map-like in some of the indices
+     * of its {@code FROM} and another type in others, such as a field that is {@code flattened} in one index and a {@code keyword}
+     * in another. {@code null} when a column of {@code scope} has the name.
+     */
+    @Nullable
+    private static Attribute mapInSomeIndices(UnresolvedAttribute name, List<Attribute> scope) {
+        String full = name.name();
+        if (full.indexOf('.') < 0 || name.qualifier() != null) {
+            return null;
+        }
+        for (Attribute column : scope) {
+            if (column.synthetic() == false && column.name().equals(full)) {
+                return null;
+            }
+        }
+        for (int dot = full.lastIndexOf('.'); dot > 0; dot = full.lastIndexOf('.', dot - 1)) {
+            String prefix = full.substring(0, dot);
+            for (Attribute column : scope) {
+                if (column.synthetic() == false
+                    && column.name().equals(prefix)
+                    && column instanceof FieldAttribute fa
+                    && fa.field() instanceof TypeConflictedField conflicted
+                    && conflicted.types().stream().anyMatch(type -> MapLike.of(type) != null)) {
+                    return column;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -594,6 +639,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                         Expression read = ResolveMapValueReads.valueRead(name, branch.output());
                         answered = new Eval(branch.source(), branch, List.of(new Alias(name.source(), name.name(), read)));
                     }
+                } else if (view == false && mapInSomeIndices(name, branch.output()) instanceof Attribute inSomeIndices) {
+                    answered = answerAtSource(branch, name, inSomeIndices, load, onViewNullFill, context);
                 } else if (load != null) {
                     if (view) {
                         BranchIdentity identity = ((BranchPlan) merge).branchIdentity(i);

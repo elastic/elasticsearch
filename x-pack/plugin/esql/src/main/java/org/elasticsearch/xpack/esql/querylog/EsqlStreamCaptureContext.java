@@ -87,6 +87,16 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
+    String[] getDatasets() {
+        return sorted(executionInfo.datasets());
+    }
+
+    @Override
+    String[] getDataSources() {
+        return sorted(executionInfo.dataSources());
+    }
+
+    @Override
     boolean isExternalSource() {
         return executionInfo.externalSource();
     }

@@ -26,16 +26,31 @@ public final class BlockPredicateCache {
     /** 4096 documents a block. */
     public static final int DEFAULT_BLOCK_SHIFT = 12;
     public static final int DEFAULT_MAX_ENTRIES = 128;
+    private static final int MIN_BLOCK_SHIFT = 7;
+    private static final int MAX_BLOCK_SHIFT = 20;
+
+    /** Names the block size, as a shift, a node starts with: 0 turns the cache off. */
+    public static final String BLOCK_SHIFT_PROPERTY = "es.columnar.predicate_cache.block_shift";
 
     /**
-     * The block size a segment's cache is built with, as a shift, or 0 for no cache. A prototype seam so a benchmark
-     * can compare block sizes, since a segment is opened by name and cannot be handed one. To be replaced by an index
-     * setting once a size is chosen.
+     * The block size a segment's cache is built with, as a shift, or 0 for no cache. A prototype seam, set from
+     * {@link #BLOCK_SHIFT_PROPERTY} so an experiment can turn the cache off or size it without a build, and by a
+     * benchmark, since a segment is opened by name and cannot be handed one. To be replaced by an index setting once
+     * a size is chosen.
      */
-    private static volatile int defaultBlockShift = DEFAULT_BLOCK_SHIFT;
+    private static volatile int defaultBlockShift = checked(Integer.getInteger(BLOCK_SHIFT_PROPERTY, DEFAULT_BLOCK_SHIFT));
+
+    private static int checked(int blockShift) {
+        if (blockShift != 0 && (blockShift < MIN_BLOCK_SHIFT || blockShift > MAX_BLOCK_SHIFT)) {
+            throw new IllegalArgumentException(
+                "block shift [" + blockShift + "] must be 0 or between " + MIN_BLOCK_SHIFT + " and " + MAX_BLOCK_SHIFT
+            );
+        }
+        return blockShift;
+    }
 
     public static void setDefaultBlockShift(int blockShift) {
-        defaultBlockShift = blockShift;
+        defaultBlockShift = checked(blockShift);
     }
 
     /** The cache a segment of {@code maxDoc} documents starts with, or null when caching is off. */
@@ -49,7 +64,7 @@ public final class BlockPredicateCache {
     private final Map<Object, BlockStates> entries;
 
     public BlockPredicateCache(int maxDoc, int blockShift, int maxEntries) {
-        if (blockShift < 7 || blockShift > 20) {
+        if (blockShift < MIN_BLOCK_SHIFT || blockShift > MAX_BLOCK_SHIFT) {
             throw new IllegalArgumentException("block shift [" + blockShift + "] out of range");
         }
         this.maxDoc = maxDoc;

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -14,11 +15,9 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
-import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
@@ -40,18 +39,18 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
-import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SIZE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_TRANSPORT_VERSION_FIELD;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
-public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
+public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCase {
 
     @BeforeClass
     public static void requireBatchIndexing() {
@@ -78,7 +77,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         var capacity = new CountDownLatch(1);
         writer.onCapacity(capacity::countDown);
         safeAwait(capacity);
@@ -112,7 +111,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
         writer.markComplete(false, 10, 0, 0);
         awaitCapacity(writer);
@@ -140,11 +139,30 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         writer.markCanceled();
         awaitCapacity(writer);
 
         assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled());
+    }
+
+    public void testReadMissingStream() {
+        String streamId = randomIdentifier();
+
+        expectThrows(ResourceNotFoundException.class, equalTo(streamId), () -> readMetadata(streamId));
+    }
+
+    public void testReadMissingStreamWhenIndexExists() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String storedStreamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        awaitCapacity(writer);
+        assertMetadata(storedStreamId, StreamMetadata.started(storedStreamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
+        String streamId = randomIdentifier();
+
+        expectThrows(ResourceNotFoundException.class, equalTo(streamId), () -> readMetadata(streamId));
     }
 
     private SystemIndexStreamWriter newWriter(TransportVersion transportVersion) {
@@ -153,7 +171,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
 
     private SystemIndexStreamWriter newWriter(Client client, TransportVersion transportVersion, Consumer<Exception> onFailure) {
         return new SystemIndexStreamWriter(
-            new OriginSettingClient(client.projectClient(ProjectId.DEFAULT), ESQL_ORIGIN),
+            createSystemIndexClient(client, ProjectId.DEFAULT),
             internalCluster().getInstance(EscfBulkService.class),
             internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
             transportVersion,
@@ -164,7 +182,14 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
     public void testFailedItemFailsTheWriter() {
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
-        writer.createStarted(new TaskId(randomIdentifier(), randomNonNegativeLong()), null, randomZone(), List.of(), Map.of(), List.of());
+        writer.createStarted(
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
+            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
+            randomZone(),
+            List.of(),
+            Map.of(),
+            List.of()
+        );
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
             writer.appendPage(1, 0, page);
             writer.appendPage(1, 0, page); // storing the same page twice is causing a conflict on non-metadata document
@@ -187,7 +212,14 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         };
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(failingClient, TransportVersion.current(), failure::onResponse);
-        writer.createStarted(new TaskId(randomIdentifier(), randomNonNegativeLong()), null, randomZone(), List.of(), Map.of(), List.of());
+        writer.createStarted(
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
+            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
+            randomZone(),
+            List.of(),
+            Map.of(),
+            List.of()
+        );
 
         assertThat(safeGet(failure), instanceOf(RuntimeException.class));
         awaitCapacity(writer);
@@ -197,10 +229,19 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         assertBusy(() -> assertTrue(indexExists(INDEX)));
         ensureGreen(INDEX);
         assertBusy(() -> {
-            GetResponse response = client().prepareGet(INDEX, streamId).setRouting(streamId).get();
-            assertTrue(response.isExists());
-            assertThat(StreamMetadataDocument.fromSource(response.getSourceAsMap()), equalTo(expected));
+            try {
+                assertThat(readMetadata(streamId), equalTo(expected));
+            } catch (ResourceNotFoundException e) {
+                throw new AssertionError("stream [" + streamId + "] is not stored yet", e);
+            }
         });
+    }
+
+    private StreamMetadata readMetadata(String streamId) {
+        var reader = new SystemIndexMetadataReader(createSystemIndexClient(client(), ProjectId.DEFAULT));
+        PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
+        reader.getStreamMetadata(streamId, future);
+        return future.actionGet();
     }
 
     private static void awaitCapacity(SystemIndexStreamWriter writer) {

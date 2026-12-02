@@ -18,6 +18,7 @@ import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
@@ -2855,6 +2856,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_OFFSET_PRECEDENCE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Gates the tests of PromQL plans that read and rewrite labels in {@code _timeseries} with the label container functions.
+         * Follows {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}, which the translation checks.
+         */
+        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
          * Support for the {@code TS_COLLAPSE} pipe command, which collapses PromQL results
          * into one multi-valued row per series.
          */
@@ -4374,6 +4381,19 @@ public class EsqlCapabilities {
         PROMQL_LABEL_FUNCTIONS_V2(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
+         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
+         * functions: an {@code or} matches its branches on the labels without the name, which only they derive.
+         */
+        FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
+         * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
+         * function derives.
+         */
+        FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
          */
         PROMQL_SORT(PROMQL_COMMAND_V0.isEnabled()),
@@ -5084,6 +5104,13 @@ public class EsqlCapabilities {
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
+         * The {@code collisions} option of {@code INTO} ({@code abort}, {@code keep} or {@code replace}), a {@code _id} column that sets
+         * the id of each document, and the summary row {@code total, created, updated, version_conflicts, failures, failure_details}.
+         * Nodes without this do not know the option and return fewer columns, so a mixed cluster must not run tests of the new behavior.
+         */
+        INTO_COLLISIONS(Build.current().isSnapshot()),
+
+        /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
          * {@code ROW} has no {@code _source}, so it adds no unmapped fields and its rows have a null {@code _unmapped_fields}. Only
          * meaningful when {@link #OPTIONAL_FIELDS_LOAD_ALL_V2} is available.
@@ -5172,6 +5199,12 @@ public class EsqlCapabilities {
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
 
         /**
+         * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
+         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         */
+        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+
+        /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
          * field is missing from some indices, as it does without that setting.
          * <p>
@@ -5192,12 +5225,23 @@ public class EsqlCapabilities {
         UNION_TYPES_CONVERSION_WITH_BASE,
 
         /**
+         * The usage information for ESQL has a {@code rest_origins} section that splits {@code queries.rest} by the Elastic
+         * product in the {@code X-elastic-product-origin} header.
+         */
+        USAGE_REST_ORIGINS,
+
+        /**
          * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
          * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
          * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
          * running against nodes that don't emit it.
          */
         WARN_UNDERSCORE_COLUMN_NAMES,
+
+        /**
+         * The usage information for ESQL has a {@code source_commands} section.
+         */
+        USAGE_SOURCE_COMMANDS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

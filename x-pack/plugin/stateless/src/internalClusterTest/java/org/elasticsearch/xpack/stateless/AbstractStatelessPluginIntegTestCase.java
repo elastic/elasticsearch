@@ -207,7 +207,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             hollowIndexShardsZeroTtl = true;
         }
         if (randomBoolean()) {
-            recoveryThrottlingSettings = randomDataNodeRecoveryThrottlingSettings();
+            recoveryThrottlingSettings = randomDataNodeRecoveryThrottlingLimits();
             logger.info(
                 "Configuring data node recovery throttling settings (individual tests then may override some of them): {}",
                 recoveryThrottlingSettings
@@ -236,9 +236,15 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         if (MERGE_BLOBS_ENABLED && mergeBlobLogCapture != null) {
             try {
                 assertInjectedMergeBlobsStillPresent();
-            } finally {
-                assertNoMergeBlobLoggingWarnings();
+            } catch (Throwable t) {
+                try {
+                    assertNoMergeBlobLoggingWarnings();
+                } catch (Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+                throw t;
             }
+            assertNoMergeBlobLoggingWarnings();
         }
     }
 
@@ -537,7 +543,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     ///
     /// DNRT replaces the master-side recovery throttling, so this hands the throttling over to the data nodes and
     /// unthrottles the master-side deciders. See [DataNodeRecoveryThrottlingLimits] for effective limits.
-    private static Settings randomDataNodeRecoveryThrottlingSettings() {
+    private static Settings randomDataNodeRecoveryThrottlingLimits() {
         return Settings.builder()
             .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING.getKey(), Integer.MAX_VALUE)
             .put(
@@ -1224,6 +1230,20 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     }
 
     protected static IndexShard findShard(Index index, int shardId, DiscoveryNodeRole nodeRole, ShardRouting.Role shardRole) {
+        IndexShard shardOrNull = findShardOrNull(index, shardId, nodeRole, shardRole);
+        if (shardOrNull == null) {
+            throw new AssertionError(
+                "IndexShard instance not found for shard "
+                    + new ShardId(index, shardId)
+                    + " on nodes with ["
+                    + nodeRole.roleName()
+                    + "] role"
+            );
+        }
+        return shardOrNull;
+    }
+
+    protected static IndexShard findShardOrNull(Index index, int shardId, DiscoveryNodeRole nodeRole, ShardRouting.Role shardRole) {
         for (IndicesService indicesService : internalCluster().getDataNodeInstances(IndicesService.class)) {
             if (DiscoveryNode.hasRole(indicesService.clusterService().getSettings(), nodeRole)) {
                 IndexService indexService = indicesService.indexService(index);
@@ -1236,9 +1256,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
                 }
             }
         }
-        throw new AssertionError(
-            "IndexShard instance not found for shard " + new ShardId(index, shardId) + " on nodes with [" + nodeRole.roleName() + "] role"
-        );
+        return null;
     }
 
     protected static IndexShard findIndexShard(Index index, int shardId, String nodeName) {

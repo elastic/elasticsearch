@@ -53,6 +53,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 /**
@@ -209,6 +210,31 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     @Nullable
     public static CircuitBreaker circuitBreakerOrNull(IndexSearcher searcher) {
         return searcher instanceof ContextIndexSearcher cis ? cis.executionAccounting.breaker() : null;
+    }
+
+    /**
+     * Charges the request circuit breaker of {@code searcher} for the execution memory a weight's scorers allocate on a leaf, released
+     * when the leaf is done (see {@link #chargeLeaf}). Charges nothing when {@code searcher} is not a {@link ContextIndexSearcher} or
+     * has no breaker configured. Meant to be called from {@code Query#createWeight} by a query that learns what it allocates only while
+     * scoring. Every wrapper passes the searcher on to its child's {@code createWeight}, so this reaches the query however it is
+     * wrapped, which the charges this searcher applies itself do not.
+     */
+    public static LeafCharger getLeafCharger(IndexSearcher searcher) {
+        if (searcher instanceof ContextIndexSearcher cis && cis.executionAccounting.breaker() != null) {
+            // Created before any leaf is entered, so that each leaf is released when it is done rather than on close.
+            cis.executionAccounting.ensureCreated();
+            return cis::chargeLeaf;
+        }
+        return LeafCharger.NONE;
+    }
+
+    /** Charges execution memory to a leaf; see {@link #getLeafCharger}. */
+    @FunctionalInterface
+    public interface LeafCharger {
+        LeafCharger NONE = (ctx, bytes, label) -> {};
+
+        /** Reserves {@code bytes} more for {@code ctx} under {@code label}. May trip the breaker, in which case nothing is reserved. */
+        void charge(LeafReaderContext ctx, long bytes, String label);
     }
 
     /**
@@ -398,6 +424,17 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      */
     public void chargeLeaf(LeafReaderContext ctx, long bytes, String label) {
         executionAccounting.charge(ctx, bytes, label);
+    }
+
+    /**
+     * Like {@link #chargeLeaf}, for a caller that learns later how much of the reservation it keeps.
+     *
+     * @return settles the reservation once the caller knows what it keeps: given the bytes actually retained, releases what was
+     *         charged beyond them. Never raises the charge. Call at most once. {@code null} when nothing was charged.
+     */
+    @Nullable
+    LongConsumer reserveLeaf(LeafReaderContext ctx, long bytes, String label) {
+        return executionAccounting.reserve(ctx, bytes, label);
     }
 
     /** Test-only */

@@ -365,6 +365,14 @@ final class PageColumnReader implements Releasable {
      * When all rows survive, delegates directly to {@link #readBatch}. When none
      * survive, skips the rows and returns an empty constant null block.
      *
+     * <p>A column that needs a declared-type cast is decoded at the file's type, filtered, and only
+     * then cast, so the cast costs survivors rather than the whole batch and a value the filter
+     * rejects is never converted: under a strict policy it does not fail the read, and under a
+     * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
+     * coordinates; the only caller (late materialization) never arms {@link #failedPositionSink}.
+     * Columns read without a page reader (LIST columns) do not come through here and are still
+     * cast before the filter.
+     *
      * @param maxRows           the total number of rows in the batch
      * @param blockFactory      the factory used to create blocks
      * @param survivorPositions the positions that survived filtering (ascending, no duplicates)
@@ -379,16 +387,38 @@ final class PageColumnReader implements Releasable {
             skipRows(maxRows);
             return blockFactory.newConstantNullBlock(0);
         }
-        Block full = readBatch(maxRows, blockFactory);
+        DataType declared = info.esqlType();
+        DataType fileType = info.fileEsqlType();
+        boolean castSurvivors = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
+        assert castSurvivors == false || failedPositionSink == null : "cast failures would be reported in survivor coordinates";
+        Block full = castSurvivors ? decodeBatchAs(fileType, maxRows, blockFactory) : readBatch(maxRows, blockFactory);
+        Block survivors;
         try {
             // filterBlock closes `full` on success; on the `source.filter(...)` allocation
             // failure it does NOT, so we explicitly release the source here to avoid leaking
             // the full-batch block (and its breaker reservation) back up to the caller, which
             // never saw the reference.
-            return filterBlock(full, survivorPositions, survivorCount, blockFactory);
+            survivors = filterBlock(full, survivorPositions, survivorCount, blockFactory);
         } catch (RuntimeException e) {
             ParquetReadFailures.closePreservingCause(e, full);
             throw e;
+        }
+        if (castSurvivors == false) {
+            return survivors;
+        }
+        try {
+            return DeclaredTypeCoercions.castBlock(
+                survivors,
+                fileType,
+                declared,
+                info.dateFormatter(),
+                blockFactory,
+                String.join(".", descriptor.getPath()),
+                coercionWarnings,
+                failedPositionSink
+            );
+        } finally {
+            survivors.close();
         }
     }
 

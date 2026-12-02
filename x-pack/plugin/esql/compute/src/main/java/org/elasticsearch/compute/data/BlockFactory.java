@@ -13,6 +13,7 @@ import org.apache.arrow.memory.rounding.RoundingPolicy;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefArray;
@@ -214,6 +215,32 @@ public class BlockFactory {
                 .maxPrimitiveArraySize(maxPrimitiveArrayBytes)
                 .bytesRefRamOverestimateThreshold(bytesRefRamOverestimateThreshold)
                 .bytesRefRamOverestimateFactor(bytesRefRamOverestimateFactor),
+            this
+        );
+    }
+
+    /**
+     * A factory for blocks built off a driver's run loop, e.g. by the I/O and parser threads of one external-source
+     * operator, that charges through {@code producerBreaker}'s reserve instead of hitting this factory's shared
+     * breaker on every block.
+     * <p>
+     * The new factory is a root of its own: its breaker is thread-safe, so {@link Block#allowPassingToDifferentDriver()}
+     * keeps blocks on it and their releases refill the reserve too. Its {@link BigArrays}, which back e.g. the
+     * {@link BytesRefArray} of a bytes ref vector, charge the same reserve. Arrow buffers still come from this factory's
+     * allocator. The caller owns {@code producerBreaker} and may close it while producers still run: blocks allocated
+     * or released after that pass straight through to this factory's breaker.
+     */
+    public BlockFactory newProducerFactory(ConcurrentReservingCircuitBreaker producerBreaker) {
+        if (producerBreaker.parentBreaker() != breaker) {
+            throw new IllegalStateException("Different parent breaker");
+        }
+        return new BlockFactory(
+            BlockFactory.builder(producerBreaker.bigArrays(bigArrays))
+                .breaker(producerBreaker)
+                .maxPrimitiveArraySize(maxPrimitiveArrayBytes)
+                .bytesRefRamOverestimateThreshold(bytesRefRamOverestimateThreshold)
+                .bytesRefRamOverestimateFactor(bytesRefRamOverestimateFactor),
+            null,
             this
         );
     }
@@ -629,6 +656,31 @@ public class BlockFactory {
         long preadjusted = ConstantBytesRefVector.ramBytesEstimated(value, bytesRefRamOverestimateThreshold, bytesRefRamOverestimateFactor);
         adjustBreaker(preadjusted);
         var v = new ConstantBytesRefVector(BytesRef.deepCopyOf(value), positions, this);
+        assert v.ramBytesUsed() == preadjusted;
+        return v;
+    }
+
+    /**
+     * Builds a constant vector from a value read through a cursor. Asks the breaker for the copy before
+     * allocating it, then fills it straight from the cursor's pages. Consumes the cursor.
+     */
+    public BytesRefVector newConstantBytesRefVector(PagedBytesCursor value, int positions) {
+        int length = value.remaining();
+        long preadjusted = ConstantBytesRefVector.ramBytesEstimated(
+            length,
+            bytesRefRamOverestimateThreshold,
+            bytesRefRamOverestimateFactor
+        );
+        adjustBreaker(preadjusted);
+        byte[] bytes = new byte[length];
+        BytesRef chunk = new BytesRef();
+        int copied = 0;
+        while (value.remaining() > 0) {
+            value.readPageChunk(chunk);
+            System.arraycopy(chunk.bytes, chunk.offset, bytes, copied, chunk.length);
+            copied += chunk.length;
+        }
+        var v = new ConstantBytesRefVector(new BytesRef(bytes), positions, this);
         assert v.ramBytesUsed() == preadjusted;
         return v;
     }

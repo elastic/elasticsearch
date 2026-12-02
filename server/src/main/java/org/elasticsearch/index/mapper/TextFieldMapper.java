@@ -109,6 +109,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromOrdsBlo
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.similarity.SimilarityProvider;
 import org.elasticsearch.lucene.queries.BinaryDocValuesQueries;
+import org.elasticsearch.lucene.queries.DocValuesFieldExistsQuery;
 import org.elasticsearch.lucene.queries.XSortedSetDocValuesRangeQuery;
 import org.elasticsearch.lucene.search.FuzzyQueries;
 import org.elasticsearch.script.Script;
@@ -1046,6 +1047,17 @@ public final class TextFieldMapper extends FieldMapper {
         @Override
         protected boolean keepsArrayOrderWithSeparateCounts() {
             return binaryFormat() == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL;
+        }
+
+        /**
+         * Asks the doc values, not the norms: the row path writes a zero norm for {@code [null]} and the batch path writes none.
+         */
+        @Override
+        public Query existsQuery(SearchExecutionContext context) {
+            if (usesColumnarPayload() && hasDocValues()) {
+                return new DocValuesFieldExistsQuery(name());
+            }
+            return super.existsQuery(context);
         }
 
         @Override

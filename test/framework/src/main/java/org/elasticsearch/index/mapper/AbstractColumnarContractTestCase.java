@@ -546,6 +546,19 @@ public abstract class AbstractColumnarContractTestCase extends MapperServiceTest
         IndexingStrategy strategy,
         Predicate<Configuration> slice
     ) throws IOException {
+        assertExistsMatchesOnlyDocumentsWithValue(scenario, strategy, slice, scenario::hasValue);
+    }
+
+    /**
+     * @param hasValue which documents {@code exists} is expected to match, for a field that does not agree with the scenario on what
+     *                 counts as a value
+     */
+    protected final void assertExistsMatchesOnlyDocumentsWithValue(
+        Scenario scenario,
+        IndexingStrategy strategy,
+        Predicate<Configuration> slice,
+        Predicate<TestDocument> hasValue
+    ) throws IOException {
         forEachConfiguration(scenario, strategy, slice, documentGroups(scenario), (configuration, mapperService, indexWriter, docs) -> {
             // NOTE: the deleted document is the last one, which sits in the segment of the null elements, and the documents before it
             // keep their ids when the deletion is expunged by the merge.
@@ -559,7 +572,7 @@ public abstract class AbstractColumnarContractTestCase extends MapperServiceTest
                 }
                 final List<Integer> expected = new ArrayList<>();
                 for (int i = 0; i < docs.size(); i++) {
-                    if (scenario.hasValue(docs.get(i)) && (i != deleted || stage.equals("indexed"))) {
+                    if (hasValue.test(docs.get(i)) && (i != deleted || stage.equals("indexed"))) {
                         expected.add(i);
                     }
                 }

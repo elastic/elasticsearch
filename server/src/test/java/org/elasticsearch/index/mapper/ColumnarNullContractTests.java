@@ -52,6 +52,10 @@ public class ColumnarNullContractTests extends AbstractColumnarContractTestCase 
         configuration -> configuration.mode() == IndexMode.VECTORDB_COLUMNAR
     );
 
+    // Under the ColumNAR payload a null inside an array keeps a slot, so text's exists query, which asks the doc values, matches it
+    // (#166893).
+    private static final Predicate<TestDocument> HAS_A_SLOT = document -> document.slots().isEmpty() == false;
+
     private static final List<String> NUMBERS = List.of("long", "integer", "short", "byte", "double", "float", "half_float");
     private static final List<String> STRINGS = List.of("keyword", "text");
     private static final List<String> PLAIN_TYPES = List.of(
@@ -427,13 +431,17 @@ public class ColumnarNullContractTests extends AbstractColumnarContractTestCase 
         assertExistsMatchesOnlyDocumentsWithValue(plain("keyword"), IndexingStrategy.BATCH);
     }
 
+    public void testTextExistsDocumentVectordbIndexed() throws IOException {
+        assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.DOCUMENT, VECTORDB_INDEXED, HAS_A_SLOT);
+    }
+
     @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
-    public void testTextExistsDocument() throws IOException {
-        assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.DOCUMENT);
+    public void testTextExistsDocumentOtherConfigurations() throws IOException {
+        assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.DOCUMENT, VECTORDB_INDEXED.negate());
     }
 
     public void testTextExistsBatchVectordbIndexed() throws IOException {
-        assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.BATCH, VECTORDB_INDEXED);
+        assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.BATCH, VECTORDB_INDEXED, HAS_A_SLOT);
     }
 
     @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)

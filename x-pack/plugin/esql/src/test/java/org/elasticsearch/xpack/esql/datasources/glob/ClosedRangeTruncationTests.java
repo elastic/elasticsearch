@@ -76,6 +76,19 @@ public class ClosedRangeTruncationTests extends ESTestCase {
         }
     }
 
+    /** A provider with no key-order guarantee keeps its own order when an untrusted prune is put back. */
+    public void testUntrustedPrunePutsBackInProviderOrder() throws IOException {
+        String glob = "s3://bucket/data/*/*/*.parquet";
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/year=2024/region=us/z.parquet"),
+            entry("s3://bucket/data/year=2025/region=01/a.parquet"),
+            entry("s3://bucket/data/year=2024/region=us/b.parquet")
+        );
+        FileList result = expand(glob, entries, List.of(YEAR_2025), 2, 2);
+        assertFiles(glob, entries.subList(0, 2), result);
+        assertTrue(result.isTruncated());
+    }
+
     /** Same when the prune kept nothing: the stray {@code us} folder voids detection, so no anchor is proven. */
     public void testUntrustedAllPrunedBoundedListingPutsBackOnlyUpToTheBound() throws IOException {
         assertPutBackStopsAtTheBound("s3://bucket/data/*/*/*.parquet", "year=2024/region=us/a", "year=2024/region=us/b", "year=2024/us/c");

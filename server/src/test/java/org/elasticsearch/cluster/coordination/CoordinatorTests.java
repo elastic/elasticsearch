@@ -1370,6 +1370,19 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
     )
     public void testCannotJoinClusterWithDifferentUUID() {
+        assertCannotJoinClusterWithDifferentUUID(false);
+    }
+
+    @TestLogging(
+        reason = "test includes assertions about JoinHelper logging",
+        value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
+    )
+    public void testCoordinatingOnlyNodeCannotJoinClusterWithDifferentUUID() {
+        assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
+        assertCannotJoinClusterWithDifferentUUID(true);
+    }
+
+    private void assertCannotJoinClusterWithDifferentUUID(boolean coordinatingOnly) {
         try (Cluster cluster1 = new Cluster(randomIntBetween(1, 3))) {
             cluster1.runRandomly();
             cluster1.stabilise();
@@ -1379,7 +1392,18 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                 cluster2.runRandomly();
                 cluster2.stabilise();
 
-                nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
+                if (coordinatingOnly) {
+                    final int nodeIndex = nextNodeIndex.getAndIncrement();
+                    nodeInOtherCluster = cluster2.new ClusterNode(
+                        nodeIndex, createDiscoveryNode(nodeIndex, Set.of()), cluster2::createFreshPersistedState, NodeRoles.noRoles(),
+                        () -> new StatusInfo(StatusInfo.Status.HEALTHY, "healthy-info")
+                    );
+                    cluster2.clusterNodes.add(nodeInOtherCluster);
+                    cluster2.stabilise();
+                    assertTrue(nodeInOtherCluster.getLastAppliedClusterState().metadata().clusterUUIDCommitted());
+                } else {
+                    nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
+                }
             }
 
             final ClusterNode newNode = cluster1.new ClusterNode(
@@ -2263,8 +2287,8 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
     }
 
     /**
-     * A master-eligible node that restarts without any roles must not discard the state that records its past votes, since if it is later
-     * restarted as master-eligible again then it must not vote in a way that contradicts them.
+     * A master-eligible node can restart without any roles, compact its disk state after observing a fresher commit, and rejoin as
+     * master-eligible while still respecting its past votes.
      */
     public void testMasterEligibleNodeRestartedWithoutRolesRetainsVotes() {
         assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
@@ -2276,6 +2300,7 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             final ClusterNode node = randomFrom(cluster.getAllNodesExcept(leader));
             assertTrue(node.getLocalNode().isMasterNode());
             final long term = node.persistedState.getCurrentTerm();
+            final long lastAcceptedTerm = node.persistedState.getLastAcceptedState().term();
             final long lastAcceptedVersion = node.persistedState.getLastAcceptedState().version();
             assertThat(term, greaterThan(0L));
 
@@ -2284,18 +2309,24 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             assertFalse(coordinatingOnlyNode.getLocalNode().isMasterNode());
             assertFalse(coordinatingOnlyNode.getLocalNode().canContainData());
             cluster.clusterNodes.replaceAll(cn -> cn == node ? coordinatingOnlyNode : cn);
-            cluster.runFor(randomLongBetween(0, DEFAULT_STABILISATION_TIME), "running as a coordinating-only node");
+            cluster.stabilise();
 
             coordinatingOnlyNode.close();
             final ClusterNode promotedNode = coordinatingOnlyNode.restartedNodeWithRoles(ALL_ROLES_EXCEPT_VOTING_ONLY);
             assertTrue(promotedNode.getLocalNode().isMasterNode());
             cluster.clusterNodes.replaceAll(cn -> cn == coordinatingOnlyNode ? promotedNode : cn);
 
-            assertThat("term retained", promotedNode.persistedState.getCurrentTerm(), greaterThanOrEqualTo(term));
+            assertThat("term retained", promotedNode.persistedState.getCurrentTerm(), equalTo(term));
+            assertThat("accepted term retained", promotedNode.persistedState.getLastAcceptedState().term(), equalTo(lastAcceptedTerm));
             assertThat(
-                "accepted state retained",
+                "accepted version retained",
                 promotedNode.persistedState.getLastAcceptedState().version(),
-                greaterThanOrEqualTo(lastAcceptedVersion)
+                equalTo(lastAcceptedVersion)
+            );
+            assertThat(
+                "cannot lead from the compacted state",
+                promotedNode.persistedState.getLastAcceptedState().getLastAcceptedConfiguration(),
+                equalTo(new VotingConfiguration(Set.of(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)))
             );
 
             cluster.stabilise();

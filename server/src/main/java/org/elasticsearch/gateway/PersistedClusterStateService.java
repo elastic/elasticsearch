@@ -50,7 +50,6 @@ import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -100,7 +99,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -189,6 +188,13 @@ public class PersistedClusterStateService {
         Setting.Property.NodeScope
     );
 
+    private static final Comparator<OnDiskState> ON_DISK_STATE_ORDER = Comparator
+        // last-accepted position, then current term, then cluster-UUID-committed flag
+        .<OnDiskState>comparingLong(state -> state.metadata.coordinationMetadata().term())
+        .thenComparingLong(state -> state.lastAcceptedVersion)
+        .thenComparingLong(state -> state.currentTerm)
+        .thenComparing(state -> state.metadata.clusterUUIDCommitted());
+
     private final Path[] dataPaths;
     private final String nodeId;
     private final XContentParserConfiguration parserConfig;
@@ -275,6 +281,17 @@ public class PersistedClusterStateService {
         );
     }
 
+    void writeFullStateAndLegacyNodeMetadata(long currentTerm, ClusterState clusterState) throws IOException {
+        try (var writer = createWriter()) {
+            writer.writeFullStateAndCommit(currentTerm, clusterState);
+        }
+        // A path must have the coordination state before its legacy file can let it recover this node ID on its own.
+        NodeMetadata.FORMAT.writeAndCleanup(
+            new NodeMetadata(nodeId, BuildVersion.current(), clusterState.metadata().oldestIndexVersionAllProjects()),
+            dataPaths
+        );
+    }
+
     CheckedBiConsumer<Path, DirectoryReader, IOException> getAssertOnCommit() {
         return Assertions.ENABLED ? this::loadOnDiskState : null;
     }
@@ -330,7 +347,7 @@ public class PersistedClusterStateService {
         public final Boolean clusterUUIDCommitted;
         public final Metadata metadata;
 
-        private OnDiskState(
+        OnDiskState(
             String nodeId,
             Path dataPath,
             long currentTerm,
@@ -424,57 +441,6 @@ public class PersistedClusterStateService {
                 } catch (IndexNotFoundException e) {
                     logger.debug(() -> format("no on-disk state at %s", indexPath), e);
                 }
-            }
-        }
-    }
-
-    /**
-     * For a node that is neither master-eligible nor a data node (and so does not otherwise use its persisted cluster state): makes sure
-     * that the node's persistent ID is on disk, without discarding any safety-critical state that a previous incarnation of this node left
-     * there.
-     */
-    public void persistNodeIdWithoutOverwritingState(long currentTerm, ClusterState emptyClusterState) throws IOException {
-        assert emptyClusterState.nodes().getLocalNode() instanceof DiscoveryNode localNode // i.e. not null
-            && (localNode.isMasterNode() || localNode.canContainData()) == false;
-
-        var maybeRecordedVote = false;
-        for (final var dataPath : dataPaths) {
-            final var indexPath = dataPath.resolve(METADATA_DIRECTORY_NAME);
-            if (Files.exists(indexPath)) {
-                try (Directory directory = new NIOFSDirectory(indexPath); DirectoryReader reader = DirectoryReader.open(directory)) {
-                    maybeRecordedVote |= Long.parseLong(reader.getIndexCommit().getUserData().get(CURRENT_TERM_KEY)) != 0L;
-                } catch (IndexNotFoundException e) {
-                    logger.debug(() -> format("no on-disk state at %s", indexPath), e);
-                }
-            }
-        }
-
-        if (maybeRecordedVote) {
-            // These data paths belonged to a master or data node at some point in its past, so the node may have voted. We must preserve
-            // this state in case it goes back to being master-eligible in the future.
-            logger.info(
-                "rewriting on-disk state as master and/or data roles have been removed from node [{}]",
-                emptyClusterState.nodes().getLocalNode()
-            );
-            final OnDiskState onDiskState = loadBestOnDiskState();
-            if (onDiskState.empty()) {
-                throw new IllegalStateException("found a persisted term above zero in " + Arrays.toString(dataPaths) + " but no state");
-            }
-            try (Writer writer = createWriter()) {
-                writer.writeFullStateAndCommit(
-                    onDiskState.currentTerm,
-                    ClusterState.builder(emptyClusterState.getClusterName())
-                        .version(onDiskState.lastAcceptedVersion)
-                        .metadata(onDiskState.metadata)
-                        .build()
-                );
-            }
-        } else {
-            // No vote can have been recorded: write the provided empty state in order to capture the node's persistent ID. This overwrites
-            // the state that's already there because that state might have been written by the previous Lucene major: we need to be able
-            // to upgrade this node to the next Lucene major.
-            try (Writer writer = createWriter()) {
-                writer.writeFullStateAndCommit(currentTerm, emptyClusterState);
             }
         }
     }
@@ -609,14 +575,7 @@ public class PersistedClusterStateService {
                             maxCurrentTermOnDiskState = onDiskState;
                         }
 
-                        long acceptedTerm = onDiskState.metadata.coordinationMetadata().term();
-                        long maxAcceptedTerm = bestOnDiskState.metadata.coordinationMetadata().term();
-                        if (bestOnDiskState.empty()
-                            || acceptedTerm > maxAcceptedTerm
-                            || (acceptedTerm == maxAcceptedTerm
-                                && (onDiskState.lastAcceptedVersion > bestOnDiskState.lastAcceptedVersion
-                                    || (onDiskState.lastAcceptedVersion == bestOnDiskState.lastAcceptedVersion)
-                                        && onDiskState.currentTerm > bestOnDiskState.currentTerm))) {
+                        if (bestOnDiskState.empty() || ON_DISK_STATE_ORDER.compare(onDiskState, bestOnDiskState) > 0) {
                             bestOnDiskState = onDiskState;
                         }
                     }
@@ -640,6 +599,9 @@ public class PersistedClusterStateService {
             );
         }
 
+        // Recover the cluster UUID from the selected record. A coordinating-only node can technically commit its UUID on one path while
+        // leaving a fresher unbound record on a temporarily removed path. If that path is re-added, the fresher record still wins.
+        // It requires significant multiple-data-paths gymnastics to achieve this, and it doesn't have any significant impact.
         return bestOnDiskState;
     }
 

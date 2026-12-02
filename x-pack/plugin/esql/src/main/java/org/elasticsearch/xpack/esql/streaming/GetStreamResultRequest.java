@@ -7,14 +7,17 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.UntypedActionRequest;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 
 import java.io.IOException;
 import java.util.Map;
@@ -26,6 +29,9 @@ import java.util.Objects;
  * <p>
  * The request runs on the node that receives it and is never sent to another node, so it is not serializable. Its task is cancellable so
  * that a client disconnect stops a wait for rows.
+ * <p>
+ * As for {@code EsqlStreamQueryRequest}, the stream is not the response of the action: the REST layer sets a
+ * {@link #resultStreamListener()} that receives it.
  * <p>
  * Unlike the {@code max_bytes} of {@code POST /_query/stream}, which must be greater than 0, a {@code max_bytes} of {@code 0} is valid
  * here, and so is a {@code max_rows} of {@code 0}: either one asks for the status only, see {@link #statusOnly()}. The stream POST has to
@@ -47,6 +53,8 @@ public class GetStreamResultRequest extends UntypedActionRequest {
     private final long maxRows;
     private final long maxBytes;
     private final TimeValue waitTimeout;
+    @Nullable
+    private final ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener;
 
     /**
      * @param streamId    the stream id
@@ -59,7 +67,22 @@ public class GetStreamResultRequest extends UntypedActionRequest {
      *                    negative duration. Must not exceed {@link #MAX_WAIT_TIMEOUT}.
      */
     public GetStreamResultRequest(String streamId, long offset, long maxRows, long maxBytes, TimeValue waitTimeout) {
+        this(streamId, offset, maxRows, maxBytes, waitTimeout, null);
+    }
+
+    /**
+     * @param resultStreamListener receives the stream once it starts, see {@link #resultStreamListener()}. Not part of {@link #equals}.
+     */
+    private GetStreamResultRequest(
+        String streamId,
+        long offset,
+        long maxRows,
+        long maxBytes,
+        TimeValue waitTimeout,
+        @Nullable ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener
+    ) {
         this.streamId = streamId;
+        this.resultStreamListener = resultStreamListener;
         if (offset < 0) {
             throw new IllegalArgumentException("[offset] must be greater than or equal to 0 but was [" + offset + "]");
         }
@@ -98,6 +121,19 @@ public class GetStreamResultRequest extends UntypedActionRequest {
 
     public TimeValue waitTimeout() {
         return waitTimeout;
+    }
+
+    /** Receives the stream, set by the REST layer. {@code null} when nobody streams the result. */
+    @Nullable
+    public ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener() {
+        return resultStreamListener;
+    }
+
+    /**
+     * A copy of this request with the listener. The REST layer parses the request before it has the listener, so it is added after.
+     */
+    public GetStreamResultRequest withResultStreamListener(ActionListener<EsqlStreamQueryAction.ResultStream> listener) {
+        return new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout, listener);
     }
 
     public boolean hasRowLimit() {

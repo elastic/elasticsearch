@@ -322,7 +322,11 @@ public class NodeJoinExecutor implements ClusterStateTaskExecutor<JoinTask> {
             for (final var joiningNode : taskContext.getTask().nodes()) {
                 final DiscoveryNode nodeWithSameId = nodesBuilder.get(joiningNode.getId());
                 if (nodeWithSameId != null && nodeWithSameId.equals(joiningNode) == false) {
-                    logger.info("removing existing node [{}], which conflicts with incoming join from [{}]", nodeWithSameId, joiningNode);
+                    logger.info(
+                        "removing existing node [{}], which conflicts with incoming join from [{}]",
+                        nodeWithSameId.descriptionWithoutAttributes(),
+                        joiningNode.descriptionWithoutAttributes()
+                    );
                     nodesBuilder.remove(nodeWithSameId.getId());
                     compatibilityVersions.remove(nodeWithSameId.getId());
                     nodeFeatures.remove(nodeWithSameId.getId());
@@ -331,8 +335,8 @@ public class NodeJoinExecutor implements ClusterStateTaskExecutor<JoinTask> {
                 if (nodeWithSameAddress != null && nodeWithSameAddress.equals(joiningNode) == false) {
                     logger.info(
                         "removing existing node [{}], which conflicts with incoming join from [{}]",
-                        nodeWithSameAddress,
-                        joiningNode
+                        nodeWithSameAddress.descriptionWithoutAttributes(),
+                        joiningNode.descriptionWithoutAttributes()
                     );
                     nodesBuilder.remove(nodeWithSameAddress.getId());
                     compatibilityVersions.remove(nodeWithSameAddress.getId());

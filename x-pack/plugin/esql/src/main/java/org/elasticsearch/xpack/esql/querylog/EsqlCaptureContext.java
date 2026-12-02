@@ -38,8 +38,10 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "esql";
     private final EsqlQueryRequest request;
     private final @Nullable EsqlQueryResponse response;
-    // What a query that failed did before it failed, or null if it never started executing
+    // The execution info of a query that failed, or null if it failed before it was created
     private final @Nullable EsqlExecutionInfo failedExecutionInfo;
+    // What the drivers of a query that failed did before it failed
+    private final DriverCompletionInfo workBeforeFailure;
     // Cached index names
     private String[] indexNames = null;
 
@@ -48,13 +50,22 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         this.request = request;
         this.response = response;
         this.failedExecutionInfo = null;
+        this.workBeforeFailure = DriverCompletionInfo.EMPTY;
     }
 
-    EsqlCaptureContext(Task task, EsqlQueryRequest request, long tookInNanos, Exception error, @Nullable EsqlExecutionInfo executionInfo) {
+    EsqlCaptureContext(
+        Task task,
+        EsqlQueryRequest request,
+        long tookInNanos,
+        Exception error,
+        @Nullable EsqlExecutionInfo executionInfo,
+        DriverCompletionInfo workBeforeFailure
+    ) {
         super(task, queryType(request), tookInNanos, error);
         this.request = request;
         this.response = null;
         this.failedExecutionInfo = executionInfo;
+        this.workBeforeFailure = workBeforeFailure;
     }
 
     /**
@@ -67,6 +78,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         this.request = request;
         this.response = null;
         this.failedExecutionInfo = null;
+        this.workBeforeFailure = DriverCompletionInfo.EMPTY;
     }
 
     private static String queryType(EsqlQueryRequest request) {
@@ -120,7 +132,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
-    /** The execution info of the query, which a query that failed has too once it started executing. */
+    /** The execution info of the query, which a query that failed has too unless it failed before it was created. */
     private Optional<EsqlExecutionInfo> executionInfo() {
         return response != null ? Optional.of(response.getExecutionInfo()) : Optional.ofNullable(failedExecutionInfo);
     }
@@ -129,17 +141,17 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return executionInfo().map(EsqlExecutionInfo::queryProfile);
     }
 
-    /** The datasets the query read, sorted; null if it never started executing. */
+    /** The datasets the query read, sorted; null without an execution info. */
     String[] getDatasets() {
         return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
     }
 
-    /** The data sources of the datasets the query read, sorted; null if it never started executing. */
+    /** The data sources of the datasets the query read, sorted; null without an execution info. */
     String[] getDataSources() {
         return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
 
-    /** The views the query read, at any depth, sorted; null if it never started executing. */
+    /** The views the query read, at any depth, sorted; null without an execution info. */
     String[] getViews() {
         return executionInfo().map(info -> sorted(getViewSettings().keySet())).orElse(null);
     }
@@ -150,13 +162,13 @@ public class EsqlCaptureContext extends QueryCaptureContext {
 
     /**
      * Returns the response-root rollup counters for the slow-log walk; for a query that failed, what its drivers did before it
-     * failed, or {@link Optional#empty()} if it never started executing. These values mirror what appears under
+     * failed, or {@link Optional#empty()} without an execution info. These values mirror what appears under
      * {@code profile.*} when {@code profile=true}, but are surfaced unconditionally so the slow log
      * carries the same per-query cost signal regardless of whether the caller asked for a profile.
      */
     Optional<RollupCounters> getRollupCounters() {
         if (response == null) {
-            return Optional.ofNullable(failedExecutionInfo).map(info -> RollupCounters.of(info.failedWork()));
+            return failedExecutionInfo == null ? Optional.empty() : Optional.of(RollupCounters.of(workBeforeFailure));
         }
         return Optional.of(
             new RollupCounters(

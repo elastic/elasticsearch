@@ -476,6 +476,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                             QueryMetricsListener.Outcome.CANCELLED
                         );
                     }
+                    executionInfo.addFailedWork(result.inner().completionInfo());
                     throw cancelled;
                 }
                 if (request.analyzeOnly() == false) {

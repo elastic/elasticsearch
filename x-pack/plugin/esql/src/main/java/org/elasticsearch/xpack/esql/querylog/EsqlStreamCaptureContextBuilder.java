@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.common.logging.activity.QueryCaptureContextBuilder;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
@@ -57,6 +58,9 @@ public class EsqlStreamCaptureContextBuilder extends QueryCaptureContextBuilder<
 
     @Override
     public EsqlCaptureContext build(Exception e) {
-        return new EsqlCaptureContext(task, request, elapsed(), e, executionInfo);
+        // what metering is given for the failure, see TransportEsqlStreamQueryAction.workDoneBeforeFailure
+        Result result = resultSupplier.get();
+        DriverCompletionInfo work = result != null ? result.completionInfo() : executionInfo.failedWork();
+        return new EsqlCaptureContext(task, request, elapsed(), e, executionInfo, work);
     }
 }

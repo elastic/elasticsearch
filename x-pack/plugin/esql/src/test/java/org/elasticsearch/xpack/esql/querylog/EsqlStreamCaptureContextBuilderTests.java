@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.querylog;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -21,6 +22,7 @@ import org.elasticsearch.xpack.esql.session.Result;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.arrayContaining;
@@ -83,6 +85,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         PageStreamPublisher publisher = new PageStreamPublisher();
         EsqlExecutionInfo executionInfo = makeExecutionInfoWithTook();
         executionInfo.addDataset("ds", "src");
+        executionInfo.addFailedWork(work(70));
 
         EsqlStreamCaptureContextBuilder builder = new EsqlStreamCaptureContextBuilder(
             task(),
@@ -102,7 +105,45 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getQueryProfile().orElseThrow(), sameInstance(executionInfo.queryProfile()));
         assertThat(context.getDatasets(), arrayContaining("ds"));
         assertThat(context.getDataSources(), arrayContaining("src"));
-        assertTrue(context.getRollupCounters().isPresent());
+        assertThat(context.getRollupCounters().orElseThrow().cpuNanos(), equalTo(70L));
+    }
+
+    /** A failure after the compute completed, while the stream was written: the log has what the compute did, as metering does. */
+    public void testBuildWithExceptionAfterCompletionLogsTheCompletedWork() {
+        EsqlExecutionInfo executionInfo = makeExecutionInfoWithTook();
+        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, work(90), executionInfo, null);
+        EsqlStreamCaptureContextBuilder builder = new EsqlStreamCaptureContextBuilder(
+            task(),
+            syncEsqlQueryRequest("FROM test | LIMIT 1"),
+            executionInfo,
+            new PageStreamPublisher(),
+            () -> result
+        );
+
+        EsqlCaptureContext context = builder.build(new RuntimeException("footer failed"));
+
+        assertFalse(context.isSuccess());
+        assertThat(context.getRollupCounters().orElseThrow().cpuNanos(), equalTo(90L));
+    }
+
+    private static DriverCompletionInfo work(long cpuNanos) {
+        return new DriverCompletionInfo(
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            cpuNanos,
+            8,
+            SearchLoadMetrics.EMPTY,
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
     }
 
     public void testBuildSuccessProducesStreamingContext() {

@@ -438,6 +438,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         result.completionInfo(),
                         QueryMetricsListener.Outcome.CANCELLED
                     );
+                    executionInfo.addFailedWork(result.completionInfo());
                     throw cancelled;
                 }
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);

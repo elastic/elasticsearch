@@ -173,11 +173,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testOverflowToDisk
   issue: https://github.com/elastic/elasticsearch/issues/157223
-- class: org.elasticsearch.xpack.searchablesnapshots.FrozenSearchableSnapshotsIntegTests
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:internalClusterTest
-  method: testCreateAndRestorePartialSearchableSnapshot
-  issue: https://github.com/elastic/elasticsearch/issues/157256
 - class: org.elasticsearch.xpack.inference.services.ai21.Ai21ServiceTests
   tasks:
   - :x-pack:plugin:inference:test
@@ -558,11 +553,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testSyncTaskCancelHardFailsWithNoRows
   issue: https://github.com/elastic/elasticsearch/issues/166559
-- class: org.elasticsearch.xpack.esql.plugin.EsqlQueryMetricsCollectorIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFailedQueryMidScanIsMetered
-  issue: https://github.com/elastic/elasticsearch/issues/166565
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testSignificantTermsBackgroundFilters
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -585,16 +575,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testCrankyBreakerReleasesAndStatsMatchWrittenRows
   issue: https://github.com/elastic/elasticsearch/issues/166741
-- class: org.elasticsearch.xpack.esql.action.SerializedPlanBreakerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTripFailsQueryWithoutPartialResults
-  issue: https://github.com/elastic/elasticsearch/issues/166894
-- class: org.elasticsearch.xpack.esql.action.ExternalSerializedPlanBreakerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTripFailsQueryWithPartialResults
-  issue: https://github.com/elastic/elasticsearch/issues/166909
 - class: org.elasticsearch.xpack.esql.action.ExternalSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -605,16 +585,6 @@ tests:
   - :server:test
   method: testQuantizeForQuery
   issue: https://github.com/elastic/elasticsearch/issues/167018
-- class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTripFailsQueryWithoutPartialResults
-  issue: https://github.com/elastic/elasticsearch/issues/167009
-- class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTripDropsClusterWithPartialResults
-  issue: https://github.com/elastic/elasticsearch/issues/167022
 - class: org.elasticsearch.xpack.esql.action.FetchContextsIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

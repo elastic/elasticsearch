@@ -42,9 +42,6 @@ public class PrometheusTimeRangeLimitRestIT extends AbstractPrometheusRestIT {
     private static final String OLDER_METRIC = "limit_older_metric";
     private static final String RECENT_METRIC = "limit_recent_metric";
     private static final String HISTORICAL_METRIC = "limit_historical_metric";
-    private static final String HEADER_WARNING = "METRICS_INFO and TS_INFO are limited to the most recent [1h]";
-    private static final String BODY_WARNING = "time range limited to the most recent [1h]";
-
     private Instant now;
     private Instant threeHoursAgo;
 
@@ -120,41 +117,48 @@ public class PrometheusTimeRangeLimitRestIT extends AbstractPrometheusRestIT {
     }
 
     /**
-     * A wider time range is narrowed to its most recent part, which the response body says too: Prometheus clients do not
-     * read the {@code Warning} HTTP header.
+     * A wider time range is narrowed to its most recent part, which the response says.
      */
     public void testRangeWiderThanTheLimitReadsItsMostRecentPart() throws Exception {
         NameValuePair start = time("start", now.minus(7, ChronoUnit.DAYS));
         NameValuePair end = time("end", now.plusSeconds(60));
 
-        ObjectPath series = assertNarrowed(seriesRequest(start, end));
+        ObjectPath series = assertNarrowed(seriesRequest(start, end), "series are");
         assertThat(metricNames(series), contains(RECENT_METRIC));
 
-        ObjectPath names = assertNarrowed(metricNamesRequest(start, end));
+        ObjectPath names = assertNarrowed(metricNamesRequest(start, end), "label values are");
         List<String> values = names.evaluate("data");
         assertThat(values, hasItem(RECENT_METRIC));
         assertThat(values, not(hasItem(OLDER_METRIC)));
 
-        assertNarrowed(prometheusReadRequest("/_prometheus/api/v1/labels", start, end));
+        assertNarrowed(prometheusReadRequest("/_prometheus/api/v1/labels", start, end), "label names are");
     }
 
     /**
      * The metadata endpoint looks back 24 hours, so a lower limit shortens its lookback.
      */
     public void testLimitShortensMetadataLookback() throws Exception {
-        ObjectPath metadata = assertNarrowed(prometheusGetRequest("/_prometheus/api/v1/metadata", readApiKey));
+        ObjectPath metadata = assertNarrowed(prometheusGetRequest("/_prometheus/api/v1/metadata", readApiKey), "metric metadata is");
         Map<String, Object> data = metadata.evaluate("data");
         assertThat(data, hasKey(RECENT_METRIC));
         assertThat(data, not(hasKey(OLDER_METRIC)));
     }
 
-    private ObjectPath assertNarrowed(Request request) throws IOException {
+    /**
+     * The warning names what the endpoint returns, rather than the ES|QL commands that read it and that the request never
+     * named. It is in the response body and in the {@code Warning} HTTP header.
+     *
+     * @param results what the endpoint returns, as the warning starts with it
+     */
+    private ObjectPath assertNarrowed(Request request, String results) throws IOException {
+        String warning = results + " limited to the most recent [1h] of the time range";
         request.setOptions(request.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         Response response = client().performRequest(request);
-        assertThat(response.getWarnings(), hasItem(containsString(HEADER_WARNING)));
+        assertThat(response.getWarnings(), hasItem(warning));
+        assertThat(response.getWarnings(), not(hasItem(containsString("METRICS_INFO"))));
         ObjectPath body = ObjectPath.createFromResponse(response);
         List<String> warnings = body.evaluate("warnings");
-        assertThat(warnings, contains(BODY_WARNING));
+        assertThat(warnings, contains(warning));
         return body;
     }
 

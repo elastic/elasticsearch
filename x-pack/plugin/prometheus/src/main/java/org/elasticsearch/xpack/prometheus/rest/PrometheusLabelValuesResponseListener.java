@@ -58,7 +58,7 @@ public class PrometheusLabelValuesResponseListener {
         return ActionListener.<Void>wrap(ignored -> {}, e -> { PrometheusErrorResponse.send(channel, e, logger); })
             .delegateFailureAndWrap((l, response) -> {
                 List<String> values = collectValues(response.rows());
-                channel.sendResponse(buildSuccessResponse(values, limit, PrometheusWarnings.ofQuery(threadContext)));
+                channel.sendResponse(buildSuccessResponse(values, limit, PrometheusWarnings.ofQuery(threadContext, "label values are")));
             });
     }
 

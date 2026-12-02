@@ -59,7 +59,7 @@ public class PrometheusMetadataResponseListener {
         return ActionListener.<Void>wrap(ignored -> {}, e -> { PrometheusErrorResponse.send(channel, e, logger); })
             .delegateFailureAndWrap((l, response) -> {
                 LinkedHashMap<String, List<MetadataEntry>> entries = collectEntries(response.rows(), limit, limitPerMetric);
-                channel.sendResponse(buildSuccessResponse(entries, limit, PrometheusWarnings.ofQuery(threadContext)));
+                channel.sendResponse(buildSuccessResponse(entries, limit, PrometheusWarnings.ofQuery(threadContext, "metric metadata is")));
             });
     }
 

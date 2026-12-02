@@ -59,7 +59,7 @@ public class PrometheusSeriesResponseListener implements ActionListener<EsqlQuer
         // decRef() after this method returns, which is the correct single release.
         try {
             List<Map<String, String>> seriesList = extractSeries(response);
-            channel.sendResponse(buildSuccessResponse(seriesList, limit, PrometheusWarnings.ofQuery(threadContext)));
+            channel.sendResponse(buildSuccessResponse(seriesList, limit, PrometheusWarnings.ofQuery(threadContext, "series are")));
         } catch (Exception e) {
             PrometheusErrorResponse.send(channel, e, logger);
         }

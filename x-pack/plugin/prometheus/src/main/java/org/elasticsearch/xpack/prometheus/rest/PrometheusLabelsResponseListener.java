@@ -53,7 +53,7 @@ public class PrometheusLabelsResponseListener {
     static ActionListener<EsqlQueryResponse> create(RestChannel channel, int limit, ThreadContext threadContext) {
         return ActionListener.wrap(response -> {
             List<String> labelNames = collectLabelNames(response.rows());
-            channel.sendResponse(buildSuccessResponse(labelNames, limit, PrometheusWarnings.ofQuery(threadContext)));
+            channel.sendResponse(buildSuccessResponse(labelNames, limit, PrometheusWarnings.ofQuery(threadContext, "label names are")));
         }, e -> { PrometheusErrorResponse.send(channel, e, logger); });
     }
 

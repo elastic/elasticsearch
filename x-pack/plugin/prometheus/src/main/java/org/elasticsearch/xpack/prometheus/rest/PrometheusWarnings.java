@@ -18,15 +18,16 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * The {@code warnings} array of the response of a metadata or discovery endpoint.
+ * The warnings of the response of a metadata or discovery endpoint.
  * <p>
  * ES|QL reports its warnings in {@code Warning} HTTP headers, which Prometheus clients such as Grafana do not read. They show
- * the warnings of the response body instead, so a warning that changes what the response holds is repeated there.
+ * the {@code warnings} array of the response body instead, so a warning that changes what the response holds is repeated
+ * there. ES|QL also words it for the query that the endpoint ran, with commands that the request never named, so it is
+ * reworded for what the endpoint returns, in the header too.
  */
 final class PrometheusWarnings {
 
     static final String TRUNCATED = "results truncated due to limit";
-    static final String TIME_RANGE_LIMITED_PREFIX = "time range limited to the most recent ";
 
     private static final String WARNING_HEADER = "Warning";
 
@@ -35,19 +36,23 @@ final class PrometheusWarnings {
     /**
      * The warnings of the ES|QL query that ran for the request, out of the response headers of {@code threadContext}, that a
      * Prometheus client is to see. That is the warning of {@code esql.query.metrics_info_max_time_range}: with it, the
-     * response only covers the most recent part of the time range that was asked for.
+     * response only covers the most recent part of the time range that was asked for. It is reworded in the response headers
+     * as well, which keep the other warnings of the query as they are.
+     *
+     * @param results what the endpoint returns, as the start of the warning: {@code series are}, {@code label names are}
      */
-    static List<String> ofQuery(ThreadContext threadContext) {
-        List<String> headers = threadContext.getResponseHeaders().get(WARNING_HEADER);
-        if (headers == null) {
-            return List.of();
-        }
+    static List<String> ofQuery(ThreadContext threadContext, String results) {
         Set<String> warnings = new LinkedHashSet<>();
-        for (String header : headers) {
+        for (String header : threadContext.takeResponseHeaders(WARNING_HEADER)) {
             String warning = HeaderWarning.extractWarningValueFromWarningHeader(header, false);
             if (warning.startsWith(InfoCommandPlanUtils.TIME_RANGE_LIMIT_WARNING_PREFIX)) {
-                // What follows is the limit, the commands that it is the limit of mean nothing to a Prometheus client
-                warnings.add(TIME_RANGE_LIMITED_PREFIX + warning.substring(InfoCommandPlanUtils.TIME_RANGE_LIMIT_WARNING_PREFIX.length()));
+                // What follows the prefix is the limit, in brackets
+                String limit = warning.substring(InfoCommandPlanUtils.TIME_RANGE_LIMIT_WARNING_PREFIX.length());
+                String reworded = results + " limited to the most recent " + limit + " of the time range";
+                warnings.add(reworded);
+                threadContext.addResponseHeader(WARNING_HEADER, HeaderWarning.formatWarning(reworded));
+            } else {
+                threadContext.addResponseHeader(WARNING_HEADER, header);
             }
         }
         return List.copyOf(warnings);

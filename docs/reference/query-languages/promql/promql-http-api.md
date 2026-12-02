@@ -33,7 +33,7 @@ An alias is accepted in `{index}`. API key privileges apply to the alias name.
 
 Those calls consider indices with `index.mode: time_series`, such as [time series data streams](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md) (TSDS).
 
-{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` The [query exemplars]({{es-apis}}operation/operation-prometheus-query-exemplars) call still uses `{index}` for the metrics indices, then also reads the matching `exemplars-*` data streams (`metrics-<name>` maps to `exemplars-<name>`). An API key that can read only the metrics indices cannot run that call.
+{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` The [query exemplars]({{es-apis}}operation/operation-prometheus-query-exemplars) call still uses `{index}` for the metrics indices, then also reads matching `exemplars-*` data streams. An API key that can read only the metrics indices cannot run that call.
 
 {applies_to}`stack: preview 9.5+` {applies_to}`serverless: preview` The [build information]({{es-apis}}operation/operation-prometheus-status-buildinfo) call accepts `{index}` so a client can use one scoped base URL for every call. The response is the same for either path.
 

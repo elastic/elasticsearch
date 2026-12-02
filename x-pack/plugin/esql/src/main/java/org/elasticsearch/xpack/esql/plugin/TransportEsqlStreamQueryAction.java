@@ -374,7 +374,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 if (request.dropNullColumns()) {
                     boolean[] noColumnsDropped = new boolean[columns.size()];
                     AttributeMap<Attribute> aliasSources = collectAliasSources(plan);
-                    String[] fieldNames = resolveIndexFieldNames(plan.output(), aliasSources);
+                    String[] fieldNames = resolveIndexFieldNames(plan.output(), aliasSources, collectIndexFieldIds(plan));
                     Set<String> indexNames = collectIndexNames(plan);
                     Set<String> indexFieldNames = new HashSet<>();
                     for (String name : fieldNames) {
@@ -612,13 +612,25 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return builder.build();
     }
 
-    static String[] resolveIndexFieldNames(List<Attribute> output, AttributeMap<Attribute> aliasSources) {
+    /**
+     * The index field behind each output column, or {@code null} for a column that must not be dropped.
+     *
+     * <p>A column is a candidate only if it is a field of an index relation whose indices the probe asks, see
+     * {@code indexFieldIds}. Other sources also produce {@link FieldAttribute}s, such as {@code EQL} and
+     * {@code NESTED_EXPAND}, but field caps of the probed indices says nothing about them (the probe hides nested fields), so
+     * reading their absence as "empty" would drop columns that have values.
+     *
+     * @param indexFieldIds the ids of the fields of the index relations in the plan, see {@link #collectIndexFieldIds}
+     */
+    static String[] resolveIndexFieldNames(List<Attribute> output, AttributeMap<Attribute> aliasSources, Set<NameId> indexFieldIds) {
         String[] fieldNames = new String[output.size()];
         for (int i = 0; i < output.size(); i++) {
-            Attribute terminal = aliasSources.resolve(output.get(i), output.get(i));
-            if (terminal instanceof FieldAttribute fa && (terminal instanceof UnsupportedAttribute) == false
-            // field_caps only sees mappings, so it cannot vouch that a field loaded from _source is empty
-            // A key of a flattened field is resolved as a keyword and passes here; computeNullColumns vets it through its root
+            Attribute terminal = resolveAliasChain(output.get(i), aliasSources);
+            if (terminal instanceof FieldAttribute fa
+                && (terminal instanceof UnsupportedAttribute) == false
+                && indexFieldIds.contains(fa.id())
+                // field_caps only sees mappings, so it cannot vouch that a field loaded from _source is empty
+                // A key of a flattened field is resolved as a keyword and passes here; computeNullColumns vets it through its root
                 && fa.isPotentiallyUnmapped() == false
                 && fa.field().isAggregatable()
                 && FIELD_CAPS_EMPTINESS_IS_TRUSTWORTHY.contains(fa.dataType())) {
@@ -626,6 +638,37 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             }
         }
         return fieldNames;
+    }
+
+    /**
+     * Follows {@code aliasSources} from {@code attribute} to the attribute it is a copy of. Unlike
+     * {@link AttributeMap#resolve}, a chain that loops back on itself is not an error: it returns {@code null}, so the column is
+     * kept instead of the query failing.
+     */
+    private static Attribute resolveAliasChain(Attribute attribute, AttributeMap<Attribute> aliasSources) {
+        Set<NameId> visited = new HashSet<>();
+        Attribute current = attribute;
+        while (true) {
+            Attribute next = aliasSources.get(current);
+            if (next == null || next.id().equals(current.id())) {
+                return current;
+            }
+            if (visited.add(current.id()) == false) {
+                return null;
+            }
+            current = next;
+        }
+    }
+
+    /** The ids of the fields of the index relations in {@code plan}, the only columns that the probe can vouch for. */
+    static Set<NameId> collectIndexFieldIds(PhysicalPlan plan) {
+        Set<NameId> ids = new HashSet<>();
+        plan.forEachDown(FragmentExec.class, frag -> frag.fragment().forEachDown(EsRelation.class, rel -> {
+            for (Attribute attribute : rel.output()) {
+                ids.add(attribute.id());
+            }
+        }));
+        return ids;
     }
 
     static Set<String> collectIndexNames(PhysicalPlan plan) {

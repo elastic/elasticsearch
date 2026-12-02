@@ -173,6 +173,9 @@ public class UriParts {
 
         private final Map<String, Object> map;
 
+        /**
+         * @param map the map to put the collected values into; the caller keeps the reference and reads the results from it
+         */
         public UriPartsMapCollector(Map<String, Object> map) {
             this.map = map;
         }

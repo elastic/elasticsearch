@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -197,9 +196,10 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         // _timeseries blob; over an aggregated input the rows are groups, so their own grain
         // labels are the key (for example pod and cluster groups for limit_ratio over sum by).
         // With no key columns every row shares one identity, so a single-series result is kept
-        // or dropped deterministically.
+        // or dropped deterministically. The series blob is the packing of every label: a label
+        // container that leaves labels out is named _timeseries too, and is one of the groups below.
         List<Expression> keys = new ArrayList<>();
-        Attribute series = table.plan().output().stream().filter(MetadataAttribute::isTimeSeriesAttribute).findFirst().orElse(null);
+        Attribute series = context.packed(table, Set.of());
         if (series != null) {
             addIfMissing(keys, series);
         } else {

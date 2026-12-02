@@ -189,8 +189,8 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(onRelease.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".time_zone"), is("Europe/Paris"));
     }
 
-    /** The activity log follows the same rule as the legacy one: no snapshot-only setting, not even its default, on a release build. */
-    public void testActivityLogSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+    /** The setting is not snapshot-only anymore, so the activity log writes its default on release builds too. */
+    public void testActivityLogParamAnyValueIsLoggedOnEveryBuild() {
         String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
 
         ESLogMessage onSnapshot = new ESLogMessage();
@@ -199,7 +199,7 @@ public class EsqlQueryLogTests extends ESTestCase {
 
         ESLogMessage onRelease = new ESLogMessage();
         EsqlLogProducer.addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
-        assertThat(onRelease.getData(), not(hasKey(field)));
+        assertThat(onRelease.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
         // the settings that exist on every build are still logged
         assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));
     }

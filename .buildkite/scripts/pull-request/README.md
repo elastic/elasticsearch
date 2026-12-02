@@ -66,8 +66,6 @@ Only trigger a step if the PR has one of these labels.
 
 Don't trigger the step if the PR has one of these labels.
 
-A pipeline's `skip-labels` replaces the one in `.defaults.yml`. A pipeline that sets its own `skip-labels` must also list `no-ci`, the label that skips all PR CI.
-
 #### `skip-target-branches`
 
 - Type: `string|string[]`

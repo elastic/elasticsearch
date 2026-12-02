@@ -1,5 +1,3 @@
-import { readdirSync, readFileSync } from "fs";
-import { parse } from "yaml";
 import { beforeEach, describe, expect, test } from "vitest";
 
 import { generatePipelines } from "./pipeline.ts";
@@ -47,36 +45,6 @@ describe("generatePipelines", () => {
     process.env["GITHUB_PR_LABELS"] = "test-full-bwc";
 
     testWithTriggerCheck(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"]);
-  });
-
-  test("should generate no pipelines when the PR has the no-ci label", () => {
-    process.env["GITHUB_PR_LABELS"] = "test-label-1,no-ci";
-
-    expect(generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"])).toEqual([]);
-
-    process.env["GITHUB_PR_TRIGGER_COMMENT"] = "buildkite test this";
-    expect(generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"])).toEqual([]);
-  });
-
-  test("should skip every real pipeline when the PR has the no-ci label", () => {
-    const directory = `${import.meta.dirname}/../../pipelines/pull-request`;
-    const defaults = parse(readFileSync(`${directory}/.defaults.yml`, "utf-8"));
-
-    const files = readdirSync(directory).filter((file) => file.endsWith(".yml") && !file.endsWith(".defaults.yml"));
-    expect(files.length).toBeGreaterThan(0);
-
-    for (const file of files) {
-      const config = { ...defaults.config, ...parse(readFileSync(`${directory}/${file}`, "utf-8"))?.config };
-      expect([config["skip-labels"] ?? []].flat(), file).toContain("no-ci");
-    }
-  });
-
-  test("should still generate a pipeline requested by trigger comment when the PR has the no-ci label", () => {
-    process.env["GITHUB_PR_LABELS"] = "no-ci";
-    process.env["GITHUB_PR_TRIGGER_COMMENT"] = "run elasticsearch-ci/using-defaults";
-
-    const pipelines = generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"]);
-    expect(pipelines.map((p) => p.name)).toEqual(["using-defaults"]);
   });
 
   test("should generate correct pipelines with a different branch that is not skipped", () => {

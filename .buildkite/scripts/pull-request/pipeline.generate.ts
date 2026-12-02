@@ -29,9 +29,7 @@ const combined =
 
 // Only do the pipeline upload if we're actually in CI
 // This lets us run the tool locally and see the output
-if (process.env.CI && combinedSteps.length === 0) {
-  console.log("--- No pipeline steps to upload");
-} else if (process.env.CI) {
+if (process.env.CI) {
   console.log("--- Uploading combined pipeline");
   execSync(`buildkite-agent pipeline upload`, {
     input: stringify(combined),

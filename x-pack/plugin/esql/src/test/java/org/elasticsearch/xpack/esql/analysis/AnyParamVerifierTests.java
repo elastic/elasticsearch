@@ -10,20 +10,32 @@ package org.elasticsearch.xpack.esql.analysis;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.not;
 
 /**
  * The parameters that stand for "Any" and that nothing drops or replaces stay in the plan as unresolvable markers, and the
@@ -151,6 +163,82 @@ public class AnyParamVerifierTests extends ESTestCase {
             }
         }
         assertThat(String.join("\n", problems), problems, empty());
+    }
+
+    /** A condition that would be replaced if it were resolved is not reported as "Any": what keeps it from resolving is. */
+    public void testUnsupportedAnyDoesNotHideOtherErrorsAndIsNotAddedToThem() {
+        QueryParams params = new QueryParams(List.of(paramAsConstant("x", ANY), paramAsConstant("y", ANY)));
+        for (String query : List.of(
+            "FROM test | WHERE nope == ?x",
+            "FROM test | WHERE ?x == nope",
+            "FROM test | WHERE nope IN (1, ?x)",
+            "FROM test | WHERE MV_CONTAINS(nope, ?x)",
+            "FROM test | WHERE MV_INTERSECTS(?x, nope)",
+            "FROM test | WHERE ?x IS NULL OR nope == ?y",
+            "FROM test | WHERE emp_no == ?x | EVAL y = nope",
+            "FROM test | EVAL y = nope == ?x",
+            "FROM test | STATS c = COUNT(*) WHERE nope == ?x"
+        )) {
+            String error = analyzer().error(query, containsString("Unknown column [nope]"), params);
+            assertThat(query, error, not(containsString("\"Any\"")));
+        }
+    }
+
+    public void testUnknownFunctionIsReportedInsteadOfItsAnyArgument() {
+        QueryParams params = new QueryParams(List.of(paramAsConstant("x", ANY)));
+        String error = analyzer().error(
+            "FROM test | WHERE MV_CONTAIN(languages, ?x)",
+            containsString("Unknown function [MV_CONTAIN]"),
+            params
+        );
+        assertThat(error, not(containsString("\"Any\"")));
+        error = analyzer().error("FROM test | WHERE MV_CONTAIN(nope, ?x)", containsString("Unknown column [nope]"), params);
+        assertThat(error, not(containsString("\"Any\"")));
+    }
+
+    /**
+     * Only an unknown function is checked with a marker as its only unresolved argument, to be reported as unknown. Any other node
+     * is skipped like it is for any unresolved child, and the marker is reported: asking the type of {@code IN} with a marker in its
+     * list would throw an {@code UnresolvedException}. The parser and {@code ReplaceAnyParams} don't let a query get there, so the
+     * plan is built by hand.
+     */
+    public void testMarkerInTheListOfInIsReportedAndNotTypeChecked() {
+        TestAnalyzer analyzer = analyzer();
+        LogicalPlan plan = analyzer.query("FROM test | WHERE emp_no > 1");
+        Filter filter = as(plan.collect(Filter.class::isInstance).getFirst(), Filter.class);
+        Expression field = as(filter.condition(), GreaterThan.class).left();
+        AnyParam marker = new AnyParam(Source.EMPTY, "?x", ANY, false);
+        In in = new In(Source.EMPTY, field, List.of(Literal.integer(Source.EMPTY, 1), marker));
+        LogicalPlan withMarker = plan.transformUp(Filter.class, f -> f.with(in));
+
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> analyzer.buildAnalyzer().verify(withMarker, new BitSet())
+        );
+        assertThat(e.getMessage(), containsString(anyMessage("?x", "here")));
+    }
+
+    /** What stays unsupported is reported next to the other errors, not instead of them. */
+    public void testUnsupportedAnyIsReportedWithOtherErrors() {
+        QueryParams params = new QueryParams(List.of(paramAsConstant("x", ANY)));
+        for (String query : List.of(
+            "FROM test | WHERE emp_no > ?x AND nope == 1",
+            "FROM test | WHERE nope == 1 AND emp_no > ?x",
+            "FROM test | WHERE NOT (nope == ?x)",
+            "FROM test | WHERE nope == ?x AND emp_no != ?x"
+        )) {
+            analyzer().error(query, allOf(containsString("Unknown column [nope]"), containsString("stands for \"Any\"")), params);
+        }
+    }
+
+    /** As for any unresolved command, the errors of what comes after a command that fails are hidden. */
+    public void testErrorsDownstreamOfAFailingCommandAreHidden() {
+        String error = analyzer().error(
+            "FROM test | EVAL y = ?x | WHERE nope == 1",
+            containsString("stands for \"Any\""),
+            new QueryParams(List.of(paramAsConstant("x", ANY)))
+        );
+        assertThat(error, not(containsString("Unknown column")));
     }
 
     public void testEveryMarkerIsReported() {

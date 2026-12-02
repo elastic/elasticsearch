@@ -31,9 +31,9 @@ import java.util.concurrent.atomic.AtomicLongArray;
  * <ul>
  *     <li>The shared breaker's usage is always the bytes really held plus the reserve. It may over-count by the
  *     reserve (at most {@code 2 × chunk} once settled), never under-count.</li>
- *     <li>A charge the reserve doesn't cover takes what the reserve has and charges only the rest to the shared
- *     breaker, as {@link LocalCircuitBreaker} does. A trip puts back what was taken, so it leaves no local state
- *     behind.</li>
+ *     <li>A charge the reserve doesn't cover returns what the reserve has to the shared breaker and then charges
+ *     the whole estimate there, so the shared breaker's usage grows by the rest plus any refill while its parent
+ *     checks see the full allocation. A trip leaves the reserve returned, which only frees headroom.</li>
  *     <li>A charge of at least a chunk goes through without a refill: reserving more on top of it would only hold
  *     headroom that its own release refills anyway.</li>
  *     <li>Releases refill the reserve. Once it grows past {@code 2 × chunk} it is trimmed back to {@code chunk};
@@ -109,20 +109,14 @@ public final class ConcurrentReservingCircuitBreaker implements CircuitBreaker, 
         if (taken == bytes) {
             return;
         }
-        // The reserve covers part of the charge, so only the rest reaches the wrapped breaker: charging all of it
-        // while the reserve stays held would trip up to the reserve's size early.
-        long remaining = bytes - taken;
-        long refill = bytes >= chunkBytes ? 0 : refillBytes(remaining);
-        boolean charged = false;
-        try {
-            breaker.addEstimateBytesAndMaybeBreak(remaining + refill, label);
-            charged = true;
-        } finally {
-            if (charged == false && taken > 0) {
-                // the trip changed nothing on the wrapped breaker, which still counts what was taken
-                giveBack(reserve.addAndGet(RESERVE, taken));
-            }
+        if (taken > 0) {
+            // Return what was taken to the wrapped breaker, then charge the whole estimate: its usage grows only by
+            // the rest, while its parent checks (such as real memory) still see the full allocation. Charging the
+            // whole estimate with the taken bytes still counted would trip up to the reserve's size early.
+            breaker.addWithoutBreaking(-taken);
         }
+        long refill = bytes >= chunkBytes ? 0 : refillBytes(bytes);
+        breaker.addEstimateBytesAndMaybeBreak(bytes + refill, label);
         if (refill > 0) {
             giveBack(reserve.addAndGet(RESERVE, refill));
         }

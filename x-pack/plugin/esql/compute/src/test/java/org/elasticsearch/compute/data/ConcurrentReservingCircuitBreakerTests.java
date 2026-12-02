@@ -39,7 +39,7 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         assertThat(parent.getUsed(), equalTo(1100L));
         breaker.addEstimateBytesAndMaybeBreak(900, "test");
         assertThat(parent.getUsed(), equalTo(1100L));
-        // 100 left in the reserve: 101 takes it and charges the missing byte plus a chunk
+        // 100 left in the reserve: 101 returns it, then charges itself plus a chunk
         breaker.addEstimateBytesAndMaybeBreak(101, "test");
         assertThat(parent.getUsed(), equalTo(2101L));
         assertThat(breaker.reservedBytes(), equalTo(1000L));
@@ -171,7 +171,32 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         assertThat(parent.getUsed(), equalTo(0L));
     }
 
-    public void testTripPutsBackWhatWasTakenFromReserve() {
+    /**
+     * A charge larger than the reserve hands the wrapped breaker its full size, so the parent checks behind it (such
+     * as real memory, which adds the estimate to the current heap) see the whole allocation, not just the part the
+     * reserve doesn't cover.
+     */
+    public void testChargeLargerThanReservePassesFullEstimate() {
+        RecordingBreaker parent = new RecordingBreaker(ByteSizeValue.ofBytes(2000));
+        ConcurrentReservingCircuitBreaker breaker = new ConcurrentReservingCircuitBreaker(parent, 1000);
+        breaker.addEstimateBytesAndMaybeBreak(1000, "test");
+        breaker.addWithoutBreaking(-1000);
+        assertThat(breaker.reservedBytes(), equalTo(1000L));
+
+        breaker.addEstimateBytesAndMaybeBreak(1500, "test");
+        assertThat(parent.lastEstimate, equalTo(1500L));
+        assertThat(breaker.reservedBytes(), equalTo(0L));
+        assertThat(parent.getUsed(), equalTo(1500L));
+
+        breaker.addWithoutBreaking(-1500);
+        breaker.close();
+        assertThat(parent.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A trip leaves the part taken from the reserve with the wrapped breaker, which only frees headroom.
+     */
+    public void testTripLeavesTakenReserveReturned() {
         CircuitBreaker parent = newLimitedBreaker(ByteSizeValue.ofBytes(2000));
         ConcurrentReservingCircuitBreaker breaker = new ConcurrentReservingCircuitBreaker(parent, 1000);
         breaker.addEstimateBytesAndMaybeBreak(1000, "test");
@@ -179,8 +204,8 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         assertThat(breaker.reservedBytes(), equalTo(1000L));
 
         expectThrows(CircuitBreakingException.class, () -> breaker.addEstimateBytesAndMaybeBreak(2500, "test"));
-        assertThat(breaker.reservedBytes(), equalTo(1000L));
-        assertThat(parent.getUsed(), equalTo(1000L));
+        assertThat(breaker.reservedBytes(), equalTo(0L));
+        assertThat(parent.getUsed(), equalTo(0L));
 
         breaker.close();
         assertThat(parent.getUsed(), equalTo(0L));
@@ -486,6 +511,23 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         @Override
         public long getLimit() {
             return limit;
+        }
+    }
+
+    /**
+     * Records the last estimate charged, which is what {@code ChildMemoryCircuitBreaker} hands its parent check.
+     */
+    private static class RecordingBreaker extends LimitedBreaker {
+        long lastEstimate;
+
+        RecordingBreaker(ByteSizeValue limit) {
+            super("test", limit);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            lastEstimate = bytes;
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
         }
     }
 

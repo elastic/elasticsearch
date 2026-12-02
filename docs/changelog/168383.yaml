@@ -2,5 +2,5 @@ area: Machine Learning
 issues: []
 pr: 168383
 summary: Fail datafeed start promptly when the persistent task is removed after the
-  coordinating node has seen it
+  master running the start has seen it
 type: bug

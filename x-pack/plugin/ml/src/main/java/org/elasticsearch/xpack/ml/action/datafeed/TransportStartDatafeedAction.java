@@ -920,7 +920,7 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
     static class DatafeedPredicate implements Predicate<PersistentTasksCustomMetadata.PersistentTask<?>> {
 
         private final String datafeedId;
-        // A coordinating node may apply cluster state late, so null only means "removed" once the task has been seen.
+        // The master running the start may apply cluster state late, so null only means "removed" once the task has been seen.
         private volatile boolean taskSeen;
         private volatile Exception exception;
         private volatile String node = "";

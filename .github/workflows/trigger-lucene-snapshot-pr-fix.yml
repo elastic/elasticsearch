@@ -82,7 +82,7 @@ jobs:
     needs: match
     if: needs.match.outputs.matched == 'true'
     # The PR number is only known after the lookup above. Queue the check, the
-    # Buildkite dispatch, and the eyes reaction on that number so a second
+    # Buildkite dispatch, and the marker comment on that number so a second
     # revision cannot pass the check before the first revision has marked the PR.
     concurrency:
       group: lucene-snapshot-pr-fix-pr-${{ needs.match.outputs.number }}
@@ -95,27 +95,28 @@ jobs:
         with:
           script: |
             const number = Number(process.env.PR_NUMBER);
-            const reactionContent = 'eyes';
-            const reactions = await github.paginate(github.rest.reactions.listForIssue, {
+            const marker = '<!-- lucene-snapshot-pr-ci-fix-triggered -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: number,
             });
-            const alreadyReacted = reactions.some(
-              (reaction) =>
-                reaction.content === reactionContent &&
-                reaction.user?.login === 'github-actions[bot]'
+            const alreadyTriggered = comments.some(
+              (comment) =>
+                comment.user?.login === 'github-actions[bot]' &&
+                typeof comment.body === 'string' &&
+                comment.body.includes(marker)
             );
-            if (alreadyReacted) {
-              core.info(`PR #${number} already has a :${reactionContent}: reaction from github-actions; skipping`);
+            if (alreadyTriggered) {
+              core.info(`PR #${number} already has the lucene-snapshot-pr-ci-fix marker; skipping`);
             }
-            core.setOutput('alreadyProcessed', alreadyReacted);
+            core.setOutput('alreadyProcessed', alreadyTriggered);
         env:
           PR_NUMBER: ${{ needs.match.outputs.number }}
 
       # A rerun of this failed job reuses the match outputs. Load the PR again
       # and keep going only when it is still open at the failed SHA, so a newer
-      # revision is not repaired and does not get the eyes reaction.
+      # revision is not repaired and does not get the marker comment.
       - name: Recheck the PR head before dispatch
         id: recheck
         if: steps.check-processed.outputs.alreadyProcessed != 'true'
@@ -172,18 +173,18 @@ jobs:
             --header "Content-Type: application/json" \
             --data "$BODY"
 
-      - name: "Mark PR as processed (:eyes: reaction)"
+      - name: Mark PR as processed
         if: steps.check-processed.outputs.alreadyProcessed != 'true' && steps.recheck.outputs.current == 'true'
         uses: actions/github-script@v7
         with:
           script: |
             const number = Number(process.env.PR_NUMBER);
-            await github.rest.reactions.createForIssue({
+            await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: number,
-              content: 'eyes',
+              body: 'Lucene snapshot PR CI fix has been queued.\n<!-- lucene-snapshot-pr-ci-fix-triggered -->',
             });
-            core.info(`Added :eyes: reaction to PR #${number}`);
+            core.info(`Marked PR #${number} with the lucene-snapshot-pr-ci-fix marker`);
         env:
           PR_NUMBER: ${{ needs.match.outputs.number }}

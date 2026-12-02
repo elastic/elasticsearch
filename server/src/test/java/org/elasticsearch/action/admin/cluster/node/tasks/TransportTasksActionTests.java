@@ -79,6 +79,7 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -958,6 +959,13 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         });
         connectNodes(testNodes);
         inFlightBreakerServices = breakerServices;
+        assertTrue(
+            "in-flight breakers did not settle after connecting the nodes",
+            waitUntil(
+                () -> Arrays.stream(breakerServices)
+                    .allMatch(service -> service.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS).getUsed() == 0L)
+            )
+        );
         return breakerServices;
     }
 
@@ -1329,7 +1337,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             testNodes[0].transportService.getTaskManager().cancel(listTask, "test", () -> {});
 
             assertTrue(listTask.isCancelled());
-            assertThat(breaker.getUsed(), equalTo(usedBefore));
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(usedBefore)));
             assertFalse(future.isDone());
 
             heldTaskUnregistered.set(true);

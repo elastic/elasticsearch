@@ -14,10 +14,16 @@ permissions:
 jobs:
   trigger-lucene-snapshot-pr-fix:
     name: Trigger Buildkite lucene snapshot PR fix
+    # elasticsearch-ci is only a context name. The Buildkite GitHub app publishes
+    # the real umbrella status, and branches lists branch tips for this SHA, so
+    # an unrelated red build never starts a runner.
     if: |
       github.repository == 'elastic/elasticsearch' &&
       github.event.context == 'elasticsearch-ci' &&
-      github.event.state == 'failure'
+      github.event.state == 'failure' &&
+      github.event.sender.login == 'infra-vault-gh-plugin-prod[bot]' &&
+      github.event.branches != null &&
+      contains(join(github.event.branches.*.name, ','), 'lucene_snapshot')
     concurrency:
       group: lucene-snapshot-pr-fix-${{ github.event.sha }}
       cancel-in-progress: false
@@ -41,6 +47,7 @@ jobs:
 
             const pr = pulls.find((item) =>
               item.state === 'open' &&
+              item.head?.sha === sha &&
               item.user?.login === 'elasticsearchmachine' &&
               item.base?.ref?.startsWith('lucene_snapshot') &&
               item.head?.ref &&
@@ -49,7 +56,7 @@ jobs:
             );
 
             if (!pr) {
-              core.info(`No open elasticsearchmachine lucene_snapshot work-branch PR for ${sha}; skipping`);
+              core.info(`No open elasticsearchmachine lucene_snapshot work-branch PR whose head is ${sha}; skipping`);
               core.setOutput('matched', 'false');
               return;
             }

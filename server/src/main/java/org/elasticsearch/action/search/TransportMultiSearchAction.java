@@ -303,8 +303,9 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      *       {@link #SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR} to account for Java object overhead
      *       beyond wire bytes (collection nodes in suggest/profile structures, Text shells in
      *       highlights). Completion option hits are left out of the suggest results when the fetch phase charged them. A
-     *       cross-cluster search that minimizes roundtrips skips that phase, and its charge covers only the top-level hits, so its
-     *       option hits are counted.
+     *       cross-cluster search that minimizes roundtrips doesn't run that phase for its remote clusters, so their option hits
+     *       are counted here. If it also searched the local cluster, the local option hits are counted twice, since the merged
+     *       response doesn't record which option hits its charge covers.
      *       CCS clusters are only counted when per-cluster tracking is active
      *       ({@link SearchResponse.Clusters#hasClusterObjects()} is true); for non-CCS searches the
      *       Clusters object holds only three integers already absorbed by {@link #BASE_RESPONSE_OVERHEAD}.
@@ -361,8 +362,9 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
 
         Suggest suggest = response.getSuggest();
         if (suggest != null) {
-            // The fetch phase's charge covers the completion options, which it fetches with the other hits. A cross-cluster search that
-            // minimizes roundtrips skips that phase here, and its charge covers only the top-level hits.
+            // The fetch phase charges the completion options with the other hits. A cross-cluster search that minimizes roundtrips doesn't
+            // fetch its remote clusters' hits here, so their option hits are counted. The local ones are counted too, even though they
+            // are already charged.
             boolean optionHitsCharged = response.hasCoordinatorFetchCharge()
                 && Boolean.TRUE.equals(response.getClusters().isCcsMinimizeRoundtrips()) == false;
             bytes += estimateSuggestBytes(counter, suggest, optionHitsCharged);

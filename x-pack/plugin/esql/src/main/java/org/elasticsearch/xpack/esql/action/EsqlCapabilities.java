@@ -700,6 +700,11 @@ public class EsqlCapabilities {
         SPATIAL_DISTANCE_PUSHDOWN_ENHANCEMENTS,
 
         /**
+         * Supports splitting time-series queries into {@code _tsid} ranges.
+         */
+        SPLIT_TIME_SERIES_QUERIES,
+
+        /**
          * Fix for a bug where {@code ST_DISTANCE} threw a {@code ClassCastException} when both its
          * {@code geo_point} or {@code cartesian_point} arguments were extracted from doc-values
          * simultaneously.
@@ -1230,6 +1235,16 @@ public class EsqlCapabilities {
          * LOOKUP JOIN
          */
         JOIN_LOOKUP_V12,
+
+        /**
+         * {@code LEFT OUTER JOIN} on a subquery, as in {@code FROM a | LEFT OUTER JOIN (FROM b | ...) ON key}.
+         */
+        JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
+
+        /**
+         * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
+         */
+        INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
@@ -4552,11 +4567,12 @@ public class EsqlCapabilities {
         FILLNULL_INLINE_STATS_PASS_THROUGH(FILLNULL.isEnabled()),
 
         /**
-         * {@code FILLNULL ... ON *} leaves a column with a metadata name, such as {@code _index}, alone after a union of subqueries, where
-         * it filled it once the union had turned the metadata column into a plain one.
+         * {@code FILLNULL ... ON *} leaves alone every column whose name starts with an underscore, such as {@code _index} or
+         * {@code _score}, also after a union of subqueries or a {@code FORK} has turned a metadata column into a plain one. A column
+         * that is named is still filled.
          * See <a href="https://github.com/elastic/elasticsearch/issues/165855">#165855</a>.
          */
-        FILLNULL_ALL_COLUMNS_SKIPS_METADATA_AFTER_UNION(FILLNULL.isEnabled()),
+        FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
@@ -4721,6 +4737,12 @@ public class EsqlCapabilities {
          * subquery name, instead of {@code null} for both.
          */
         NAMED_SUBQUERY_LET_METADATA_CLASS_AND_NAME,
+
+        /**
+         * A {@code LET} named subquery that is declared but never referenced is analyzed like a referenced one and gets a
+         * warning, instead of failing the query.
+         */
+        NAMED_SUBQUERY_LET_UNREFERENCED_WARNING,
 
         /**
          * {@code DESCRIBE} returns one row per input column with its role, origin, metric type and unit.
@@ -4975,6 +4997,12 @@ public class EsqlCapabilities {
         COLUMN_METADATA_DESCRIBE_COLUMNS,
 
         /**
+         * {@code DESCRIBE} reports the {@code original_types} and {@code suggested_cast} of an unsupported column, as the
+         * columns of the response do.
+         */
+        COLUMN_METADATA_DESCRIBE_ORIGINAL_TYPES,
+
+        /**
          * Under {@code unmapped_fields="LOAD_ALL"}, a {@code FROM} subquery branch, or a {@code FORK} branch, that lacks a column which
          * a sibling branch has, with one type in every branch that has it, reads that column from its own {@code _source}, cast to
          * that type, instead of null-filling it. It makes no difference how the sibling got the column: a mapping, an {@code EVAL}, a
@@ -5056,6 +5084,13 @@ public class EsqlCapabilities {
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
+         * The {@code collisions} option of {@code INTO} ({@code abort}, {@code keep} or {@code replace}), a {@code _id} column that sets
+         * the id of each document, and the summary row {@code total, created, updated, version_conflicts, failures, failure_details}.
+         * Nodes without this do not know the option and return fewer columns, so a mixed cluster must not run tests of the new behavior.
+         */
+        INTO_COLLISIONS(Build.current().isSnapshot()),
+
+        /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
          * {@code ROW} has no {@code _source}, so it adds no unmapped fields and its rows have a null {@code _unmapped_fields}. Only
          * meaningful when {@link #OPTIONAL_FIELDS_LOAD_ALL_V2} is available.
@@ -5109,6 +5144,14 @@ public class EsqlCapabilities {
         LOOKUP_JOIN_EXPRESSION_ON_UNMAPPED_LEFT_KEY,
 
         /**
+         * Under {@code unmapped_fields="load"} or {@code "load_all"}, {@code STATS ... BY x = a, x = unmapped_field} resolves a reference
+         * to {@code x} in the aggregates to the last grouping of that name, as it does when every field is mapped. It resolved to the
+         * first one when the last was unmapped, and failed with "optimized incorrectly due to missing references". See
+         * <a href="https://github.com/elastic/elasticsearch/issues/165753">#165753</a>.
+         */
+        STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
+
+        /**
          * The {@code unmapped_fields} setting is accepted in the request body, under {@code settings.unmapped_fields}, as well as
          * with {@code SET}. See <a href="https://github.com/elastic/elasticsearch/issues/164668">#164668</a>.
          */
@@ -5154,6 +5197,14 @@ public class EsqlCapabilities {
          * without the position of the call.
          */
         UNION_TYPES_CONVERSION_WITH_BASE,
+
+        /**
+         * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
+         * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
+         * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
+         * running against nodes that don't emit it.
+         */
+        WARN_UNDERSCORE_COLUMN_NAMES,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

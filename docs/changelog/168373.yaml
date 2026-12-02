@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 168373
-summary: "Cast filtered Parquet columns only for surviving rows; fail_fast no longer fails on bad values in filtered-out rows"
+summary: "Parquet late materialization casts projected non-LIST columns that need a block cast only for rows passing the pushed filter, so fail_fast no longer fails on bad values in rows it filters out"
 type: enhancement

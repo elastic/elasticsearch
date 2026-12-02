@@ -7135,11 +7135,24 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertFalse("filtered-out value never converted: " + warnings, warnings.get(1).contains("bad"));
     }
 
-    /** A low-cardinality (dictionary-encoded) string column is filtered keeping its dictionary, then cast. */
-    public void testCastSurvivorsOfRepeatedStringValues() throws Exception {
-        byte[] parquetData = declaredLongWithKeepFile(List.of("7", "7", "bad", "8", "7", "7"), List.of(1L, 1L, 0L, 1L, 1L, 1L));
-        LongBlockValues read = readKeepEqualsOne(parquetData, ErrorPolicy.STRICT);
-        assertEquals(List.of(7L, 7L, 8L, 7L, 7L), read.values);
+    /**
+     * A low-cardinality (dictionary-encoded) string column read in one batch with enough survivors
+     * ({@code OrdinalBytesRefBlock#isDense}) for the filtered block to stay ordinal. The rejected unparseable
+     * value is still in the dictionary; only a cast that ran before the filter would hit it.
+     */
+    public void testCastSurvivorsOfDenseDictionaryIgnoresRejectedDictionaryEntry() throws Exception {
+        List<String> xs = new ArrayList<>();
+        List<Long> keeps = new ArrayList<>();
+        List<Long> expected = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            xs.add(i % 2 == 0 ? "7" : "8");
+            keeps.add(1L);
+            expected.add(i % 2 == 0 ? 7L : 8L);
+        }
+        xs.add(6, "bad");
+        keeps.add(6, 0L);
+        LongBlockValues read = readKeepEqualsOne(declaredLongWithKeepFile(xs, keeps), ErrorPolicy.STRICT, 100);
+        assertEquals(expected, read.values);
         assertTrue(drainWarnings().isEmpty());
     }
 
@@ -7205,6 +7218,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /** Reads {@code x} as {@code long} under {@code keep == 1} pushed down, returning {@code x} in row order. */
     private LongBlockValues readKeepEqualsOne(byte[] parquetData, ErrorPolicy policy) throws IOException {
+        return readKeepEqualsOne(parquetData, policy, 10);
+    }
+
+    private LongBlockValues readKeepEqualsOne(byte[] parquetData, ErrorPolicy policy, int batchSize) throws IOException {
         ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
         ParquetFormatReader reader = declaredReader("x").withPushedFilter(new ParquetPushedExpressions(List.of(keepEqualsOne)));
@@ -7213,7 +7230,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(parquetData),
-                new RangeReadContext(List.of("x", "keep"), 10, 0, parquetData.length, plannerTypes, policy)
+                new RangeReadContext(List.of("x", "keep"), batchSize, 0, parquetData.length, plannerTypes, policy)
             )
         ) {
             while (it.hasNext()) {

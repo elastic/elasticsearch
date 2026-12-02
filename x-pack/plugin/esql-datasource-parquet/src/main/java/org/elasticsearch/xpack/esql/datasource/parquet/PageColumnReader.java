@@ -371,7 +371,8 @@ final class PageColumnReader implements Releasable {
      * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
      * coordinates; the only caller (late materialization) never arms {@link #failedPositionSink}.
      * Columns read without a page reader (LIST columns) do not come through here and are still
-     * cast before the filter.
+     * cast before the filter, as are casts fused into the decode itself (see
+     * {@link DeclaredTypeCoercions#fusedInDecode(DataType, DataType, boolean)}, e.g. string to datetime).
      *
      * @param maxRows           the total number of rows in the batch
      * @param blockFactory      the factory used to create blocks

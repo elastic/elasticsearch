@@ -132,7 +132,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
-    /** The execution info of the query, which a query that failed has too. */
+    /** The execution info of the query, which a query that failed has too unless it was refused before it had one. */
     private Optional<EsqlExecutionInfo> executionInfo() {
         return response != null ? Optional.of(response.getExecutionInfo()) : Optional.ofNullable(failedExecutionInfo);
     }
@@ -141,17 +141,17 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return executionInfo().map(EsqlExecutionInfo::queryProfile);
     }
 
-    /** The datasets the query read, sorted; null without an execution info. */
+    /** The datasets the query named, sorted; null without an execution info. */
     String[] getDatasets() {
         return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
     }
 
-    /** The data sources of the datasets the query read, sorted; null without an execution info. */
+    /** The data sources of the datasets the query named, sorted; null without an execution info. */
     String[] getDataSources() {
         return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
 
-    /** The views the query read, at any depth, sorted; null without an execution info. */
+    /** The views the query named, at any depth, sorted; null without an execution info. */
     String[] getViews() {
         return executionInfo().map(info -> sorted(getViewSettings().keySet())).orElse(null);
     }

@@ -9,23 +9,21 @@
 
 package org.elasticsearch.gradle.internal.ci;
 
-import org.gradle.api.Task;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
 import org.gradle.api.provider.Property;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
-import org.gradle.api.tasks.TaskContainer;
-import org.gradle.api.tasks.TaskProvider;
 
+import java.util.Collection;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Parses the checked-in CI part assignment once per build instead of once per project, lets a part's tasks in one
- * project find the part's long-running test tasks in other projects while the task graph is built, and logs the test
+ * Parses the checked-in CI part assignment once per build instead of once per project, shares which run-first test
+ * tasks exist so that projects can order their tests after those of other projects, and logs the test
  * tasks the assignment does not list.
  */
 public abstract class CiPartsBuildService implements BuildService<CiPartsBuildService.Params> {
@@ -41,7 +39,7 @@ public abstract class CiPartsBuildService implements BuildService<CiPartsBuildSe
     }
 
     private CiPartAssignment assignment;
-    private final Map<String, TaskContainer> tasksByProject = new ConcurrentHashMap<>();
+    private final Set<String> runFirstTasks = ConcurrentHashMap.newKeySet();
     private final Map<String, Integer> unassignedTestTasks = new TreeMap<>();
 
     public synchronized CiPartAssignment assignment() {
@@ -54,23 +52,21 @@ public abstract class CiPartsBuildService implements BuildService<CiPartsBuildSe
         return assignment;
     }
 
-    /** Makes the tasks of {@code projectPath} findable by {@link #findTask}. */
-    public void registerTasks(String projectPath, TaskContainer tasks) {
-        tasksByProject.put(projectPath, tasks);
+    /**
+     * Records the paths of run-first test tasks that exist, which each project reports for its own tasks once every
+     * project is evaluated. Other projects order their tests after these paths without reading this project's task model, which
+     * isolated projects forbids.
+     */
+    public void recordRunFirstTasks(Collection<String> taskPaths) {
+        runFirstTasks.addAll(taskPaths);
     }
 
     /**
-     * The task at {@code taskPath}, if its project registered its tasks and has a task of that name. Only call this
-     * once every project is configured, i.e. while the task graph is built.
+     * The run-first test tasks recorded by {@link #recordRunFirstTasks}. Only complete once every project is evaluated,
+     * i.e. while the task graph is built.
      */
-    public Optional<TaskProvider<Task>> findTask(String taskPath) {
-        int colon = taskPath.lastIndexOf(':');
-        TaskContainer tasks = tasksByProject.get(colon <= 0 ? ":" : taskPath.substring(0, colon));
-        String name = taskPath.substring(colon + 1);
-        if (tasks == null || tasks.getNames().contains(name) == false) {
-            return Optional.empty();
-        }
-        return Optional.of(tasks.named(name));
+    public Set<String> runFirstTasks() {
+        return Set.copyOf(runFirstTasks);
     }
 
     /**

@@ -115,10 +115,11 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         new File(workspace, CiPartsPlugin.ASSIGNMENT_FILE).text = new CiPartAssignment(
             3,
             [(":lib:yamlRestTest"): new CiPartAssignment.Split(2, CiPartAssignment.SplitBy.YAML_FILE)],
-            [(":lib:test"): 1, (":lib:internalClusterTest"): 2, (":lib:yamlRestTest#0"): 2, (":lib:yamlRestTest#1"): 3],
-            [(":lib"): 3],
-            // :gone:test no longer exists and is skipped
-            [":lib:yamlRestTest", ":gone:test", ":lib:internalClusterTest"]
+            [(":lib:test"): 1, (":lib:internalClusterTest"): 2, (":lib:yamlRestTest#0"): 2, (":lib:yamlRestTest#1"): 3,
+             (":other:longTest"): 2],
+            [(":lib"): 3, (":other"): 1],
+            // :gone:test no longer exists and is skipped; :other:longTest is another project's and is ordered by its path
+            [":lib:yamlRestTest", ":gone:test", ":other:longTest", ":lib:internalClusterTest"]
         ).toJson()
         project.gradle.startParameter.taskNames = ["checkPart2", "checkPart3"]
         // check can reach tasks of other projects (or, for the root project, of included builds that already ran)
@@ -126,6 +127,11 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         def otherThing = other.tasks.register("otherThing") { doLast {} }
         project.tasks.named("check") { dependsOn otherThing }
         applyPluginUnderTest(project)
+        other.pluginManager.apply(CiPartsPlugin)
+        // registered after the plugin is applied, as build scripts register test tasks after ci-parts arrives
+        other.tasks.register("longTest", Test)
+        // each project records which of its own run-first tasks exist once every project is evaluated
+        projectsEvaluated()
         // building the graph resolves the part tasks' dependencies, which adds the ordering
         names(2)
         names(3)
@@ -134,7 +140,9 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         expect:
         // only the ordering this plugin adds; the java plugin has test tasks run after jar
         added("yamlRestTest") == [] as Set
-        added("internalClusterTest") == [":lib:yamlRestTest"] as Set
+        added("internalClusterTest") == [":lib:yamlRestTest", ":other:longTest"] as Set
+        // projects share only the paths of their run-first tasks that exist, never their task models (isolated projects)
+        service().runFirstTasks() == [":lib:yamlRestTest", ":lib:internalClusterTest", ":other:longTest"] as Set
         // non-test work is not ordered: it includes build steps (compileJava, processResources, ...) that run-first
         // tests of other projects depend on, and ordering those after the tests broke Gradle's task graph calculation
         added("precommitThing") == [] as Set
@@ -344,6 +352,11 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         names(3).contains(":other:verify")
         (names(1) + names(2) + names(3)).intersect([":other:test", ":other:work"]).isEmpty()
         (names(1) + names(2)).contains(":other:verify") == false
+    }
+
+    /** Fires Gradle's projectsEvaluated event, which ProjectBuilder does not. */
+    private void projectsEvaluated() {
+        (project.gradle as org.gradle.api.internal.GradleInternal).buildListenerBroadcaster.projectsEvaluated(project.gradle)
     }
 
     private CiPartsBuildService service() {

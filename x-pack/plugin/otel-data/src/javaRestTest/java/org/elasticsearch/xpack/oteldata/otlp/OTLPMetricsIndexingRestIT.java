@@ -302,6 +302,50 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(ObjectPath.<Number>evaluate(source, "metrics.gauge").doubleValue(), equalTo(42.0));
     }
 
+    /**
+     * A single export whose data points are routed to several data streams, by a data-point attribute and by a scope attribute,
+     * writes every data point to its own data stream along with the resource and scope fields of its groups. The data streams are
+     * created upfront because batch indexing only applies to exports into existing data streams.
+     */
+    public void testDataPointsRoutedToSeveralDataStreams() throws Exception {
+        for (String dataStream : List.of("metrics-generic.otel-default", "metrics-foo.otel-default", "metrics-bar.otel-default")) {
+            assertOK(client().performRequest(new Request("PUT", "_data_stream/" + dataStream)));
+        }
+        long now = Clock.getDefault().now();
+        InstrumentationScopeInfo barScope = InstrumentationScopeInfo.builder("bar-scope")
+            .setAttributes(Attributes.of(stringKey("data_stream.dataset"), "bar"))
+            .build();
+        export(
+            List.of(
+                createDoubleGauge(TEST_RESOURCE, Attributes.empty(), "generic_gauge", 1.0, "By", now),
+                createDoubleGauge(TEST_RESOURCE, Attributes.of(stringKey("data_stream.dataset"), "foo"), "foo_gauge", 2.0, "By", now),
+                ImmutableMetricData.createDoubleGauge(
+                    TEST_RESOURCE,
+                    barScope,
+                    "bar_gauge",
+                    "",
+                    "By",
+                    ImmutableGaugeData.create(List.of(ImmutableDoublePointData.create(now, now, Attributes.empty(), 3.0)))
+                )
+            )
+        );
+
+        assertSingleMetricDocument("metrics-generic.otel-default", "generic.otel", TEST_SCOPE.getName(), "generic_gauge", 1.0);
+        assertSingleMetricDocument("metrics-foo.otel-default", "foo.otel", TEST_SCOPE.getName(), "foo_gauge", 2.0);
+        assertSingleMetricDocument("metrics-bar.otel-default", "bar.otel", "bar-scope", "bar_gauge", 3.0);
+    }
+
+    private void assertSingleMetricDocument(String dataStream, String dataset, String scopeName, String metricName, double value)
+        throws IOException {
+        ObjectPath search = search(dataStream);
+        assertThat(search.toString(), search.evaluate("hits.total.value"), equalTo(1));
+        var source = search.evaluate("hits.hits.0._source");
+        assertThat(evaluate(source, "data_stream.dataset"), equalTo(dataset));
+        assertThat(evaluate(source, "resource.attributes.service\\.name"), equalTo("elasticsearch"));
+        assertThat(evaluate(source, "scope.name"), equalTo(scopeName));
+        assertThat(ObjectPath.<Number>evaluate(source, "metrics." + metricName).doubleValue(), equalTo(value));
+    }
+
     public void testGauge() throws Exception {
         long now = Clock.getDefault().now();
         export(

@@ -315,7 +315,7 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
             var offendingClasses = testClassCandidates.stream()
                 .filter(testClassDefaultPredicate)
                 .filter(clazz -> ES_RANDOMIZED_RUNNER.equals(getRunnerName(clazz)))
-                .filter(TestingConventionsCheckWorkAction::seemsLikeATest)
+                .filter(TestingConventionsCheckWorkAction::extendsLuceneTestCase)
                 .filter(clazz -> hasAnnotation(clazz, SUPPRESS_REPRODUCE_LINE) == false)
                 .toList();
             if (offendingClasses.isEmpty() == false) {
@@ -338,6 +338,19 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
                     ),
                     problems
                 );
+            }
+        }
+
+        private static boolean extendsLuceneTestCase(Class<?> clazz) {
+            try {
+                Class<?> luceneTestCase = loadClassWithoutInitializing(
+                    "org.apache.lucene.tests.util.LuceneTestCase",
+                    clazz.getClassLoader()
+                );
+                return luceneTestCase.isAssignableFrom(clazz);
+            } catch (NoClassDefFoundError e) {
+                // Include the message to get more info to get more a more useful message when running Gradle without -s
+                throw new IllegalStateException("Failed to inspect class " + clazz.getName() + ". Missing class? " + e.getMessage(), e);
             }
         }
 

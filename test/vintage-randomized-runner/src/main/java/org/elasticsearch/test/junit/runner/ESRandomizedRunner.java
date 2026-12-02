@@ -23,6 +23,11 @@ import org.junit.runner.notification.RunNotifier;
 import org.junit.runner.notification.StoppedByUserException;
 import org.junit.runners.model.InitializationError;
 
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Inherited;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -43,7 +48,8 @@ import java.util.Set;
  * tests in random order, so with those suites the Vintage engine keeps one per method in progress at once, and on every test start it
  * copies and scans all their children: quadratic in the number of tests, which made suites with tens of thousands of tests time out.
  * <p>
- * Every suite gets a {@link ReproduceInfoPrinter}, which prints how to reproduce a failed test.
+ * Every suite gets a {@link ReproduceInfoPrinter}, which prints how to reproduce a failed test, unless it is annotated with
+ * {@link SuppressReproLine} because it prints it its own way.
  */
 public final class ESRandomizedRunner extends Runner implements Filterable {
 
@@ -51,6 +57,8 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     private final RandomizedRunner delegate;
     private final String vintageFilterClassNamePrefix;
+    private final boolean writeReproLine;
+
     private volatile Description flatDescription;
 
     @SuppressWarnings("unused") // main Runner constructor
@@ -62,6 +70,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
     ESRandomizedRunner(Class<?> suiteClass, String vintageFilterClassNamePrefix) throws InitializationError {
         this.delegate = new RandomizedRunner(suiteClass);
         this.vintageFilterClassNamePrefix = vintageFilterClassNamePrefix;
+        this.writeReproLine = suiteClass.isAnnotationPresent(SuppressReproLine.class) == false;
     }
 
     @Override
@@ -95,8 +104,10 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
     @Override
     public void run(RunNotifier actualNotifier) {
         ExposingNotifier notifier = new ExposingNotifier(actualNotifier);
-        // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
-        notifier.addListener(new ReproduceInfoPrinter());
+        if (writeReproLine) {
+            // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
+            notifier.addListener(new ReproduceInfoPrinter());
+        }
         delegate.run(notifier);
     }
 
@@ -260,5 +271,12 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             return test;
         }
         return Description.createTestDescription(test.getClassName(), name, test.getDisplayName());
+    }
+
+    /** Turns off the {@link ReproduceInfoPrinter} that's normally installed by the runner and prevents printing the repro line. */
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target({ ElementType.TYPE })
+    @Inherited
+    public @interface SuppressReproLine {
     }
 }

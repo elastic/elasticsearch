@@ -238,6 +238,13 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         """.stripIndent()
         // the rule is about the runner of the Elasticsearch tests, which is the one that prints the line itself
         runWithClazz("org.acme.valid.PlainRunnerTests", "com.carrotsearch.randomizedtesting.RandomizedRunner", false)
+        // and about the classes that have Lucene print one as well, which are the ones that extend LuceneTestCase. This one is not a test
+        // of the conventions, so it can be left without a base class
+        file("src/test/java/org/acme/valid/NotLuceneHelper.java").text = """
+            package org.acme.valid;
+            @org.junit.runner.RunWith(org.elasticsearch.test.junit.runner.ESRandomizedRunner.class)
+            public class NotLuceneHelper {}
+        """.stripIndent()
         buildFile << """
         tasks.named('testTestingConventions').configure {
             allowPlainRandomizedRunner = true
@@ -264,6 +271,7 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         result.output.contains("org.acme.InheritingUnsuppressedTests")
         result.output.contains("org.acme.valid.SomeTests") == false
         result.output.contains("org.acme.valid.PlainRunnerTests") == false
+        result.output.contains("org.acme.valid.NotLuceneHelper") == false
         assertProblemsReportContainsProblem("Lucene reproduce line")
     }
 

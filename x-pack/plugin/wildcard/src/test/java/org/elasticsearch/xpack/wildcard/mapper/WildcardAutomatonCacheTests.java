@@ -384,6 +384,11 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         assertThat(configured.expireAfterAccessNanos(), equalTo(TimeValue.timeValueDays(1).nanos()));
     }
 
+    public void testMaxEntryBytesMustBePositive() {
+        Settings settings = Settings.builder().put("wildcard.automaton_cache.max_entry_bytes", "0b").build();
+        expectThrows(IllegalArgumentException.class, () -> WildcardAutomatonCache.MAX_ENTRY_BYTES.get(settings));
+    }
+
     public void testEntryLargerThanTheWholeCacheIsRejected() {
         WildcardAutomatonCache cache = new WildcardAutomatonCache(1_000, 1 << 20);
         put(cache, "k", 2_000);

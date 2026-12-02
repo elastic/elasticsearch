@@ -85,7 +85,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
             new RangeAutomatonProvider(lower, upper, includeLower, includeUpper),
             arrayOrder,
             breaker,
-            null
+            WildcardAutomatonCache.NOOP
         );
     }
 
@@ -193,7 +193,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
             new SuppliedAutomatonProvider(automatonSupplier, description),
             arrayOrder,
             breaker,
-            null
+            WildcardAutomatonCache.NOOP
         );
     }
 

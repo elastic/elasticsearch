@@ -55,6 +55,8 @@ public final class WildcardAutomatonCache {
     public static final Setting<ByteSizeValue> MAX_ENTRY_BYTES = Setting.byteSizeSetting(
         "wildcard.automaton_cache.max_entry_bytes",
         ByteSizeValue.ofMb(2),
+        ByteSizeValue.ofBytes(1),
+        ByteSizeValue.ofBytes(Long.MAX_VALUE),
         Property.NodeScope
     );
 

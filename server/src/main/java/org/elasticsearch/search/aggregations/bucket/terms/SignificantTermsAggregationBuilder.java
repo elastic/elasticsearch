@@ -328,7 +328,7 @@ public class SignificantTermsAggregationBuilder extends ValuesSourceAggregationB
             builder.field(TermsAggregationBuilder.EXECUTION_HINT_FIELD_NAME.getPreferredName(), executionHint);
         }
         if (backgroundFilter != null) {
-            builder.field(BACKGROUND_FILTER.getPreferredName(), backgroundFilter);
+            builder.field(BACKGROUND_FILTER.getPreferredName(), backgroundFilter, params);
         }
         if (includeExclude != null) {
             includeExclude.toXContent(builder, params);

@@ -779,7 +779,8 @@ public record TranslationContext(
      * A finished table over {@code plan}, whose labels are the label container {@code labels}: every label column {@code wanted}
      * names reads its values out of it, and its finest packing, the table's one label container, leaves its labels out of
      * it in place of {@code labels}. The {@code promoted} labels, the ones a node declares as its own columns, stand beside
-     * the packing of every other label, which takes the place of a whole-label-set packing, so a label shows once.
+     * the packing of every other label, which takes the place of a whole-label-set packing, so a label shows once. Where
+     * another packing is asked for too, the container keeps the labels that one holds.
      */
     public IntermediateResult fromLabels(
         LogicalPlan plan,
@@ -798,7 +799,11 @@ public record TranslationContext(
         if (skips.isEmpty()) {
             skips.add(promoted);
         }
-        Set<String> finest = finestFirst(skips).getFirst();
+        // The one label container serves every packing asked for, each leaving more labels out of it: it leaves out only the
+        // labels all of them do. A topk without over a match asks for two that neither holds the labels of the other.
+        Set<String> finest = new TreeSet<>(skips.iterator().next());
+        skips.forEach(finest::retainAll);
+        skips.add(finest);
         columns.add(new Alias(source, packingName(finest), unset(labels, finest.stream())));
         for (String label : wanted.labels()) {
             columns.add(

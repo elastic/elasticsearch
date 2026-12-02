@@ -1101,7 +1101,7 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
             OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
             assertEquals(ReadinessPhase.OPEN_PENDING, opci.readinessPhase());
             assertBusy(() -> assertEquals("the first group's ticket is queued", 1, watermark.waiterCount()), 5, TimeUnit.SECONDS);
-            opci.endScanAtLimit();
+            opci.endScan();
             assertBusy(() -> assertEquals("EOF abandons the pending ticket", 0, watermark.waiterCount()), 5, TimeUnit.SECONDS);
             releaseOvershoot(watermark, blocker);
             blocker = null;
@@ -1134,17 +1134,60 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
             blocker = null;
             // Granted but nothing has consumed it: only tryAdvance()/hasNext() start the GET.
             assertBusy(() -> assertTrue("ticket must be granted", watermark.used() > 0), 5, TimeUnit.SECONDS);
-            opci.endScanAtLimit();
-            assertNull(iter.tryAdvance());
-            assertTrue(iter.isExhausted());
+            opci.endScan();
+            // Checked before any further tryAdvance(): that call also discards a published grant once exhausted, which
+            // would hide an endScan() that stopped dropping it. The production EOF call returns right after endScan().
             assertBusy(
                 () -> assertEquals("the granted reservation is returned while still open", 0, watermark.used()),
                 5,
                 TimeUnit.SECONDS
             );
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
             assertEquals("a dropped grant must not start a GET", 0, dataReads.get());
         } finally {
             if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * A TopN threshold that rules out every remaining row group ends the scan in {@code hasNext()}: the ticket still
+     * waiting for the next group is abandoned at once, not held until {@code close()}.
+     */
+    public void testNoFurtherCandidatesAbandonsPendingTicket() throws Exception {
+        byte[] parquet = multiRowGroupFile();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(false, false).get();
+        channel.offer(0L);
+        DynamicThreshold threshold = descIntThreshold(channel);
+        try (
+            threshold;
+            CloseableIterator<Page> iter = openThreshold(
+                new ImmediateAsyncStorage(parquet, EsExecutors.DIRECT_EXECUTOR_SERVICE),
+                watermark,
+                threshold
+            )
+        ) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertTrue(iter.waitForReady().isDone());
+            Page first = iter.tryAdvance();
+            assertNotNull(first);
+            first.releaseBlocks();
+            NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+            try {
+                Page page;
+                while ((page = iter.tryAdvance()) != null) {
+                    page.releaseBlocks();
+                }
+                assertEquals(ReadinessPhase.GROUP_TICKET_PENDING, opci.readinessPhase());
+                assertEquals("the next group's ticket is queued", 1, watermark.waiterCount());
+                channel.markNoFurtherCandidates();
+                assertFalse(iter.hasNext());
+                assertBusy(() -> assertEquals("early stop abandons the pending ticket", 0, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            } finally {
                 releaseOvershoot(watermark, blocker);
             }
         }

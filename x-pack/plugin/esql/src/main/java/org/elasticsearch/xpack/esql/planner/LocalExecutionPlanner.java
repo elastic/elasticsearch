@@ -3171,8 +3171,9 @@ public class LocalExecutionPlanner {
     ) {
         long width = 0;
         boolean needsSampleFloor = false;
+        int[] sizelessColumns = sizelessColumnsPerSplit(columns, stats, renames);
         for (Attribute column : columns) {
-            ColumnWidth measured = widestColumnBytesPerRow(column.name(), stats, renames);
+            ColumnWidth measured = widestColumnBytesPerRow(column.name(), columns.size(), sizelessColumns, stats, renames);
             long columnBytes = measured.widest();
             if (FIXED_WIDTH_TYPES.contains(column.dataType())) {
                 if (columnBytes >= 0 || sampleBytes <= 0 || sampleRows <= 0) {
@@ -3206,15 +3207,39 @@ public class LocalExecutionPlanner {
     /** A column's widest per-row size over the splits that measure it, and whether every split with rows measures it. */
     private record ColumnWidth(long widest, boolean complete) {}
 
+    /** For each split, how many of the requested {@code columns} it records no size for. */
+    private static int[] sizelessColumnsPerSplit(List<Attribute> columns, List<? extends SplitStats> stats, Map<String, String> renames) {
+        int[] sizeless = new int[stats.size()];
+        for (int i = 0; i < sizeless.length; i++) {
+            SplitStats splitStats = stats.get(i);
+            for (Attribute column : columns) {
+                String name = column.name();
+                if (splitStats.columnSizeBytes(renames.getOrDefault(name, name)) < 0 && splitStats.columnSizeBytes(name) < 0) {
+                    sizeless[i]++;
+                }
+            }
+        }
+        return sizeless;
+    }
+
     /**
      * The widest per-row size of {@code name} over {@code stats} ({@code -1} when none of them knows it), and whether every
-     * split that has rows reports it.
+     * split that has rows reports it. A split that is known to lack the column (see {@link #knownAbsent}) is all nulls: it
+     * counts as measured with no width rather than as unknown, so it does not force the sample fallback.
      */
-    private static ColumnWidth widestColumnBytesPerRow(String name, List<? extends SplitStats> stats, Map<String, String> renames) {
+    private static ColumnWidth widestColumnBytesPerRow(
+        String name,
+        int requestedColumns,
+        int[] sizelessColumns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames
+    ) {
         String physical = renames.getOrDefault(name, name);
         long widest = -1;
         boolean complete = true;
-        for (SplitStats splitStats : stats) {
+        boolean sawAbsent = false;
+        for (int i = 0; i < stats.size(); i++) {
+            SplitStats splitStats = stats.get(i);
             long rowCount = splitStats.rowCount();
             if (rowCount <= 0) {
                 continue;
@@ -3225,11 +3250,35 @@ public class LocalExecutionPlanner {
             }
             if (bytes >= 0) {
                 widest = Math.max(widest, Math.ceilDiv(bytes, rowCount));
+            } else if (knownAbsent(splitStats, name, physical, requestedColumns, sizelessColumns[i])) {
+                sawAbsent = true;
             } else {
                 complete = false;
             }
         }
+        if (widest < 0 && sawAbsent && complete) {
+            // Absent from every split that has rows: a constant null block.
+            widest = 0;
+        }
         return new ColumnWidth(widest, complete);
+    }
+
+    /**
+     * Whether {@code splitStats} is known to lack {@code name}, so the reader emits a constant null block for it
+     * (UNION_BY_NAME). A split reports an absent column as all nulls without a size, which is also what it reports for a
+     * column it holds but has no statistics for (a text format that never harvested it, or an ORC stripe, which keys its
+     * statistics by top-level column only). Absence is therefore believed only when this column is the one requested
+     * column the split has no size for while it has a size for another: the footer formats record a size for every
+     * column they hold, so a split that is otherwise fully measured and lacks only this column does not have it.
+     */
+    private static boolean knownAbsent(SplitStats splitStats, String name, String physical, int requestedColumns, int sizelessColumns) {
+        if (requestedColumns < 2 || sizelessColumns != 1 || name.indexOf('.') >= 0) {
+            // A nested leaf (dotted name) is never believed absent: a split's statistics may be keyed by top-level
+            // column only, which would make a present leaf look absent.
+            return false;
+        }
+        long rowCount = splitStats.rowCount();
+        return splitStats.columnNullCount(name) == rowCount && (physical.equals(name) || splitStats.columnNullCount(physical) == rowCount);
     }
 
     private static long longValue(@Nullable Map<String, Object> map, String key) {

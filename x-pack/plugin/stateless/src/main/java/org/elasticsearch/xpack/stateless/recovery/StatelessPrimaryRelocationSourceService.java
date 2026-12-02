@@ -358,11 +358,11 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 parentClient,
                 request,
                 indexShard,
-                listener0,
                 initialFlushDuration,
-                threadDumpListener,
+                beforeRelocation,
                 relocationSourceMetricsBuilder,
-                beforeRelocation
+                threadDumpListener,
+                listener0
             );
         }), recoveryExecutor, threadContext);
     }
@@ -429,11 +429,11 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         Client parentClient,
         StatelessPrimaryRelocationAction.Request request,
         IndexShard indexShard,
-        ActionListener<StartRelocationResponse> listener0,
         TimeValue initialFlushDuration,
-        ActionListener<Void> threadDumpListener,
+        long beforeRelocation,
         RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
-        long beforeRelocation
+        ActionListener<Void> threadDumpListener,
+        ActionListener<StartRelocationResponse> listener0
     ) {
         final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
         if (indexShard.getEngineOrNull() == null) {
@@ -446,17 +446,17 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         indexShard.relocated(request.targetNode().getId(), request.targetAllocationId(), (primaryContext, handoffResultListener) -> {
             try {
                 handoffPrimaryContext(
-                    primaryContext,
-                    handoffResultListener,
                     request,
                     indexShard,
                     parentClient,
-                    uploadBoundListener,
-                    threadDumpListener,
+                    primaryContext,
                     relocationSourceMetricsBuilder,
                     beforeRelocation,
                     beforeAcquiringPermits,
-                    initialFlushDuration
+                    initialFlushDuration,
+                    uploadBoundListener,
+                    threadDumpListener,
+                    handoffResultListener
                 );
             } catch (Exception e) {
                 // Unwind before IndexShard#relocated releases the operation permits, such that a retry stays blocked
@@ -468,17 +468,17 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
     }
 
     private void handoffPrimaryContext(
-        ReplicationTracker.PrimaryContext primaryContext,
-        ActionListener<Void> handoffResultListener,
         StatelessPrimaryRelocationAction.Request request,
         IndexShard indexShard,
         Client parentClient,
-        SubscribableListener<Long> uploadBoundListener,
-        ActionListener<Void> threadDumpListener,
+        ReplicationTracker.PrimaryContext primaryContext,
         RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
         long beforeRelocation,
         long beforeAcquiringPermits,
-        TimeValue initialFlushDuration
+        TimeValue initialFlushDuration,
+        SubscribableListener<Long> uploadBoundListener,
+        ActionListener<Void> threadDumpListener,
+        ActionListener<Void> handoffResultListener
     ) throws Exception {
         threadDumpListener.onResponse(null);
         // Install the upload bound listener before the final flush, so that a registering search shard cannot pick up a

@@ -270,7 +270,7 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
 
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
-        builder.field(getName(), originalQuery);
+        builder.field(getName(), originalQuery, params);
     }
 
     @Override

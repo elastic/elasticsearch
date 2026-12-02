@@ -20,10 +20,18 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 public final class ExternalLimitSplits {
 
     /**
-     * Default page size when the exec has no row-size estimate. Same number
+     * Default rows per page for external sources when no {@code page_size} pragma is set. Same number
      * {@code LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS} uses.
+     * <p>
+     * Larger than the 1,000 rows external readers used to emit because the per-page cost (block allocation,
+     * breaker accounting, a driver iteration, an exchange message, megamorphic call sites in operators that see
+     * many page shapes) is paid once per page, so small pages spend CPU on overhead rather than rows. It does not
+     * change how many bytes a reader fetches from storage. 4,096 sits between DuckDB's 2,048-row vectors and Trino's
+     * 8,192-row batches. The data-node planner lowers it for wide rows (down to the old 1,000) and after wide
+     * {@code EVAL}s; see {@code LocalExecutionPlanner.externalSourcePageSize}. LIMIT driver and cut planning do not
+     * depend on it (see {@link #MIN_ROWS_PER_LIMIT_DRIVER}).
      */
-    public static final int DEFAULT_PAGE_SIZE_ROWS = 1000;
+    public static final int DEFAULT_PAGE_SIZE_ROWS = 4096;
 
     /** Bytes per row when schema inference did not publish a sample width. */
     public static final int DEFAULT_ROW_BYTES = 4096;
@@ -44,30 +52,27 @@ public final class ExternalLimitSplits {
     public static final int DEFAULT_TASK_CONCURRENCY = defaultTaskConcurrency(Settings.EMPTY);
 
     /**
-     * Minimum pages of work each pushed-LIMIT driver must have. Same number
-     * {@code LocalExecutionPlanner.limitDriverCount} uses so discovery cuts match
-     * the drivers that will run.
+     * Minimum rows of work each pushed-LIMIT driver must have, so first-byte skew cannot leave a sibling idle: the
+     * shared limiter admits exactly {@code N} rows, and a driver whose share is a fraction of what one reader batch
+     * delivers is mostly cut off before it contributes. Counted in rows, not pages, so the driver count (and the cuts
+     * discovery plans for it) is the same whatever the page size, pragma or row width; 5,000 is the five 1,000-row pages
+     * per driver evaluation found left no driver idle, before the page size grew.
      */
-    public static final int MIN_PAGES_PER_LIMIT_DRIVER = 5;
+    public static final int MIN_ROWS_PER_LIMIT_DRIVER = 5_000;
 
     private ExternalLimitSplits() {}
 
     /**
-     * Drivers the planner starts for an unfiltered pushed limit, before {@code min(splitCount)}.
-     * {@code LIMIT <= pageSize} is always one driver. Larger demand needs
-     * {@link #MIN_PAGES_PER_LIMIT_DRIVER} pages per driver. {@link FormatReader#NO_LIMIT} is not a
-     * demand: the caller must not use this to size a full scan.
+     * Drivers the planner starts for an unfiltered pushed limit, before {@code min(splitCount)}: one per
+     * {@link #MIN_ROWS_PER_LIMIT_DRIVER} rows of demand, capped by {@code taskConcurrency}.
+     * {@link FormatReader#NO_LIMIT} is not a demand: the caller must not use this to size a full scan.
      */
-    public static int driverCount(int rowLimit, int pageSize, int taskConcurrency) {
+    public static int driverCount(int rowLimit, int taskConcurrency) {
         if (rowLimit == FormatReader.NO_LIMIT || rowLimit <= 0) {
             throw new IllegalArgumentException("driverCount is only defined under a positive row demand");
         }
-        int page = pageSize > 0 ? pageSize : DEFAULT_PAGE_SIZE_ROWS;
         int concurrency = Math.max(1, taskConcurrency);
-        if (rowLimit <= page) {
-            return 1;
-        }
-        int fromBudget = (int) Math.ceilDiv((long) rowLimit, (long) MIN_PAGES_PER_LIMIT_DRIVER * page);
+        int fromBudget = (int) Math.ceilDiv((long) rowLimit, (long) MIN_ROWS_PER_LIMIT_DRIVER);
         return Math.min(Math.max(fromBudget, 1), concurrency);
     }
 
@@ -75,8 +80,8 @@ public final class ExternalLimitSplits {
      * Splits worth cutting under demand: {@code min(drivers, ceil(rowLimit * rowBytes / stride))}.
      * Whole files already give that many starting points, so {@link #demandCuts} subtracts them.
      */
-    public static int targetSplits(int rowLimit, int pageSize, int taskConcurrency, long strideBytes, long rowBytes) {
-        int drivers = driverCount(rowLimit, pageSize, taskConcurrency);
+    public static int targetSplits(int rowLimit, int taskConcurrency, long strideBytes, long rowBytes) {
+        int drivers = driverCount(rowLimit, taskConcurrency);
         long bytes = Math.multiplyExact((long) rowLimit, Math.max(1L, rowBytes));
         long stride = strideBytes > 0 ? strideBytes : 1L;
         long strideFits = Math.max(1L, Math.ceilDiv(bytes, stride));
@@ -87,11 +92,11 @@ public final class ExternalLimitSplits {
      * Stride cuts (not including file start 0) a demand-limited scan may issue, counting each
      * listed file as a starting point. Zero means every file stays whole-file.
      */
-    public static int demandCuts(int rowLimit, int pageSize, int taskConcurrency, int fileCount, long strideBytes, long rowBytes) {
+    public static int demandCuts(int rowLimit, int taskConcurrency, int fileCount, long strideBytes, long rowBytes) {
         if (rowLimit == FormatReader.NO_LIMIT || rowLimit <= 0) {
             return Integer.MAX_VALUE;
         }
-        int target = targetSplits(rowLimit, pageSize, taskConcurrency, strideBytes, rowBytes);
+        int target = targetSplits(rowLimit, taskConcurrency, strideBytes, rowBytes);
         return Math.max(0, target - Math.max(0, fileCount));
     }
 }

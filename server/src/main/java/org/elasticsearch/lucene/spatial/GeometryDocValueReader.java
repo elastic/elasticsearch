@@ -244,7 +244,9 @@ public class GeometryDocValueReader {
     // ---- Geometry reconstruction ----
 
     /**
-     * Reconstructs the original geometry from the doc-value.
+     * Reconstructs the geometry from the doc-value. Field mappers store the geometry as normalized by the indexer,
+     * which is the geometry that was indexed and that fetching from source returns, so it must not be normalized
+     * again (see {@link GeometryConnectivityWriter#writeTo}).
      *
      * <p>For V2 format, reads from the connectivity section. V2 values made only of points
      * are read from the vertex table, as a Point if there is one point and as a MultiPoint

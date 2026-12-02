@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
+import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.TimeSpan;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
@@ -68,6 +69,7 @@ import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_Q
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_TOOK_MILLIS_SUFFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_TOOK_SUFFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_VIEW_SETTINGS;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.is;
@@ -384,6 +386,35 @@ public class EsqlQueryLogTests extends ESTestCase {
             msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU),
             splitDiscoveryCpu == 0 ? nullValue() : equalTo(Long.toString(splitDiscoveryCpu))
         );
+    }
+
+    /** The datasets, data sources and views a query read are logged sorted, each once. */
+    public void testProducerLogsDatasetsDataSourcesAndViews() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.markEndQuery();
+        executionInfo.addDataset("sales", "s3_main");
+        executionInfo.addDataset("clicks", "gcs_web");
+        executionInfo.addDataset("returns", "s3_main");
+        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, executionInfo, null);
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM sales_view, clicks, returns");
+        request.setViewSettings(Map.of("sales_view", ViewQuerySettings.DEFAULTS, "inner_view", ViewQuerySettings.DEFAULTS));
+        EsqlCaptureContext context = new EsqlStreamCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            request,
+            executionInfo,
+            new PageStreamPublisher(),
+            () -> result
+        ).build(ActionResponse.Empty.INSTANCE);
+
+        ESLogMessage msg = new EsqlLogProducer().produce(
+            context,
+            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
+            ToXContent.EMPTY_PARAMS
+        ).orElseThrow();
+
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.VIEWS_FIELD), arrayContaining("inner_view", "sales_view"));
     }
 
     public void testSinkDescriptionNamesTheProducer() {

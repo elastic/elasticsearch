@@ -423,18 +423,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
-        SearchCaptureContextBuilder searchCaptureContextBuilder = new SearchCaptureContextBuilder(
-            task,
-            namedWriteableRegistry,
-            searchRequest
-        );
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
-        final ActionListener<SearchResponse> releasingListener = ActionListener.releaseBefore(coordination, listener);
         queryInterceptor.wrapAndRun(
-            releasingListener,
-            searchCaptureContextBuilder,
-            l -> ActionListener.run(
-                l.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
+            ActionListener.releaseBefore(coordination, listener),
+            () -> new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest),
+            (l, captureContextBuilder) -> ActionListener.run(
+                l,
                 inner -> executeRequest(
                     (SearchTask) task,
                     searchRequest,
@@ -442,8 +436,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
                     true,
                     coordination.breaker(),
-                    // If the listener was not wrapped there are no downstream consumers to retain the capture for.
-                    l == releasingListener ? null : searchCaptureContextBuilder
+                    // Null when no query sink is enabled, as there are then no consumers to retain the capture for.
+                    captureContextBuilder
                 )
             )
         );

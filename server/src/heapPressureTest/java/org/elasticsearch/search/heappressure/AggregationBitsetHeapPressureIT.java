@@ -20,18 +20,20 @@ import java.io.IOException;
 import java.util.function.IntFunction;
 
 /**
- * Aggregations that keep a bit set as large as the shard for as long as the request runs, and that the request circuit breaker does not
- * see, so that a request with many of them holds more than the heap:
+ * Aggregations that keep a bit set as large as the shard, so that a request with many of them can hold more than the heap:
  * <ul>
- * <li>{@code significant_terms} with a {@code background_filter}: {@code FilterableTermsEnum} runs the filter on a plain
- * {@code IndexSearcher} and keeps a bit set of {@code maxDoc} bits per segment for the aggregation's lifetime;
+ * <li>{@code significant_terms} with a {@code background_filter}: {@code FilterableTermsEnum} keeps a bit set of the filter's matches,
+ * {@code maxDoc} bits per segment, from the first background frequency that is looked up until the aggregator is released. It runs the
+ * filter on an uncached searcher that shares the request circuit breaker, and the breaker is charged for the bit sets under
+ * {@code significant-terms-background}. A numeric field keeps no bit set, since each of its background frequencies is counted with a
+ * query of its own;
  * <li>{@code terms} with {@code include}: the accepted global ordinals are a {@code LongBitSet} of one bit per distinct value of the field,
- * kept by the aggregator.
+ * kept by the aggregator, that the request circuit breaker does not see.
  * </ul>
  * Each case is one request of {@link #AGGS} aggregations over one segment of {@link #DOCS} documents, about 62kb of bit set each and more
  * than the heap in total. The query selects few documents, so that collecting them costs next to nothing. A case passes if the request
- * either succeeds or is rejected by a circuit breaker and the node survives. Each case should be run on its own, since a case that kills
- * the node skips the rest. The controls run the same number of aggregations with no or tiny bit sets, and must succeed.
+ * either succeeds or is rejected by a circuit breaker and the node survives, except for a case whose bit sets are charged and held at the
+ * same time, which must be rejected under the label they are charged with.
  */
 public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase {
 

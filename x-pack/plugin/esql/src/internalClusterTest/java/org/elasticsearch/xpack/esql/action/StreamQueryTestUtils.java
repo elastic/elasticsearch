@@ -22,6 +22,7 @@ import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.transport.BytesRefRecycler;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -69,7 +70,9 @@ public final class StreamQueryTestUtils {
             ProjectId.DEFAULT,
             bulks,
             breaker,
-            options
+            options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            StreamMetrics.NOOP
         );
         queryClient.execute(
             EsqlStreamQueryAction.INSTANCE,

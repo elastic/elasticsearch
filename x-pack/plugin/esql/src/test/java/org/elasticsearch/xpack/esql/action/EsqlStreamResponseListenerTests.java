@@ -178,6 +178,15 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         return bytes;
     }
 
+    /** The size of the first line of the read of a stored stream, which has the id of the stream as well as the columns. */
+    private int storedColumnsLineBytes() throws IOException {
+        Subscribed probe = subscribeStored(StreamOptions.NONE, 0, () -> true, null);
+        probe.producer().addPage(buildSimplePage(0, "x"));
+        int bytes = encodeBodyPart(probe.response().chunkedContent()).length();
+        probe.response().close();
+        return bytes;
+    }
+
     /** A row of {@link #buildLargePage} with a one-character value and a one-digit id, as a line: {@code [0,"x"]} and a newline. */
     private static final int ROW_LINE_BYTES = 8;
 
@@ -2103,6 +2112,27 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertErrorLine(response.chunkedContent(), 404, "status_exception", "not found", 500);
     }
 
+    public void testStoredStreamMustStartAtTheRowTheListenerWasCreatedFor() {
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            new FakeRestChannel(new FakeRestRequest(), true),
+            new ThreadContext(Settings.EMPTY),
+            StreamOptions.NONE,
+            500
+        );
+        EsqlStreamQueryAction.ResultStream startsAtZero = new EsqlStreamQueryAction.ResultStream(
+            simpleColumns(),
+            new PageStreamPublisher(),
+            null,
+            ZoneOffset.UTC,
+            storedStreamId,
+            () -> false,
+            Set::of,
+            Map.of()
+        );
+        AssertionError e = expectThrows(AssertionError.class, () -> listener.resultStreamListener().onResponse(startsAtZero));
+        assertThat(e.getMessage(), equalTo("the stream starts at row [0] but the listener was created for row [500]"));
+    }
+
     public void testStoredStreamFailureAfterRowsCountsFromTheFirstRow() throws IOException {
         Subscribed s = subscribeStored(StreamOptions.NONE, 40, () -> true, null);
         ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "first"));
@@ -2168,18 +2198,22 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null
         );
-        int columnsLine = columnsLineBytes();
-        StreamOptions options = new StreamOptions(StreamOptions.Store.NONE, StreamOptions.NO_LIMIT, columnsLine + 2 * ROW_LINE_BYTES + 40);
+        // The first line and exactly two row lines fill the limit, so a third row is not written.
+        StreamOptions options = new StreamOptions(
+            StreamOptions.Store.NONE,
+            StreamOptions.NO_LIMIT,
+            storedColumnsLineBytes() + 2 * ROW_LINE_BYTES
+        );
         Subscribed s = subscribeStored(options, 10, () -> true, () -> stored);
         ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(20, 1));
-        int written = decodeRows(pagePart).size();
+        assertThat(decodeRows(pagePart), equalTo(List.of(List.of(0, "x"), List.of(1, "x"))));
         Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
         assertThat(footer.get("status"), equalTo(200));
         assertThat("the time the query took, as stored", footer.get("took"), equalTo(1234));
         assertThat(footer.get("is_partial"), equalTo(true));
         assertThat("the stored warnings, in their order", footer.get("warnings"), equalTo(List.of("w3", "w1", "w2")));
         assertThat("the response ended at a limit, whatever the supplied line is for", footer.get("complete"), equalTo(false));
-        assertThat(footer.get("next_offset"), equalTo(10 + written));
+        assertThat(footer.get("next_offset"), equalTo(12));
         s.response().close();
     }
 

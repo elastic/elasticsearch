@@ -462,6 +462,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void initializeStream(EsqlStreamQueryAction.ResultStream resultStream) {
+        // a different row would give a next_offset that makes the client read rows again, or skip some
+        assert firstRow == resultStream.firstRow()
+            : "the stream starts at row [" + resultStream.firstRow() + "] but the listener was created for row [" + firstRow + "]";
         this.publisher = resultStream.publisher();
         this.columns = resultStream.columns();
         this.nullColumns = resultStream.nullColumns();

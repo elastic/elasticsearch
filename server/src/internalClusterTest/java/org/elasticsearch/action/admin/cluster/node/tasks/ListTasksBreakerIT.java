@@ -127,6 +127,12 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         assertBusy(() -> assertThat(usedBytes(nodes), equalTo(expected)));
     }
 
+    private long[] awaitIdleBreakers(List<String> nodes) throws Exception {
+        final long[] idle = new long[nodes.size()];
+        assertUsedBytesAre(nodes, idle);
+        return idle;
+    }
+
     private Task registerTask(String node, String action, int descriptionLength) {
         final String description = "x".repeat(descriptionLength);
         final TaskManager taskManager = internalCluster().getInstance(TransportService.class, node).getTaskManager();
@@ -163,7 +169,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         final String smallNode = nodes.get(1);
         final String bigNode = nodes.get(2);
         sendRestRequestsTo(coordinator);
-        final long[] usedBefore = new long[nodes.size()];
+        final long[] usedBefore = awaitIdleBreakers(nodes);
         final long trippedBefore = inFlightBreaker(coordinator).getTrippedCount();
 
         final Task small = registerTask(smallNode, "internal:test/list_tasks_breaker", 1024);
@@ -247,7 +253,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         final List<String> nodes = startCluster();
         final String coordinator = nodes.get(0);
         sendRestRequestsTo(coordinator);
-        final long[] usedBefore = new long[nodes.size()];
+        final long[] usedBefore = awaitIdleBreakers(nodes);
 
         final Task small = registerTask(nodes.get(2), "internal:test/list_tasks_breaker", HELD_REPLY_LENGTH);
         try {

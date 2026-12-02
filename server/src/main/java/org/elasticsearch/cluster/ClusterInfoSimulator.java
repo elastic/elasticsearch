@@ -48,19 +48,26 @@ public class ClusterInfoSimulator {
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
     /** Seeded from the routing table in the constructor, then moved only by {@link #simulateShardStarted}. */
     private final List<RoutingDerivedMetric> derivedMetrics;
+    @Nullable
+    private final NodeHeapUsageCalculator.IncrementalRoutingNodeHeapCalculation nodeHeapCalculation;
     private final ShardMovementWriteLoadSimulator shardMovementWriteLoadSimulator;
     private final ShardMoveNodeCacheCommitmentSimulator shardMoveNodeCacheCommitmentSimulator;
 
     public ClusterInfoSimulator(RoutingAllocation allocation) {
         this.allocation = allocation;
-        // Metrics are seeded from allocation.routingNodes() here, before any shard start is simulated.
-        this.derivedMetrics = List.of();
         this.leastAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeLeastAvailableDiskUsages());
         this.mostAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeMostAvailableDiskUsages());
         this.shardSizes = new CopyOnFirstWriteMap<>(allocation.clusterInfo().shardSizes);
         this.initialNodeHeapMetrics = allocation.clusterInfo().getNodeHeapMetrics();
         this.estimatedShardHeapUsages = allocation.clusterInfo().getEstimatedShardHeapUsages();
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
+        // Metrics are seeded from allocation.routingNodes() here, before any shard start is simulated.
+        this.nodeHeapCalculation = new NodeHeapUsageCalculator.IncrementalRoutingNodeHeapCalculation(
+            allocation.routingNodes(),
+            nonShardHeapUsage(),
+            new ShardHeapUsageEstimates(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
+        );
+        this.derivedMetrics = List.of(nodeHeapCalculation);
         this.shardMovementWriteLoadSimulator = new ShardMovementWriteLoadSimulator(allocation);
         this.shardMoveNodeCacheCommitmentSimulator = new ShardMoveNodeCacheCommitmentSimulator(allocation.clusterInfo());
     }
@@ -152,17 +159,14 @@ public class ClusterInfoSimulator {
     }
 
     /**
-     * Node heap for the shards the current routing table places on each node
+     * Node heap for the shards the routing table placed on each node when this simulator was created, updated as shard starts are
+     * simulated.
      */
     private Map<String, NodeHeapMetrics> computeNodeHeapMetrics() {
-        if (initialNodeHeapMetrics.isEmpty()) {
+        if (nodeHeapCalculation == null) {
             return initialNodeHeapMetrics;
         }
-        final Map<String, NodeHeapEstimates> calculated = NodeHeapUsageCalculator.calculateForRoutingNodes(
-            allocation.routingNodes(),
-            nonShardHeapUsage(),
-            new ShardHeapUsageEstimates(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
-        ).nodeHeapEstimates();
+        final Map<String, NodeHeapEstimates> calculated = nodeHeapCalculation.calculation().nodeHeapEstimates();
         final Map<String, NodeHeapMetrics> updatedMetrics = Maps.newHashMapWithExpectedSize(initialNodeHeapMetrics.size());
         for (var entry : initialNodeHeapMetrics.entrySet()) {
             final NodeHeapEstimates recalculated = calculated.get(entry.getKey());

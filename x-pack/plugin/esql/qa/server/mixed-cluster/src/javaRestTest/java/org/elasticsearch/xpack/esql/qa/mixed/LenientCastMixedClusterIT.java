@@ -16,6 +16,7 @@ import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
@@ -125,11 +126,11 @@ public class LenientCastMixedClusterIT extends ESRestTestCase {
         String node = nodeWithLenientCast();
         String allocation = node == null ? "" : ", \"index.routing.allocation.include._name\": \"" + node + "\"";
         Request create = new Request("PUT", "/" + name);
-        create.setJsonEntity("""
+        create.setJsonEntity(Strings.format("""
             {
               "settings": {"number_of_shards": 1, "number_of_replicas": 0%s},
               "mappings": {"properties": %s}
-            }""".formatted(allocation, properties));
+            }""", allocation, properties));
         client().performRequest(create);
         Request index = new Request("POST", "/" + name + "/_doc");
         index.addParameter("refresh", "true");

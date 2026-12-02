@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
@@ -150,19 +151,19 @@ public class TStepResolutionTests extends AnalyzerTestCase {
                 "10, " + nullConstant + ", " + to,
                 "10, " + from + ", " + nullConstant
             )) {
-                analyzer().addSampleData().error("""
+                analyzer().addSampleData().error(Strings.format("""
                     FROM sample_data
                     | STATS c = COUNT(*) BY b = TSTEP(%s)
                     | LIMIT 10
-                    """.formatted(args), containsString("`from` and `to` must not be null"));
+                    """, args), containsString("`from` and `to` must not be null"));
             }
         }
         for (String nullConstant : List.of("CASE(false, 1)")) {
-            analyzer().addSampleData().error("""
+            analyzer().addSampleData().error(Strings.format("""
                 FROM sample_data
                 | STATS c = COUNT(*) BY b = TSTEP(%s, %s, %s)
                 | LIMIT 10
-                """.formatted(nullConstant, from, to), containsString("target bucket count must not be null"));
+                """, nullConstant, from, to), containsString("target bucket count must not be null"));
         }
     }
 

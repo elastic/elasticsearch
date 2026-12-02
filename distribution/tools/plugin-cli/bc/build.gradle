@@ -33,9 +33,9 @@ tasks.named("forbiddenApisMain").configure {
   classpath += project(":server").sourceSets.main.runtimeClasspath
 }
 
-if (buildParams.graalVmRuntime) {
-  tasks.named("thirdPartyAudit").configure {
-    // Bouncy Castle references javax.crypto.KEM, which GraalVM CE 17 lacks: it predates the JDK 17u backport
+tasks.named("thirdPartyAudit").configure {
+  // Bouncy Castle references javax.crypto.KEM, which GraalVM CE 17 lacks: it predates the JDK 17u backport
+  if (buildParams.graalVmRuntime && buildParams.runtimeJavaVersion.get() == JavaVersion.VERSION_17) {
     ignoreMissingClasses(
       'javax.crypto.KEM$Encapsulated',
       'javax.crypto.KEMSpi',

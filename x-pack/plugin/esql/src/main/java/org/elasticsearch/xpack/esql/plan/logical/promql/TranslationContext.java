@@ -111,11 +111,14 @@ public record TranslationContext(
     private static final Instant EPOCH_MIN = Instant.EPOCH;
     private static final Instant EPOCH_MAX = Instant.ofEpochMilli(DateUtils.MAX_MILLIS_BEFORE_9999);
 
+    /** The prefix of the names of the columns the translation derives: the command's output column cannot take one. */
+    private static final String RESERVED = "$prom_";
+
     /**
      * The name of a key derived from a label container to group by, as Prometheus calls the labels a node matches or ranks
      * within a signature. A key is not a label container: it stands beside the one it derives from until the node is done.
      */
-    public static final String SIGNATURE = "$prom_sig";
+    public static final String SIGNATURE = RESERVED + "sig";
 
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
@@ -243,6 +246,10 @@ public record TranslationContext(
 
     /** Finishes the command, including independently translated union branches and the declared output projection. */
     public LogicalPlan translateFinal() {
+        if (enableTsMetaFunctions() && cmd.valueColumnName().startsWith(RESERVED)) {
+            // A column the translation derives stands beside the value while a node works: a value of its name would shadow it.
+            throw new VerificationException("column name [{}] is reserved [{}]", cmd.valueColumnName(), cmd.sourceText());
+        }
         if (cmd.promqlPlan() instanceof VectorBinaryOperator op) {
             VectorMatch match = op.match();
             if (match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) {

@@ -69,7 +69,6 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
-import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitTests.deserializeBatchedCompoundCommit;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -434,7 +433,6 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
     }
 
     public void testFilesOfMergedSegmentsAreReported() throws Exception {
-        assumeTrue("merged segments are only collected when the merge-blobs feature is enabled", MERGE_BLOBS_ENABLED);
         IndexMode indexMode = randomFrom(IndexMode.availableModes());
         DocumentMapper mapper = getDocumentMapper(indexMode);
         var timestampFieldType = mapper.mappers().getTimestampFieldType();
@@ -495,27 +493,39 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
             var allSegmentNames = Set.of(mergedSegment.info.name, flushedSegmentName);
 
             // all the files of the merged segment are reported with their total size, and none of the flushed segment
-            var infos = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, timestampFieldType);
+            var infos = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, timestampFieldType, true);
             assertThat(infos.mergedSegmentFiles(), equalTo(mergedFiles));
             assertThat(infos.mergedSegmentFilesSizeInBytes(), equalTo(mergedFilesSizeInBytes));
             assertThat(infos.timestampFieldValueRange(), equalTo(new TimestampFieldValueRange(minTimestamp, maxTimestamp)));
 
             // only the segments of the subset are considered
-            var flushedOnly = IndexEngine.readSegmentsExtraInfos(commit, Set.of(flushedSegmentName), timestampFieldType);
+            var flushedOnly = IndexEngine.readSegmentsExtraInfos(commit, Set.of(flushedSegmentName), timestampFieldType, true);
             assertThat(flushedOnly.mergedSegmentFiles(), empty());
             assertThat(flushedOnly.mergedSegmentFilesSizeInBytes(), equalTo(0L));
-            var mergedOnly = IndexEngine.readSegmentsExtraInfos(commit, Set.of(mergedSegment.info.name), timestampFieldType);
+            var mergedOnly = IndexEngine.readSegmentsExtraInfos(commit, Set.of(mergedSegment.info.name), timestampFieldType, true);
             assertThat(mergedOnly.mergedSegmentFiles(), equalTo(mergedFiles));
             assertThat(mergedOnly.mergedSegmentFilesSizeInBytes(), equalTo(mergedFilesSizeInBytes));
 
             // the files and their size are reported even if there is no timestamp field
-            var withoutTimestampField = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, null);
+            var withoutTimestampField = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, null, true);
             assertNull(withoutTimestampField.timestampFieldValueRange());
             assertThat(withoutTimestampField.mergedSegmentFiles(), equalTo(mergedFiles));
             assertThat(withoutTimestampField.mergedSegmentFilesSizeInBytes(), equalTo(mergedFilesSizeInBytes));
 
+            // when the collection of merged segments is disabled, the timestamp range is still computed but no merge files are reported
+            var collectionDisabled = IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, timestampFieldType, false);
+            assertThat(collectionDisabled.timestampFieldValueRange(), equalTo(new TimestampFieldValueRange(minTimestamp, maxTimestamp)));
+            assertThat(collectionDisabled.mergedSegmentFiles(), empty());
+            assertThat(collectionDisabled.mergedSegmentFilesSizeInBytes(), equalTo(0L));
+
+            // with no timestamp field and the collection of merged segments disabled, nothing is read from the commit
+            assertThat(IndexEngine.readSegmentsExtraInfos(commit, allSegmentNames, null, false), equalTo(SegmentsExtraInfos.EMPTY));
+
             // nothing to read
-            assertThat(IndexEngine.readSegmentsExtraInfos(commit, Set.of(), timestampFieldType), equalTo(SegmentsExtraInfos.EMPTY));
+            assertThat(
+                IndexEngine.readSegmentsExtraInfos(commit, Set.of(), timestampFieldType, randomBoolean()),
+                equalTo(SegmentsExtraInfos.EMPTY)
+            );
         }
     }
 
@@ -537,7 +547,7 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
             for (var segmentCommitInfo : Lucene.readSegmentInfos(commit)) {
                 segmentNames.add(segmentCommitInfo.info.name);
             }
-            var infos = IndexEngine.readSegmentsExtraInfos(commit, segmentNames, timestampFieldType);
+            var infos = IndexEngine.readSegmentsExtraInfos(commit, segmentNames, timestampFieldType, true);
             assertNotNull(infos.timestampFieldValueRange());
             assertThat(infos.mergedSegmentFiles(), empty());
             assertThat(infos.mergedSegmentFilesSizeInBytes(), equalTo(0L));

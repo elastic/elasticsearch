@@ -301,7 +301,21 @@ public class IndexEngine extends InternalEngine {
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType
     ) throws IOException {
-        if (subsetSegmentNames.isEmpty() || (timestampFieldMappedType == null && MERGE_BLOBS_ENABLED == false)) {
+        return readSegmentsExtraInfos(indexCommit, subsetSegmentNames, timestampFieldMappedType, MERGE_BLOBS_ENABLED);
+    }
+
+    /**
+     * Variant of {@link #readSegmentsExtraInfos(IndexCommit, Set, DateFieldMapper.DateFieldType)} that takes whether to collect the merged
+     * segments as an explicit {@param collectMergedSegments} parameter instead of reading the {@code merge_blobs} feature flag. Visible for
+     * testing so that both the enabled and disabled collection paths can be exercised regardless of the ambient feature flag value.
+     */
+    public static SegmentsExtraInfos readSegmentsExtraInfos(
+        IndexCommit indexCommit,
+        Set<String> subsetSegmentNames,
+        @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType,
+        boolean collectMergedSegments
+    ) throws IOException {
+        if (subsetSegmentNames.isEmpty() || (timestampFieldMappedType == null && collectMergedSegments == false)) {
             return SegmentsExtraInfos.EMPTY;
         }
 
@@ -336,7 +350,7 @@ public class IndexEngine extends InternalEngine {
             if (subsetSegmentNames.contains(segmentCommitInfo.info.name) == false) {
                 continue;
             }
-            if (MERGE_BLOBS_ENABLED) {
+            if (collectMergedSegments) {
                 var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
                 if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
                     mergedSegmentFilesSizeInBytes += segmentCommitInfo.sizeInBytes();

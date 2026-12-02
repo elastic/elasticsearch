@@ -149,6 +149,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Setting.Property.Dynamic
     );
 
+    public static final Setting<TimeValue> SLOW_APPLY_LOGGING_THRESHOLD_SETTING = Setting.timeSetting(
+        "indices.cluster_state_service.slow_apply_logging_threshold",
+        TimeValue.timeValueSeconds(2),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     final AllocatedIndices<? extends Shard, ? extends AllocatedIndex<? extends Shard>> indicesService;
     private final ClusterService clusterService;
     private final ThreadPool threadPool;
@@ -278,6 +286,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private final TimeValue shardLockRetryTimeout;
     private volatile boolean localRecoveryRetryEnabled;
 
+    /// Stats of the ICSS applyClusterState in progress, or `null` outside of [#doApplyClusterState].
+    @Nullable
+    private ICSSApplyStats applyStats;
+    private volatile TimeValue slowApplyLoggingThreshold = SLOW_APPLY_LOGGING_THRESHOLD_SETTING.getDefault(Settings.EMPTY);
+
     private final Executor shardCloseExecutor;
 
     @Inject
@@ -355,6 +368,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         // setting only registered in tests today
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_SETTING, b -> localRecoveryRetryEnabled = b);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(SLOW_APPLY_LOGGING_THRESHOLD_SETTING, v -> slowApplyLoggingThreshold = v);
     }
 
     @Override
@@ -506,15 +521,28 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             return;
         }
 
-        updatePendingAllocationTracker(state);
+        final var stats = new ICSSApplyStats();
+        applyStats = stats;
+        try {
+            // built lazily and memoized on the cluster state, so this is only expensive if no earlier applier needed it
+            stats.routingNodesNanos = ICSSApplyStats.timeNanos(state::getRoutingNodes);
 
-        deleteIndices(event); // also deletes shards of deleted indices
+            stats.updatePendingAllocationTrackerNanos = ICSSApplyStats.timeNanos(() -> updatePendingAllocationTracker(state));
 
-        removeIndicesAndShards(event); // also removes shards of removed indices
+            // also deletes shards of deleted indices
+            stats.deleteIndicesNanos = ICSSApplyStats.timeNanos(() -> deleteIndices(event));
 
-        updateIndices(event); // can also fail shards, but these are then guaranteed to be in pendingAllocationStates
+            // also removes shards of removed indices
+            stats.removeIndicesAndShardsNanos = ICSSApplyStats.timeNanos(() -> removeIndicesAndShards(event));
 
-        createIndicesAndUpdateShards(state);
+            // can also fail shards, but these are then guaranteed to be in pendingAllocationStates
+            stats.updateIndicesNanos = ICSSApplyStats.timeNanos(() -> updateIndices(event));
+
+            stats.createIndicesAndUpdateShardsNanos = ICSSApplyStats.timeNanos(() -> createIndicesAndUpdateShards(state));
+        } finally {
+            applyStats = null;
+        }
+        stats.log(event, slowApplyLoggingThreshold);
     }
 
     /**
@@ -679,6 +707,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             final SubscribableListener<Void> indexServiceClosedListener;
             if (indexService != null) {
                 indexSettings = indexService.getIndexSettings();
+                final long removeIndexStartNanos = System.nanoTime();
                 indexServiceClosedListener = SubscribableListener.newForked(
                     l -> indicesService.removeIndex(
                         index,
@@ -688,17 +717,20 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         () -> l.onResponse(null)
                     )
                 );
+                applyStats.record(ICSSApplyStats.Op.REMOVE_DELETED_INDEX, index, removeIndexStartNanos);
             } else if (project.isPresent() && project.get().hasIndex(index)) {
                 // The deleted index was part of the previous cluster state, but not loaded on the local node
                 indexServiceClosedListener = SubscribableListener.nullSuccess();
                 final IndexMetadata metadata = project.get().index(index);
                 indexSettings = new IndexSettings(metadata, settings);
                 final var projectId = project.get().id();
+                final long deleteUnassignedStartNanos = System.nanoTime();
                 indicesService.deleteUnassignedIndex(
                     "deleted index in project [" + projectId + "] was not assigned to local node",
                     metadata,
                     state.metadata().projects().get(projectId)
                 );
+                applyStats.record(ICSSApplyStats.Op.DELETE_UNASSIGNED_INDEX, index, deleteUnassignedStartNanos);
             } else {
                 // The previous cluster state's metadata also does not contain the index,
                 // which is what happens on node startup when an index was deleted while the
@@ -710,7 +742,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 assert state.metadata().projects().values().stream().anyMatch(p -> p.indexGraveyard().containsIndex(index))
                     || previousState.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK);
                 indexServiceClosedListener = SubscribableListener.nullSuccess();
+                final long verifyDeletedStartNanos = System.nanoTime();
                 final IndexMetadata metadata = indicesService.verifyIndexIsDeleted(index, event.state());
+                applyStats.record(ICSSApplyStats.Op.VERIFY_INDEX_IS_DELETED, index, verifyDeletedStartNanos);
                 if (metadata != null) {
                     indexSettings = new IndexSettings(metadata, settings);
                 } else {
@@ -857,6 +891,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
             if (reason != null) {
                 logger.debug("{} removing index ({})", index, reason);
+                final long removeIndexStartNanos = System.nanoTime();
                 indicesService.removeIndex(
                     index,
                     reason,
@@ -864,6 +899,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                     shardCloseExecutor,
                     getShardsClosedReleasable()
                 );
+                applyStats.record(ICSSApplyStats.Op.REMOVE_INDEX, index, removeIndexStartNanos);
                 if (cleanUpRemovedShards) {
                     deleteStoresOfShardsOutsideIndexRange(indexMetadata);
                 }
@@ -877,12 +913,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         // we can just remove the shard without cleaning it locally, since we will clean it in IndicesStore
                         // once all shards are allocated
                         logger.debug("{} removing shard (not allocated)", shardId);
+                        final long removeShardStartNanos = System.nanoTime();
                         indexService.removeShard(
                             shardId.id(),
                             "removing shard (not allocated)",
                             shardCloseExecutor,
                             getShardsClosedReleasable()
                         );
+                        applyStats.record(ICSSApplyStats.Op.REMOVE_SHARD, shardId, removeShardStartNanos);
                         continue;
                     }
 
@@ -897,12 +935,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             currentShardRouting,
                             newShardRouting
                         );
+                        final long removeShardStartNanos = System.nanoTime();
                         indexService.removeShard(
                             shardId.id(),
                             "removing shard (stale allocation id)",
                             shardCloseExecutor,
                             getShardsClosedReleasable()
                         );
+                        applyStats.record(ICSSApplyStats.Op.REMOVE_SHARD, shardId, removeShardStartNanos);
                         continue;
                     }
 
@@ -917,12 +957,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             currentShardRouting,
                             newShardRouting
                         );
+                        final long removeShardStartNanos = System.nanoTime();
                         indexService.removeShard(
                             shardId.id(),
                             "removing shard (stale active shard)",
                             shardCloseExecutor,
                             getShardsClosedReleasable()
                         );
+                        applyStats.record(ICSSApplyStats.Op.REMOVE_SHARD, shardId, removeShardStartNanos);
                         continue;
                     }
 
@@ -945,12 +987,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             currentShardRouting,
                             newShardRouting
                         );
+                        final long removeShardStartNanos = System.nanoTime();
                         indexService.removeShard(
                             shardId.id(),
                             "removing shard (primary promotion)",
                             shardCloseExecutor,
                             getShardsClosedReleasable()
                         );
+                        applyStats.record(ICSSApplyStats.Op.REMOVE_SHARD, shardId, removeShardStartNanos);
                         continue;
                     }
 
@@ -967,12 +1011,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             currentShardRouting,
                             newShardRouting
                         );
+                        final long removeShardStartNanos = System.nanoTime();
                         indexService.removeShard(
                             shardId.id(),
                             "removing shard (primary term bumped)",
                             shardCloseExecutor,
                             getShardsClosedReleasable()
                         );
+                        applyStats.record(ICSSApplyStats.Op.REMOVE_SHARD, shardId, removeShardStartNanos);
                     }
                 }
             }
@@ -1035,8 +1081,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             assert indexMetadata != null : "null index metadata but non-null shard routings " + entry.getValue();
             try {
                 logger.debug("creating index [{}] in project [{}]", index, project.id());
+                final long createIndexStartNanos = System.nanoTime();
                 indexService = indicesService.createIndex(indexMetadata, buildInIndexListener, true);
+                applyStats.record(ICSSApplyStats.Op.CREATE_INDEX, index, createIndexStartNanos);
+                final long createIndexMappingStartNanos = System.nanoTime();
                 indexService.updateMapping(null, indexMetadata);
+                applyStats.record(ICSSApplyStats.Op.CREATE_INDEX_MAPPING, index, createIndexMappingStartNanos);
             } catch (Exception e) {
                 final String failShardReason;
                 if (indexService == null) {
@@ -1085,11 +1135,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
     private void createOrUpdateShard(ClusterState state, ShardRouting shardRouting, AllocatedIndex<? extends Shard> indexService) {
         Shard shard = indexService.getShardOrNull(shardRouting.shardId().id());
+        final long startNanos = System.nanoTime();
         if (shard == null) {
             assert shardRouting.initializing() : shardRouting + " should have been removed by failMissingShards";
             createShard(shardRouting, state, this::getShardsClosedReleasable);
+            applyStats.record(ICSSApplyStats.Op.CREATE_SHARD, shardRouting.shardId(), startNanos);
         } else {
             updateShard(shardRouting, shard, state);
+            applyStats.record(ICSSApplyStats.Op.UPDATE_SHARD, shardRouting.shardId(), startNanos);
         }
     }
 
@@ -1108,15 +1161,19 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 String reason = null;
                 try {
                     reason = "metadata update failed";
+                    final long updateMetadataStartNanos = System.nanoTime();
                     try {
                         indexService.updateMetadata(currentIndexMetadata, newIndexMetadata);
                     } catch (Exception e) {
                         assert false : e;
                         throw e;
                     }
+                    applyStats.record(ICSSApplyStats.Op.UPDATE_METADATA, index, updateMetadataStartNanos);
 
                     reason = "mapping update failed";
+                    final long updateMappingStartNanos = System.nanoTime();
                     indexService.updateMapping(currentIndexMetadata, newIndexMetadata);
+                    applyStats.record(ICSSApplyStats.Op.UPDATE_MAPPING, index, updateMappingStartNanos);
                 } catch (Exception e) {
                     indicesService.removeIndex(
                         index,
@@ -1291,6 +1348,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 logger.warn(format("interrupted while creating shard [%s]", shardRouting), e);
                 listener.onFailure(e);
                 return;
+            }
+            if (iteration == 0 && applyStats != null) {
+                applyStats.shardLockUnavailable++;
             }
             final Level level = (iteration + 25) % 30 == 0 ? Level.WARN : Level.DEBUG;
             logger.log(

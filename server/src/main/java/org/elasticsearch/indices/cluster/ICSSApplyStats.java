@@ -1,0 +1,170 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.indices.cluster;
+
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.elasticsearch.cluster.ClusterChangedEvent;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.routing.RoutingNode;
+import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
+
+import java.util.HashMap;
+
+/// Where the time of one [IndicesClusterStateService#doApplyClusterState] call went.
+final class ICSSApplyStats {
+
+    private static final Logger logger = LogManager.getLogger(ICSSApplyStats.class);
+
+    final long startNanos = System.nanoTime();
+    long routingNodesNanos;
+    long updatePendingAllocationTrackerNanos;
+    long deleteIndicesNanos;
+    long removeIndicesAndShardsNanos;
+    long updateIndicesNanos;
+    long createIndicesAndUpdateShardsNanos;
+    /// Shards whose creation was deferred to a background retry because their shard lock was held.
+    int shardLockUnavailable;
+    private final OpStats[] opStats = new OpStats[Op.values().length];
+
+    ICSSApplyStats() {
+        for (int i = 0; i < opStats.length; i++) {
+            opStats[i] = new OpStats();
+        }
+    }
+
+    /// Operations timed individually within the phases of [IndicesClusterStateService#doApplyClusterState]
+    enum Op {
+        REMOVE_DELETED_INDEX("delete_indices.remove_index"),
+        DELETE_UNASSIGNED_INDEX("delete_indices.delete_unassigned_index"),
+        VERIFY_INDEX_IS_DELETED("delete_indices.verify_index_is_deleted"),
+        REMOVE_INDEX("remove_indices_and_shards.remove_index"),
+        REMOVE_SHARD("remove_indices_and_shards.remove_shard"),
+        UPDATE_METADATA("update_indices.update_metadata"),
+        UPDATE_MAPPING("update_indices.update_mapping"),
+        CREATE_INDEX("create_indices_and_update_shards.create_index"),
+        CREATE_INDEX_MAPPING("create_indices_and_update_shards.create_index_mapping"),
+        CREATE_SHARD("create_indices_and_update_shards.create_shard"),
+        UPDATE_SHARD("create_indices_and_update_shards.update_shard");
+
+        private final String fieldName;
+
+        Op(String fieldName) {
+            this.fieldName = fieldName;
+        }
+    }
+
+    /// Count and total time of one [Op] in this apply, and its slowest occurrence.
+    private static final class OpStats {
+        int count;
+        long nanos;
+        @Nullable
+        Object slowestTarget;
+        long slowestNanos;
+    }
+
+    static long timeNanos(Runnable runnable) {
+        final long startNanos = System.nanoTime();
+        runnable.run();
+        return System.nanoTime() - startNanos;
+    }
+
+    /// Records one occurrence of `op` on `target` (an index or a shard id) that started at `startNanos`.
+    void record(Op op, Object target, long startNanos) {
+        final long elapsedNanos = System.nanoTime() - startNanos;
+        final var stats = opStats[op.ordinal()];
+        stats.count++;
+        stats.nanos += elapsedNanos;
+        if (elapsedNanos > stats.slowestNanos) {
+            stats.slowestTarget = target;
+            stats.slowestNanos = elapsedNanos;
+        }
+    }
+
+    /// Logs where the time of the apply went, at `INFO` if it took at least `threshold` and at `DEBUG` otherwise.
+    void log(ClusterChangedEvent event, TimeValue threshold) {
+        final long totalNanos = System.nanoTime() - startNanos;
+        final boolean aboveThreshold = totalNanos >= threshold.nanos();
+        if (aboveThreshold == false && logger.isDebugEnabled() == false) {
+            return;
+        }
+        final ClusterState state = event.state();
+        final RoutingNode localRoutingNode = state.getRoutingNodes().node(state.nodes().getLocalNodeId());
+        final int localShards = localRoutingNode == null ? 0 : localRoutingNode.size();
+
+        final String prefix = "elasticsearch.indices_cluster_state_service.apply.";
+        final var fields = new HashMap<String, Object>();
+        fields.put(prefix + "cluster_state_term", state.term());
+        fields.put(prefix + "cluster_state_version", state.version());
+        fields.put(prefix + "local_shards", localShards);
+        fields.put(prefix + "duration", toMillis(totalNanos));
+        fields.put(prefix + "routing_nodes_duration", toMillis(routingNodesNanos));
+        fields.put(prefix + "update_pending_allocation_tracker_duration", toMillis(updatePendingAllocationTrackerNanos));
+        fields.put(prefix + "delete_indices_duration", toMillis(deleteIndicesNanos));
+        fields.put(prefix + "remove_indices_and_shards_duration", toMillis(removeIndicesAndShardsNanos));
+        fields.put(prefix + "update_indices_duration", toMillis(updateIndicesNanos));
+        fields.put(prefix + "create_indices_and_update_shards_duration", toMillis(createIndicesAndUpdateShardsNanos));
+        fields.put(prefix + "shard_lock_unavailable", shardLockUnavailable);
+
+        final var opsSummary = new StringBuilder();
+        for (Op op : Op.values()) {
+            final var stats = opStats[op.ordinal()];
+            final String opPrefix = prefix + op.fieldName + ".";
+            fields.put(opPrefix + "count", stats.count);
+            fields.put(opPrefix + "duration", toMillis(stats.nanos));
+            if (stats.count == 0) {
+                continue;
+            }
+            fields.put(opPrefix + "slowest", String.valueOf(stats.slowestTarget));
+            fields.put(opPrefix + "slowest_duration", toMillis(stats.slowestNanos));
+            opsSummary.append(opsSummary.isEmpty() ? "" : ", ")
+                .append('[')
+                .append(op.fieldName)
+                .append("] x")
+                .append(stats.count)
+                .append(" in [")
+                .append(TimeValue.timeValueNanos(stats.nanos))
+                .append("] (slowest ")
+                .append(stats.slowestTarget)
+                .append(" in [")
+                .append(TimeValue.timeValueNanos(stats.slowestNanos))
+                .append("])");
+        }
+
+        final var message = new ESLogMessage(
+            "applying cluster state [term={}, version={}] with [{}] local shards took [{}] in IndicesClusterStateService, "
+                + "which is {} the threshold of [{}]: [{}] to build routing nodes, [{}] to update pending allocations, "
+                + "[{}] to delete indices, [{}] to remove indices and shards, [{}] to update indices, "
+                + "[{}] to create indices and update shards, [{}] shard locks unavailable; operations: {}",
+            state.term(),
+            state.version(),
+            localShards,
+            TimeValue.timeValueNanos(totalNanos),
+            aboveThreshold ? "above" : "below",
+            threshold,
+            TimeValue.timeValueNanos(routingNodesNanos),
+            TimeValue.timeValueNanos(updatePendingAllocationTrackerNanos),
+            TimeValue.timeValueNanos(deleteIndicesNanos),
+            TimeValue.timeValueNanos(removeIndicesAndShardsNanos),
+            TimeValue.timeValueNanos(updateIndicesNanos),
+            TimeValue.timeValueNanos(createIndicesAndUpdateShardsNanos),
+            shardLockUnavailable,
+            opsSummary.isEmpty() ? "none" : opsSummary
+        ).withFields(fields);
+        logger.log(aboveThreshold ? Level.INFO : Level.DEBUG, message);
+    }
+
+    private static long toMillis(long nanos) {
+        return TimeValue.timeValueNanos(nanos).millis();
+    }
+}

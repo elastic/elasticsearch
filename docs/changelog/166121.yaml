@@ -1,0 +1,6 @@
+area: Logs
+issues:
+ - 165740
+pr: 166121
+summary: "Reject index mappings with `enabled: false` in strict columnar modes"
+type: feature

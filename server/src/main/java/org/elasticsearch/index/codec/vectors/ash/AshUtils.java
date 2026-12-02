@@ -330,10 +330,8 @@ final class AshUtils {
     }
 
     /**
-     * {@code tr(B^T C B)} given {@code B} (n x k, orthonormal columns) and {@code C B} (n x k), both row-major: the dot
-     * product of the two, a row at a time. Each row is a dot product on the vectorized primitive, in float; the rows are
-     * summed in double. A single float dot product over all n * k terms is not accurate enough, since the tolerances it is
-     * compared with are finer than its error.
+     * {@code tr(B^T C B)} from {@code B} and {@code C B}, both (n x k) row-major: a float dot product per row, summed in
+     * double, as one float dot product over all n * k terms is less accurate than the tolerances it is compared with.
      */
     private static double capturedEnergy(float[] b, float[] cb, int n, int k) {
         double energy = 0;

@@ -351,30 +351,15 @@ public final class AsymmetricHashingQuantizer {
         AshProjectionMatrix inherited,
         int refineIterations
     ) throws IOException {
-        // Follow-up (#160522): check how well the refined W fits, and learn a new W from scratch if it fits poorly, as
-        // reuseIfFits does for a candidate W
+        // #160522: unlike reuseIfFits, no check of how well the refined W fits
         Refinement refinement = refine(vectors, count, originalDim, centroids, inherited, refineIterations);
         return refinement == null ? unchangedProjection(inherited) : warmStarted(refinement, vectors, count, centroids, originalDim);
     }
 
     /**
-     * Reuses {@code candidate} unchanged if it fits the segment's vectors about as well as refining it would, and
-     * otherwise learns a new W from the segment's training sample, as {@link #train} does. The fit is the energy of the
-     * training sample, centered by cluster, that W's subspace retains, {@code sum_j w_j^T C w_j} for the sample's
-     * second-moment matrix C; a rotation within the subspace does not change it. The candidate fits if it retains at
-     * least {@code 1 - tolerance} of what the refined subspace does.
-     * <p>
-     * The comparison is relative to the segment's own vectors, so it does not depend on their scale or spectrum. A
-     * candidate learned from other data, for instance before the distribution of the indexed data shifted, retains less
-     * of it than the refined subspace and is replaced, while one learned from the same distribution retains about as much
-     * and is reused, keeping its id.
-     * <p>
-     * The comparison is with a short refinement, the one {@link #trainWarmStart} runs, not with the best possible
-     * subspace, so how far a candidate can fall short and still pass depends on how quickly the spectrum decays: a strong
-     * shift in the data is caught, a mild one may not be.
-     *
-     * @param tolerance the fraction of the refined subspace's energy the candidate may fall short by and still be reused
-     * @return the candidate unchanged, or a new learned matrix
+     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
+     * segment's training sample that the subspace refined from it does, and otherwise a new W learned from the sample, as
+     * {@link #train} learns it. See {@link AshProjectionMatrix} for the reasoning and its limits.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -399,8 +384,6 @@ public final class AsymmetricHashingQuantizer {
             candidateEnergy / refinedEnergy,
             fits ? "reused" : "refined"
         );
-        // A candidate that does not fit is not refined: a short refinement from it stays anchored to its subspace, while
-        // learning a new W from the sample, as from scratch, is free of it (#160522)
         return fits
             ? unchangedProjection(candidate)
             : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);

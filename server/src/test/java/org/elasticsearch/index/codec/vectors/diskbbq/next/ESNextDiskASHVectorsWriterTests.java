@@ -23,12 +23,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
-/**
- * Unit tests for the merge-time projection-matrix selection rules ({@link ESNextDiskASHVectorsWriter#inheritable},
- * {@link ESNextDiskASHVectorsWriter#selectShareableCandidate} and
- * {@link ESNextDiskASHVectorsWriter#selectInheritanceCandidate}). They decide which input segment's matrix is reused
- * as-is, or else inherited (warm-started), in the merged segment.
- */
+/** Unit tests for the rules that select which input segment's W a merge reuses or warm-starts from. */
 public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
 
     /** An input segment of {@code size} vectors whose matrix has the given header. */
@@ -62,11 +57,8 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         );
     }
 
-    public void testReturnsNullWhenNoCandidates() {
+    public void testWarmStartSelectionPrefersMostVectors() {
         assertThat(ESNextDiskASHVectorsWriter.selectInheritanceCandidate(List.of()), nullValue());
-    }
-
-    public void testPrefersLargestLearnedSegment() {
         var small = candidate(learnedHeader(4, 2, learnedSample(2)), 10);
         var large = candidate(learnedHeader(4, 2, learnedSample(2)), 100);
         var candidates = new ArrayList<>(List.of(small, large));
@@ -96,24 +88,16 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         return ESNextDiskASHVectorsWriter.selectShareableCandidate(requiredSampleSize, candidates);
     }
 
-    public void testShareableSelectionReturnsNullWhenNoCandidates() {
+    /** Selects the full-sample W the most vectors use, summed over the inputs that share it, whatever their order. */
+    public void testShareableSelectionPrefersFullSampleMatrixOfMostVectors() {
         assertThat(selectShareable(100, List.of()), nullValue());
-    }
+        var partial = candidate(learnedHeader(4, 2, randomIntBetween(4, 99)), 1000);
+        assertThat("not learned from a full sample", selectShareable(100, List.of(partial)), nullValue());
 
-    public void testShareableSelectionPrefersMatrixUsedByMostVectors() {
-        int required = randomIntBetween(1, 100);
-        var small = candidate(learnedHeader(4, 2, required), 10);
-        var large = candidate(learnedHeader(4, 2, required + randomIntBetween(0, 100)), 100);
-        var candidates = new ArrayList<>(List.of(small, large));
-        Collections.shuffle(candidates, random());
-        assertThat(selectShareable(required, candidates), sameInstance(large));
-    }
-
-    public void testShareableSelectionSumsVectorsOfSegmentsSharingAMatrix() {
-        AshProjectionMatrix.Header shared = learnedHeader(4, 2, 100);
+        AshProjectionMatrix.Header shared = learnedHeader(4, 2, randomIntBetween(100, 200));
         var largest = candidate(learnedHeader(4, 2, 100), 100);
-        // two segments sharing W hold more vectors together than the single largest segment
-        var candidates = new ArrayList<>(List.of(candidate(shared, 60), candidate(shared, 60), largest));
+        // two inputs sharing W hold more vectors together than the largest input
+        var candidates = new ArrayList<>(List.of(candidate(shared, 60), candidate(shared, 60), largest, partial));
         Collections.shuffle(candidates, random());
         assertThat(selectShareable(100, candidates).header().id(), equalTo(shared.id()));
     }
@@ -123,17 +107,5 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         var second = candidate(learnedHeader(4, 2, 100), 50);
         assertThat(selectShareable(100, List.of(first, second)), sameInstance(first));
         assertThat(selectShareable(100, List.of(second, first)), sameInstance(second));
-    }
-
-    public void testShareableSelectionSkipsPartialSamples() {
-        var ineligible = List.of(candidate(learnedHeader(4, 2, 99), 10), candidate(learnedHeader(4, 2, randomIntBetween(4, 99)), 10));
-        assertThat(selectShareable(100, ineligible), nullValue());
-
-        // more vectors than all the ineligible inputs together
-        var eligible = candidate(learnedHeader(4, 2, 100), 21);
-        var candidates = new ArrayList<>(ineligible);
-        candidates.add(eligible);
-        Collections.shuffle(candidates, random());
-        assertThat(selectShareable(100, candidates), sameInstance(eligible));
     }
 }

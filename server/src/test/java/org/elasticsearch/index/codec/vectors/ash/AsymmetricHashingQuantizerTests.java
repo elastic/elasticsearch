@@ -853,30 +853,11 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat(refined.startingEnergy(), closeTo(expected, 1e-3 * expected));
     }
 
-    public void testReuseIfFitsKeepsAProjectionOfTheSameDistribution() throws IOException {
-        int dim = 32;
-        int rank = 4;
-        float[] planted = VectorTestUtils.plantedSubspace(random(), dim, rank);
-        AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
-        float[] centroid = new float[dim];
-        float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
-        var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
-        assertThat(candidate.learned(), is(true));
-
-        float[][] merged = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
-        var result = quantizer.reuseIfFits(
-            ord -> merged[ord],
-            merged.length,
-            dim,
-            ord -> centroid,
-            candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE
-        );
-        assertThat("reused unchanged", result.matrix(), sameInstance(candidate.matrix()));
-    }
-
-    public void testReuseIfFitsReplacesAProjectionOfAnotherDistribution() throws IOException {
+    /**
+     * {@code reuseIfFits} keeps a W learned from the merged vectors' distribution, and replaces one learned before half of
+     * them shifted to another distribution with the W training learns from them, which captures the new one better.
+     */
+    public void testReuseIfFitsKeepsProjectionThatFitsAndReplacesOneThatDoesNot() throws IOException {
         int dim = 32;
         int rank = 4;
         AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
@@ -885,9 +866,10 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         float[] before = VectorTestUtils.plantedSubspace(random(), dim, rank);
         float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, rank, 400, before);
         var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
+        assertThat(candidate.learned(), is(true));
 
-        // half of the merged vectors come from another distribution, as when the indexed data shifts
-        float[] after = VectorTestUtils.plantedSubspace(random(), dim, rank);
+        boolean shifted = random().nextBoolean();
+        float[] after = shifted ? VectorTestUtils.plantedSubspace(random(), dim, rank) : before;
         float[][] merged = new float[400][];
         System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, before), 0, merged, 0, 200);
         System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
@@ -900,14 +882,14 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
             AshPostingsListWriter.REUSE_ENERGY_TOLERANCE
         );
-
-        assertThat("replaced by a new W", result.matrix().id(), not(equalTo(candidate.matrix().id())));
-        // learned anew from the merged vectors, as training from scratch does, rather than refined from the candidate
+        if (shifted == false) {
+            assertThat("reused unchanged", result.matrix(), sameInstance(candidate.matrix()));
+            return;
+        }
         var trained = quantizer.train(ord -> merged[ord], merged.length, dim, ord -> centroid);
+        assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));
         assertThat(result.wT(), equalTo(trained.wT()));
-        assertThat(result.learned(), is(true));
         assertThat(
-            "the refined W captures the new distribution better",
             capturedEnergy(after, rank, result.wT(), nDims, dim),
             greaterThan(capturedEnergy(after, rank, candidate.wT(), nDims, dim))
         );

@@ -53,11 +53,7 @@ public class AshPostingsListWriter {
 
     private static final Logger logger = LogManager.getLogger(AshPostingsListWriter.class);
 
-    /**
-     * The fraction of the energy that refining an input segment's W would retain that the W may fall short by and still be
-     * reused by a merge, see {@link AsymmetricHashingQuantizer#reuseIfFits}. It is a merge policy, which this writer owns,
-     * as it does {@link #WARM_START_REFINE_ITERATIONS}, and passes to the quantizer.
-     */
+    /** The tolerance of a merge's check that an input W fits the merged vectors, see {@link AshProjectionMatrix}. */
     static final double REUSE_ENERGY_TOLERANCE = 0.02;
 
     /**
@@ -92,11 +88,7 @@ public class AshPostingsListWriter {
         /** Train W from the segment's vectors. */
         record Train() implements ProjectionSource {}
 
-        /**
-         * Keep an input segment's matrix as-is, with its id, if it fits the segment's vectors about as well as refining it
-         * would (see {@link AsymmetricHashingQuantizer#reuseIfFits}), so that the segment shares W with the segments that
-         * use it; and otherwise learn a new W from the segment's vectors.
-         */
+        /** Keep an input segment's matrix if it fits, see {@link AsymmetricHashingQuantizer#reuseIfFits}. */
         record ReuseIfFits(AshProjectionMatrix matrix) implements ProjectionSource {
             public ReuseIfFits {
                 Objects.requireNonNull(matrix);
@@ -122,9 +114,8 @@ public class AshPostingsListWriter {
      * @param skipDocIds when {@code true}, per-block doc IDs are not written into the posting lists.
      *        Used for sliced flush segments where vectors are in ordinal order and the reader
      *        translates ordinals to doc IDs via {@code KnnVectorValues.ordToDoc()}.
-     * @param projectionSource where W comes from: trained from the supplied vectors, or at merge an input segment's matrix
-     *        to reuse or warm-start from, which must project {@code originalDim} to the configured projected dimensions; a
-     *        mismatch is a programming error and throws.
+     * @param projectionSource where W comes from; a matrix passed in must project {@code originalDim} to the configured
+     *        projected dimensions.
      * @param trainingFactor the size of the sample W is learned from, as a multiple of the vector dimension.
      */
     public PostingsOffsetAndLength buildAndWrite(
@@ -170,7 +161,7 @@ public class AshPostingsListWriter {
         int nDims = ashQuantizer.nDims(originalDim);
 
         // Projection matrix selection:
-        // - merge with a W to reuse: keep it unchanged, with its id.
+        // - merge with a W to reuse: keep it unchanged, with its id, if it fits the merged vectors.
         // - merge with a W to warm-start from: run a couple of steps of subspace iteration against the merged set's
         // second-moment matrix, then apply a new rotation.
         // - otherwise: train W from scratch: the PCA subspace of the training sample, then a rotation (random, unless

@@ -207,8 +207,6 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
-        // Start from the projection matrix of one of the segments being merged rather than learning W from scratch:
-        // reused as-is if it fits the merged vectors, or warm-started from, see mergeProjectionSource.
         final AshPostingsListWriter.ProjectionSource projectionSource = mergeProjectionSource(fieldInfo, mergeState);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
@@ -226,21 +224,9 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Returns where the merged segment's projection matrix comes from: the matrix of one of the segments being merged,
-     * or else training W from scratch. In order of preference:
-     * <ul>
-     *     <li>with dimensionality reduction, a matrix learned from a full sample, reused as-is if it fits the merged
-     *     vectors about as well as refining it would, so that the merged segment shares W with the other segments that
-     *     still use it, and otherwise replaced by a W learned from the merged vectors, see
-     *     {@link #selectShareableCandidate};</li>
-     *     <li>otherwise a learned matrix to warm-start from, see {@link #selectInheritanceCandidate}.</li>
-     * </ul>
-     * Without dimensionality reduction, W is a rotation of the whole space, which retains all the energy whatever the data,
-     * so the fit check cannot tell whether it suits the merged vectors; merges always warm-start then, which fits the
-     * rotation to them.
-     * <p>
-     * Only the input segments with a matrix that can be inherited and with live vectors are considered, see
-     * {@link #inheritanceCandidates}, and only the selected segment's matrix is read.
+     * Returns where the merged segment's W comes from, see {@link AshProjectionMatrix}: an input W to reuse if it fits
+     * ({@link #selectShareableCandidate}), with dimensionality reduction only; an input W to warm-start from
+     * ({@link #selectInheritanceCandidate}); or training. Only the selected input's matrix is read.
      */
     private AshPostingsListWriter.ProjectionSource mergeProjectionSource(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         int originalDim = fieldInfo.getVectorDimension();
@@ -263,12 +249,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         return new AshPostingsListWriter.ProjectionSource.Train();
     }
 
-    /**
-     * Returns an {@link InheritanceCandidate} for each segment being merged whose ASH projection matrix for the field can be
-     * inherited, see {@link #inheritable}, and that has live vectors for the field: a segment whose vectors are all
-     * deleted does not decide the merged segment's W. Readers that are not {@link ESNextDiskASHVectorsReader}s are
-     * skipped.
-     */
+    /** Returns the inputs whose W can be inherited ({@link #inheritable}) and that have live vectors for the field. */
     private static List<InheritanceCandidate> inheritanceCandidates(FieldInfo fieldInfo, MergeState mergeState, int nDims)
         throws IOException {
         List<InheritanceCandidate> candidates = new ArrayList<>();
@@ -288,7 +269,6 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
                 if (header == null || inheritable(header, fieldInfo.getVectorDimension(), nDims) == false) {
                     continue;
                 }
-                // the input's live vectors, so that a W is preferred by the vectors that still use it, not by deleted ones
                 long size = CalibrationUtils.liveVectorCount(fieldInfo, mergeState, i);
                 if (size > 0) {
                     candidates.add(new InheritanceCandidate(header, size, ashReader, inputFieldInfo));
@@ -308,11 +288,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * An input segment whose projection matrix a merge may reuse or inherit: the matrix's header, which the selection uses,
-     * the number of live vectors in the segment (used to prefer the most-used or best-trained matrix), and the segment's reader and own
-     * {@link FieldInfo} for the field, with which the matrix of the selected segment only is read. The reader is one of the
-     * {@link MergeState}'s, open for the whole merge; candidates are only used while selecting and reading the matrix to
-     * inherit, so they never outlive it.
+     * An input segment whose W a merge may reuse or inherit: W's header, the segment's live vectors, and its reader and own
+     * {@link FieldInfo}, to read W only if it is selected. The reader is the {@link MergeState}'s, open for the whole merge.
      */
     record InheritanceCandidate(AshProjectionMatrix.Header header, long size, ESNextDiskASHVectorsReader reader, FieldInfo fieldInfo) {
         /** Reads the segment's matrix, with the segment's own field number. */
@@ -322,34 +299,18 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Returns whether a merge can inherit, reuse or warm-start from, an input segment's projection matrix with the given
-     * header: a learned matrix that projects {@code expectedDim} dimensions to {@code expectedProjectedDims}. A seeded
-     * matrix, as transient flush segments have, is a random rotation, which a merge should not carry into the merged
-     * segment.
-     * <p>
-     * A shape mismatch is a valid situation rather than an error: the projected dimensions follow from the vector
-     * dimension and the configuration, and segments written with another configuration can meet in a merge, such
-     * as segments from snapshot builds before projected dimensions were derived from the vector dimension, or from a
-     * fixed {@link IvfSegmentConfig.AshConfig}. Such a merge trains a new projection instead.
+     * Returns whether a merge can inherit the W with the given header: a learned W of the expected shape. A seeded W is a
+     * random rotation, not worth carrying over; a W of another shape is not an error, as segments written with another
+     * configuration can meet in a merge.
      */
     static boolean inheritable(AshProjectionMatrix.Header header, int expectedDim, int expectedProjectedDims) {
         return header.kind() == AshProjectionMatrix.Kind.LEARNED && header.hasShape(expectedDim, expectedProjectedDims);
     }
 
     /**
-     * Selects the input segment whose projection matrix a merge reuses as-is, or {@code null} if none qualifies: a matrix
-     * learned from at least {@code requiredSampleSize} vectors, as many as the merge would sample to learn W itself (see
-     * {@link AshProjectionMatrix.Header#learnedFromAtLeast}). Candidates with the same id hold the same W, so the matrix
-     * used by the most live vectors among the segments being merged, summed over the candidates sharing its id, is
-     * selected; ties go to the matrix that comes first among the candidates. Whether the merge then keeps it depends on
-     * how well it fits the merged vectors, which only the merge can tell, see
-     * {@link AshPostingsListWriter.ProjectionSource.ReuseIfFits}.
-     * <p>
-     * {@code requiredSampleSize} follows from the merge training factor, while a flushed segment's sample follows from the
-     * flush training factor. Both default to the same value; were the merge factor configured above the flush factor,
-     * flushed segments' matrices would never qualify.
-     *
-     * @param candidates the {@link #inheritanceCandidates}
+     * Returns the input whose W a merge reuses if it fits, or {@code null}: of the W learned from at least
+     * {@code requiredSampleSize} vectors, the one used by the most live vectors, summed over the inputs that share it; ties
+     * go to the first. With a merge training factor above the flush one, flushed segments' W never qualify.
      */
     static InheritanceCandidate selectShareableCandidate(int requiredSampleSize, List<InheritanceCandidate> candidates) {
         Map<UUID, Long> vectorsById = new HashMap<>();
@@ -371,13 +332,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         return best;
     }
 
-    /**
-     * Selects the input segment whose projection matrix to warm-start from at merge, or {@code null} if there are no
-     * candidates. Prefers the candidate from the segment with the most live vectors so W is seeded from the best-trained
-     * source.
-     *
-     * @param candidates the {@link #inheritanceCandidates}
-     */
+    /** Returns the input whose W a merge warm-starts from, the one with the most live vectors, or {@code null}. */
     static InheritanceCandidate selectInheritanceCandidate(List<InheritanceCandidate> candidates) {
         InheritanceCandidate best = null;
         for (InheritanceCandidate candidate : candidates) {

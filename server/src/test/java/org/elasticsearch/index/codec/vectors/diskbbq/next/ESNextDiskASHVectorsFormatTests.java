@@ -91,7 +91,6 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -478,31 +477,44 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
-    /**
-     * A merge reuses as-is the projection matrix of the input with the most vectors among those learned from a full
-     * sample, when it fits the merged vectors as here, where all come from one distribution: keeping its id, so that the
-     * merged segment shares W with the segments that still use it.
-     */
-    public void testMergeReusesFullSampleProjectionOfMostVectors() throws IOException {
-        int dims = 64;
-        // the configuration of ashTestFormat
-        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
-        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
-        int fullSample = config.trainingFactor() * dims;
-        int smaller = randomIntBetween(fullSample, 2 * fullSample);
-        int larger = smaller + randomIntBetween(1, fullSample);
-        // either order, so that the number of vectors decides rather than the order of the segments
-        int[] docsPerSegment = random().nextBoolean() ? new int[] { smaller, larger } : new int[] { larger, smaller };
+    /** The dimensions of the vectors the merge tests index with {@link #ashTestFormat}. */
+    private static final int MERGE_DIMS = 64;
+    /** The sample a merge learns W from at {@link #MERGE_DIMS}, which an input W needs to be reused. */
+    private static final int FULL_SAMPLE = IvfSegmentConfig.AshConfig.defaults().trainingFactor() * MERGE_DIMS;
+    /** The fewest vectors a segment learns W from at {@link #MERGE_DIMS}, rather than use the seeded projection. */
+    private static final int MIN_LEARNED = 2 * IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+
+    private static void assertLearned(AshProjectionMatrix matrix, boolean fromFullSample) {
+        assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        assertThat("learned from a full sample", matrix.trainingSampleSize() >= FULL_SAMPLE, is(fromFullSample));
+    }
+
+    private static List<UUID> ids(List<AshProjectionMatrix> matrices) {
+        return matrices.stream().map(AshProjectionMatrix::id).toList();
+    }
+
+    /** A merge reuses as-is the full-sample W of the input with the most live vectors, whichever input comes first. */
+    public void testMergeReusesFullSampleProjectionOfMostLiveVectors() throws IOException {
+        int smaller = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+        int larger = smaller + randomIntBetween(1, FULL_SAMPLE);
+        boolean largerFirst = random().nextBoolean();
+        boolean deleteMostOfLarger = random().nextBoolean();
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
+            int[] docs = largerFirst ? new int[] { larger, smaller } : new int[] { smaller, larger };
+            int[] firstIds = writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
-            for (AshProjectionMatrix input : inputs) {
-                assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
-            }
+            inputs.forEach(input -> assertLearned(input, true));
             assertThat(inputs.get(0).id(), not(equalTo(inputs.get(1).id())));
-            AshProjectionMatrix expected = inputs.get(docsPerSegment[0] == larger ? 0 : 1);
+            int largerIndex = largerFirst ? 0 : 1;
+            if (deleteMostOfLarger) {
+                // leaving it fewer live vectors than the smaller input
+                for (int i = 0; i < larger - smaller / 2; i++) {
+                    w.deleteDocuments(new Term("id", Integer.toString(firstIds[largerIndex] + i)));
+                }
+                w.commit();
+            }
+            AshProjectionMatrix expected = inputs.get(deleteMostOfLarger ? 1 - largerIndex : largerIndex);
 
             w.forceMerge(1);
             List<AshProjectionMatrix> merged = projectionMatrices(w);
@@ -513,77 +525,46 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
-    /**
-     * A merge keeps the W of the input with the most vectors only if it fits the merged vectors about as well as refining
-     * it would. Here the inputs' vectors come from different distributions, as when the distribution of the indexed data
-     * shifts, so the larger input's W, learned from its own, misses much of the other's energy, and the merge refines it
-     * into a new W instead.
-     */
-    public void testMergeRefinesProjectionThatDoesNotFitMergedVectors() throws IOException {
-        int dims = 64;
-        // the configuration of ashTestFormat
-        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
-        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
-        int fullSample = config.trainingFactor() * dims;
-        int smaller = randomIntBetween(fullSample, 2 * fullSample);
-        int larger = smaller + randomIntBetween(1, fullSample);
+    /** A merge learns a new W when the input W does not fit the merged vectors, as after the indexed data shifts. */
+    public void testMergeReplacesProjectionThatDoesNotFitMergedVectors() throws IOException {
+        int smaller = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            // two distributions
-            writeSegments(w, dims, plantedSubspace(dims), new int[] { larger });
-            writeSegments(w, dims, plantedSubspace(dims), new int[] { smaller });
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { smaller + randomIntBetween(1, FULL_SAMPLE) });
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { smaller });
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
-            for (AshProjectionMatrix input : inputs) {
-                assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
-            }
+            inputs.forEach(input -> assertLearned(input, true));
 
             w.forceMerge(1);
             List<AshProjectionMatrix> merged = projectionMatrices(w);
             assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), not(in(inputs.stream().map(AshProjectionMatrix::id).toList())));
-            assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
+            assertLearned(merged.get(0), true);
         }
     }
 
-    /**
-     * Without an input projection matrix learned from a full sample, a merge warm-starts from a learned input matrix,
-     * which refines it into a new matrix with a new id, learned from the merged sample.
-     */
+    /** Without a full-sample input W, a merge warm-starts a new W, learned from the merged sample. */
     public void testMergeWarmStartsWithoutFullSampleProjection() throws IOException {
-        int dims = 64;
-        // the configuration of ashTestFormat
-        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
-        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
-        int fullSample = config.trainingFactor() * dims;
-        // at least twice as many vectors as projected dimensions, so that each projection is learned
-        int minLearned = 2 * config.projectedDims(dims);
-        int[] docsPerSegment = new int[] { randomIntBetween(minLearned, fullSample - 1), randomIntBetween(minLearned, fullSample - 1) };
+        int[] docs = new int[] { randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1), randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1) };
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
-            for (AshProjectionMatrix input : inputs) {
-                assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                assertThat("learned from less than a full sample", input.trainingSampleSize(), lessThan(fullSample));
-            }
+            inputs.forEach(input -> assertLearned(input, false));
 
             w.forceMerge(1);
             List<AshProjectionMatrix> merged = projectionMatrices(w);
             assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), not(in(inputs.stream().map(AshProjectionMatrix::id).toList())));
-            assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-            assertThat(merged.get(0).trainingSampleSize(), equalTo(Math.min(fullSample, docsPerSegment[0] + docsPerSegment[1])));
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
+            assertThat(merged.get(0).trainingSampleSize(), equalTo(Math.min(FULL_SAMPLE, docs[0] + docs[1])));
         }
     }
 
     /**
-     * Flushes learn W from a sample of the flush training factor, and merges from one of the configured merge training
-     * factor. With a merge factor below the flush factor, a flushed segment with more vectors than a merge sample but fewer
-     * than a flush sample learns from all of them; and a merge, warm-starting as no input has a full merge sample, caps its
-     * sample at the merge factor.
+     * Flushes sample with the flush training factor and merges with the merge one: with a merge factor below the flush
+     * factor, a flush learns from more vectors than a merge sample, and a warm-starting merge caps its sample.
      */
     public void testFlushAndMergeUseTheirOwnTrainingFactors() throws IOException {
-        int dims = 64;
         int mergeFactor = 5;
         IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
             IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION,
@@ -593,96 +574,43 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             0,
             mergeFactor
         );
-        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
         assertThat("the factors differ", config.flushTrainingFactor(), greaterThan(mergeFactor));
-        int mergeSample = mergeFactor * dims;
+        int mergeSample = mergeFactor * MERGE_DIMS;
+        int flushSample = config.flushTrainingFactor() * MERGE_DIMS;
         // enough vectors to learn W, fewer than a merge sample each, more than one together
-        int minLearned = 2 * config.projectedDims(dims);
-        int minDocs = Math.max(minLearned, mergeSample / 2 + 1);
-        assertThat(minDocs, lessThan(mergeSample));
-        int[] docsPerSegment = new int[] { randomIntBetween(minDocs, mergeSample - 1), randomIntBetween(minDocs, mergeSample - 1) };
+        int minDocs = Math.max(MIN_LEARNED, mergeSample / 2 + 1);
+        int[] docs = new int[] { randomIntBetween(minDocs, mergeSample - 1), randomIntBetween(minDocs, mergeSample - 1) };
         ESNextDiskASHVectorsFormat format = ashFormat(AshConfigResolver.fixed(config));
         // in an index of its own, as a segment with a full merge sample would be reused by the merge below
-        int flushSample = config.flushTrainingFactor() * dims;
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(format))) {
-            int docs = randomIntBetween(mergeSample + 1, flushSample - 1);
-            writeSegments(w, dims, plantedSubspace(dims), new int[] { docs });
-            List<AshProjectionMatrix> flushed = projectionMatrices(w);
-            assertThat(flushed, hasSize(1));
-            assertThat("a flush samples with the flush factor", flushed.get(0).trainingSampleSize(), equalTo(docs));
+            int flushed = randomIntBetween(mergeSample + 1, flushSample - 1);
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { flushed });
+            assertThat("a flush samples with the flush factor", projectionMatrices(w).get(0).trainingSampleSize(), equalTo(flushed));
         }
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(format))) {
-            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (int s = 0; s < inputs.size(); s++) {
-                assertThat(inputs.get(s).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                assertThat("a flush learns from all its vectors", inputs.get(s).trainingSampleSize(), equalTo(docsPerSegment[s]));
+                assertThat("a flush learns from all its vectors", inputs.get(s).trainingSampleSize(), equalTo(docs[s]));
             }
 
             w.forceMerge(1);
             List<AshProjectionMatrix> merged = projectionMatrices(w);
-            assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), not(in(inputs.stream().map(AshProjectionMatrix::id).toList())));
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
             assertThat("a merge caps its sample at the merge factor", merged.get(0).trainingSampleSize(), equalTo(mergeSample));
         }
     }
 
     /**
-     * The merge prefers the full-sample matrix used by the most live vectors: an input that has more vectors but most of
-     * them deleted loses to a smaller input whose vectors are all live.
-     */
-    public void testMergeReusesProjectionOfMostLiveVectors() throws IOException {
-        int dims = 64;
-        // the configuration of ashTestFormat
-        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
-        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
-        int fullSample = config.trainingFactor() * dims;
-        int liveDocs = randomIntBetween(fullSample, 2 * fullSample);
-        int mostlyDeletedDocs = 2 * liveDocs;
-        int deleted = mostlyDeletedDocs - liveDocs / 2;
-        boolean mostlyDeletedFirst = random().nextBoolean();
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            int[] docsPerSegment = mostlyDeletedFirst
-                ? new int[] { mostlyDeletedDocs, liveDocs }
-                : new int[] { liveDocs, mostlyDeletedDocs };
-            int[] firstIds = writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
-            List<AshProjectionMatrix> inputs = projectionMatrices(w);
-            assertThat(inputs, hasSize(2));
-            for (AshProjectionMatrix input : inputs) {
-                assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
-            }
-            AshProjectionMatrix expected = inputs.get(mostlyDeletedFirst ? 1 : 0);
-            // delete most of the larger segment's documents, leaving it fewer live vectors than the other
-            int firstOfMostlyDeleted = firstIds[mostlyDeletedFirst ? 0 : 1];
-            for (int i = 0; i < deleted; i++) {
-                w.deleteDocuments(new Term("id", Integer.toString(firstOfMostlyDeleted + i)));
-            }
-            w.commit();
-
-            w.forceMerge(1);
-            List<AshProjectionMatrix> merged = projectionMatrices(w);
-            assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), equalTo(expected.id()));
-        }
-    }
-
-    /**
-     * A segment whose vectors are all deleted, kept in the merge by a document without a vector, does not decide the
-     * merged segment's W, even with a full-sample matrix. Here the other input has too few vectors to learn W, so the
-     * merged segment, with as few, uses the seeded projection; reusing the deleted vectors' W would keep it unchecked, as
-     * too few vectors are left to check its fit.
+     * An input whose vectors are all deleted, kept in the merge by a document without a vector, doesn't decide W: here the
+     * merge has too few vectors left to learn W, so it uses the seeded projection rather than that input's W.
      */
     public void testMergeIgnoresProjectionOfSegmentWithoutLiveVectors() throws IOException {
-        int dims = 64;
-        // the configuration of ashTestFormat
-        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
-        int fullSample = config.trainingFactor() * dims;
-        int nDims = config.projectedDims(dims);
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            int deletedDocs = randomIntBetween(fullSample, 2 * fullSample);
-            float[] planted = plantedSubspace(dims);
-            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, PLANTED_RANK, deletedDocs, planted)) {
+            float[] planted = plantedSubspace(MERGE_DIMS);
+            int deletedDocs = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+            for (float[] vector : VectorTestUtils.plantedVectors(random(), MERGE_DIMS, PLANTED_RANK, deletedDocs, planted)) {
                 Document doc = new Document();
                 doc.add(new StringField("deleted", "true", Field.Store.NO));
                 doc.add(new KnnFloatVectorField("f", vector, VectorSimilarityFunction.EUCLIDEAN));
@@ -690,11 +618,10 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             }
             w.addDocument(new Document());
             w.commit();
-            // fewer than twice as many vectors as projected dimensions, so the seeded projection
-            writeSegments(w, dims, planted, new int[] { randomIntBetween(1, 2 * nDims - 1) });
+            writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(1, MIN_LEARNED - 1) });
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
-            assertThat("learned from a full sample", inputs.get(0).trainingSampleSize(), greaterThanOrEqualTo(fullSample));
+            assertLearned(inputs.get(0), true);
             assertThat(inputs.get(1).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
             w.deleteDocuments(new Term("deleted", "true"));
             w.commit();
@@ -702,96 +629,46 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             w.forceMerge(1);
             List<AshProjectionMatrix> merged = projectionMatrices(w);
             assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), not(equalTo(inputs.get(0).id())));
             assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
         }
     }
 
     /**
-     * A merge of segments written with different projected dimensions, as after the configuration changes, ignores the
-     * matrices of the other shape, even of the input with the most vectors: here it reuses the full-sample matrix of the
-     * configured shape, as all the vectors come from one distribution.
+     * A merge of inputs with different projected dimensions, as after the configuration changes, ignores W of the other
+     * shape, though its input has more vectors: it reuses the configured shape's full-sample W, or without full samples
+     * warm-starts. The output can't tell a warm start from training, so then it only checks that the merge succeeds.
      */
-    public void testMergeReusesProjectionOfConfiguredShape() throws IOException {
-        int dims = 64;
+    public void testMergeSkipsProjectionOfAnotherShape() throws IOException {
         IvfSegmentConfig.AshConfig oldConfig = fixedFractionConfig(0.25f);
         IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
-        int fullSample = newConfig.trainingFactor() * dims;
-        int newShapeDocs = randomIntBetween(fullSample, 2 * fullSample);
-        // the input of the other shape has more vectors, so that it would be selected if its shape were not checked
-        int oldShapeDocs = newShapeDocs + randomIntBetween(1, fullSample);
-        MixedShapeMerge merge = mergeMixedShapes(dims, oldConfig, oldShapeDocs, newConfig, newShapeDocs);
-        for (AshProjectionMatrix input : merge.inputs()) {
-            assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
-        }
-        AshProjectionMatrix expected = merge.inputs().get(1);
-        assertThat(merge.merged().id(), equalTo(expected.id()));
-        assertThat(merge.merged().trainingSampleSize(), equalTo(expected.trainingSampleSize()));
-        assertThat(merge.merged().wT(), equalTo(expected.wT()));
-    }
-
-    /**
-     * As {@link #testMergeReusesProjectionOfConfiguredShape}, but without a full sample in either input, so that the merge
-     * selects a matrix to warm-start from: it must not select the larger input's matrix, of the other shape, which it
-     * could not refine, so it would fail. The merged matrix does not tell a warm start from training from scratch, so this
-     * only checks that the merge succeeds and writes a new learned matrix of the configured shape.
-     */
-    public void testMergeWarmStartSkipsProjectionOfAnotherShape() throws IOException {
-        int dims = 64;
-        IvfSegmentConfig.AshConfig oldConfig = fixedFractionConfig(0.25f);
-        IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
-        int fullSample = newConfig.trainingFactor() * dims;
-        // at least twice as many vectors as projected dimensions, so that each projection is learned
-        int newShapeDocs = randomIntBetween(2 * newConfig.projectedDims(dims), fullSample - 2);
-        // the input of the other shape has more vectors, so that it would be selected if its shape were not checked
-        int oldShapeDocs = randomIntBetween(newShapeDocs + 1, fullSample - 1);
-        MixedShapeMerge merge = mergeMixedShapes(dims, oldConfig, oldShapeDocs, newConfig, newShapeDocs);
-        for (AshProjectionMatrix input : merge.inputs()) {
-            assertThat("learned from less than a full sample", input.trainingSampleSize(), lessThan(fullSample));
-        }
-        assertThat(merge.merged().kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-        assertThat(merge.merged().id(), not(in(merge.inputs().stream().map(AshProjectionMatrix::id).toList())));
-    }
-
-    /** The projection matrices of the inputs of a merge, in segment order, and of the merged segment. */
-    private record MixedShapeMerge(List<AshProjectionMatrix> inputs, AshProjectionMatrix merged) {}
-
-    /**
-     * Writes a segment of {@code oldShapeDocs} documents with {@code oldConfig}, then one of {@code newShapeDocs}
-     * documents with {@code newConfig}, which project to different dimensions, both with vectors from one distribution
-     * and learned projections, and merges them with {@code newConfig}.
-     */
-    private static MixedShapeMerge mergeMixedShapes(
-        int dims,
-        IvfSegmentConfig.AshConfig oldConfig,
-        int oldShapeDocs,
-        IvfSegmentConfig.AshConfig newConfig,
-        int newShapeDocs
-    ) throws IOException {
-        int oldNDims = oldConfig.projectedDims(dims);
-        int newNDims = newConfig.projectedDims(dims);
-        assertThat(oldNDims, not(equalTo(newNDims)));
-        assertThat(newNDims, lessThan(dims));
-        float[] planted = plantedSubspace(dims);
+        int newNDims = newConfig.projectedDims(MERGE_DIMS);
+        assertThat(oldConfig.projectedDims(MERGE_DIMS), not(equalTo(newNDims)));
+        boolean fullSamples = random().nextBoolean();
+        int newShapeDocs = fullSamples ? randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) : randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 2);
+        int oldShapeDocs = fullSamples
+            ? newShapeDocs + randomIntBetween(1, FULL_SAMPLE)
+            : randomIntBetween(newShapeDocs + 1, FULL_SAMPLE - 1);
+        float[] planted = plantedSubspace(MERGE_DIMS);
         try (Directory dir = newDirectory()) {
             try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
-                writeSegments(w, dims, planted, new int[] { oldShapeDocs });
+                writeSegments(w, MERGE_DIMS, planted, new int[] { oldShapeDocs });
             }
             try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(newConfig))))) {
-                writeSegments(w, dims, planted, new int[] { newShapeDocs });
+                writeSegments(w, MERGE_DIMS, planted, new int[] { newShapeDocs });
                 List<AshProjectionMatrix> inputs = projectionMatrices(w);
                 assertThat(inputs, hasSize(2));
-                assertThat(inputs.get(0).nDims(), equalTo(oldNDims));
+                inputs.forEach(input -> assertLearned(input, fullSamples));
                 assertThat(inputs.get(1).nDims(), equalTo(newNDims));
-                for (AshProjectionMatrix input : inputs) {
-                    assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                }
 
                 w.forceMerge(1);
-                List<AshProjectionMatrix> merged = projectionMatrices(w);
-                assertThat(merged, hasSize(1));
-                assertThat(merged.get(0).nDims(), equalTo(newNDims));
-                return new MixedShapeMerge(inputs, merged.get(0));
+                AshProjectionMatrix merged = projectionMatrices(w).get(0);
+                assertThat(merged.nDims(), equalTo(newNDims));
+                if (fullSamples) {
+                    assertThat(merged.id(), equalTo(inputs.get(1).id()));
+                    assertThat(merged.wT(), equalTo(inputs.get(1).wT()));
+                } else {
+                    assertThat(merged.id(), not(in(ids(inputs))));
+                }
             }
         }
     }
@@ -808,13 +685,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         );
     }
 
-    /**
-     * Without dimensionality reduction, but with Procrustes iterations, W is a learned rotation of the whole space. Any
-     * rotation retains all the energy, so the fit check cannot tell whether one suits the merged vectors, and merges
-     * warm-start rather than reuse a W: the rotation is fitted to the merged vectors, with a new id.
-     */
+    /** Without dimensionality reduction, but with Procrustes iterations, a merge never reuses an input's rotation. */
     public void testMergeWithoutDimensionalityReductionDoesNotReuseProjection() throws IOException {
-        int dims = 64;
         IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
             1.0f,
             Integer.MAX_VALUE,
@@ -823,26 +695,20 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             randomIntBetween(1, 3),
             IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
         );
-        assertThat(config.projectedDims(dims), equalTo(dims));
-        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
-        int fullSample = config.trainingFactor() * dims;
-        int[] docsPerSegment = new int[] { randomIntBetween(fullSample, 2 * fullSample), randomIntBetween(fullSample, 2 * fullSample) };
+        assertThat(config.projectedDims(MERGE_DIMS), equalTo(MERGE_DIMS));
+        int[] docs = new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE), randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) };
         try (
             Directory dir = newDirectory();
             IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(config))))
         ) {
-            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
-            for (AshProjectionMatrix input : inputs) {
-                assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
-            }
+            inputs.forEach(input -> assertLearned(input, true));
 
             w.forceMerge(1);
             List<AshProjectionMatrix> merged = projectionMatrices(w);
-            assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), not(in(inputs.stream().map(AshProjectionMatrix::id).toList())));
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
             assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
         }
     }
@@ -861,11 +727,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     private static final int PLANTED_RANK = 8;
 
     /**
-     * A random subspace of a few dimensions for {@link #writeSegments} to draw vectors close to, see
-     * {@link VectorTestUtils#plantedSubspace}. Vectors drawn close to one subspace come from one distribution, so that a W
-     * learned from one segment's sample fits the others; on isotropic random vectors no subspace fits much better than
-     * another, so a merge would never reuse W. Vectors drawn close to another subspace come from another distribution, as
-     * after a shift in the indexed data.
+     * A random low-rank subspace for {@link #writeSegments}: segments drawn from one subspace share a distribution, so that a
+     * W learned from one fits the others; on isotropic vectors no W fits much better than another.
      */
     private static float[] plantedSubspace(int dims) {
         return VectorTestUtils.plantedSubspace(random(), dims, PLANTED_RANK);

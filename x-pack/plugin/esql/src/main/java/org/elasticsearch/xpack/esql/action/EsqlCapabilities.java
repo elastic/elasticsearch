@@ -5084,6 +5084,13 @@ public class EsqlCapabilities {
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
+         * The {@code collisions} option of {@code INTO} ({@code abort}, {@code keep} or {@code replace}), a {@code _id} column that sets
+         * the id of each document, and the summary row {@code total, created, updated, version_conflicts, failures, failure_details}.
+         * Nodes without this do not know the option and return fewer columns, so a mixed cluster must not run tests of the new behavior.
+         */
+        INTO_COLLISIONS(Build.current().isSnapshot()),
+
+        /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
          * {@code ROW} has no {@code _source}, so it adds no unmapped fields and its rows have a null {@code _unmapped_fields}. Only
          * meaningful when {@link #OPTIONAL_FIELDS_LOAD_ALL_V2} is available.

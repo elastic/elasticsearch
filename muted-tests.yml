@@ -795,3 +795,8 @@ tests:
   - :server:internalClusterTest
   method: testReplyTooLargeForInFlightBreakerFailsOnlyThatNode
   issue: https://github.com/elastic/elasticsearch/issues/168363
+- class: org.elasticsearch.xpack.esql.fetch.FetchOperatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testMergesTheResponseHeadersOfEveryNode
+  issue: https://github.com/elastic/elasticsearch/issues/168393

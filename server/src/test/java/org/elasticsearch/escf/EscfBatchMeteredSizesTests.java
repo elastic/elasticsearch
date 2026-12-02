@@ -216,7 +216,7 @@ public class EscfBatchMeteredSizesTests extends ESTestCase {
                 }
             }
             final EscfColumnData[] columns = { bin.finish(docCount), bins.finish(docCount), s.finish(docCount) };
-            try (EscfBatch batch = EscfBatch.of(schema, docCount, columns, () -> {})) {
+            try (EscfBatch batch = new EscfBatch(schema, docCount, columns, () -> {})) {
                 assertThat(batch.meteredRowSizes(model), equalTo(expected));
             }
         }

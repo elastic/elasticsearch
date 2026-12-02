@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
+import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
@@ -162,6 +163,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.ResolvedInference;
+import org.elasticsearch.xpack.esql.into.IntoDestinations;
+import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TranslateTimeSeriesAggregate;
@@ -364,6 +367,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // Must be after ResolveRefs: derivation reads the resolved child output and the resolved upstream WHERE predicates.
                 new ResolveHighlight(),
                 new ImplicitCasting(),
+                // After ImplicitCasting, so the values of an IN are already cast when the condition is type checked.
+                new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
                 new ResolveUnmapped(),
@@ -375,7 +380,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 "Finish Analysis",
                 Limiter.ONCE,
                 new BindNestedAny(),
+                // Once the casting rules of the resolution have had their chance, a condition with an "Any" parameter that still
+                // doesn't type check is given the type error it would have for any value of the parameter.
+                ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
+                new RejectCollisionsPolicyIntoDataStream(),
                 new ResolveDescribe(),
                 new DetermineUnmappedFieldsToKeep(),
                 new ResolveImplicitTimeSeriesIdentityGrouping(),
@@ -561,6 +570,32 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             throw new VerificationException(failures);
         }
         return plan;
+    }
+
+    /**
+     * Rejects a collisions policy other than {@code abort} on a data stream. {@code replace} cannot write there, as the bulk refuses
+     * any request but a create, and {@code keep} only sees an existing id in the index that the write goes to, which a rollover changes.
+     */
+    private static class RejectCollisionsPolicyIntoDataStream extends ParameterizedAnalyzerRule<Into, AnalyzerContext> {
+
+        public static final String MSG = "INTO collisions [{}] is not supported on data stream [{}]";
+
+        @Override
+        protected boolean skipResolved() {
+            return false;
+        }
+
+        @Override
+        protected LogicalPlan rule(Into into, AnalyzerContext context) {
+            Collisions collisions = into.options().collisions();
+            if (collisions == Collisions.ABORT || context.projectMetadata() == null) {
+                return into;
+            }
+            if (IntoDestinations.writesToDataStream(context.projectMetadata(), into.destination())) {
+                throw new VerificationException(List.of(Failure.fail(into, MSG, collisions.optionValue(), into.destination())));
+            }
+            return into;
+        }
     }
 
     /**
@@ -2101,16 +2136,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             ArrayList<Attribute> resolvedGroupings = new ArrayList<>(newGroupings.size());
             Set<String> unresolvedGroupingNames = new HashSet<>(newGroupings.size());
-            for (Expression e : newGroupings) {
-                Attribute attr = Expressions.attribute(e);
+            // Walk backwards: the last grouping of a name wins. A resolved grouping that a later one of the same name, not yet resolved,
+            // shadows must not be what the aggregates resolve to, or they would bind to it and miss the one that wins once it resolves.
+            for (int i = newGroupings.size() - 1; i >= 0; i--) {
+                Attribute attr = Expressions.attribute(newGroupings.get(i));
                 if (attr != null) {
                     if (attr.resolved()) {
-                        resolvedGroupings.add(attr);
+                        if (unresolvedGroupingNames.contains(attr.name()) == false) {
+                            resolvedGroupings.add(attr);
+                        }
                     } else {
                         unresolvedGroupingNames.add(attr.name());
                     }
                 }
             }
+            Collections.reverse(resolvedGroupings);
 
             boolean allGroupingsResolved = groupings.size() == resolvedGroupings.size();
             if (allGroupingsResolved == false || Resolvables.resolved(aggregates) == false) {
@@ -4246,6 +4286,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
+     * The {@code IN} with its string literals cast to the type of its value, as the implicit casting of the analysis does it, for the
+     * rules that need to know what an {@code IN} is once the analysis has cast it. A literal that can't be cast is an
+     * {@link UnresolvedAttribute} with the reason. The {@code IN} is returned as it is when there is nothing to cast.
+     */
+    public static Expression castInValues(In in, Configuration configuration) {
+        return ImplicitCasting.processIn(in, configuration);
+    }
+
+    /**
      * Cast string literals in ScalarFunction, EsqlArithmeticOperation, BinaryComparison, In and GroupingFunction to desired data types.
      * For example, the string literals in the following expressions will be cast implicitly to the field data type on the left hand side.
      * <ul>
@@ -4809,7 +4858,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * <p>There are three cases to handle.
          * <ol>
          *   <li>If the field has unresolved type conflicts ({@link TypeConflictedField}), we try to build a {@link UnionTypeEsField} with
-         *   per-type conversions.</li>
+         *   per-type conversions. The conversions run while loading the field, so besides the field they can only have constant
+         *   arguments, like the base of {@code TO_LONG(x, 16)}; otherwise, or if an argument is invalid for one of the types, we return an
+         *   {@link UnresolvedAttribute} with the reason.</li>
          *   <li>If the field was already implicitly cast to a union type ({@link UnionTypeEsField}), rewrap with the explicit cast, or
          *   return an {@link UnresolvedAttribute} if the cast cannot consume one of the field's original mapped types.</li>
          *   <li>If the convert's input is itself a convert, e.g.: {@code foo::long::double}, recurse and resolve the inner one first.</li>
@@ -4828,6 +4879,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     // For to_text on a type-conflicted field, the analyzer option is rejected here in the same way the
                     // post-analysis verifier rejects it on a single-typed field.
                     return new UnresolvedAttribute(fa.source(), fa.name(), ToText.analyzerOnMappedFieldMessage(fa.name()));
+                }
+                if (convertExpression.childrenResolved() == false) {
+                    // An argument that doesn't resolve, like an unknown column in the base of TO_LONG, is reported by itself, instead of
+                    // by the conversion of the field.
+                    return convertExpression;
                 }
                 // The field has an unresolved type conflict (TypeConflictedField), so we attempt to create UnionTypeEsField with
                 // index-specific conversions
@@ -4856,6 +4912,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
                 // If all mapped types were resolved, create a new FieldAttribute with the resolved UnionTypeEsField
                 if (typeResolutions.size() == tcf.getTypesToIndices().size()) {
+                    for (Expression conversion : typeResolutions.values()) {
+                        String unusable = unusableAsFieldConversion(conversion, convertExpression);
+                        if (unusable != null) {
+                            return new UnresolvedAttribute(fa.source(), fa.name(), unusable);
+                        }
+                    }
                     boolean loadUnmappedFields = context.unmappedResolution().loadsUnmappedFields();
                     if (skipMultiTypeForPotentiallyUnmappedKeyword(loadUnmappedFields, tcf, supportedTypes)) {
                         return convertExpression;
@@ -4914,11 +4976,38 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
                     return createIfDoesNotAlreadyExist(fa, rewrapped, unionFieldAttributes);
                 } else if (convert.field() instanceof AbstractConvertFunction subConvert) {
-                    return convertExpression.replaceChildren(
-                        singletonList(resolveConvertFunction(subConvert, unionFieldAttributes, context))
-                    );
+                    // Only the input is replaced, so the other arguments, like the options of TO_IP, are kept and validated later.
+                    List<Expression> children = new ArrayList<>(convertExpression.children());
+                    children.set(0, resolveConvertFunction(subConvert, unionFieldAttributes, context));
+                    return convertExpression.replaceChildren(children);
                 }
             return convertExpression;
+        }
+
+        /**
+         * Why the conversion of one type of a union can't be used to load the field, or {@code null} if it can. The conversion is
+         * evaluated by {@code ValuesSourceReaderOperator}, where the only attribute it can read is the field being loaded, so its other
+         * arguments have to be constants.
+         */
+        private static @Nullable String unusableAsFieldConversion(Expression conversion, Expression original) {
+            if (conversion.children().size() == 1) {
+                // Only the field. Not looking at it further also avoids caching the references of every conversion of the union, which
+                // are retained by the field in the plan and add up for fields with many types.
+                return null;
+            }
+            if (conversion.typeResolved().unresolved()) {
+                // An argument that is invalid for this type, like a non-numeric base. Surrogates are not substituted in this case.
+                return conversion.typeResolved().message();
+            }
+            for (int i = 1; i < conversion.children().size(); i++) {
+                if (conversion.children().get(i).foldable() == false) {
+                    return "["
+                        + original.sourceText()
+                        + "] can't convert a field with multiple types if its other arguments are not constants, "
+                        + "as the conversion happens when loading the field";
+                }
+            }
+            return null;
         }
 
         private static boolean skipMultiTypeForPotentiallyUnmappedKeyword(
@@ -5057,7 +5146,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Expression fn = (Expression) convert;
             List<Expression> children = new ArrayList<>(fn.children());
             children.set(0, resolvedAttr);
+            for (int i = 1; i < children.size(); i++) {
+                // The conversion is serialized with the field, so the surrogates in its constant arguments have to be resolved too
+                children.set(i, children.get(i).transformUp(Expression.class, SubstituteSurrogateExpressions::rule));
+            }
             Expression e = ((Expression) convert).replaceChildren(children);
+            if (e.children().size() > 1 && e.typeResolved().unresolved()) {
+                // Only with other arguments, like the options of TO_IP or the base of TO_LONG: a surrogate can only be substituted when
+                // they are valid. The caller reports the error. Conversions of the field alone don't resolve for every type they
+                // convert, like small numerics, which are widened when converting.
+                return e;
+            }
             /*
              * Resolve surrogates immediately because these type specific conversions are serialized
              * and SurrogateExpressions are expected to be resolved on the coordinating node. At least,

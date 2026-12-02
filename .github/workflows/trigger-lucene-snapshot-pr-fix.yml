@@ -113,8 +113,33 @@ jobs:
         env:
           PR_NUMBER: ${{ needs.match.outputs.number }}
 
-      - name: Trigger Buildkite pipeline
+      # A rerun of this failed job reuses the match outputs. Load the PR again
+      # and keep going only when it is still open at the failed SHA, so a newer
+      # revision is not repaired and does not get the eyes reaction.
+      - name: Recheck the PR head before dispatch
+        id: recheck
         if: steps.check-processed.outputs.alreadyProcessed != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            const sha = process.env.FAILED_SHA;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: number,
+            });
+            const current = pr.state === 'open' && pr.head?.sha === sha;
+            if (!current) {
+              core.info(`PR #${number} is ${pr.state} at ${pr.head?.sha}, not open at ${sha}; skipping`);
+            }
+            core.setOutput('current', current ? 'true' : 'false');
+        env:
+          PR_NUMBER: ${{ needs.match.outputs.number }}
+          FAILED_SHA: ${{ github.event.sha }}
+
+      - name: Trigger Buildkite pipeline
+        if: steps.check-processed.outputs.alreadyProcessed != 'true' && steps.recheck.outputs.current == 'true'
         env:
           BUILDKITE_API_TOKEN: ${{ secrets.BUILDKITE_API_TOKEN }}
           PR_URL: ${{ needs.match.outputs.url }}
@@ -148,7 +173,7 @@ jobs:
             --data "$BODY"
 
       - name: "Mark PR as processed (:eyes: reaction)"
-        if: steps.check-processed.outputs.alreadyProcessed != 'true'
+        if: steps.check-processed.outputs.alreadyProcessed != 'true' && steps.recheck.outputs.current == 'true'
         uses: actions/github-script@v7
         with:
           script: |

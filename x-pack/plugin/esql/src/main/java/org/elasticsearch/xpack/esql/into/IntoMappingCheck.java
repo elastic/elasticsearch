@@ -15,6 +15,7 @@ import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
@@ -29,6 +30,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static java.util.Map.entry;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -167,14 +169,21 @@ public final class IntoMappingCheck {
     );
 
     /**
-     * The names the mapper reserves for its metadata fields, which a document cannot set. The mapper's list is used rather than
-     * ES|QL's metadata attributes, which differ: {@code _score} and {@code _size} are ordinary document fields to the mapper.
+     * The names of metadata fields, other than {@code _id}, which names the document. Both the mapper's built-in names, which a
+     * document cannot set, and ES|QL's metadata attributes are included, so {@code _source}, {@code _index} and {@code _score} are.
      * {@code _doc_count} is excluded because a document does set it.
      */
-    private static final Set<String> MAPPER_METADATA_FIELDS = IndicesModule.getBuiltInMetadataFields()
-        .stream()
-        .filter(name -> name.equals(DocCountFieldMapper.NAME) == false)
+    private static final Set<String> METADATA_COLUMNS = Stream.concat(
+        IndicesModule.getBuiltInMetadataFields().stream(),
+        MetadataAttribute.ATTRIBUTES_MAP.keySet().stream()
+    )
+        .filter(name -> name.equals(DocCountFieldMapper.NAME) == false && name.equals(IdFieldMapper.NAME) == false)
         .collect(Collectors.toUnmodifiableSet());
+
+    /** Whether {@code name} is a metadata column, which INTO drops from the rows it writes. */
+    public static boolean isMetadataColumn(String name) {
+        return METADATA_COLUMNS.contains(name);
+    }
 
     /** A field name that ES|QL parses without quoting. */
     private static final Pattern PLAIN_IDENTIFIER = Pattern.compile("[A-Za-z_@][A-Za-z0-9_]*(\\.[A-Za-z_@][A-Za-z0-9_]*)*");
@@ -235,10 +244,6 @@ public final class IntoMappingCheck {
         DataType type = column.dataType();
         if (IdFieldMapper.NAME.equals(name)) {
             // It names the document and is not a field of it. Into checks its type.
-            return;
-        }
-        if (MAPPER_METADATA_FIELDS.contains(name)) {
-            failures.add(fail(at, "INTO cannot write metadata column [{}]; DROP or RENAME it", name));
             return;
         }
         if (type == DataType.NULL || type == DataType.UNSUPPORTED) {

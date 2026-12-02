@@ -228,6 +228,20 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         assertWarnings("INTO column [nope] is not mapped in [loose] and will not be indexed");
     }
 
+    public void testMetadataColumnsAreDroppedWithAWarning() {
+        Into into = as(
+            analyzer().projectMetadata(projectWithDestinations()).query("ROW k = \"a\", _source = 1, _score = 2.0 | INTO strict"),
+            Into.class
+        );
+        assertThat(into.child().output().stream().map(Attribute::name).toList(), equalTo(List.of("k")));
+        assertWarnings("INTO dropped metadata columns [_source, _score] from the rows it writes");
+    }
+
+    public void testIdColumnIsKeptAndDropsNothing() {
+        Into into = as(analyzer().projectMetadata(projectWithDestinations()).query("ROW k = \"a\", _id = \"1\" | INTO strict"), Into.class);
+        assertThat(into.child().output().stream().map(Attribute::name).toList(), equalTo(List.of("k", "_id")));
+    }
+
     public void testMissingDestinationWithoutTemplateIsNotChecked() {
         Into into = as(analyzer().projectMetadata(projectWithDestinations()).query("ROW anything = 1.5 | INTO fresh"), Into.class);
         assertThat(into.destination(), equalTo("fresh"));

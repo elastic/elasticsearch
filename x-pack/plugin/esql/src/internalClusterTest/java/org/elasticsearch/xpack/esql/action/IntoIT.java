@@ -586,6 +586,29 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertThat(properties.toString(), properties.get("properties"), equalTo(Map.of("k", Map.of("type", "keyword"))));
     }
 
+    public void testMetadataColumnsAreDroppedWithAWarningAndIdNamesTheDocument() throws Exception {
+        String dest = "dest-into-metadata";
+        assertAcked(indicesAdmin().prepareCreate(dest).setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
+        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<List<String>> warnings = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        EsqlQueryRequest request = syncEsqlQueryRequest("ROW k = \"x\", _score = 1.5, _id = \"doc-1\" | INTO " + dest);
+        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, request, ActionListener.runAfter(ActionListener.wrap(response -> {
+            ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                .getThreadPool()
+                .getThreadContext();
+            warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+        }, failure::set), latch::countDown));
+        assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
+        assertNull(failure.get());
+        List<String> values = warnings.get().stream().map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false)).toList();
+        assertThat(values, hasItem("INTO dropped metadata column [_score] from the rows it writes"));
+
+        assertSources(dest, List.of(Map.of("k", "x")));
+        assertThat(client().prepareGet(dest, "doc-1").get().isExists(), equalTo(true));
+    }
+
     public void testRefreshByDefaultMakesRowsVisible() {
         disableDestinationRefresh();
         assertInto("ROW k = [\"a\", \"b\"] | MV_EXPAND k", 2);

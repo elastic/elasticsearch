@@ -311,25 +311,21 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(ignoring, column("n", KEYWORD)), empty());
     }
 
-    public void testMapperMetadataColumnsAreRejected() {
-        for (String name : List.of("_index", "_routing", "_seq_no", "_field_names", "_source", "_version")) {
-            assertThat(
-                name,
-                failures(mapping("{\"properties\": {}}"), column(name, KEYWORD)),
-                contains("INTO cannot write metadata column [" + name + "]; DROP or RENAME it")
-            );
+    public void testMetadataColumnsAreRecognized() {
+        for (String name : List.of("_index", "_routing", "_seq_no", "_field_names", "_source", "_version", "_score", "_size", "_class")) {
+            assertTrue(name, IntoMappingCheck.isMetadataColumn(name));
+        }
+    }
+
+    public void testIdAndOrdinaryColumnsAreNotMetadataColumns() {
+        for (String name : List.of("_id", "_doc_count", "_x", "a")) {
+            assertFalse(name, IntoMappingCheck.isMetadataColumn(name));
         }
     }
 
     // It names the document and is not a field of it
     public void testIdColumnIsNotChecked() {
         assertThat(failures(mapping("{\"dynamic\": \"strict\", \"properties\": {}}"), column("_id", KEYWORD)), empty());
-    }
-
-    public void testColumnsThatOnlyEsqlTreatsAsMetadataAreOrdinaryFields() {
-        for (String name : List.of("_class", "_name", "_score", "_size", "_doc_count")) {
-            assertThat(name, failures(mapping("{\"properties\": {}}"), column(name, LONG)), empty());
-        }
     }
 
     public void testMultiFieldColumnIsRejected() {
@@ -461,13 +457,12 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping mapping = mapping("""
             {"dynamic": "strict", "properties": {"b": {"type": "boolean"}, "l": {"type": "long"}}}""");
         assertThat(
-            failures(mapping, column("b", IP), column("l", DOUBLE), column("unknown", LONG), column("_routing", KEYWORD)),
+            failures(mapping, column("b", IP), column("l", DOUBLE), column("unknown", LONG)),
             containsInAnyOrder(
                 "INTO cannot write column [b] of type [ip] to field [b] of type [boolean] in [dest]",
                 "INTO cannot write column [l] of type [double] to field [l] of type [long] in [dest] without losing data;"
                     + " use TO_LONG(l) to convert it explicitly",
-                "INTO cannot write column [unknown]: [dest] does not map it and its mapping is [dynamic: strict]",
-                "INTO cannot write metadata column [_routing]; DROP or RENAME it"
+                "INTO cannot write column [unknown]: [dest] does not map it and its mapping is [dynamic: strict]"
             )
         );
     }

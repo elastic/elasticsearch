@@ -929,6 +929,14 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         private ShardRouting shardMoved(ShardRouting initializingShard) {
             changedSinceShouldContinueWasAsked = true;
             final ShardRouting started = shardStarter.shardMoved(initializingShard);
+            assert (started != initializingShard) == shardStarter.startsShardsInline()
+                : "startsShardsInline=["
+                    + shardStarter.startsShardsInline()
+                    + "] but shard ["
+                    + initializingShard
+                    + "] was started=["
+                    + (started != initializingShard)
+                    + "]";
             if (started != initializingShard) {
                 inlineMoves++;
             }

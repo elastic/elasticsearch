@@ -350,7 +350,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, extractor::next);
         assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
-        assertThat(e.getMessage(), containsString("numeric count column"));
+        assertThat(e.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testSummaryCountFieldPresentShouldSucceedOnNext() throws IOException {

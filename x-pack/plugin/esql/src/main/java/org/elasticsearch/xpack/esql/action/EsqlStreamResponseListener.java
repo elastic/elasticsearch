@@ -28,6 +28,7 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -46,6 +47,7 @@ import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Iterator;
 import java.util.List;
@@ -123,6 +125,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private final EscfBulkService escfBulkService;
     private final CircuitBreaker breaker;
     private final StreamOptions options;
+    private final TimeValue keepAlive;
     private final StreamMetrics metrics;
 
     private final LongSupplier nanoTime;
@@ -204,9 +207,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
         StreamOptions options,
+        TimeValue keepAlive,
         StreamMetrics metrics
     ) {
-        this(channel, threadContext, client, projectId, escfBulkService, breaker, options, metrics, System::nanoTime);
+        this(channel, threadContext, client, projectId, escfBulkService, breaker, options, keepAlive, metrics, System::nanoTime);
     }
 
     /** The clock is a parameter so that tests can control the durations this listener reports. */
@@ -218,6 +222,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
         StreamOptions options,
+        TimeValue keepAlive,
         StreamMetrics metrics,
         LongSupplier nanoTime
     ) {
@@ -231,6 +236,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         this.escfBulkService = escfBulkService;
         this.breaker = breaker;
         this.options = options;
+        this.keepAlive = keepAlive;
         this.metrics = metrics;
     }
 
@@ -438,10 +444,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 TransportVersion.current(),
                 this::onStoreFailure
             );
-            // the security headers of the user who started the query: who may read or delete the stream is checked against them
             streamId = writer.createStarted(
                 resultStream.taskId(),
-                null,
+                Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
                 zoneId,
                 List.copyOf(columns),
                 resultStream.originHeaders(),

@@ -223,7 +223,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         }
     }
 
-    public void testCreateShouldDescribeTheSummaryCountColumnWhenDelayedDataCheckNeedsIt() {
+    public void testCreateShouldDescribeTheSummaryCountColumnWhenTheJobSetsIt() {
         Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig(), null);
         StubRunner runner = new StubRunner(
@@ -246,6 +246,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(runner.params, equalTo(describeParams(TIME_FIELD, TIME_FIELD)));
     }
 
+    public void testCreateShouldFailWhenTimeColumnIsBucketedAndJobHasNoSummaryCountField() {
+        Exception failure = createFactoryFailure(
+            new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", "1 hour"))),
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, null)
+        );
+
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(failure.getMessage(), containsString("summary_count_field_name"));
+    }
+
     public void testCreateShouldFailWhenTimeColumnIsNotDate() {
         Exception failure = createFactoryFailure(
             new StubRunner(describeResponse(row(TIME_FIELD, "keyword", null, null, "computed", null)))
@@ -266,6 +277,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
     }
 
+    public void testCreateShouldFailWhenSummaryCountColumnIsMissingAndDelayedDataCheckIsDisabled() {
+        Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
+        DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.disabledDelayedDataCheckConfig(), null);
+        StubRunner runner = new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", null)));
+
+        Exception failure = createFactoryFailure(runner, datafeed, job);
+
+        // Autodetect reports the missing field for every row, so the column is required with or without the delayed data check.
+        assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
+    }
+
     public void testCreateShouldFailWhenOnlyRemoteWasSkippedWithoutDescribeRows() {
         EsqlQueryResponse response = describeResponse(List.of(new EsqlClusterInfo("east", "logs-*", EsqlClusterInfo.Status.SKIPPED)));
 
@@ -278,7 +300,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactoryWithInterval(String interval) {
-        return createFactory(new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", interval))));
+        // A bucketed time column means aggregated rows, so the job must set summary_count_field_name.
+        return createFactory(
+            new StubRunner(
+                describeResponse(
+                    row(TIME_FIELD, "date", "time", null, "computed", interval),
+                    row(SUMMARY_COUNT_FIELD, "long", "metric", null, "computed", null)
+                )
+            ),
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD)
+        );
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner) {

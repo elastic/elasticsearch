@@ -69,6 +69,7 @@ public record SourceOperatorContext(
     int maxConcurrentOpenSegments,
     int maxRecordBytes,
     int parallelism,
+    int filteredLimitRampStart,
     boolean deferredExtraction,
     DeclaredReadSpec declaredReadSpec,
     TransportVersion minTransportVersion,
@@ -110,6 +111,9 @@ public record SourceOperatorContext(
         if (parallelism < 1) {
             throw new IllegalArgumentException("parallelism must be >= 1, got: " + parallelism);
         }
+        if (filteredLimitRampStart < 1) {
+            throw new IllegalArgumentException("filteredLimitRampStart must be >= 1, got: " + filteredLimitRampStart);
+        }
     }
 
     public SourceOperatorContext(
@@ -149,6 +153,7 @@ public record SourceOperatorContext(
             1,
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            1,
             1,
             false,
             DeclaredReadSpec.NONE,
@@ -194,6 +199,7 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
@@ -237,6 +243,7 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
@@ -278,6 +285,7 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
@@ -317,6 +325,7 @@ public record SourceOperatorContext(
         // overrides it from the external_max_record_size query pragma.
         private int maxRecordBytes = SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES;
         private int parallelism = 1;
+        private int filteredLimitRampStart = 1;
         private boolean deferredExtraction;
         private DeclaredReadSpec declaredReadSpec = DeclaredReadSpec.NONE;
         private TransportVersion minTransportVersion = TransportVersion.current();
@@ -445,6 +454,15 @@ public record SourceOperatorContext(
         }
 
         /**
+         * Readers a LIMIT pushed together with a filter starts with before its reader ramp grows: the drivers the same
+         * LIMIT would start without the filter, so a large LIMIT does not start below that. Defaults to one.
+         */
+        public Builder filteredLimitRampStart(int filteredLimitRampStart) {
+            this.filteredLimitRampStart = filteredLimitRampStart;
+            return this;
+        }
+
+        /**
          * Whether the plan pairs this source with an {@code ExternalFieldExtractExec} consuming
          * deferred-encoded columns. The operator factory keys deferred extraction off this flag,
          * not off {@code _rowPosition} presence in the projection — the latter is also produced
@@ -514,6 +532,7 @@ public record SourceOperatorContext(
                 maxConcurrentOpenSegments,
                 maxRecordBytes,
                 parallelism,
+                filteredLimitRampStart,
                 deferredExtraction,
                 declaredReadSpec,
                 minTransportVersion,

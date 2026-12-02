@@ -225,7 +225,7 @@ public class OtelSdkExportLogsSupplierTests extends ESTestCase {
      * A destination that never accepts the connection is invisible to the gateway. The sender records
      * {@code otel.sdk.exporter.log.exported} with {@code error.type} once retries are exhausted.
      */
-    public void testUnreachableDestinationReportsFailedExportMetric() {
+    public void testUnreachableDestinationReportsFailedExportMetric() throws Exception {
         InMemoryMetricReader reader = InMemoryMetricReader.create();
         SdkMeterProvider meterProvider = SdkMeterProvider.builder().registerMetricReader(reader).build();
         Settings settings = Settings.builder()
@@ -241,20 +241,22 @@ public class OtelSdkExportLogsSupplierTests extends ESTestCase {
             org.apache.logging.log4j.LogManager.getLogger(QueryLogging.QUERY_LOGGER_NAME).info("exporter metrics probe");
             assertTrue("log export flush did not finish", supplier.forceFlush().join(15, TimeUnit.SECONDS).isDone());
 
-            MetricData exported = reader.collectAllMetrics()
-                .stream()
-                .filter(m -> m.getName().equals("otel.sdk.exporter.log.exported"))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("otel.sdk.exporter.log.exported was not recorded"));
-            LongPointData failed = exported.getLongSumData()
-                .getPoints()
-                .stream()
-                .filter(p -> p.getAttributes().get(AttributeKey.stringKey("error.type")) != null)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("expected error.type on a failed export: " + exported));
-            assertThat(failed.getValue(), greaterThan(0L));
-            assertThat(failed.getAttributes().get(AttributeKey.stringKey("server.address")), equalTo("127.0.0.1"));
-            assertThat(failed.getAttributes().get(AttributeKey.longKey("server.port")), equalTo(9L));
+            assertBusy(() -> {
+                MetricData exported = reader.collectAllMetrics()
+                    .stream()
+                    .filter(m -> m.getName().equals("otel.sdk.exporter.log.exported"))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("otel.sdk.exporter.log.exported was not recorded"));
+                LongPointData failed = exported.getLongSumData()
+                    .getPoints()
+                    .stream()
+                    .filter(p -> p.getAttributes().get(AttributeKey.stringKey("error.type")) != null)
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("expected error.type on a failed export: " + exported));
+                assertThat(failed.getValue(), greaterThan(0L));
+                assertThat(failed.getAttributes().get(AttributeKey.stringKey("server.address")), equalTo("127.0.0.1"));
+                assertThat(failed.getAttributes().get(AttributeKey.longKey("server.port")), equalTo(9L));
+            });
         } finally {
             supplier.close();
             removeQueryLogger.run();

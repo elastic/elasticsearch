@@ -144,7 +144,8 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
 
     /**
      * Remote write maps metrics as a passthrough above labels, so a metric named like a label ({@code status}) takes the
-     * label's bare name. A PromQL label reference still reads the label, in a grouping and in a matcher alike.
+     * label's bare name. A PromQL label reference still reads the label, in a grouping and in a matcher alike, and a node
+     * naming the label outputs it under that name, for the Prometheus response and for the commands after PROMQL.
      */
     public void testLabelNamedLikeAMetric() throws Exception {
         long timestamp = System.currentTimeMillis();
@@ -162,6 +163,27 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
             matched.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
             containsInAnyOrder(Map.of("__name__", "http_requests", "job", "node", "status", "ok"))
         );
+        List<Map<String, Object>> relabeled = rangeQuery(
+            "label_replace(count by (status, job) (http_requests), \"code\", \"$1\", \"status\", \"(.*)\")",
+            timestamp
+        ).evaluate("data.result");
+        assertThat(
+            relabeled.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
+            containsInAnyOrder(Map.of("job", "node", "status", "ok", "code", "ok"), Map.of("job", "node", "status", "err", "code", "err"))
+        );
+
+        ObjectPath kept = runEsqlQuery(
+            "PROMQL index="
+                + DEFAULT_DATA_STREAM
+                + " start=\""
+                + Instant.ofEpochMilli(timestamp - 60_000L)
+                + "\" end=\""
+                + Instant.ofEpochMilli(timestamp + 60_000L)
+                + "\" step=1m r=(sum by (status) (http_requests)) | WHERE status == \"ok\" | KEEP status, r"
+        );
+        assertThat(kept.evaluate("columns.0.name"), equalTo("status"));
+        List<List<Object>> rows = kept.evaluate("values");
+        assertThat(rows.stream().distinct().toList(), equalTo(List.of(List.of("ok", 3.0))));
     }
 
     private static Map<String, String> series(String cluster, String pod, String region) {

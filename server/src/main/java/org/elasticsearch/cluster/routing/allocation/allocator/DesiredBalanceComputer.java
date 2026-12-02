@@ -408,6 +408,9 @@ public class DesiredBalanceComputer {
                     return started;
                 }
             });
+        } else {
+            // the allocator stops at its first change, which the loop below starts
+            routingAllocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
         }
         if (lastComputeRunConverged) {
             // mark our first effort at compute since a convergence,
@@ -438,10 +441,6 @@ public class DesiredBalanceComputer {
 
             routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
             logger.trace("running delegate allocator");
-            if (startShardsInline == false) {
-                // the allocator stops at its first change, so each call needs a hook that has seen none
-                routingAllocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
-            }
             delegateAllocator.allocate(routingAllocation);
             assert routingNodes.unassigned().isEmpty(); // any unassigned shards should now be ignored
 

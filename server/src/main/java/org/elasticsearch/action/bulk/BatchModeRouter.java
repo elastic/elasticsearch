@@ -513,13 +513,18 @@ final class BatchModeRouter implements Releasable {
         IndexTarget target = targets[0];
         int n = source.docCount();
 
-        // Collect the claimed rows: those of items that were dropped before route() have no item.
-        int[] claimedRows = new int[routedCount];
+        // When no item was dropped, every row is claimed and the claimed row i is row i, so no row mapping is needed: passing null
+        // keeps the dense routing path, which avoids building the mapping here and its inverse in the tsid calculation.
+        // Otherwise collect the claimed rows: those of items that were dropped before route() have no item.
+        boolean dense = routedCount == n;
+        int[] claimedRows = dense ? null : new int[routedCount];
         IndexRequest[] requests = new IndexRequest[routedCount];
         int k = 0;
         for (int row = 0; row < n; row++) {
             if (items[row] != null) {
-                claimedRows[k] = row;
+                if (dense == false) {
+                    claimedRows[k] = row;
+                }
                 requests[k] = (IndexRequest) items[row].request();
                 k++;
             }
@@ -529,7 +534,7 @@ final class BatchModeRouter implements Releasable {
         int[] shards = target.routing().indexShard(requests, source, claimedRows);
         target.routing().postProcess(requests);
         for (int i = 0; i < k; i++) {
-            int row = claimedRows[i];
+            int row = dense ? i : claimedRows[i];
             int shardId = shards[i];
             partitionIds[row] = shardId; // partitionBase is 0 for target 0
             requestsByShard.computeIfAbsent(new ShardId(target.index(), shardId), ignored -> new ArrayList<>()).add(items[row]);

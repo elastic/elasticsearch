@@ -788,6 +788,63 @@ public class BatchModeRouterTests extends ESTestCase {
         assertFalse(bulkRequest.hasPreBuiltBatches());
     }
 
+    /** Where an item went, and the tsid it was routed by. */
+    private record Routed(ShardId shard, BytesRef tsid) {}
+
+    /**
+     * Routes the rows of a batch of {@code numDocs} rows to a time series index, the tsid of each calculated from its
+     * columns, dropping the rows in {@code dropped} before they are routed. Returns where each row that was not dropped went,
+     * by row.
+     */
+    private Map<Integer, Routed> routeTimeSeriesRows(int numDocs, IndexMetadata index, Set<Integer> dropped) throws IOException {
+        ProjectMetadata project = projectWithDataStream(index);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            IndexRequest request = new IndexRequest(DATA_STREAM).opType(DocWriteRequest.OpType.CREATE);
+            request.indexSource().setSourceRow(batch, row, XContentType.JSON);
+            // The tsid is left to be calculated from the columns of the batch.
+            request.setTimeSeriesTimestamp(IN_GEN_1);
+            bulkRequest.add(request);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of(DATA_STREAM, batch));
+        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
+        var requestsByShard = routeAll(router, bulkRequest, project, dropped);
+        assertShardsAligned(requestsByShard, takeShardBatches(router));
+        router.close();
+
+        Map<Integer, Routed> routed = new HashMap<>();
+        for (Map.Entry<ShardId, List<BulkItemRequest>> entry : requestsByShard.entrySet()) {
+            for (BulkItemRequest item : entry.getValue()) {
+                routed.put(item.id(), new Routed(entry.getKey(), ((IndexRequest) item.request()).tsid()));
+            }
+        }
+        return routed;
+    }
+
+    /**
+     * The rows that remain are routed as they are when no row is dropped. The routing of a batch with every row claimed does not
+     * map rows to the items that claim them, and one with rows dropped does, so the two must not differ.
+     */
+    public void testDroppedRowsDoNotChangeHowTheOthersAreRouted() throws IOException {
+        int numDocs = randomIntBetween(4, 40);
+        IndexMetadata index = tsdbBackingIndex(1, randomIntBetween(2, 8), GEN_1_START, GEN_1_END);
+        Set<Integer> dropped = new HashSet<>();
+        int dropCount = randomIntBetween(1, numDocs - 1);
+        while (dropped.size() < dropCount) {
+            dropped.add(randomIntBetween(0, numDocs - 1));
+        }
+
+        Map<Integer, Routed> all = routeTimeSeriesRows(numDocs, index, Set.of());
+        Map<Integer, Routed> remaining = routeTimeSeriesRows(numDocs, index, dropped);
+
+        assertThat(all.size(), equalTo(numDocs));
+        assertThat(remaining.size(), equalTo(numDocs - dropped.size()));
+        for (Map.Entry<Integer, Routed> entry : remaining.entrySet()) {
+            assertThat("routing of row " + entry.getKey(), entry.getValue(), equalTo(all.get(entry.getKey())));
+        }
+    }
+
     public void testRejectsRowBearingItemWithNoBatchForItsName() throws IOException {
         EscfBatch batch = buildBatch(1);
         BulkRequest bulkRequest = new BulkRequest();

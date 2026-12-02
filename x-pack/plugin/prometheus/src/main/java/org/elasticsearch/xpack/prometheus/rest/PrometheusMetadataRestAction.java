@@ -14,8 +14,8 @@ import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
-import org.elasticsearch.xpack.prometheus.rest.PromqlQueryPlanBuilder.PromqlStatementResult;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.prometheus.rest.PromqlQueryPlanBuilder.PromqlStatementResult;
 
 import java.io.IOException;
 import java.util.List;
@@ -61,13 +61,10 @@ public class PrometheusMetadataRestAction extends BaseRestHandler {
         int limit = request.paramAsInt(LIMIT_PARAM, DEFAULT_LIMIT);
         int limitPerMetric = request.paramAsInt(LIMIT_PER_METRIC_PARAM, DEFAULT_LIMIT);
 
-        var esqlRequest = new PromqlQueryRequest(
-            () -> {
-                var plan = PrometheusMetadataPlanBuilder.buildPlan(index, metric, limit, limitPerMetric);
-                return new PromqlStatementResult(new EsqlStatement(plan, PrometheusPlanBuilderUtils.QUERY_SETTINGS));
-            },
-            "prometheus_metadata"
-        );
+        var esqlRequest = new PromqlQueryRequest(() -> {
+            var plan = PrometheusMetadataPlanBuilder.buildPlan(index, metric, limit, limitPerMetric);
+            return new PromqlStatementResult(new EsqlStatement(plan, PrometheusPlanBuilderUtils.QUERY_SETTINGS));
+        }, "prometheus_metadata");
 
         return channel -> client.execute(
             EsqlQueryAction.INSTANCE,

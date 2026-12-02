@@ -16,8 +16,8 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlParserUtils;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
-import org.elasticsearch.xpack.prometheus.rest.PromqlQueryPlanBuilder.PromqlStatementResult;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.prometheus.rest.PromqlQueryPlanBuilder.PromqlStatementResult;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -88,13 +88,10 @@ public class PrometheusLabelsRestAction extends BaseRestHandler {
         int limit = request.paramAsInt(LIMIT_PARAM, DEFAULT_LIMIT);
 
         String index = request.param(INDEX_PARAM, DEFAULT_PROMQL_INDEX_PATTERN);
-        var esqlRequest = new PromqlQueryRequest(
-            () -> {
-                var plan = PrometheusLabelsPlanBuilder.buildPlan(index, matchSelectors, start, end, limit);
-                return new PromqlStatementResult(new EsqlStatement(plan, PrometheusPlanBuilderUtils.QUERY_SETTINGS));
-            },
-            "prometheus_labels"
-        );
+        var esqlRequest = new PromqlQueryRequest(() -> {
+            var plan = PrometheusLabelsPlanBuilder.buildPlan(index, matchSelectors, start, end, limit);
+            return new PromqlStatementResult(new EsqlStatement(plan, PrometheusPlanBuilderUtils.QUERY_SETTINGS));
+        }, "prometheus_labels");
 
         return channel -> client.execute(EsqlQueryAction.INSTANCE, esqlRequest, PrometheusLabelsResponseListener.create(channel, limit));
     }

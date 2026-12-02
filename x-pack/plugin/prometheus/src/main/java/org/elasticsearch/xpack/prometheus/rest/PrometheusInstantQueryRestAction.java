@@ -71,12 +71,7 @@ public class PrometheusInstantQueryRestAction extends BaseRestHandler {
             : Instant.now();
 
         var esqlRequest = new PromqlQueryRequest(
-            () -> PromqlQueryPlanBuilder.buildStatement(
-                query,
-                index,
-                evaluationTime,
-                PrometheusQueryResponseListener.QueryMode.INSTANT
-            ),
+            () -> PromqlQueryPlanBuilder.buildStatement(query, index, evaluationTime, PrometheusQueryResponseListener.QueryMode.INSTANT),
             query
         );
 

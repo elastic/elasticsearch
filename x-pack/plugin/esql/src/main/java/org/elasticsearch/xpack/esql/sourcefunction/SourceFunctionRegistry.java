@@ -115,10 +115,9 @@ public final class SourceFunctionRegistry {
 
     /**
      * Whether this name is one only a snapshot build registers. Answers about the declaration rather than about
-     * this registry's contents, so it is the same answer on either build -- which is what a caller reporting why
-     * a name is unavailable needs.
+     * this registry's contents, so it is the same answer on either build.
      */
-    public boolean isSnapshotOnly(String name) {
+    boolean isSnapshotOnly(String name) {
         return snapshotOnlyNames.contains(name);
     }
 

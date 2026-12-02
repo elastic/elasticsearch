@@ -211,26 +211,32 @@ public final class CredentialTransitions {
             String jobId = request.getDatafeed().getJobId();
             Map<String, String> headers = threadPool.getThreadContext().getHeaders();
             CloudCredential carriedCredential = request.getCloudCredential();
-            validateSearchBeforeMint(request.getDatafeed(), headers, carriedCredential, listener.delegateFailureAndWrap((l, ignored) -> {
-                mintCpsKeyForDatafeed(datafeedId, jobId, threadPool, securityContext, carriedCredential, clusterState, l, minted -> {
-                    DatafeedConfig.Builder builder = new DatafeedConfig.Builder(request.getDatafeed());
-                    builder.setCloudInternalCredential(minted.credential());
-                    PutDatafeedAction.Request updatedRequest = new PutDatafeedAction.Request(builder.build());
-                    updatedRequest.masterNodeTimeout(request.masterNodeTimeout());
-                    // putDatafeedConfig re-runs getPersistableSafeSecurityHeaders on these headers; that is
-                    // idempotent here. The update path has no such downstream pass, so the mint-side call is
-                    // load-bearing and must not be removed as "duplicate".
-                    persistFn.put(
-                        updatedRequest,
-                        minted.headers(),
-                        clusterState,
-                        revokeKeyOnFailure(minted.credential(), jobId, ActionListener.wrap(response -> {
-                            auditor.info(jobId, Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_CPS_KEY_MINTED));
-                            l.onResponse(response);
-                        }, l::onFailure))
-                    );
-                });
-            }));
+            validateSearchBeforeMint(
+                request.getDatafeed(),
+                headers,
+                carriedCredential,
+                DatafeedProjectRoutingDiagnostics.Action.CREATE,
+                listener.delegateFailureAndWrap((l, ignored) -> {
+                    mintCpsKeyForDatafeed(datafeedId, jobId, threadPool, securityContext, carriedCredential, clusterState, l, minted -> {
+                        DatafeedConfig.Builder builder = new DatafeedConfig.Builder(request.getDatafeed());
+                        builder.setCloudInternalCredential(minted.credential());
+                        PutDatafeedAction.Request updatedRequest = new PutDatafeedAction.Request(builder.build());
+                        updatedRequest.masterNodeTimeout(request.masterNodeTimeout());
+                        // putDatafeedConfig re-runs getPersistableSafeSecurityHeaders on these headers; that is
+                        // idempotent here. The update path has no such downstream pass, so the mint-side call is
+                        // load-bearing and must not be removed as "duplicate".
+                        persistFn.put(
+                            updatedRequest,
+                            minted.headers(),
+                            clusterState,
+                            revokeKeyOnFailure(minted.credential(), jobId, ActionListener.wrap(response -> {
+                                auditor.info(jobId, Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_CPS_KEY_MINTED));
+                                l.onResponse(response);
+                            }, l::onFailure))
+                        );
+                    });
+                })
+            );
         } else {
             persistFn.put(request, threadPool.getThreadContext().getHeaders(), clusterState, listener);
         }
@@ -353,6 +359,7 @@ public final class CredentialTransitions {
                 applied,
                 headers,
                 request.getCloudCredential(),
+                DatafeedProjectRoutingDiagnostics.Action.UPDATE,
                 mintedListener.delegateFailureAndWrap(
                     (cl, ignored) -> mintCpsKeyForDatafeed(
                         datafeedId,
@@ -421,6 +428,7 @@ public final class CredentialTransitions {
         DatafeedConfig config,
         Map<String, String> headers,
         @Nullable CloudCredential carriedCredential,
+        DatafeedProjectRoutingDiagnostics.Action action,
         ActionListener<Void> listener
     ) {
         final CloudCredentialManager credentialManager = credentialManagerSupplier.get();
@@ -433,7 +441,7 @@ public final class CredentialTransitions {
         );
         final Client searchClient = credentialManager.wrapClient(client, callerCredential);
         if (effectiveConfig.getEsqlQuery() != null) {
-            validateEsqlAccessBeforeMint(effectiveConfig, headers, searchClient, listener);
+            validateEsqlAccessBeforeMint(effectiveConfig, headers, searchClient, action, listener);
             return;
         }
         SearchSourceBuilder sourceBuilder = new SearchSourceBuilder().size(0);
@@ -466,7 +474,7 @@ public final class CredentialTransitions {
                 );
                 l.onResponse(null);
             } else {
-                l.onFailure(enrichProbeFailure(effectiveConfig, e));
+                l.onFailure(enrichProbeFailure(effectiveConfig, action, e));
             }
         });
         executeWithHeadersAsync(
@@ -509,6 +517,7 @@ public final class CredentialTransitions {
         DatafeedConfig effectiveConfig,
         Map<String, String> headers,
         Client searchClient,
+        DatafeedProjectRoutingDiagnostics.Action action,
         ActionListener<Void> listener
     ) {
         // ES|QL datafeeds have no indices or indices options, so a DSL SearchRequest cannot be built from them.
@@ -517,18 +526,13 @@ public final class CredentialTransitions {
             headers,
             effectiveConfig.getEsqlQuery(),
             effectiveConfig.getProjectRouting(),
-            listener.delegateResponse((l, e) -> l.onFailure(enrichProbeFailure(effectiveConfig, e))),
+            listener.delegateResponse((l, e) -> l.onFailure(enrichProbeFailure(effectiveConfig, action, e))),
             effectiveConfig.getId()
         );
     }
 
-    private static Exception enrichProbeFailure(DatafeedConfig config, Exception e) {
-        return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
-            config.getId(),
-            config.getProjectRouting(),
-            e,
-            DatafeedProjectRoutingDiagnostics.Phase.VALIDATE_BEFORE_MINT
-        );
+    private static Exception enrichProbeFailure(DatafeedConfig config, DatafeedProjectRoutingDiagnostics.Action action, Exception e) {
+        return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(config.getId(), config.getProjectRouting(), e, action);
     }
 
     private void mintCpsKeyForDatafeed(

@@ -608,7 +608,12 @@ class DatafeedJob {
                     );
                     throw new ExtractionProblemException(
                         nextRealtimeTimestamp(),
-                        DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(datafeedId, projectRouting, enrichedFailure)
+                        DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
+                            datafeedId,
+                            projectRouting,
+                            enrichedFailure,
+                            DatafeedProjectRoutingDiagnostics.Action.RUN
+                        )
                     );
                 }
                 if (isIsolated) {

@@ -504,7 +504,7 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
                         effectiveDatafeed.getId(),
                         effectiveDatafeed.getProjectRouting(),
                         e,
-                        DatafeedProjectRoutingDiagnostics.Phase.VALIDATE_BEFORE_MINT
+                        DatafeedProjectRoutingDiagnostics.Action.START
                     );
                     auditor.error(job.getId(), enriched.getMessage());
                     listener.onFailure(enriched);

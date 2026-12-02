@@ -556,7 +556,7 @@ public class DatafeedJobTests extends ESTestCase {
         );
         assertThat(extractionProblem.getCause().getMessage(), containsString("my-datafeed"));
         assertThat(extractionProblem.getCause().getMessage(), containsString("_alias:missing-*"));
-        assertThat(extractionProblem.getCause().getMessage(), containsString("matched no linked projects at run time"));
+        assertThat(extractionProblem.getCause().getMessage(), containsString("matched no linked project at run time"));
     }
 
     public void testExtractionProblem() throws Exception {

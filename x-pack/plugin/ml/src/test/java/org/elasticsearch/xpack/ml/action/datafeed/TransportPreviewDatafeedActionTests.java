@@ -26,6 +26,7 @@ import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.crossproject.NoMatchingProjectException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -53,6 +54,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.core.security.cloud.CloudCredentialTestUtils.randomCloudCredentialEncryptedData;
 import static org.hamcrest.Matchers.containsString;
@@ -96,6 +98,38 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(exception.getMessage(), containsString("cluster upgrade is in progress"));
         assertThat(exception.getMessage(), containsString("before previewing it"));
         assertThat(exception.getMessage(), containsString("esql-datafeed"));
+    }
+
+    public void testPreviewWhenNoMatchingProjectWithoutRoutingShouldNameFromPrefixAndPreviewAction() {
+        DatafeedConfig.Builder builder = new DatafeedConfig.Builder("df", "job");
+        builder.setEsqlQuery("FROM remote1:logs | KEEP @timestamp");
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<PreviewDatafeedAction.Response> listener = ActionListener.wrap(r -> fail("expected failure"), failure::set);
+
+        TransportPreviewDatafeedAction.enrichProjectRoutingFailure(listener, builder.build())
+            .onFailure(new NoMatchingProjectException("No such project: [remote1]"));
+
+        assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
+        assertThat(
+            failure.get().getMessage(),
+            equalTo(
+                "Cannot preview datafeed [df]. No project_routing is set, so the project comes from the FROM prefix of the query "
+                    + "(No such project: [remote1]). Link the missing project in Elastic Cloud project settings or correct the prefix "
+                    + "in the FROM clause."
+            )
+        );
+    }
+
+    public void testPreviewWhenOtherFailureShouldPassItThroughUnchanged() {
+        DatafeedConfig.Builder builder = new DatafeedConfig.Builder("df", "job");
+        builder.setEsqlQuery("FROM logs | KEEP @timestamp");
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<PreviewDatafeedAction.Response> listener = ActionListener.wrap(r -> fail("expected failure"), failure::set);
+        IllegalStateException other = new IllegalStateException("boom");
+
+        TransportPreviewDatafeedAction.enrichProjectRoutingFailure(listener, builder.build()).onFailure(other);
+
+        assertThat(failure.get(), org.hamcrest.Matchers.sameInstance(other));
     }
 
     public void testClassicDatafeedAlwaysAllowedToPreview() {

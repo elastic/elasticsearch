@@ -16,22 +16,37 @@ import org.elasticsearch.search.crossproject.NoMatchingProjectException;
  */
 public final class DatafeedProjectRoutingDiagnostics {
 
-    public enum Phase {
-        VALIDATE_BEFORE_MINT,
-        RUNTIME
+    /** The operation that hit the missing project. It selects the verb of the message. */
+    public enum Action {
+        CREATE("create"),
+        UPDATE("update"),
+        PREVIEW("preview"),
+        START("start"),
+        RUN(null);
+
+        private final String verb;
+
+        Action(@Nullable String verb) {
+            this.verb = verb;
+        }
     }
 
     private DatafeedProjectRoutingDiagnostics() {}
 
-    public static Exception enrichIfNoMatchingProject(String datafeedId, @Nullable String projectRouting, Exception failure) {
-        return enrichIfNoMatchingProject(datafeedId, projectRouting, failure, Phase.RUNTIME);
-    }
-
-    public static Exception enrichIfNoMatchingProject(String datafeedId, @Nullable String projectRouting, Exception failure, Phase phase) {
+    /**
+     * Wraps a {@link NoMatchingProjectException} in an actionable message. The cause message is included verbatim because it names the
+     * missing project, which is the only way the message names the FROM prefix when no project_routing is set.
+     */
+    public static Exception enrichIfNoMatchingProject(
+        String datafeedId,
+        @Nullable String projectRouting,
+        Exception failure,
+        Action action
+    ) {
         Throwable unwrapped = ExceptionsHelper.unwrap(failure, NoMatchingProjectException.class);
         if (unwrapped instanceof NoMatchingProjectException noMatchingProject) {
             NoMatchingProjectException enriched = new NoMatchingProjectException(
-                formatMessage(datafeedId, projectRouting, noMatchingProject, phase)
+                formatMessage(datafeedId, projectRouting, noMatchingProject, action)
             );
             enriched.initCause(noMatchingProject);
             return enriched;
@@ -39,26 +54,35 @@ public final class DatafeedProjectRoutingDiagnostics {
         return failure;
     }
 
-    private static String formatMessage(String datafeedId, @Nullable String projectRouting, NoMatchingProjectException cause, Phase phase) {
-        String routing = projectRouting != null ? projectRouting : "unspecified";
-        String causeMessage = cause.getMessage();
-        if (phase == Phase.VALIDATE_BEFORE_MINT) {
-            return "Cannot update datafeed ["
-                + datafeedId
-                + "]: project_routing ["
-                + routing
-                + "] matched no linked project ("
-                + causeMessage
-                + "). Link the missing project in Elastic Cloud project settings, or update project_routing to a valid linked alias "
-                + "(for example _origin for local-only scope).";
+    private static String formatMessage(
+        String datafeedId,
+        @Nullable String projectRouting,
+        NoMatchingProjectException cause,
+        Action action
+    ) {
+        boolean run = action == Action.RUN;
+        StringBuilder message = new StringBuilder();
+        if (run) {
+            message.append("Datafeed [").append(datafeedId).append("] cannot search any project. ");
+        } else {
+            message.append("Cannot ").append(action.verb).append(" datafeed [").append(datafeedId).append("]. ");
         }
-        return "Datafeed ["
-            + datafeedId
-            + "] cannot search any project: project_routing ["
-            + routing
-            + "] matched no linked projects at run time ("
-            + causeMessage
-            + "). Link the missing project(s) in Elastic Cloud project settings, or update project_routing to an expression that "
-            + "matches at least one linked project (for example _origin for local-only scope).";
+        if (projectRouting == null) {
+            message.append("No project_routing is set, so the project comes from the FROM prefix of the query (")
+                .append(cause.getMessage())
+                .append("). Link the missing project in Elastic Cloud project settings or correct the prefix in the FROM clause.");
+        } else {
+            message.append("project_routing [").append(projectRouting).append("] matched no linked project");
+            if (run) {
+                message.append(" at run time");
+            }
+            message.append(" (").append(cause.getMessage()).append("). Link the missing project in Elastic Cloud project settings or ");
+            message.append(
+                run
+                    ? "change project_routing to an expression that matches a linked project, for example _origin for local-only scope."
+                    : "change project_routing to a linked alias, for example _origin for local-only scope."
+            );
+        }
+        return message.toString();
     }
 }

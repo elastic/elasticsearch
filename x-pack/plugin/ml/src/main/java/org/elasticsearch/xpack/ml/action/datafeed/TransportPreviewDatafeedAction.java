@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredential;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialManager;
 import org.elasticsearch.xpack.ml.MachineLearningExtensionHolder;
+import org.elasticsearch.xpack.ml.datafeed.DatafeedProjectRoutingDiagnostics;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedSearchTelemetry;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
@@ -226,7 +227,7 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
                 // Fake DatafeedTimingStatsReporter that does not have access to results index
                 new DatafeedTimingStatsReporter(new DatafeedTimingStats(datafeedConfig.getJobId()), (ts, refreshPolicy, listener1) -> {}),
                 DatafeedSearchTelemetry.NOOP,
-                responseHeaderPreservingListener.delegateFailure(
+                enrichProjectRoutingFailure(responseHeaderPreservingListener, effectiveDatafeedConfig).delegateFailure(
                     (l, dataExtractorFactory) -> isDateNanos(
                         previewClient,
                         effectiveDatafeedConfig,
@@ -238,6 +239,23 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
                 )
             );
         });
+    }
+
+    /** Words a no-matching-project failure as start does. Visible for testing. */
+    static ActionListener<PreviewDatafeedAction.Response> enrichProjectRoutingFailure(
+        ActionListener<PreviewDatafeedAction.Response> listener,
+        DatafeedConfig datafeed
+    ) {
+        return listener.delegateResponse(
+            (l, e) -> l.onFailure(
+                DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
+                    datafeed.getId(),
+                    datafeed.getProjectRouting(),
+                    e,
+                    DatafeedProjectRoutingDiagnostics.Action.PREVIEW
+                )
+            )
+        );
     }
 
     private void runPreview(

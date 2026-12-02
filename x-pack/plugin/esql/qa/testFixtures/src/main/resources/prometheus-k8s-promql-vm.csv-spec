@@ -874,8 +874,8 @@ required_capability: promql_binary_opaque_signature_match
 required_capability: promql_timeseries_metadata_functions
 PROMQL index=prometheus-k8s step=10m r=(network.eth0.tx / ignoring (pod, region) group_left sum by (cluster) (network.eth0.rx))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL r = ROUND(r, 6)
 | KEEP r, _timeseries
-| EVAL r = ROUND(r, 6), _timeseries = _timeseries
 | SORT TO_STRING(_timeseries);
 
 r:double | _timeseries:keyword
@@ -901,8 +901,8 @@ required_capability: promql_binary_opaque_signature_match
 required_capability: promql_timeseries_metadata_functions
 PROMQL index=prometheus-k8s step=10m r=(network.eth0.tx / ignoring (pod, region) group_left (region) sum by (cluster, region) (network.eth0.rx{cluster="staging"}))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL r = ROUND(r, 6)
 | KEEP r, region, _timeseries
-| EVAL r = ROUND(r, 6), region = region, _timeseries = _timeseries
 | SORT TO_STRING(_timeseries);
 
 r:double | region:keyword | _timeseries:keyword
@@ -1083,8 +1083,8 @@ required_capability: promql_timeseries_metadata_functions
 required_capability: promql_binary_opaque_signature_match
 PROMQL index=prometheus-k8s step=10m r=(network.eth0.tx / on (cluster) group_left sum by (cluster) (network.eth0.rx))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL r = ROUND(r, 6)
 | KEEP r, cluster, _timeseries
-| EVAL r = ROUND(r, 6), cluster = cluster, _timeseries = _timeseries
 | SORT cluster, TO_STRING(_timeseries);
 
 r:double | cluster:keyword | _timeseries:keyword
@@ -1109,8 +1109,8 @@ required_capability: promql_timeseries_metadata_functions
 required_capability: promql_binary_opaque_signature_match
 PROMQL index=prometheus-k8s step=10m r=(sum by (cluster) (network.eth0.tx) / on (cluster) group_right network.eth0.rx)
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL r = ROUND(r, 6)
 | KEEP r, cluster, _timeseries
-| EVAL r = ROUND(r, 6), cluster = cluster, _timeseries = _timeseries
 | SORT cluster, TO_STRING(_timeseries);
 
 r:double | cluster:keyword | _timeseries:keyword
@@ -1134,8 +1134,8 @@ required_capability: promql_timeseries_metadata_functions
 required_capability: promql_binary_opaque_signature_match
 PROMQL index=prometheus-k8s step=10m r=(network.eth0.tx / on (cluster) group_left (region) sum by (cluster, region) (network.eth0.rx{cluster="staging"}))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL r = ROUND(r, 6)
 | KEEP r, cluster, region, _timeseries
-| EVAL r = ROUND(r, 6), cluster = cluster, region = region, _timeseries = _timeseries
 | SORT cluster, TO_STRING(_timeseries);
 
 r:double | cluster:keyword | region:keyword | _timeseries:keyword
@@ -1154,8 +1154,8 @@ required_capability: promql_timeseries_metadata_functions
 required_capability: promql_binary_opaque_signature_match
 PROMQL index=prometheus-k8s step=10m r=(network.eth0.tx{cluster="prod"} / on (cluster, pod) group_left (region) sum by (cluster, pod) (network.eth0.rx))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL r = ROUND(r, 6)
 | KEEP r, cluster, pod, region, _timeseries
-| EVAL r = ROUND(r, 6), cluster = cluster, pod = pod, region = region, _timeseries = _timeseries
 | SORT cluster, pod, TO_STRING(_timeseries);
 
 r:double | cluster:keyword | pod:keyword | region:keyword | _timeseries:keyword

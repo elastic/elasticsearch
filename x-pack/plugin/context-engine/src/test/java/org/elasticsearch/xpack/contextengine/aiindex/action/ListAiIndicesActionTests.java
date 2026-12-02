@@ -7,13 +7,14 @@
 
 package org.elasticsearch.xpack.contextengine.aiindex.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndex;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexTests;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -24,7 +25,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 
-public class ListAiIndicesActionTests extends AbstractWireSerializingTestCase<ListAiIndicesAction.Response> {
+public class ListAiIndicesActionTests extends AbstractBWCWireSerializationTestCase<ListAiIndicesAction.Response> {
 
     @Override
     protected Writeable.Reader<ListAiIndicesAction.Response> instanceReader() {
@@ -41,6 +42,11 @@ public class ListAiIndicesActionTests extends AbstractWireSerializingTestCase<Li
         List<AiIndex> results = new ArrayList<>(instance.results());
         results.add(AiIndexTests.randomAiIndex());
         return new ListAiIndicesAction.Response(results);
+    }
+
+    @Override
+    protected ListAiIndicesAction.Response mutateInstanceForVersion(ListAiIndicesAction.Response instance, TransportVersion version) {
+        return instance;
     }
 
     @SuppressWarnings("unchecked")

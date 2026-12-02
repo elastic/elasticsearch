@@ -7,18 +7,19 @@
 
 package org.elasticsearch.xpack.contextengine.aiindex.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexProperties;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexReference;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexTests;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.util.List;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.nullValue;
 
-public class PutAiIndexActionRequestTests extends AbstractWireSerializingTestCase<PutAiIndexAction.Request> {
+public class PutAiIndexActionRequestTests extends AbstractBWCWireSerializationTestCase<PutAiIndexAction.Request> {
 
     @Override
     protected Writeable.Reader<PutAiIndexAction.Request> instanceReader() {
@@ -54,6 +55,11 @@ public class PutAiIndexActionRequestTests extends AbstractWireSerializingTestCas
             );
             default -> throw new AssertionError("unexpected branch");
         };
+    }
+
+    @Override
+    protected PutAiIndexAction.Request mutateInstanceForVersion(PutAiIndexAction.Request instance, TransportVersion version) {
+        return instance;
     }
 
     public void testValidate() {

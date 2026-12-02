@@ -7,12 +7,13 @@
 
 package org.elasticsearch.xpack.contextengine.aiindex.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndex;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexTests;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
-public class GetAiIndexActionResponseTests extends AbstractWireSerializingTestCase<GetAiIndexAction.Response> {
+public class GetAiIndexActionResponseTests extends AbstractBWCWireSerializationTestCase<GetAiIndexAction.Response> {
 
     @Override
     protected Writeable.Reader<GetAiIndexAction.Response> instanceReader() {
@@ -30,5 +31,10 @@ public class GetAiIndexActionResponseTests extends AbstractWireSerializingTestCa
         return new GetAiIndexAction.Response(
             new AiIndex(aiIndex.id() + "_", aiIndex.space(), aiIndex.properties(), aiIndex.dateCreated(), aiIndex.dateModified())
         );
+    }
+
+    @Override
+    protected GetAiIndexAction.Response mutateInstanceForVersion(GetAiIndexAction.Response instance, TransportVersion version) {
+        return instance;
     }
 }

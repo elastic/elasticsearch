@@ -7,15 +7,16 @@
 
 package org.elasticsearch.xpack.contextengine.aiindex.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import static org.hamcrest.Matchers.equalTo;
 
-public class PutAiIndexActionResponseTests extends AbstractWireSerializingTestCase<PutAiIndexAction.Response> {
+public class PutAiIndexActionResponseTests extends AbstractBWCWireSerializationTestCase<PutAiIndexAction.Response> {
 
     @Override
     protected Writeable.Reader<PutAiIndexAction.Response> instanceReader() {
@@ -30,6 +31,11 @@ public class PutAiIndexActionResponseTests extends AbstractWireSerializingTestCa
     @Override
     protected PutAiIndexAction.Response mutateInstance(PutAiIndexAction.Response instance) {
         return new PutAiIndexAction.Response(randomValueOtherThan(instance.result, () -> randomFrom(DocWriteResponse.Result.values())));
+    }
+
+    @Override
+    protected PutAiIndexAction.Response mutateInstanceForVersion(PutAiIndexAction.Response instance, TransportVersion version) {
+        return instance;
     }
 
     public void testToXContent() {

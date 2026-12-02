@@ -7,13 +7,14 @@
 
 package org.elasticsearch.xpack.contextengine.aiindex.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.nullValue;
 
-public class GetAiIndexActionRequestTests extends AbstractWireSerializingTestCase<GetAiIndexAction.Request> {
+public class GetAiIndexActionRequestTests extends AbstractBWCWireSerializationTestCase<GetAiIndexAction.Request> {
 
     @Override
     protected Writeable.Reader<GetAiIndexAction.Request> instanceReader() {
@@ -37,6 +38,11 @@ public class GetAiIndexActionRequestTests extends AbstractWireSerializingTestCas
             instance.id(),
             randomValueOtherThan(instance.space(), GetAiIndexActionRequestTests::randomIdentifier)
         );
+    }
+
+    @Override
+    protected GetAiIndexAction.Request mutateInstanceForVersion(GetAiIndexAction.Request instance, TransportVersion version) {
+        return instance;
     }
 
     public void testValidate() {

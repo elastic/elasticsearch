@@ -108,9 +108,9 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     Search search = new Search(leaf, query, randomAcceptBits(leaf), visitRatio, null);
                     Result alone = search.alone();
                     assertEquals(alone, search.inParts(randomIntBetween(1, 8)));
-                    IVFSegmentScan prepared = search.preparedThenInParts(randomIntBetween(1, 8));
-                    assertEquals(alone, result(prepared));
-                    assertFalse("the parts share the query quantized per centroid", prepared.quantizedQueries().isEmpty());
+                    IVFSegmentScan planned = search.plannedThenInParts(randomIntBetween(1, 8));
+                    assertEquals(alone, result(planned));
+                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueries().isEmpty());
                 }
             }
         }
@@ -183,9 +183,9 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     Search search = new Search(leaf, query, randomAcceptBits(leaf), visitRatio, parents);
                     Result alone = search.alone();
                     assertEquals(alone, search.inParts(randomIntBetween(2, 8)));
-                    IVFSegmentScan prepared = search.preparedThenInParts(randomIntBetween(1, 8));
-                    assertEquals(alone, result(prepared));
-                    assertFalse("the parts share the query quantized per centroid", prepared.quantizedQueries().isEmpty());
+                    IVFSegmentScan planned = search.plannedThenInParts(randomIntBetween(1, 8));
+                    assertEquals(alone, result(planned));
+                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueries().isEmpty());
                 }
             }
         }
@@ -271,7 +271,7 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     Search search = new Search(leaf, randomVector(dims), null, randomFloatBetween(0.25f, 0.4f, true), null);
                     int parts = randomIntBetween(2, 8);
                     Set<String> alone = prefetches(prefetched, search::alone);
-                    Set<String> inParts = prefetches(prefetched, () -> search.preparedThenInParts(parts));
+                    Set<String> inParts = prefetches(prefetched, () -> search.plannedThenInParts(parts));
                     assertTrue(parts + " parts prefetch what a search on its own does", inParts.containsAll(alone));
                     // a search on its own is one list ahead when it stops, the parts one each
                     assertEquals(parts + " parts", parts - 1, inParts.size() - alone.size());
@@ -291,15 +291,15 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                 Search search = new Search(getOnlyLeafReader(reader), randomVector(dims), null, 0.5f, null);
                 int parts = randomIntBetween(2, 8);
                 // whatever else planning prefetches is the same for one part
-                int morePerPart = prefetchesWhilePreparing(prefetched, search, parts) - prefetchesWhilePreparing(prefetched, search, 1);
+                int morePerPart = prefetchesWhilePlanning(prefetched, search, parts) - prefetchesWhilePlanning(prefetched, search, 1);
                 assertEquals(parts + " parts", parts - 1, morePerPart);
             }
         }
     }
 
-    private static int prefetchesWhilePreparing(Set<String> prefetched, Search search, int parts) throws Exception {
+    private static int prefetchesWhilePlanning(Set<String> prefetched, Search search, int parts) throws Exception {
         IVFSegmentScan scan = new IVFSegmentScan(parts);
-        return prefetches(prefetched, () -> scan.prepare(() -> search.run(search.collectors(scan, 1)))).size();
+        return prefetches(prefetched, () -> search.plan(scan)).size();
     }
 
     private record Result(long visited, List<Integer> docs, List<Float> scores) {}
@@ -319,12 +319,21 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
             return result(scan);
         }
 
-        /** As IVFParallelScan does: a first search prepares the scan, visiting nothing, then the parts run. */
-        IVFSegmentScan preparedThenInParts(int parts) throws Exception {
+        /** As IVFParallelScan does: the scan is planned first, which visits no posting list, then the parts run. */
+        IVFSegmentScan plannedThenInParts(int parts) throws Exception {
             IVFSegmentScan scan = new IVFSegmentScan(parts);
-            scan.prepare(() -> run(collectors(scan, 1)));
+            plan(scan);
             run(collectors(scan, parts));
             return scan;
+        }
+
+        /** Plans the scan as IVFParallelScan does before the parts start: on a thread of its own, straight from the reader. */
+        void plan(IVFSegmentScan scan) throws Exception {
+            KnnCollector collector = collectors(scan, 1).get(0);
+            threads.submit(() -> {
+                AbstractIVFKnnVectorQuery.postingListsReader(leaf, FIELD).planSharedScan(FIELD, query, collector, acceptDocs(leaf, accept));
+                return null;
+            }).get(30, TimeUnit.SECONDS);
         }
 
         /** One collector per part; without a scan, of a single search. */

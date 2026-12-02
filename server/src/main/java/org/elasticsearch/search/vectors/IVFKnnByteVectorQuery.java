@@ -21,6 +21,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.Preconditioner;
 import org.elasticsearch.index.codec.vectors.diskbbq.VectorPreconditioner;
@@ -172,7 +173,13 @@ public class IVFKnnByteVectorQuery extends AbstractIVFKnnVectorQuery {
     @Override
     PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         byte[] leafQuery = segmentQuery(ctx, usePrecondition);
+        IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
         return new PartSearch(leafQuery == query, collector -> {
+            AcceptDocs acceptDocs = leafAcceptDocs(ctx, filterWeight);
+            if (acceptDocs != null) {
+                postingLists.planSharedScan(field, leafQuery, collector, acceptDocs);
+            }
+        }, collector -> {
             AcceptDocs acceptDocs = leafAcceptDocs(ctx, filterWeight);
             if (acceptDocs != null) {
                 ctx.reader().searchNearestVectors(field, leafQuery, collector, acceptDocs);

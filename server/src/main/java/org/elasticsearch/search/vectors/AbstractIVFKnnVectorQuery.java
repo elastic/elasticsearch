@@ -9,10 +9,13 @@
 
 package org.elasticsearch.search.vectors;
 
+import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.internal.hppc.IntObjectHashMap;
 import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.BooleanClause;
@@ -37,10 +40,12 @@ import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.IOConsumer;
 import org.apache.lucene.util.IOSupplier;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.cluster.BulkNeighborQueue;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.lucene.store.ThreadConfinedArena;
@@ -364,17 +369,35 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
     }
 
     /**
-     * How to search a leaf's parts: {@code search} runs one, into its own collector. The parts get the query's transform cache
-     * only if the leaf is searched with the query's own vector.
+     * How to search a leaf's parts: {@code plan} plans the scan they share, once, before they start, and visits no posting list;
+     * {@code search} runs one part. Each takes a collector of its own, whose search strategy holds the scan. The parts get the
+     * query's transform cache only if the leaf is searched with the query's own vector.
      */
-    record PartSearch(boolean searchesQueryVector, IOConsumer<KnnCollector> search) {}
+    record PartSearch(boolean searchesQueryVector, IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
 
     /**
-     * Prepares the search of a leaf's parts once. Each part builds its own accepted docs, on its own thread: Lucene's test
-     * readers check that live docs are read by the thread that acquired them. Only called when {@link #canSplitLeaves()}.
+     * Works out the search of a leaf's parts, once. The plan and each part build their own accepted docs, on their own thread:
+     * Lucene's test readers check that live docs are read by the thread that acquired them. Only called when
+     * {@link #canSplitLeaves()}, for a leaf with posting lists ({@link #postingListsReader}).
      */
     PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * The leaf's reader of the field's DiskBBQ posting lists, or null if the leaf is not searched by scanning them: a field can
+     * hold segments of other formats. Reached past the leaf's reader wrappers, which only the plan of a split leaf skips.
+     */
+    static IVFVectorsReader<?> postingListsReader(LeafReader reader, String field) {
+        SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(reader);
+        if (segmentReader == null) {
+            return null;
+        }
+        KnnVectorsReader vectorsReader = segmentReader.getVectorReader();
+        if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader perField) {
+            vectorsReader = perField.getFieldReader(field);
+        }
+        return vectorsReader instanceof IVFVectorsReader<?> ivf && ivf.hasIvfStructure(field) ? ivf : null;
     }
 
     /** How many of a leaf's vectors the query considers: all, unless it searches a data slice. Sizes the leaf's scoring estimate. */

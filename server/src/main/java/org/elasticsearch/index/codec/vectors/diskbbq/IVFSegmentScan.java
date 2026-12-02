@@ -15,7 +15,6 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.IOSupplier;
-import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryQuantizerResult;
 import org.elasticsearch.search.vectors.BulkKnnCollector;
@@ -53,7 +52,6 @@ public final class IVFSegmentScan {
 
     private final int parts;
     private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueries = new ConcurrentHashMap<>();
-    private volatile boolean preparing;
     private final AtomicReference<Plan> plan = new AtomicReference<>();
 
     private final AtomicReference<Taken> taken = new AtomicReference<>(new Taken(0, 0));
@@ -78,8 +76,9 @@ public final class IVFSegmentScan {
     }
 
     /**
-     * The search's plan, made by the first search to ask for it: the prepare step, before the parts start. Null if the
-     * segment has nothing to search. Parts that start together without that step each plan, and all use the plan set first.
+     * The search's plan, made by the first search to ask for it: {@link IVFVectorsReader#planSharedScan}, before the parts
+     * start. Null if the segment has nothing to search. Parts that start together without that step each plan, and all use
+     * the plan set first.
      */
     Plan plan(IOSupplier<Plan> planner) throws IOException {
         Plan plan = this.plan.get();
@@ -103,21 +102,6 @@ public final class IVFSegmentScan {
             total += collector.visitedCount();
         }
         return total;
-    }
-
-    /** Runs {@code search} so that it plans the segment but takes no posting list. Call before the parts start. */
-    public <E extends Exception> void prepare(CheckedRunnable<E> search) throws E {
-        preparing = true;
-        try {
-            search.run();
-        } finally {
-            preparing = false;
-        }
-    }
-
-    /** Whether the scan is being prepared: a search then only plans the segment. */
-    boolean isPreparing() {
-        return preparing;
     }
 
     /**

@@ -9,20 +9,16 @@
 
 package org.elasticsearch.search.vectors;
 
-import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
-import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
@@ -75,7 +71,7 @@ final class IVFParallelScan {
             LeafReaderContext ctx = leafInputs.get(i).ctx();
             int vectors = searchedVectors(ctx);
             estimatedVectorsToScore[i] = estimateVectorsToScore(vectors); // what the parts of a leaf can share
-            splittable[i] = vectors >= minVectorsToSplit && scansPostingLists(ctx.reader());
+            splittable[i] = vectors >= minVectorsToSplit && AbstractIVFKnnVectorQuery.postingListsReader(ctx.reader(), query.field) != null;
         }
         int[] partsPerLeaf = partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks);
         this.leaves = new Leaf[leafInputs.size()];
@@ -96,7 +92,7 @@ final class IVFParallelScan {
 
     /** One result per leaf, in leaf order, with shard-wide doc ids and each doc at most once. */
     TopDocs[] search(TaskExecutor executor) throws IOException {
-        prepareSplitLeaves(executor);
+        planSplitLeaves(executor);
         executor.invokeAll(tasks());
         TopDocs[] results = new TopDocs[leaves.length];
         for (int i = 0; i < leaves.length; i++) {
@@ -106,23 +102,26 @@ final class IVFParallelScan {
     }
 
     /** Plans each split leaf before its parts start, so that they find its posting lists ready to take. */
-    private void prepareSplitLeaves(TaskExecutor executor) throws IOException {
-        List<Callable<Void>> preparations = new ArrayList<>();
+    private void planSplitLeaves(TaskExecutor executor) throws IOException {
+        List<Callable<Void>> plans = new ArrayList<>();
         for (Leaf leaf : leaves) {
             if (leaf.scan != null) {
-                preparations.add(() -> {
-                    prepareSplitLeaf(leaf);
+                plans.add(() -> {
+                    planSplitLeaf(leaf);
                     return null;
                 });
             }
         }
-        executor.invokeAll(preparations);
+        executor.invokeAll(plans);
     }
 
-    /** Works out how to search a part of the leaf, then searches it as a part would while its scan prepares: nothing is visited. */
-    private void prepareSplitLeaf(Leaf leaf) throws IOException {
+    /** Works out how to search the leaf's parts, and plans the scan they share: no posting list is visited. */
+    private void planSplitLeaf(Leaf leaf) throws IOException {
         leaf.partSearch = query.partSearch(leaf.input.ctx(), filterWeight, leaf.input.usePrecondition());
-        leaf.scan.prepare(() -> searchPart(leaf));
+        AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
+        if (collector != null) {
+            leaf.partSearch.plan().accept(collector);
+        }
     }
 
     /** One task per part of a split leaf and one per other leaf, the biggest leaves first. */
@@ -210,32 +209,28 @@ final class IVFParallelScan {
         return IVFVectorsReader.visitBudget(ratio, numVectors);
     }
 
-    /** Whether the leaf is searched by scanning DiskBBQ posting lists: a field can hold segments of other formats. */
-    private boolean scansPostingLists(LeafReader reader) {
-        SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(reader);
-        if (segmentReader == null) {
-            return false;
-        }
-        KnnVectorsReader vectorsReader = segmentReader.getVectorReader();
-        if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader perField) {
-            vectorsReader = perField.getFieldReader(query.field);
-        }
-        return vectorsReader instanceof IVFVectorsReader<?> ivf && ivf.hasIvfStructure(query.field);
-    }
-
     /** Searches a split leaf as one of its parts: with a collector of its own, through the leaf's scan. */
     private void searchPart(Leaf leaf) throws IOException {
         // no ThreadConfinedArena, unlike the whole-leaf search: other parts' threads read what this part allocates
-        LeafInput input = leaf.input;
-        AbstractIVFKnnVectorQuery.PartSearch partSearch = leaf.partSearch;
-        IVFKnnSearchStrategy strategy = input.collectorManager()
-            .newPartSearchStrategy(visitRatio, query.numCands, query.k, partSearch.searchesQueryVector(), leaf.scan);
-        AbstractMaxScoreKnnCollector collector = input.collectorManager().newCollector(Integer.MAX_VALUE, strategy, input.ctx());
-        if (collector == null) {
-            return; // nothing to collect in this leaf, e.g. a nested field's leaf without parent docs
+        AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
+        if (collector != null) {
+            leaf.partSearch.search().accept(collector);
         }
-        strategy.setCollector(collector);
-        partSearch.search().accept(collector);
+    }
+
+    /**
+     * A collector for the plan or a part of a split leaf, whose search strategy holds the leaf's scan. Null if there is nothing
+     * to collect in the leaf, e.g. a nested field's leaf without parent docs.
+     */
+    private AbstractMaxScoreKnnCollector newPartCollector(Leaf leaf) throws IOException {
+        LeafInput input = leaf.input;
+        IVFKnnSearchStrategy strategy = input.collectorManager()
+            .newPartSearchStrategy(visitRatio, query.numCands, query.k, leaf.partSearch.searchesQueryVector(), leaf.scan);
+        AbstractMaxScoreKnnCollector collector = input.collectorManager().newCollector(Integer.MAX_VALUE, strategy, input.ctx());
+        if (collector != null) {
+            strategy.setCollector(collector);
+        }
+        return collector;
     }
 
     private static final class Leaf {

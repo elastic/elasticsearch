@@ -13,6 +13,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
 
 import java.io.IOException;
@@ -112,8 +113,18 @@ public class IVFKnnByteSlicedVectorQuery extends IVFKnnByteVectorQuery {
     @Override
     PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         final byte[] leafQuery = segmentQuery(ctx, usePrecondition);
+        final IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
         return new PartSearch(
             leafQuery == query,
+            collector -> IVFSlicedSearchHelper.searchOnlySlice(
+                ctx,
+                filterWeight,
+                collector,
+                field,
+                sliceField,
+                sliceKeys,
+                (context, f, c, acceptDocs) -> postingLists.planSharedScan(f, leafQuery, c, acceptDocs)
+            ),
             collector -> IVFSlicedSearchHelper.searchOnlySlice(
                 ctx,
                 filterWeight,

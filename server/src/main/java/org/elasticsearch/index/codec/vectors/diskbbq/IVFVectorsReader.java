@@ -428,14 +428,44 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     }
 
     /**
-     * Shared IVF search implementation. Uses the sealed {@link QueryTarget} to dispatch between
-     * native byte[] quantization and float[] quantization paths.
+     * Plans the scan that the collector's search strategy shares between the parts of a search of this segment, and visits no
+     * posting list: called once, before the parts start, so that they find the posting lists they take listed. Only for a
+     * field with posting lists ({@link #hasIvfStructure}).
      */
-    private void doSearch(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+    public final void planSharedScan(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        planSharedScan(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
+    }
+
+    /** As {@link #planSharedScan(String, float[], KnnCollector, AcceptDocs)}, for a byte query. */
+    public final void planSharedScan(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        planSharedScan(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
+    }
+
+    private void planSharedScan(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final IVFSegmentScan scan = sharedScan(knnCollector);
+        assert scan != null && hasIvfStructure(field) : "only a search of posting lists split into parts is planned ahead";
+        final FieldQuery<E> query = fieldQuery(field, target, knnCollector, acceptDocs);
+        if (query != null) {
+            scan.plan(() -> planScan(query, knnCollector, acceptDocs, query.values(), scan));
+        }
+    }
+
+    /** A query of the segment's field: what planning a search and visiting posting lists both need. */
+    private record FieldQuery<F extends FieldEntry>(
+        FieldInfo fieldInfo,
+        F entry,
+        QueryTarget target,
+        ESAcceptDocs esAcceptDocs,
+        KnnVectorValues values
+    ) {}
+
+    /** The query of the field, or null if the segment has no vectors for it. */
+    private FieldQuery<E> fieldQuery(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs)
+        throws IOException {
         final FieldInfo fieldInfo = state.fieldInfos.fieldInfo(field);
         final E entry = fields.get(fieldInfo.number);
         if (hasNoVectors(fieldInfo, entry)) {
-            return;
+            return null;
         }
         final int queryDimension = target.dimension();
         if (fieldInfo.getVectorDimension() != queryDimension) {
@@ -453,7 +483,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
 
         final KnnVectorValues values = vectorValues(fieldInfo);
         if (values == null) {
-            return;
+            return null;
         }
         // the query target, with the transformations of its vector shared across the leaves of the query, if any
         final QueryTransformCache transformCache = knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfSearchStrategy
@@ -463,50 +493,48 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             case QueryTarget.FloatQuery fq -> new QueryTarget.FloatQuery(fq.vector(), transformCache);
             case QueryTarget.ByteQuery bq -> new QueryTarget.ByteQuery(bq.vector(), transformCache);
         };
-        final IVFSegmentScan scan = sharedScan(knnCollector);
-        if (scan == null) {
-            // a search on its own starts from zero
-            IVFSegmentScan.Plan plan = planScan(fieldInfo, entry, queryTarget, knnCollector, acceptDocs, esAcceptDocs, values, null);
-            if (plan == null) {
-                return; // no vectors in this segment / slice
-            }
-            PostingVisitor visitor = postingVisitor(fieldInfo, entry, queryTarget, values, plan.acceptBits(), esAcceptDocs);
-            IVFSegmentScan.searchFrom(plan.rest(), plan, visitor, knnCollector, 0, 0);
+        return new FieldQuery<>(fieldInfo, entry, queryTarget, esAcceptDocs, values);
+    }
+
+    /**
+     * Shared IVF search implementation. Uses the sealed {@link QueryTarget} to dispatch between
+     * native byte[] quantization and float[] quantization paths.
+     */
+    private void doSearch(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final FieldQuery<E> query = fieldQuery(field, target, knnCollector, acceptDocs);
+        if (query == null) {
             return;
         }
-        // the plan gets vector values of its own: another part than the one that built it may go on along its centroid order
-        IVFSegmentScan.Plan plan = scan.plan(
-            () -> planScan(fieldInfo, entry, queryTarget, knnCollector, acceptDocs, esAcceptDocs, vectorValues(fieldInfo), scan)
-        );
+        final IVFSegmentScan scan = sharedScan(knnCollector);
+        // A search on its own plans from zero. A part finds the plan made before the parts started (planSharedScan), and plans
+        // only if that was skipped, as a test may do: with vector values of its own, as another part than the one that built
+        // the plan may go on along its centroid order.
+        final IVFSegmentScan.Plan plan = scan == null
+            ? planScan(query, knnCollector, acceptDocs, query.values(), null)
+            : scan.plan(() -> planScan(query, knnCollector, acceptDocs, vectorValues(query.fieldInfo()), scan));
         if (plan == null) {
             return; // no vectors in this segment / slice
         }
-        if (scan.isPreparing()) {
-            return; // the prepare step only plans the segment
-        }
         // own live docs per part (Lucene's test readers check that the acquiring thread reads them); a filter's are shared
         Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
-        PostingVisitor visitor = postingVisitor(fieldInfo, entry, queryTarget, values, visitorBits, esAcceptDocs);
-        visitor.shareQuantizedQueries(scan.quantizedQueries());
-        scan.search(visitor, entry.postingListSlice(ivfClusters), knnCollector);
+        PostingVisitor visitor = postingVisitor(query, visitorBits);
+        if (scan == null) {
+            IVFSegmentScan.searchFrom(plan.rest(), plan, visitor, knnCollector, 0, 0);
+        } else {
+            visitor.shareQuantizedQueries(scan.quantizedQueries());
+            scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
+        }
     }
 
-    private PostingVisitor postingVisitor(
-        FieldInfo fieldInfo,
-        E entry,
-        QueryTarget queryTarget,
-        KnnVectorValues values,
-        Bits acceptBits,
-        ESAcceptDocs esAcceptDocs
-    ) throws IOException {
+    private PostingVisitor postingVisitor(FieldQuery<E> query, Bits acceptBits) throws IOException {
         return getPostingVisitor(
-            fieldInfo,
-            values,
-            entry.postingListSlice(ivfClusters),
-            queryTarget,
+            query.fieldInfo(),
+            query.values(),
+            query.entry().postingListSlice(ivfClusters),
+            query.target(),
             acceptBits,
-            entry.centroidSlice(ivfCentroids),
-            esAcceptDocs
+            query.entry().centroidSlice(ivfCentroids),
+            query.esAcceptDocs()
         );
     }
 
@@ -527,15 +555,14 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      *             search on its own.
      */
     private IVFSegmentScan.Plan planScan(
-        FieldInfo fieldInfo,
-        E entry,
-        QueryTarget queryTarget,
+        FieldQuery<E> query,
         KnnCollector knnCollector,
         AcceptDocs acceptDocs,
-        ESAcceptDocs esAcceptDocs,
         KnnVectorValues values,
         IVFSegmentScan scan
     ) throws IOException {
+        final E entry = query.entry();
+        final ESAcceptDocs esAcceptDocs = query.esAcceptDocs();
         final IndexInput centroids = entry.centroidSlice(ivfCentroids);
         final int numVectors = getNumberOfVectors(entry, values, centroids, esAcceptDocs);
         if (numVectors == 0) {
@@ -561,10 +588,10 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             visitRatio = segmentVisitRatio(numCands, k, numVectors);
         }
         CentroidIterator centroidOrder = getCentroidIterator(
-            fieldInfo,
+            query.fieldInfo(),
             entry.numCentroids,
             centroids,
-            queryTarget,
+            query.target(),
             acceptDocs,
             approximateCost,
             values,

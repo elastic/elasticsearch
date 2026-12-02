@@ -70,7 +70,50 @@ public final class NodeHeapUsageCalculator {
         long nonShardHeapUsage,
         ShardHeapUsageEstimates shardHeapUsageEstimates
     ) {
-        return new IncrementalRoutingNodeHeapCalculation(routingNodes, nonShardHeapUsage, shardHeapUsageEstimates).calculation();
+        assert nonShardHeapUsage >= 0;
+        final Map<String, NodeUsage> nodeUsages = Maps.newHashMapWithExpectedSize(routingNodes.size());
+        for (RoutingNode routingNode : routingNodes) {
+            final DiscoveryNode discoveryNode = routingNode.node();
+            if (isIndexingNode(discoveryNode) || isSearchNode(discoveryNode)) {
+                // the NodeState is discarded as soon as it has been summed, so only one node's index set is live at a time
+                nodeUsages.put(
+                    discoveryNode.getId(),
+                    new NodeUsage(discoveryNode, nodeStateForActiveShards(routingNode, shardHeapUsageEstimates).components())
+                );
+            }
+        }
+        return calculationFor(nodeUsages, nonShardHeapUsage);
+    }
+
+    /** The state of one node, from the active shards the routing table places on it. */
+    private static NodeState nodeStateForActiveShards(RoutingNode routingNode, ShardHeapUsageEstimates shardHeapUsageEstimates) {
+        final NodeState nodeState = new NodeState();
+        for (var shardRouting : routingNode) {
+            // Only active shards contribute. A relocating shard is still active on its source until the caller starts it on the target.
+            if (shardRouting.active()) {
+                nodeState.add(shardRouting.shardId(), shardHeapUsageEstimates.getOrDefault(shardRouting.shardId()));
+            }
+        }
+        return nodeState;
+    }
+
+    /** Turns each node's summed heap into estimates, applying the cluster-wide maximum indexing node postings to the totals. */
+    private static RoutingNodeHeapCalculation calculationFor(Map<String, NodeUsage> nodeUsages, long nonShardHeapUsage) {
+        long maxIndexingNodePostingsHeapUsage = 0L;
+        for (NodeUsage nodeUsage : nodeUsages.values()) {
+            if (isIndexingNode(nodeUsage.discoveryNode)) {
+                maxIndexingNodePostingsHeapUsage = Math.max(maxIndexingNodePostingsHeapUsage, nodeUsage.components.postingsHeapUsage);
+            }
+        }
+        final Map<String, NodeHeapEstimates> nodeHeapEstimates = Maps.newHashMapWithExpectedSize(nodeUsages.size());
+        for (var entry : nodeUsages.entrySet()) {
+            final NodeUsage nodeUsage = entry.getValue();
+            nodeHeapEstimates.put(
+                entry.getKey(),
+                nodeHeapEstimate(nodeUsage.discoveryNode, nodeUsage.components, nonShardHeapUsage, maxIndexingNodePostingsHeapUsage)
+            );
+        }
+        return new RoutingNodeHeapCalculation(Collections.unmodifiableMap(nodeHeapEstimates), maxIndexingNodePostingsHeapUsage);
     }
 
     /**
@@ -130,6 +173,8 @@ public final class NodeHeapUsageCalculator {
 
     private record NodeHeapUsageComponents(long shardAndIndexHeapUsage, long postingsHeapUsage) {}
 
+    private record NodeUsage(DiscoveryNode discoveryNode, NodeHeapUsageComponents components) {}
+
     /**
      * Estimated node heap usages, plus the max index-node postings heap included in those nodes' totals.
      */
@@ -168,14 +213,8 @@ public final class NodeHeapUsageCalculator {
                 if (isIndexingNode(discoveryNode) == false && isSearchNode(discoveryNode) == false) {
                     continue;
                 }
-                final NodeState nodeState = new NodeState();
-                for (var shardRouting : routingNode) {
-                    if (shardRouting.active()) {
-                        nodeState.add(shardRouting.shardId(), shardHeapUsageEstimates.getOrDefault(shardRouting.shardId()));
-                    }
-                }
                 discoveryNodes.put(discoveryNode.getId(), discoveryNode);
-                nodes.put(discoveryNode.getId(), nodeState);
+                nodes.put(discoveryNode.getId(), nodeStateForActiveShards(routingNode, shardHeapUsageEstimates));
             }
         }
 
@@ -207,29 +246,11 @@ public final class NodeHeapUsageCalculator {
 
         RoutingNodeHeapCalculation calculation() {
             if (calculation == null) {
-                long maxIndexingNodePostingsHeapUsage = 0L;
-                for (var entry : nodes.entrySet()) {
-                    if (isIndexingNode(discoveryNodes.get(entry.getKey()))) {
-                        maxIndexingNodePostingsHeapUsage = Math.max(maxIndexingNodePostingsHeapUsage, entry.getValue().postingsHeapUsage);
-                    }
-                }
-                final Map<String, NodeHeapEstimates> nodeHeapEstimates = Maps.newHashMapWithExpectedSize(nodes.size());
-                for (var entry : nodes.entrySet()) {
-                    final NodeState nodeState = entry.getValue();
-                    nodeHeapEstimates.put(
-                        entry.getKey(),
-                        nodeHeapEstimate(
-                            discoveryNodes.get(entry.getKey()),
-                            nodeState.components(),
-                            nonShardHeapUsage,
-                            maxIndexingNodePostingsHeapUsage
-                        )
-                    );
-                }
-                calculation = new RoutingNodeHeapCalculation(
-                    Collections.unmodifiableMap(nodeHeapEstimates),
-                    maxIndexingNodePostingsHeapUsage
+                final Map<String, NodeUsage> nodeUsages = Maps.newHashMapWithExpectedSize(nodes.size());
+                nodes.forEach(
+                    (nodeId, nodeState) -> nodeUsages.put(nodeId, new NodeUsage(discoveryNodes.get(nodeId), nodeState.components()))
                 );
+                calculation = calculationFor(nodeUsages, nonShardHeapUsage);
             }
             return calculation;
         }

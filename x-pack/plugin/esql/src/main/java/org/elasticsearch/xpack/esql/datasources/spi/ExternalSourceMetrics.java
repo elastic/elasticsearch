@@ -117,7 +117,10 @@ public final class ExternalSourceMetrics {
     /** Number of files discovered by external-source listing per resolved path (a query may resolve several). */
     public static final String DISCOVERY_FILES_SCANNED = "es.esql.datasources.discovery.files_scanned.histogram";
 
-    /** Estimated bytes across the files discovered by external-source listing per resolved path (a query may resolve several). */
+    /**
+     * Total size of the files found by external-source listing per resolved path (a query may resolve several). Despite
+     * the name these are listed, not read, bytes; the phone-home counterpart is {@code datasources.discovery.bytes_listed}.
+     */
     public static final String DISCOVERY_BYTES_SCANNED = "es.esql.datasources.discovery.bytes_scanned.histogram";
 
     /**
@@ -487,7 +490,7 @@ public final class ExternalSourceMetrics {
         );
         this.discoveryBytesScanned = meterRegistry.registerLongHistogram(
             DISCOVERY_BYTES_SCANNED,
-            "Estimated bytes across the files discovered by ES|QL external-data-source listing for one query",
+            "Total size of the files listed (not bytes read) by ES|QL external-data-source listing for one query",
             "bytes"
         );
         this.discoveryFailuresTotal = meterRegistry.registerLongCounter(
@@ -766,7 +769,7 @@ public final class ExternalSourceMetrics {
     public void recordDiscovery(
         long durationMillis,
         long filesScanned,
-        long bytesScanned,
+        long bytesListed,
         String scheme,
         FormatReader.SchemaResolution schemaResolution,
         boolean truncated
@@ -775,9 +778,9 @@ public final class ExternalSourceMetrics {
             Map<String, Object> attributes = typeSchemaResolutionAttrs(scheme, schemaResolution, truncated);
             discoveryDuration.record(Math.max(0L, durationMillis), attributes);
             discoveryFilesScanned.record(Math.max(0L, filesScanned), attributes);
-            discoveryBytesScanned.record(Math.max(0L, bytesScanned), attributes);
+            discoveryBytesScanned.record(Math.max(0L, bytesListed), attributes);
             if (usageAccumulator != null) {
-                usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesScanned);
+                usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesListed);
             }
         } catch (Exception e) {
             logger.trace("telemetry: recordDiscovery failed", e);

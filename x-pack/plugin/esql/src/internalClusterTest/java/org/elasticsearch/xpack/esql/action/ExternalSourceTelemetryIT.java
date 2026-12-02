@@ -286,7 +286,11 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         Measurement filesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_FILES_SCANNED), "local");
         assertThat("discovery.files_scanned must record the two-file listing", filesScanned.getLong(), equalTo(2L));
         Measurement bytesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED), "local");
-        assertThat("discovery.bytes_scanned must be positive", bytesScanned.getLong(), greaterThan(0L));
+        assertThat(
+            "discovery.bytes_scanned must be the size of the two listed files",
+            bytesScanned.getLong(),
+            equalTo(Files.size(dir.resolve("part-1.csv")) + Files.size(dir.resolve("part-2.csv")))
+        );
         assertThat(
             "discovery.duration must be recorded (value may be sub-ms)",
             forType(histograms(ExternalSourceMetrics.DISCOVERY_DURATION), "local"),

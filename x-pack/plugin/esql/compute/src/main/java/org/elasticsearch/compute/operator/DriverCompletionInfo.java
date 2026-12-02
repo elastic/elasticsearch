@@ -46,6 +46,10 @@ import static org.elasticsearch.compute.operator.DriverStatus.ESQL_DRIVER_NANOS;
  *                  on the data node SEARCH thread (query rewriting, weight construction,
  *                  {@code SearchStats} field lookups, sort builders, etc.).
  *                  TODO: Lookup join streaming reads are not included yet here.
+ * @param externalBytesRead The part of {@code bytesRead} that external-source operators pulled from external storage:
+ *                          no Lucene and no planner reads. Summed from the operator statuses, so it does not depend on
+ *                          {@code driverProfiles} being collected.
+ *                          TODO: deferred column extraction does not meter its reads, here or in {@code bytesRead}.
  * @param readNanos Total wall time format readers spent reading on producer threads, in nanoseconds.
  *                  Lucene contributes 0; only external-source operators populate this.
  * @param readCpuNanos Total CPU time format readers spent on producer threads (no IO wait), in nanoseconds.
@@ -84,6 +88,7 @@ public record DriverCompletionInfo(
     long valuesLoaded,
     long rowsEmitted,
     long bytesRead,
+    long externalBytesRead,
     long readNanos,
     long readCpuNanos,
     long cpuNanos,
@@ -103,6 +108,7 @@ public record DriverCompletionInfo(
      * responses from very old nodes.
      */
     public static final DriverCompletionInfo EMPTY = new DriverCompletionInfo(
+        0,
         0,
         0,
         0,
@@ -134,6 +140,7 @@ public record DriverCompletionInfo(
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
             readCpuNanos,
             cpuNanos,
@@ -161,6 +168,7 @@ public record DriverCompletionInfo(
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
             readCpuNanos,
             cpuNanos,
@@ -192,6 +200,7 @@ public record DriverCompletionInfo(
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
             readCpuNanos,
             cpuNanos,
@@ -233,6 +242,7 @@ public record DriverCompletionInfo(
         long valuesLoaded = 0;
         long rowsEmitted = 0;
         long bytesRead = planningBytesRead;
+        long externalBytesRead = 0;
         long readNanos = 0;
         long readCpuNanos = 0;
         long cpuNanos = 0;
@@ -247,6 +257,9 @@ public record DriverCompletionInfo(
                 valuesLoaded += o.valuesLoaded();
                 rowsEmitted += o.rowsEmitted();
                 bytesRead += o.bytesRead();
+                if (o.status() instanceof CapturingExternalSourceStatus) {
+                    externalBytesRead += o.bytesRead();
+                }
                 readNanos += o.readNanos();
                 readCpuNanos += o.readCpuNanos();
             }
@@ -259,6 +272,7 @@ public record DriverCompletionInfo(
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
             readCpuNanos,
             cpuNanos,
@@ -294,6 +308,7 @@ public record DriverCompletionInfo(
         long valuesLoaded = 0;
         long rowsEmitted = 0;
         long bytesRead = planningBytesRead;
+        long externalBytesRead = 0;
         long readNanos = 0;
         long readCpuNanos = 0;
         long cpuNanos = 0;
@@ -308,6 +323,9 @@ public record DriverCompletionInfo(
                 valuesLoaded += o.valuesLoaded();
                 rowsEmitted += o.rowsEmitted();
                 bytesRead += o.bytesRead();
+                if (o.status() instanceof CapturingExternalSourceStatus) {
+                    externalBytesRead += o.bytesRead();
+                }
                 readNanos += o.readNanos();
                 readCpuNanos += o.readCpuNanos();
             }
@@ -319,6 +337,7 @@ public record DriverCompletionInfo(
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
             readCpuNanos,
             cpuNanos,
@@ -405,6 +424,8 @@ public record DriverCompletionInfo(
     private static final TransportVersion ESQL_READ_CPU_NANOS = TransportVersion.fromName("esql_read_cpu_nanos");
     private static final TransportVersion ESQL_APPROXIMATION_APPLIED = TransportVersion.fromName("esql_approximation_applied");
     private static final TransportVersion SEARCH_LOAD_REPORT = TransportVersion.fromName("search_load_report");
+    /** Gates {@link #externalBytesRead} here and the profile's {@code bytes_scanned} that is taken from it. */
+    public static final TransportVersion ESQL_EXTERNAL_BYTES_SCANNED = TransportVersion.fromName("esql_external_bytes_scanned");
 
     public static DriverCompletionInfo readFrom(StreamInput in, ThreadContext threadContext) throws IOException {
         long documentsFound = in.readVLong();
@@ -461,11 +482,13 @@ public record DriverCompletionInfo(
         if (in.getTransportVersion().supports(SEARCH_LOAD_REPORT)) {
             searchLoad = new SearchLoadMetrics(in.readVLong(), in.readVLong(), in.readVLong());
         }
+        long externalBytesRead = in.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED) ? in.readVLong() : 0;
         return new DriverCompletionInfo(
             documentsFound,
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
             readCpuNanos,
             cpuNanos,
@@ -525,6 +548,9 @@ public record DriverCompletionInfo(
             out.writeVLong(searchLoad.cpuNanos());
             out.writeVLong(searchLoad.waitingNanos());
         }
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)) {
+            out.writeVLong(externalBytesRead);
+        }
     }
 
     public static class Accumulator {
@@ -532,6 +558,7 @@ public record DriverCompletionInfo(
         private long valuesLoaded;
         private long rowsEmitted;
         private long bytesRead;
+        private long externalBytesRead;
         private long readNanos;
         private long readCpuNanos;
         private long cpuNanos;
@@ -549,6 +576,7 @@ public record DriverCompletionInfo(
             this.valuesLoaded += info.valuesLoaded;
             this.rowsEmitted += info.rowsEmitted;
             this.bytesRead += info.bytesRead;
+            this.externalBytesRead += info.externalBytesRead;
             this.readNanos += info.readNanos;
             this.readCpuNanos += info.readCpuNanos;
             this.cpuNanos += info.cpuNanos;
@@ -568,6 +596,7 @@ public record DriverCompletionInfo(
                 valuesLoaded,
                 rowsEmitted,
                 bytesRead,
+                externalBytesRead,
                 readNanos,
                 readCpuNanos,
                 cpuNanos,
@@ -588,6 +617,7 @@ public record DriverCompletionInfo(
         private final AtomicLong valuesLoaded = new AtomicLong();
         private final AtomicLong rowsEmitted = new AtomicLong();
         private final AtomicLong bytesRead = new AtomicLong();
+        private final AtomicLong externalBytesRead = new AtomicLong();
         private final AtomicLong readNanos = new AtomicLong();
         private final AtomicLong readCpuNanos = new AtomicLong();
         private final AtomicLong cpuNanos = new AtomicLong();
@@ -605,6 +635,7 @@ public record DriverCompletionInfo(
             this.valuesLoaded.addAndGet(info.valuesLoaded);
             this.rowsEmitted.addAndGet(info.rowsEmitted);
             this.bytesRead.addAndGet(info.bytesRead);
+            this.externalBytesRead.addAndGet(info.externalBytesRead);
             this.readNanos.addAndGet(info.readNanos);
             this.readCpuNanos.addAndGet(info.readCpuNanos);
             this.cpuNanos.addAndGet(info.cpuNanos);
@@ -653,6 +684,7 @@ public record DriverCompletionInfo(
                 valuesLoaded.get(),
                 rowsEmitted.get(),
                 bytesRead.get(),
+                externalBytesRead.get(),
                 readNanos.get(),
                 readCpuNanos.get(),
                 cpuNanos.get(),

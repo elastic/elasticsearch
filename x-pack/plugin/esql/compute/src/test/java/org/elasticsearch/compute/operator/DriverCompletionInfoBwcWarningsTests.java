@@ -58,6 +58,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -110,6 +111,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -139,6 +141,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
         DriverCompletionInfo original = new DriverCompletionInfo(
             1,
             2,
+            0,
             0,
             0,
             0,
@@ -180,6 +183,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
             2,
             3,
             4,
+            0,
             5,
             6,
             700,
@@ -202,6 +206,51 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
         DriverCompletionInfo old = deserialize(serialize(original, beforeDriverNanos), beforeDriverNanos, threadContext);
         assertThat(old.cpuNanos(), equalTo(700L));
         assertThat(old.driverNanos(), equalTo(0L));
+    }
+
+    /**
+     * {@code externalBytesRead} round-trips on current nodes, survives the copies and adds up in both accumulators.
+     * Nodes that predate it read 0, while {@code bytesRead} still round-trips.
+     */
+    public void testExternalBytesRead() throws IOException {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        DriverCompletionInfo original = new DriverCompletionInfo(
+            1,
+            2,
+            3,
+            40,
+            30,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            List.of(),
+            List.of(),
+            null,
+            false,
+            true,
+            Set.of()
+        );
+
+        TransportVersion current = TransportVersion.current();
+        assertThat(deserialize(serialize(original, current), current, threadContext).externalBytesRead(), equalTo(30L));
+        assertThat(original.withAdditionalWarnings(List.of("warning")).externalBytesRead(), equalTo(30L));
+        assertThat(original.withoutApproximationApplied().externalBytesRead(), equalTo(30L));
+
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+        DriverCompletionInfo old = deserialize(serialize(original, before), before, threadContext);
+        assertThat(old.bytesRead(), equalTo(40L));
+        assertThat(old.externalBytesRead(), equalTo(0L));
+
+        DriverCompletionInfo.Accumulator accumulator = new DriverCompletionInfo.Accumulator();
+        DriverCompletionInfo.AtomicAccumulator atomic = new DriverCompletionInfo.AtomicAccumulator();
+        for (int i = 0; i < 2; i++) {
+            accumulator.accumulate(original);
+            atomic.accumulate(original);
+        }
+        assertThat(accumulator.finish().externalBytesRead(), equalTo(60L));
+        assertThat(atomic.finish().externalBytesRead(), equalTo(60L));
     }
 
     private static BytesReference serialize(DriverCompletionInfo info, TransportVersion version) throws IOException {

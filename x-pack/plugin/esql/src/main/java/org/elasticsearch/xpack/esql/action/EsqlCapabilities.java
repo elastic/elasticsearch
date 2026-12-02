@@ -5217,6 +5217,14 @@ public class EsqlCapabilities {
          */
         USAGE_SOURCE_COMMANDS,
 
+        /**
+         * The usage information for ESQL reports the size of the files found by external-source listing as
+         * {@code datasources.discovery.bytes_listed.*}. It was {@code datasources.discovery.bytes_scanned.*}, a name that
+         * suggested bytes read: nothing is read to list files, and what a query reads is
+         * {@code datasources.storage.bytes_read.total.*}.
+         */
+        USAGE_CONTAINS_DATASOURCES_DISCOVERY_BYTES_LISTED,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

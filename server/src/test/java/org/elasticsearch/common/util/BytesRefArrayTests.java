@@ -27,6 +27,7 @@ import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -148,6 +149,68 @@ public class BytesRefArrayTests extends ESTestCase {
             }
         } finally {
             array.close();
+        }
+    }
+
+    /**
+     * {@link BytesRefArray#anyByteRun} must see every value byte exactly once (and nothing else), however
+     * the values are laid out across the storage pages, and must stop at the first accepting run.
+     */
+    public void testAnyByteRunCoversExactlyTheValueBytes() {
+        List<BytesRef> values = new ArrayList<>();
+        int target = between(0, PageCacheRecycler.PAGE_SIZE_IN_BYTES * 5);
+        int used = 0;
+        while (used < target) {
+            BytesRef v = new BytesRef(randomAlphaOfLengthBetween(0, 300));
+            used += v.length;
+            values.add(v);
+        }
+        try (BytesRefArray array = new BytesRefArray(between(1, 100), mockBigArrays())) {
+            ByteArrayOutputStream expected = new ByteArrayOutputStream();
+            for (BytesRef v : values) {
+                array.append(v);
+                expected.write(v.bytes, v.offset, v.length);
+            }
+            ByteArrayOutputStream seen = new ByteArrayOutputStream();
+            assertFalse(array.anyByteRun((bytes, offset, length) -> {
+                seen.write(bytes, offset, length);
+                return false;
+            }));
+            assertArrayEquals(expected.toByteArray(), seen.toByteArray());
+
+            int[] calls = new int[1];
+            assertEquals(used > 0, array.anyByteRun((bytes, offset, length) -> {
+                calls[0]++;
+                return true;
+            }));
+            assertThat(calls[0], equalTo(used > 0 ? 1 : 0));
+        }
+    }
+
+    public void testAnyByteRunFindsASingleMarkerByteAnywhere() {
+        int total = PageCacheRecycler.PAGE_SIZE_IN_BYTES * between(1, 4) + between(0, 1000);
+        byte marker = (byte) 0xE2;
+        int markerAt = between(0, total - 1);
+        try (BytesRefArray array = new BytesRefArray(10, mockBigArrays())) {
+            int written = 0;
+            while (written < total) {
+                int len = Math.min(between(1, 200), total - written);
+                byte[] b = new byte[len];
+                Arrays.fill(b, (byte) 'a');
+                if (markerAt >= written && markerAt < written + len) {
+                    b[markerAt - written] = marker;
+                }
+                array.append(new BytesRef(b));
+                written += len;
+            }
+            assertTrue(array.anyByteRun((bytes, offset, length) -> {
+                for (int i = offset; i < offset + length; i++) {
+                    if (bytes[i] == marker) {
+                        return true;
+                    }
+                }
+                return false;
+            }));
         }
     }
 
@@ -542,7 +605,7 @@ public class BytesRefArrayTests extends ESTestCase {
             List<BytesRef> values = new ArrayList<>();
             for (int i = 0; i < total; i++) {
                 byte[] data = new byte[entrySize];
-                java.util.Arrays.fill(data, (byte) i);
+                Arrays.fill(data, (byte) i);
                 BytesRef v = new BytesRef(data);
                 array.append(v);
                 values.add(BytesRef.deepCopyOf(v));

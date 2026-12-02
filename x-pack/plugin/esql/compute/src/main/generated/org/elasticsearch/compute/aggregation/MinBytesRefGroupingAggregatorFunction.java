@@ -90,7 +90,7 @@ public final class MinBytesRefGroupingAggregatorFunction implements GroupingAggr
         }
       };
     }
-    return new GroupingAggregatorFunction.AddInput() {
+    var addInput = new GroupingAggregatorFunction.AddInput() {
       @Override
       public void add(int positionOffset, IntArrayBlock groupIds) {
         addRawInput(positionOffset, groupIds, valueVector);
@@ -110,6 +110,7 @@ public final class MinBytesRefGroupingAggregatorFunction implements GroupingAggr
       public void close() {
       }
     };
+    return MinBytesRefAggregator.wrapAddInput(addInput, state, valueVector);
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, BytesRefBlock valueBlock) {

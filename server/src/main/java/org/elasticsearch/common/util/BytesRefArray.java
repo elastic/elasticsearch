@@ -353,6 +353,29 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         return max;
     }
 
+    /**
+     * Tests a contiguous run of value bytes. See {@link #anyByteRun}.
+     */
+    @FunctionalInterface
+    public interface ByteRunPredicate {
+        boolean test(byte[] bytes, int offset, int length);
+    }
+
+    /**
+     * Returns {@code true} as soon as {@code predicate} accepts one of the contiguous runs of bytes that
+     * back this array's values, otherwise {@code false}. Lets a caller answer a question about <em>every</em>
+     * value at once (for example "does any value contain this byte?") with a few long, predictable scans
+     * rather than one short scan per value.
+     * <p>
+     * The runs are the underlying storage pages, so a value can be split across two runs and the runs do
+     * not respect value boundaries. The predicate must therefore only ask questions whose answer for a
+     * whole run can't be changed by where the values begin and end, such as "is this byte present". Every
+     * byte of every value is covered by exactly one run; no other bytes are.
+     */
+    public boolean anyByteRun(ByteRunPredicate predicate) {
+        return bytes.anyRun(predicate);
+    }
+
     public boolean bytesEqual(long id, BytesRef other) {
         final long startOffset = getOffset(id);
         final long length = getOffset(id + 1) - startOffset;
@@ -799,6 +822,18 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
                 out.writeBytes(pages[p], 0, chunk);
                 remaining -= chunk;
             }
+        }
+
+        boolean anyRun(ByteRunPredicate predicate) {
+            long remaining = size();
+            for (int p = 0; p < pageCount && remaining > 0; p++) {
+                int chunk = (int) Math.min(remaining, pages[p].length);
+                if (predicate.test(pages[p], 0, chunk)) {
+                    return true;
+                }
+                remaining -= chunk;
+            }
+            return false;
         }
 
         public void append(byte[] src, int offset, int len) {

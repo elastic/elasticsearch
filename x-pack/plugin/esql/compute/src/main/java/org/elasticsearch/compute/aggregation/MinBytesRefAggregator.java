@@ -14,6 +14,9 @@ import org.elasticsearch.compute.ann.Aggregator;
 import org.elasticsearch.compute.ann.GroupingAggregator;
 import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.IntArrayBlock;
+import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -62,6 +65,65 @@ class MinBytesRefAggregator {
         if (seen) {
             state.add(groupId, value);
         }
+    }
+
+    /**
+     * Wraps the generated input for a page of values without nulls or multivalues, so that group ids that arrive as
+     * {@link GroupRuns runs} read and write the state once per run instead of once per row. The state of a group lives in a
+     * separate allocation, so with many groups every touch of it is a cache miss, while the values of one run sit next to each
+     * other in the page. A run is reduced to its smallest value first, and only that value meets the state.
+     */
+    public static GroupingAggregatorFunction.AddInput wrapAddInput(
+        GroupingAggregatorFunction.AddInput delegate,
+        GroupingState state,
+        BytesRefVector values
+    ) {
+        return new GroupingAggregatorFunction.AddInput() {
+            private final BytesRef scratch = new BytesRef();
+            private final BytesRef best = new BytesRef();
+
+            @Override
+            public void add(int positionOffset, IntArrayBlock groupIds) {
+                delegate.add(positionOffset, groupIds);
+            }
+
+            @Override
+            public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                delegate.add(positionOffset, groupIds);
+            }
+
+            @Override
+            public void add(int positionOffset, IntVector groupIds) {
+                delegate.add(positionOffset, groupIds);
+            }
+
+            @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                for (int run = 0; run < runs.runCount(); run++) {
+                    int start = positionOffset + runs.start(run);
+                    int end = positionOffset + runs.end(run);
+                    // best and the values only point into the page, so nothing is copied until a value reaches the state
+                    BytesRef first = values.getBytesRef(start, scratch);
+                    best.bytes = first.bytes;
+                    best.offset = first.offset;
+                    best.length = first.length;
+                    for (int p = start + 1; p < end; p++) {
+                        BytesRef v = values.getBytesRef(p, scratch);
+                        if (isBetter(v, best)) {
+                            best.bytes = v.bytes;
+                            best.offset = v.offset;
+                            best.length = v.length;
+                        }
+                    }
+                    state.add(runs.groupId(run), best);
+                }
+            }
+
+            @Override
+            public void close() {
+                Releasables.close(delegate);
+            }
+        };
     }
 
     public static Block evaluateFinal(GroupingState state, IntVector selected, GroupingAggregatorEvaluationContext ctx) {

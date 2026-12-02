@@ -399,7 +399,7 @@ public class BlockHashTests extends BlockHashTestCase {
                     assertThat(ordsAndKeys.nonEmpty(), equalTo(intRange(0, 4)));
                 } else {
                     assertThat(ordsAndKeys.description(), startsWith("BytesRefBlockHash{channel=0, entries=4, size="));
-                    assertThat(ordsAndKeys.description(), endsWith("b, seenNull=false}"));
+                    assertThat(ordsAndKeys.description(), endsWith("b, seenNull=false, runPages=0, rowByRowPages=1}"));
                     assertOrds(ordsAndKeys.ords(), 1, 2, 3, 1, 3, 2, 4, 3);
                     assertThat(ordsAndKeys.nonEmpty(), equalTo(intRange(1, 5)));
                 }

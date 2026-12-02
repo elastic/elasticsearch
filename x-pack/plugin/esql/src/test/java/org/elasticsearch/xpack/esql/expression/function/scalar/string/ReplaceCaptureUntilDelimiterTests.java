@@ -8,9 +8,12 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.string;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -441,6 +444,128 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
         for (int tailLen = 0; tailLen <= 20; tailLen++) {
             String input = "host/" + "x".repeat(tailLen);
             assertThat("tailLen=" + tailLen, processConstantRegexAndNewStr(input, regex, newStr), equalTo("host"));
+        }
+    }
+
+    /**
+     * Many-row pages, large enough to span several storage pages, with a line terminator (or just an unrelated
+     * byte that shares a terminator's UTF-8 lead byte) placed in one random row of some of them. The page-wide
+     * proof must never hold when a row really has a terminator, must always hold when no row has even a lead byte,
+     * and, whether or not it holds, every row must still agree with the real regex engine.
+     */
+    public void testMultiRowPagesAgreeWithRegexEngine() {
+        final Pattern pattern = Pattern.compile(URL_REGEX);
+        for (int iter = 0; iter < 30; iter++) {
+            int rows = randomIntBetween(1, 400);
+            int oddRow = randomIntBetween(0, rows - 1);
+            // A real terminator, a lookalike lead byte (em-dash: E2 80 94), or nothing.
+            String odd = randomFrom("", "\n", "\r", "\u0085", "\u2028", "\u2029", "\u2014", "\u00ab");
+            List<String> inputs = new ArrayList<>(rows);
+            for (int i = 0; i < rows; i++) {
+                StringBuilder sb = new StringBuilder(randomBoolean() ? "https://" : "http://");
+                sb.append(randomBoolean() ? "www." : "").append(randomAlphaOfLengthBetween(1, 12));
+                if (randomInt(9) > 0) {
+                    sb.append('/').append(randomAlphaOfLengthBetween(0, randomBoolean() ? 20 : 300));
+                }
+                if (i == oddRow) {
+                    sb.insert(randomIntBetween(0, sb.length()), odd);
+                }
+                inputs.add(sb.toString());
+            }
+            boolean anyLeadByte = false;
+            boolean realTerminator = odd.equals("\n")
+                || odd.equals("\r")
+                || odd.equals("\u0085")
+                || odd.equals("\u2028")
+                || odd.equals("\u2029");
+            try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(rows)) {
+                for (String input : inputs) {
+                    BytesRef ref = new BytesRef(input);
+                    for (int b = 0; b < ref.length; b++) {
+                        byte x = ref.bytes[ref.offset + b];
+                        anyLeadByte |= x == '\n' || x == '\r' || x == (byte) 0xC2 || x == (byte) 0xE2;
+                    }
+                    builder.appendBytesRef(ref);
+                }
+                try (
+                    BytesRefBlock input = builder.build().asBlock();
+                    var eval = constantRegexAndNewStrEvaluator(URL_REGEX, "$1").get(driverContext());
+                    Block output = eval.eval(new Page(input))
+                ) {
+                    assertThat(eval.toString(), containsString("idiom=true"));
+                    boolean proven = ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(input);
+                    if (realTerminator) {
+                        assertFalse("proof must not hold when a row has a line terminator", proven);
+                    }
+                    if (anyLeadByte == false) {
+                        assertTrue("proof must hold when no row has even a lead byte", proven);
+                    }
+                    for (int i = 0; i < rows; i++) {
+                        BytesRef expected = Replace.safeReplace(new BytesRef(inputs.get(i)), pattern, new BytesRef("$1"));
+                        assertThat(
+                            inputs.get(i),
+                            ((BytesRef) BlockUtils.toJavaObject(output, i)).utf8ToString(),
+                            equalTo(expected.utf8ToString())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /** Lookalike lead bytes (an em-dash, or "\u00ab") must not spoil the proof, as they do in real web data. */
+    public void testLookalikeLeadBytesStillProveNoLineTerminators() {
+        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(2)) {
+            builder.appendBytesRef(new BytesRef("https://a.com/x \u2014 y"));
+            builder.appendBytesRef(new BytesRef("https://b.com/\u00ab"));
+            try (BytesRefBlock block = builder.build().asBlock()) {
+                assertTrue(ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(block));
+            }
+        }
+    }
+
+    /** A multi-byte terminator whose lead byte is the last byte of a storage page can't be confirmed, so it must not be proven absent. */
+    public void testTerminatorSplitAcrossPagesIsNotProvenAbsent() {
+        for (String terminator : new String[] { "\u0085", "\u2028", "\u2029" }) {
+            int length = terminator.getBytes(UTF_8).length;
+            for (int cut = 1; cut < length; cut++) {
+                // Pad so exactly `cut` bytes of the terminator land at the end of the first storage page.
+                int pad = PageCacheRecycler.PAGE_SIZE_IN_BYTES - cut;
+                try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(2)) {
+                    builder.appendBytesRef(new BytesRef("x".repeat(pad)));
+                    builder.appendBytesRef(new BytesRef(terminator));
+                    try (BytesRefBlock block = builder.build().asBlock()) {
+                        assertFalse("cut=" + cut, ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(block));
+                    }
+                }
+            }
+        }
+    }
+
+    /** Only vectors that expose their backing pages can be proven; everything else must answer "unknown". */
+    public void testProvablyHasNoLineTerminatorsIsUnknownWithoutBackingPages() {
+        try (BytesRefBlock constant = blockFactory().newConstantBytesRefBlockWith(new BytesRef("host/path"), 3)) {
+            assertFalse(ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(constant));
+        }
+        try (
+            BytesRefBlock nulls = blockFactory().newBytesRefBlockBuilder(2).appendNull().appendBytesRef(new BytesRef("host/path")).build()
+        ) {
+            assertFalse(ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(nulls));
+        }
+    }
+
+    /** Skipping the per-row scan is only allowed to change the cost, never the answer, when the caller's claim holds. */
+    public void testProcessWithNoLineTerminatorsClaimAgreesWithDefault() {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        BytesRef newStr = new BytesRef("$1");
+        ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStr);
+        assertNotNull(idiom);
+        for (int i = 0; i < 1000; i++) {
+            BytesRef input = new BytesRef(randomUrlInput().replaceAll("[\\n\\r\u0085\u2028\u2029]", ""));
+            assertThat(
+                ReplaceCaptureUntilDelimiter.process(input, idiom, true),
+                equalTo(ReplaceCaptureUntilDelimiter.process(input, idiom))
+            );
         }
     }
 

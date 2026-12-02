@@ -10,9 +10,12 @@ package org.elasticsearch.compute.aggregation.blockhash;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.aggregation.GroupRuns;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
@@ -44,7 +47,7 @@ public class BlockHashRunsTests extends ComputeTestCase {
 
     @ParametersFactory
     public static List<Object[]> params() {
-        return List.of(new Object[] { ElementType.INT }, new Object[] { ElementType.LONG });
+        return List.of(new Object[] { ElementType.INT }, new Object[] { ElementType.LONG }, new Object[] { ElementType.BYTES_REF });
     }
 
     /** The long key of the int key {@code k}: far outside the int range, equal exactly when the int keys are equal. */
@@ -61,10 +64,16 @@ public class BlockHashRunsTests extends ComputeTestCase {
         return LONG_BASE + key * LONG_STRIDE;
     }
 
+    /** The bytes key of the int key {@code k}: equal exactly when the int keys are equal, and of varying length like a real domain. */
+    private static BytesRef toBytesRefKey(int key) {
+        return new BytesRef("host" + key + ".example." + "x".repeat(Math.floorMod(key, 5)) + ".com");
+    }
+
     private BlockHash newHash() {
         return switch (keyType) {
             case INT -> new IntBlockHash(0, blockFactory());
             case LONG -> new LongBlockHash(0, blockFactory());
+            case BYTES_REF -> new BytesRefBlockHash(0, blockFactory());
             default -> throw new AssertionError(keyType);
         };
     }
@@ -74,6 +83,7 @@ public class BlockHashRunsTests extends ComputeTestCase {
         return switch (hash) {
             case IntBlockHash h -> h.scannedRows();
             case LongBlockHash h -> h.scannedRows();
+            case BytesRefBlockHash h -> h.scannedRows();
             default -> throw new AssertionError(hash);
         };
     }
@@ -85,6 +95,14 @@ public class BlockHashRunsTests extends ComputeTestCase {
                 Arrays.stream(keys).mapToLong(BlockHashRunsTests::toLongKey).toArray(),
                 keys.length
             ).asBlock();
+            case BYTES_REF -> {
+                try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(keys.length)) {
+                    for (int key : keys) {
+                        builder.appendBytesRef(toBytesRefKey(key));
+                    }
+                    yield builder.build().asBlock();
+                }
+            }
             default -> throw new AssertionError(keyType);
         };
     }
@@ -304,6 +322,11 @@ public class BlockHashRunsTests extends ComputeTestCase {
                     b.appendLong(1).appendNull();
                     b.beginPositionEntry().appendLong(1).appendLong(2).endPositionEntry();
                     b.appendLong(2);
+                }
+                case BytesRefBlock.Builder b -> {
+                    b.appendBytesRef(toBytesRefKey(1)).appendNull();
+                    b.beginPositionEntry().appendBytesRef(toBytesRefKey(1)).appendBytesRef(toBytesRefKey(2)).endPositionEntry();
+                    b.appendBytesRef(toBytesRefKey(2));
                 }
                 default -> throw new AssertionError(builder);
             }

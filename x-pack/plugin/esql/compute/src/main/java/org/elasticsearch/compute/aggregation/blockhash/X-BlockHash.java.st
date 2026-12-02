@@ -48,6 +48,9 @@ $if(partitioned)$
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.PartitionedHashTable;
 $endif$
+$if(BytesRef)$
+import java.util.Arrays;
+$endif$
 import java.util.BitSet;
 // end generated imports
 
@@ -159,7 +162,12 @@ $if(hasVector)$
             return;
         }
 $if(runs)$
+$if(BytesRef)$
+        // A constant vector is one hash probe already, and a dense ordinal vector hashes its dictionary once instead of its rows.
+        if (vector.getPositionCount() > 0 && vector.isConstant() == false && vector.asOrdinals() == null) {
+$else$
         if (vector.getPositionCount() > 0) {
+$endif$
             addRuns(vector, addInput);
             return;
         }
@@ -240,10 +248,27 @@ $if(runs)$
         }
         runs.reset();
         int positions = vector.getPositionCount();
+$if(BytesRef)$
+        // Both scratches only point into the vector, so comparing a key with the previous one copies nothing.
+        BytesRef scratch = new BytesRef();
+        BytesRef prev = new BytesRef();
+        {
+            BytesRef first = vector.getBytesRef(0, scratch);
+            prev.bytes = first.bytes;
+            prev.offset = first.offset;
+            prev.length = first.length;
+        }
+$else$
         $type$ prev = vector.get$Type$(0);
+$endif$
         for (int i = 1; i < positions; i++) {
+$if(BytesRef)$
+            BytesRef v = vector.getBytesRef(i, scratch);
+            if (v.length != prev.length || Arrays.equals(v.bytes, v.offset, v.offset + v.length, prev.bytes, prev.offset, prev.offset + prev.length) == false) {
+$else$
             $type$ v = vector.get$Type$(i);
             if (v != prev) {
+$endif$
                 runs.appendRunEnd(i);
                 final int completedRuns = runs.runCount();
                 // The run that starts at i is open, so even if every remaining row extends it the page ends with at least one
@@ -255,7 +280,13 @@ $if(runs)$
                     addRowByRow(vector, addInput);
                     return;
                 }
+$if(BytesRef)$
+                prev.bytes = v.bytes;
+                prev.offset = v.offset;
+                prev.length = v.length;
+$else$
                 prev = v;
+$endif$
             }
         }
         runs.appendRunEnd(positions);
@@ -267,7 +298,11 @@ $if(runs)$
         }
         runPages++;
         for (int run = 0; run < runCount; run++) {
+$if(BytesRef)$
+            runs.setGroupId(run, Math.toIntExact(hashOrdToGroupNullReserved(hash.add(vector.getBytesRef(runs.start(run), scratch)))));
+$else$
             runs.setGroupId(run, Math.toIntExact(hashOrdToGroupNullReserved(hash.add(vector.get$Type$(runs.start(run))))));
+$endif$
         }
         try {
             addInput.addRuns(0, runs);

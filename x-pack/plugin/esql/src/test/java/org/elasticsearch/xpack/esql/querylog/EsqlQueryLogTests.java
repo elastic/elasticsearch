@@ -353,11 +353,33 @@ public class EsqlQueryLogTests extends ESTestCase {
 
     /** Planning CPU is always logged, and each split discovery field only when it is not zero, as the profile writes them. */
     public void testProducerLogsPlanningAndSplitDiscovery() {
-        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        executionInfo.markEndQuery();
         long planningCpu = randomLongBetween(1, 1_000_000);
         long splitDiscovery = randomBoolean() ? 0 : randomLongBetween(1, 1_000_000);
         long splitDiscoveryCpu = randomBoolean() ? 0 : randomLongBetween(1, 1_000_000);
+
+        ESLogMessage msg = logPlanningAndSplitDiscovery(planningCpu, splitDiscovery, splitDiscoveryCpu);
+
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo(Long.toString(planningCpu)));
+        assertThat(
+            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY),
+            splitDiscovery == 0 ? nullValue() : equalTo(Long.toString(splitDiscovery))
+        );
+        assertThat(
+            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU),
+            splitDiscoveryCpu == 0 ? nullValue() : equalTo(Long.toString(splitDiscoveryCpu))
+        );
+    }
+
+    /** Planning CPU is logged even when it is zero, as where thread CPU time is unsupported. */
+    public void testProducerLogsZeroPlanningCpu() {
+        ESLogMessage msg = logPlanningAndSplitDiscovery(0, 0, 0);
+
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo("0"));
+    }
+
+    private static ESLogMessage logPlanningAndSplitDiscovery(long planningCpu, long splitDiscovery, long splitDiscoveryCpu) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.markEndQuery();
         executionInfo.queryProfile().planningCpuNanos(planningCpu);
         executionInfo.queryProfile().addSplitDiscoveryNanos(splitDiscovery);
         executionInfo.queryProfile().addSplitDiscoveryCpuNanos(splitDiscoveryCpu);
@@ -369,22 +391,8 @@ public class EsqlQueryLogTests extends ESTestCase {
             new PageStreamPublisher(),
             () -> result
         ).build(ActionResponse.Empty.INSTANCE);
-
-        ESLogMessage msg = new EsqlLogProducer().produce(
-            context,
-            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
-            ToXContent.EMPTY_PARAMS
-        ).orElseThrow();
-
-        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo(Long.toString(planningCpu)));
-        assertThat(
-            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY),
-            splitDiscovery == 0 ? nullValue() : equalTo(Long.toString(splitDiscovery))
-        );
-        assertThat(
-            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU),
-            splitDiscoveryCpu == 0 ? nullValue() : equalTo(Long.toString(splitDiscoveryCpu))
-        );
+        return new EsqlLogProducer().produce(context, new ActionLoggingFields(new ActionLoggingFieldsContext()) {}, ToXContent.EMPTY_PARAMS)
+            .orElseThrow();
     }
 
     /** The datasets and data sources a query read are logged sorted, each once. */

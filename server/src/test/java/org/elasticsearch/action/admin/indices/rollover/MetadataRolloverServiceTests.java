@@ -41,7 +41,9 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettingProviders;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
@@ -601,6 +603,89 @@ public class MetadataRolloverServiceTests extends ESTestCase {
             for (String metric : MetadataRolloverService.AUTO_SHARDING_METRIC_NAMES.values()) {
                 assertThat(telemetryPlugin.getLongCounterMeasurement(metric), empty());
             }
+        } finally {
+            testThreadPool.shutdown();
+        }
+    }
+
+    /**
+     * {@code index.slice.enabled} is final per index, so a rollover keeps the value of the write index whatever the template now
+     * resolves to. Otherwise the data stream would mix indices with and without slices.
+     */
+    public void testRolloverDataStreamKeepsSliceEnabledOfWriteIndex() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        for (boolean writeIndexSliceEnabled : new boolean[] { true, false }) {
+            // the template leaves the setting out, agrees with the write index, or disagrees with it
+            for (Boolean templateSliceEnabled : new Boolean[] { null, true, false }) {
+                assertThat(
+                    "write index [" + writeIndexSliceEnabled + "], template [" + templateSliceEnabled + "]",
+                    rolledOverSliceEnabled(writeIndexSliceEnabled, templateSliceEnabled),
+                    equalTo(writeIndexSliceEnabled)
+                );
+            }
+        }
+    }
+
+    /**
+     * Rolls over a data stream whose write index has the given {@code index.slice.enabled} under a template with the given value.
+     *
+     * @param templateSliceEnabled value of {@code index.slice.enabled} in the template, or {@code null} to leave it out
+     * @return {@code index.slice.enabled} of the new backing index
+     */
+    private boolean rolledOverSliceEnabled(boolean writeIndexSliceEnabled, Boolean templateSliceEnabled) throws Exception {
+        final DataStream dataStream = DataStreamTestHelper.randomInstance().promoteDataStream();
+        final Settings.Builder templateSettings = Settings.builder();
+        if (templateSliceEnabled != null) {
+            templateSettings.put(IndexSettings.SLICE_ENABLED.getKey(), templateSliceEnabled);
+        }
+        final ComposableIndexTemplate template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(dataStream.getName() + "*"))
+            .template(Template.builder().settings(templateSettings))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+            .build();
+        final var projectId = randomProjectIdOrDefault();
+        final ProjectMetadata.Builder builder = ProjectMetadata.builder(projectId);
+        builder.put("template", template);
+        for (Index index : dataStream.getIndices()) {
+            final IndexMetadata.Builder indexMetadata = DataStreamTestHelper.getIndexMetadataBuilderForIndex(index);
+            if (index.equals(dataStream.getWriteIndex())) {
+                // a builder cannot be reused after build(), so read the default settings from a separate one
+                final Settings defaults = DataStreamTestHelper.getIndexMetadataBuilderForIndex(index).build().getSettings();
+                indexMetadata.settings(Settings.builder().put(defaults).put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled));
+            }
+            builder.put(indexMetadata);
+        }
+        builder.put(dataStream);
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(builder).build();
+
+        final ThreadPool testThreadPool = new TestThreadPool(getTestName());
+        try {
+            final MetadataRolloverService rolloverService = DataStreamTestHelper.getMetadataRolloverService(
+                dataStream,
+                testThreadPool,
+                Set.of(),
+                xContentRegistry(),
+                new TestTelemetryPlugin().getTelemetryProvider(Settings.EMPTY)
+            );
+            final MetadataRolloverService.RolloverResult result = rolloverService.rolloverClusterState(
+                clusterState.projectState(projectId),
+                dataStream.getName(),
+                null,
+                new CreateIndexRequest("_na_"),
+                Collections.singletonList(new MaxDocsCondition(randomNonNegativeLong())),
+                Instant.now(),
+                false,
+                false,
+                null,
+                null,
+                false
+            );
+            return result.clusterState()
+                .metadata()
+                .getProject(projectId)
+                .index(result.rolloverIndexName())
+                .getSettings()
+                .getAsBoolean(IndexSettings.SLICE_ENABLED.getKey(), false);
         } finally {
             testThreadPool.shutdown();
         }

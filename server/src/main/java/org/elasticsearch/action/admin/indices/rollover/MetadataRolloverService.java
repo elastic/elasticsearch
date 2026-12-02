@@ -411,6 +411,7 @@ public class MetadataRolloverService {
                 createIndexRequest.settings(settingsWithAutoSharding);
             }
 
+            final ComposableIndexTemplate rolloverTemplate = inheritSliceSettings(metadata, dataStream, originalWriteIndex, templateV2);
             var createIndexClusterStateRequest = prepareDataStreamCreateIndexRequest(
                 projectState.projectId(),
                 dataStreamName,
@@ -419,7 +420,7 @@ public class MetadataRolloverService {
                 systemDataStreamDescriptor,
                 now
             );
-            createIndexClusterStateRequest.setMatchingTemplate(templateV2);
+            createIndexClusterStateRequest.setMatchingTemplate(rolloverTemplate);
             newState = createIndexService.applyCreateIndexRequest(
                 projectState.cluster(),
                 createIndexClusterStateRequest,
@@ -463,6 +464,66 @@ public class MetadataRolloverService {
         );
 
         return new RolloverResult(newWriteIndexName, isLazyCreation ? NON_EXISTENT_SOURCE : originalWriteIndex.getName(), newState);
+    }
+
+    /**
+     * {@code index.slice.enabled} is final per index, so a backing index whose value differs from the write index would leave the data
+     * stream mixing indices with and without slices: slice writes would start failing and slice searches would silently skip some
+     * generations. The value can drift from the template through a template change, a snapshot restore or by migrating or adding
+     * indices, so instead of guarding each of those, the next backing index keeps the value of the current write index.
+     * On a mismatch, keep the data stream's custom routing flag for the generated backing index mapping so it agrees with the
+     * routing the stream accepts on writes.
+     */
+    private static ComposableIndexTemplate inheritSliceSettings(
+        ProjectMetadata metadata,
+        DataStream dataStream,
+        @Nullable Index writeIndex,
+        ComposableIndexTemplate template
+    ) {
+        if (writeIndex == null || dataStream.isSystem()) {
+            return template;
+        }
+        final IndexMetadata writeIndexMetadata = metadata.index(writeIndex);
+        if (writeIndexMetadata == null) {
+            return template;
+        }
+        // read the raw values: the setting's own validation rejects a true value when the slice feature flag is off
+        final String key = IndexSettings.SLICE_ENABLED.getKey();
+        final boolean writeIndexSliceEnabled = writeIndexMetadata.getSettings().getAsBoolean(key, false);
+        final boolean templateSliceEnabled = MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates())
+            .getAsBoolean(key, false);
+        if (writeIndexSliceEnabled == templateSliceEnabled) {
+            return template;
+        }
+        final ComposableIndexTemplate override = template.mergeSettings(Settings.builder().put(key, writeIndexSliceEnabled).build());
+        final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = template.getDataStreamTemplate();
+        if (dataStreamTemplate.isAllowCustomRouting() == dataStream.isAllowCustomRouting()) {
+            logger.info(
+                "rolling over data stream [{}]: keeping [{}] at [{}] from the current write index instead of [{}] from the index "
+                    + "template. Create a new data stream to use the template value",
+                dataStream.getName(),
+                key,
+                writeIndexSliceEnabled,
+                templateSliceEnabled
+            );
+            return override;
+        }
+        logger.info(
+            "rolling over data stream [{}]: keeping [{}] at [{}] from the current write index instead of [{}] from the index template, "
+                + "and [allow_custom_routing] at [{}] from the data stream instead of [{}] from the index template. Create a new data "
+                + "stream to use the template values",
+            dataStream.getName(),
+            key,
+            writeIndexSliceEnabled,
+            templateSliceEnabled,
+            dataStream.isAllowCustomRouting(),
+            dataStreamTemplate.isAllowCustomRouting()
+        );
+        return override.toBuilder()
+            .dataStreamTemplate(
+                new ComposableIndexTemplate.DataStreamTemplate(dataStreamTemplate.isHidden(), dataStream.isAllowCustomRouting())
+            )
+            .build();
     }
 
     /**

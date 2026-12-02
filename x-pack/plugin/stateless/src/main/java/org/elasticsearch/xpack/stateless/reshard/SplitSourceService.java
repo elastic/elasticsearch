@@ -395,8 +395,10 @@ public class SplitSourceService {
             throw new AlreadyClosedException("Split source shard " + sourceShard.shardId() + " is closed");
         }
         final var currentSplit = activeTargetRequests.get(sourceShard);
-        // must be set by setupTargetShard, the only caller
-        assert currentSplit != null;
+        // It is possible that `cancelSplits` removes this entry concurrently.
+        if (currentSplit == null) {
+            throw new AlreadyClosedException("Split source shard " + sourceShard.shardId() + " is closed");
+        }
 
         logger.debug("preparing for handoff to {}", targetShardId);
         SubscribableListener<Releasable> withPermits = SubscribableListener.<Void>newForked(

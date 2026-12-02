@@ -76,7 +76,7 @@ public final class NodeSearchLoadCalculator {
         private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
         private final Metadata metadata;
         private final Map<ShardId, SearchCopyDemand> shardDemands;
-        private final Map<ShardId, PerReplicaDemand> perReplicaDemands = new HashMap<>();
+        private Map<ShardId, PerReplicaDemand> perReplicaDemands;
         private final Map<String, NodeState> nodes = new HashMap<>();
         /** Charge actually applied for each active search copy, so a later drop subtracts the same amount. */
         private final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> attributedCharges = new HashMap<>();
@@ -92,9 +92,6 @@ public final class NodeSearchLoadCalculator {
             this.nodeSearchCapacities = nodeSearchCapacities;
             this.metadata = metadata;
             this.shardDemands = shardDemands(searchCopyDemands);
-            for (ShardId shardId : shardDemands.keySet()) {
-                perReplicaDemands.put(shardId, perReplicaDemand(shardId));
-            }
             for (RoutingNode routingNode : routingNodes) {
                 for (ShardRouting shardRouting : routingNode) {
                     if (shardRouting.active() && shardRouting.role() == ShardRouting.Role.SEARCH_ONLY) {
@@ -132,6 +129,9 @@ public final class NodeSearchLoadCalculator {
 
         NodeSearchLoads calculation() {
             if (calculation == null) {
+                for (ClusterInfo.NodeAndShard charged : attributedCharges.keySet()) {
+                    ensurePerReplicaDemand(charged.shardId());
+                }
                 final Map<String, NodeLoad> nodeLoads = Maps.newHashMapWithExpectedSize(nodes.size());
                 for (var entry : nodes.entrySet()) {
                     final NodeState nodeState = entry.getValue();
@@ -140,7 +140,7 @@ public final class NodeSearchLoadCalculator {
                     }
                     nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge, nodeState.threadCharge));
                 }
-                calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands);
+                calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands == null ? Map.of() : perReplicaDemands);
             }
             return calculation;
         }
@@ -176,8 +176,17 @@ public final class NodeSearchLoadCalculator {
         }
 
         private SearchCopyDemand perReplicaShare(ShardId shardId) {
-            final PerReplicaDemand perReplicaDemand = perReplicaDemands.computeIfAbsent(shardId, this::perReplicaDemand);
+            ensurePerReplicaDemand(shardId);
+            final PerReplicaDemand perReplicaDemand = perReplicaDemands.get(shardId);
             return new SearchCopyDemand(perReplicaDemand.cpu(), perReplicaDemand.threads());
+        }
+
+        /** The per-replica share is recorded when a charged search copy needs it */
+        private void ensurePerReplicaDemand(ShardId shardId) {
+            if (perReplicaDemands == null) {
+                perReplicaDemands = new HashMap<>();
+            }
+            perReplicaDemands.computeIfAbsent(shardId, this::perReplicaDemand);
         }
 
         private static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
@@ -204,17 +213,14 @@ public final class NodeSearchLoadCalculator {
         }
 
         /**
-         * {@code index.number_of_replicas} is the configured search-replica count. A count below one has no share to assign, so the
-         * projection is zero rather than dividing by zero.
+         * {@code index.number_of_replicas} is the configured search-replica count
          */
         private PerReplicaDemand perReplicaDemand(ShardId shardId) {
             final SearchCopyDemand demand = shardDemands.get(shardId);
             final double cpu = demand == null ? 0d : demand.cpuDemand();
             final double threads = demand == null ? 0d : demand.threadDemand();
             final int replicas = replicaCount(shardId.getIndex());
-            if (replicas < 1) {
-                return new PerReplicaDemand(0d, 0d);
-            }
+            assert replicas >= 1 : "number_of_replicas [" + replicas + "] for [" + shardId + "] must be at least 1";
             return new PerReplicaDemand(cpu / (double) replicas, threads / (double) replicas);
         }
 

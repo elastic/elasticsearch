@@ -193,44 +193,27 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     /**
-     * Tests a cluster where there is a search copy and no replicas, where one node has not reported a search demand. Since there are
-     * no replicas, we expect the load for this other node to be 0
+     * A search copy whose index has {@code number_of_replicas} below one is not a serverless placement, so the per-replica share is
+     * refused.
      */
     public void testSearchCopyDemandWithNoReplicas() {
         final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
         final String hostingNodeName = randomIdentifier();
         final String reportingNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
-        final SearchCopyDemand reportedSearchCopyDemand = randomSearchcopyDemand();
-        final NodeSearchCapacity hostingNodeSearchCapacity = randomNodeSearchCapacity();
 
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
-            0,
-            Map.of(new ClusterInfo.NodeAndShard(reportingNodeName, shardId), reportedSearchCopyDemand),
-            Map.of(hostingNodeName, hostingNodeSearchCapacity),
-            indexMetadata,
-            buildPrimary(indexMetadata, 0, randomIdentifier()),
-            buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
-            buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
+        expectThrows(
+            AssertionError.class,
+            () -> calculate(
+                0,
+                Map.of(new ClusterInfo.NodeAndShard(reportingNodeName, shardId), randomSearchcopyDemand()),
+                Map.of(hostingNodeName, randomNodeSearchCapacity()),
+                indexMetadata,
+                buildPrimary(indexMetadata, 0, randomIdentifier()),
+                buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
+                buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
+            )
         );
-
-        // There are no replicas to divide by, so the unmeasured copy and the average stay zero
-        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
-        assertThat(perReplicaDemand.cpu(), equalTo(0d));
-        assertThat(perReplicaDemand.threads(), equalTo(0d));
-
-        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeSearchLoads.nodeLoads().get(hostingNodeName);
-        assertThat(hostingNodeLoad.cpuCharge(), equalTo(0d));
-        assertThat(hostingNodeLoad.threadCharge(), equalTo(0d));
-        assertThat(hostingNodeLoad.utilCpu(), equalTo(0d / hostingNodeSearchCapacity.nodeCompute()));
-        assertThat(hostingNodeLoad.utilThreads(), equalTo(0d / hostingNodeSearchCapacity.threadBudget()));
-
-        // The reporting node hosts a started search copy, so it is charged the demand it reported. It has no capacity.
-        final NodeSearchLoadCalculator.NodeLoad reportingNodeLoad = nodeSearchLoads.nodeLoads().get(reportingNodeName);
-        assertThat(reportingNodeLoad.cpuCharge(), equalTo(reportedSearchCopyDemand.cpuDemand()));
-        assertThat(reportingNodeLoad.threadCharge(), equalTo(reportedSearchCopyDemand.threadDemand()));
-        assertThat(reportingNodeLoad.utilCpu(), nullValue());
-        assertThat(reportingNodeLoad.utilThreads(), nullValue());
     }
 
     /**

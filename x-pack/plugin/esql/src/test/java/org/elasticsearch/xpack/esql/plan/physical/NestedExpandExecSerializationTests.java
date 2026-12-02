@@ -23,6 +23,7 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.elasticsearch.xpack.esql.plan.logical.NestedExpandSerializationTests.analyzedExpand;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSerializationTests<NestedExpandExec> {
@@ -31,7 +32,7 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
         Source source = randomSource();
         PhysicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpandExec(source, child, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
+        return new NestedExpandExec(source, child, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size), null);
     }
 
     @Override
@@ -52,7 +53,7 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpandExec(instance.source(), child, path, expanded, paths);
+        return new NestedExpandExec(instance.source(), child, path, expanded, paths, null);
     }
 
     @Override
@@ -68,9 +69,25 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
         }
     }
 
+    public void testEstimatedRowSizeIsNotSent() throws IOException {
+        PhysicalPlan child = randomChild(0);
+        NestedExpandExec instance = new NestedExpandExec(Source.EMPTY, child, "items", List.of(), List.of(), between(1, 1000));
+
+        NestedExpandExec copy = copyInstance(instance);
+
+        assertThat(copy, equalTo(new NestedExpandExec(Source.EMPTY, child, "items", List.of(), List.of(), null)));
+    }
+
     public void testRoundTripsAChildTheExpansionConverts() throws IOException {
         NestedExpand logical = analyzedExpand("FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x | LIMIT 10");
-        NestedExpandExec exec = new NestedExpandExec(logical.source(), randomChild(0), logical.path(), logical.expanded(), logical.paths());
+        NestedExpandExec exec = new NestedExpandExec(
+            logical.source(),
+            randomChild(0),
+            logical.path(),
+            logical.expanded(),
+            logical.paths(),
+            null
+        );
         Attribute converted = exec.expanded().stream().filter(a -> a.name().contains("converted_to")).findFirst().orElseThrow();
         assertThat(((FieldAttribute) converted).field(), instanceOf(UnionTypeEsField.class));
         SerializationTestUtils.assertSerialization(exec);

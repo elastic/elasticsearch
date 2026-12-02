@@ -748,26 +748,19 @@ final class ColumnChunkPrefetcher {
     }
 
     /**
-     * Assembles a {@link PrefetchedChunks} from the coalesced read result. Heap buffers stay heap;
-     * {@link ByteBuffer#slice()} normalizes position so {@code PrefetchedSource} can treat
-     * {@code offsetInChunk} as 0-based.
+     * Assembles a {@link PrefetchedChunks} with one indexed chunk per merged read. Heap buffers
+     * stay heap and the coalesced reader normalizes each buffer's position.
      */
     private static PrefetchedChunks buildPrefetched(CoalescedRangeReader.CoalescedRangeResult fetched) {
-        // Keyed by file offset. Column chunks in a valid Parquet file have unique start positions;
-        // duplicate offsets would indicate a corrupt or pathological file, where the longest range wins.
         NavigableMap<Long, PrefetchedChunk> prefetched = new TreeMap<>();
         try {
-            for (var entry : fetched.ranges().entrySet()) {
-                CoalescedRangeReader.ByteRange range = entry.getKey();
-                // CoalescedRangeReader delivers slices with position == relativeOffset within the
-                // merged range, not 0. PrefetchedSource.slice() treats offsetInChunk as a 0-based
-                // index into chunk.data(), so normalise position here via slice().
-                ByteBuffer data = entry.getValue().slice();
-                prefetched.merge(
+            for (CoalescedRangeReader.MergedBuffer merged : fetched.mergedRanges()) {
+                CoalescedRangeReader.MergedRange range = merged.range();
+                PrefetchedChunk previous = prefetched.put(
                     range.offset(),
-                    new PrefetchedChunk(range.offset(), range.length(), data),
-                    (a, b) -> a.length() >= b.length() ? a : b
+                    new PrefetchedChunk(range.offset(), range.length(), merged.data())
                 );
+                assert previous == null : "coalesced ranges must have unique start offsets";
             }
         } catch (Throwable t) {
             // Release the read result before re-throwing so the caller sees a clean failure with

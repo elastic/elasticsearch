@@ -61,7 +61,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
@@ -135,11 +134,12 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
             // col_a and col_b coalesce into one 160-byte read [100, 260)
             assertEquals(HeapFootprint.byteArrayBytes(160), breaker.getUsed());
             NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> result = prefetched.chunks();
-            assertThat(result.size(), greaterThanOrEqualTo(2));
+            assertEquals(1, result.size());
 
             ColumnChunkPrefetcher.PrefetchedChunk chunkA = result.get(100L);
             assertThat(chunkA, notNullValue());
             assertThat(chunkA.covers(100, 50), equalTo(true));
+            assertThat(chunkA.covers(200, 60), equalTo(true));
             byte[] expected = new byte[50];
             System.arraycopy(fileData, 100, expected, 0, 50);
             byte[] actual = new byte[50];
@@ -892,7 +892,7 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         try {
             assertThat(breaker.getUsed(), equalTo(buffered));
             assertThat(gets, equalTo(expectedGets));
-            assertThat(sync.chunks().keySet(), equalTo(Set.of(1000L, 65_000L, 70_000L, 134_000L)));
+            assertThat(sync.chunks().keySet(), equalTo(Set.of(1000L, 65_000L, 134_000L)));
         } finally {
             sync.release().close();
         }
@@ -992,8 +992,92 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         }
     }
 
-    /** Pages sharing an offset (corrupt OffsetIndex) are all served by the longest, whatever order the read returns them in. */
-    public void testFilteredFetchKeepsLongestRangeAtSharedOffset() {
+    public void testFilteredManySmallPagesRetainOneChunkPerMergedRead() throws Exception {
+        int pageCount = 101;
+        int pageSize = 10;
+        long firstOffset = 1000;
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", firstOffset, pageCount * pageSize));
+        block.setRowCount(pageCount);
+        PageLocation[] pages = new PageLocation[pageCount];
+        for (int p = 0; p < pageCount; p++) {
+            pages[p] = new PageLocation(firstOffset + (long) p * pageSize, pageSize, p);
+        }
+        AtomicInteger reads = new AtomicInteger();
+        StorageObject storage = new TestStorageObject() {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                reads.incrementAndGet();
+                byte[] data = new byte[(int) length];
+                for (int i = 0; i < data.length; i++) {
+                    data[i] = (byte) ((position + i) & 0xFF);
+                }
+                return new ByteArrayInputStream(data);
+            }
+        };
+        RowRanges selected = RowRanges.of(0, pageCount - 1L, pageCount);
+        try (PreloadedRowGroupMetadata metadata = offsetIndexMetadata(block, pages)) {
+            ColumnChunkPrefetcher.PrefetchedChunks sync = ColumnChunkPrefetcher.fetchSync(
+                storage,
+                block,
+                Set.of("col"),
+                selected,
+                metadata,
+                0,
+                pageCount,
+                breaker
+            );
+            try {
+                assertEquals(1, reads.get());
+                assertMergedPageCoverage(sync, firstOffset, pageSize, pageCount - 1);
+            } finally {
+                sync.release().close();
+            }
+            assertEquals(0L, breaker.getUsed());
+
+            ColumnChunkPrefetcher.PrefetchedChunks async = ColumnChunkPrefetcher.prefetchAsync(
+                storage,
+                block,
+                Set.of("col"),
+                selected,
+                metadata,
+                0,
+                pageCount,
+                breaker
+            ).get();
+            try {
+                assertEquals(2, reads.get());
+                assertMergedPageCoverage(async, firstOffset, pageSize, pageCount - 1);
+            } finally {
+                async.release().close();
+            }
+            assertEquals(0L, breaker.getUsed());
+        }
+    }
+
+    private static void assertMergedPageCoverage(
+        ColumnChunkPrefetcher.PrefetchedChunks fetched,
+        long firstOffset,
+        int pageSize,
+        int selectedPages
+    ) {
+        assertEquals(1, fetched.chunks().size());
+        for (int page : new int[] { 0, selectedPages / 2, selectedPages - 1 }) {
+            long pageOffset = firstOffset + (long) page * pageSize;
+            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = fetched.chunks().floorEntry(pageOffset);
+            assertNotNull(entry);
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
+            assertTrue(chunk.covers(pageOffset, pageSize));
+            int offsetInChunk = Math.toIntExact(pageOffset - chunk.offset());
+            assertEquals((byte) (pageOffset & 0xFF), chunk.data().get(chunk.data().position() + offsetInChunk));
+            assertEquals(
+                (byte) ((pageOffset + pageSize - 1) & 0xFF),
+                chunk.data().get(chunk.data().position() + offsetInChunk + pageSize - 1)
+            );
+        }
+    }
+
+    /** Pages sharing an offset in a corrupt OffsetIndex are represented by one covering merged buffer. */
+    public void testFilteredFetchCoalescesSharedOffsetRanges() {
         BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 400));
         try (
             PreloadedRowGroupMetadata metadata = offsetIndexMetadata(
@@ -1015,6 +1099,7 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
                 breaker
             );
             try {
+                assertEquals(1, fetched.chunks().size());
                 assertEquals(300, fetched.chunks().get(1000L).length());
             } finally {
                 fetched.release().close();

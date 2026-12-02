@@ -15,7 +15,6 @@ setup:
           settings:
             index.mode: columnar
             index.number_of_shards: 1
-            index.number_of_replicas: 0
             index.mapping.source.mode: synthetic
           mappings:
             properties:
@@ -29,7 +28,6 @@ setup:
           settings:
             index.mode: columnar
             index.number_of_shards: 1
-            index.number_of_replicas: 0
             index.mapping.source.mode: columnar_stored
           mappings:
             properties:
@@ -98,10 +96,11 @@ setup:
   - match: { _source.lng: [ 5, 4, 3, 4, 5 ] }
 
   - do:
-      indices.segments:
+      indices.stats:
         index: synthetic,stored
-  - match: { indices.synthetic.shards.0.0.num_search_segments: 2 }
-  - match: { indices.stored.shards.0.0.num_search_segments: 2 }
+        metric: segments
+  - match: { indices.synthetic.primaries.segments.count: 2 }
+  - match: { indices.stored.primaries.segments.count: 2 }
 
   - do:
       indices.forcemerge:
@@ -109,10 +108,11 @@ setup:
         max_num_segments: 1
 
   - do:
-      indices.segments:
+      indices.stats:
         index: synthetic,stored
-  - match: { indices.synthetic.shards.0.0.num_search_segments: 1 }
-  - match: { indices.stored.shards.0.0.num_search_segments: 1 }
+        metric: segments
+  - match: { indices.synthetic.primaries.segments.count: 1 }
+  - match: { indices.stored.primaries.segments.count: 1 }
 
   - do:
       search:

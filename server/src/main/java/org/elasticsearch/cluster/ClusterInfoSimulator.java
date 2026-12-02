@@ -24,6 +24,7 @@ import org.elasticsearch.index.shard.ShardId;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -45,11 +46,15 @@ public class ClusterInfoSimulator {
     private final Map<String, NodeHeapMetrics> initialNodeHeapMetrics;
     private final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
+    /** Seeded from the routing table in the constructor, then moved only by {@link #simulateShardStarted}. */
+    private final List<RoutingDerivedMetric> derivedMetrics;
     private final ShardMovementWriteLoadSimulator shardMovementWriteLoadSimulator;
     private final ShardMoveNodeCacheCommitmentSimulator shardMoveNodeCacheCommitmentSimulator;
 
     public ClusterInfoSimulator(RoutingAllocation allocation) {
         this.allocation = allocation;
+        // Metrics are seeded from allocation.routingNodes() here, before any shard start is simulated.
+        this.derivedMetrics = List.of();
         this.leastAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeLeastAvailableDiskUsages());
         this.mostAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeMostAvailableDiskUsages());
         this.shardSizes = new CopyOnFirstWriteMap<>(allocation.clusterInfo().shardSizes);
@@ -108,7 +113,17 @@ public class ClusterInfoSimulator {
      */
     public void simulateShardStarted(ShardRouting shard) {
         assert shard.initializing() : "expected an initializing shard, but got: " + shard;
+        simulateShardStartedDeltas(shard);
+        for (RoutingDerivedMetric derivedMetric : derivedMetrics) {
+            derivedMetric.onShardStarted(shard);
+        }
+    }
 
+    /**
+     * Simulates a shard start for the metrics that can only be moved by deltas. The {@link RoutingDerivedMetric}s are not updated, so
+     * this is for shard starts that the routing table already reflected when this simulator was created.
+     */
+    public void simulateShardStartedDeltas(ShardRouting shard) {
         var project = allocation.metadata().projectFor(shard.index());
         var size = getExpectedShardSize(
             shard,
@@ -255,11 +270,12 @@ public class ClusterInfoSimulator {
                 .moveToStarted(expectedShardSize)
                 .relocate(startedShard.currentNodeId(), expectedShardSize, recoveryPriority)
                 .getTargetRelocatingShard();
-            simulateShardStarted(relocatingShard);
+            // the shard is already active in the routing table, so the routing-derived metrics already account for it
+            simulateShardStartedDeltas(relocatingShard);
         } else {
             final var initializingShard = startedShard.moveToUnassigned(new UnassignedInfo(REINITIALIZED, "simulation"), recoveryPriority)
                 .initialize(startedShard.currentNodeId(), null, expectedShardSize);
-            simulateShardStarted(initializingShard);
+            simulateShardStartedDeltas(initializingShard);
         }
     }
 

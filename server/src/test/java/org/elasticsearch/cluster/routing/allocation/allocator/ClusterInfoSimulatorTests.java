@@ -762,7 +762,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         {
             final ArgumentCaptor<ShardRouting> shardCaptor = ArgumentCaptor.forClass(ShardRouting.class);
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, null);
-            verify(clusterInfoSimulator).simulateShardStarted(shardCaptor.capture());
+            verify(clusterInfoSimulator).simulateShardStartedDeltas(shardCaptor.capture());
             final var captureShard = shardCaptor.getValue();
             assertTrue(captureShard.initializing());
             assertNull(captureShard.relocatingNodeId());
@@ -777,7 +777,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
             final ArgumentCaptor<ShardRouting> shardCaptor = ArgumentCaptor.forClass(ShardRouting.class);
             final String sourceNodeId = randomIdentifier();
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, sourceNodeId);
-            verify(clusterInfoSimulator).simulateShardStarted(shardCaptor.capture());
+            verify(clusterInfoSimulator).simulateShardStartedDeltas(shardCaptor.capture());
             final var captureShard = shardCaptor.getValue();
             assertTrue(captureShard.initializing());
             assertThat(captureShard.relocatingNodeId(), equalTo(sourceNodeId));

@@ -48,7 +48,8 @@ import static org.elasticsearch.compute.operator.DriverStatus.ESQL_DRIVER_NANOS;
  *                  TODO: Lookup join streaming reads are not included yet here.
  * @param externalBytesRead The part of {@code bytesRead} that external-source operators pulled from external storage:
  *                          no Lucene and no planner reads. Summed from the operator statuses, so it does not depend on
- *                          {@code driverProfiles} being collected.
+ *                          {@code driverProfiles} being collected. From a node that predates it, it is summed from
+ *                          that node's {@code driverProfiles}, so 0 when the query is not profiled.
  *                          TODO: deferred column extraction does not meter its reads, here or in {@code bytesRead}.
  * @param readNanos Total wall time format readers spent reading on producer threads, in nanoseconds.
  *                  Lucene contributes 0; only external-source operators populate this.
@@ -215,6 +216,11 @@ public record DriverCompletionInfo(
         );
     }
 
+    /** What {@code o} read from external storage: only external-source operators report a status of this kind. */
+    private static long externalBytesReadBy(OperatorStatus o) {
+        return o.status() instanceof CapturingExternalSourceStatus ? o.bytesRead() : 0;
+    }
+
     /**
      * Build a {@link DriverCompletionInfo} for many drivers including their profile output.
      *
@@ -257,9 +263,7 @@ public record DriverCompletionInfo(
                 valuesLoaded += o.valuesLoaded();
                 rowsEmitted += o.rowsEmitted();
                 bytesRead += o.bytesRead();
-                if (o.status() instanceof CapturingExternalSourceStatus) {
-                    externalBytesRead += o.bytesRead();
-                }
+                externalBytesRead += externalBytesReadBy(o);
                 readNanos += o.readNanos();
                 readCpuNanos += o.readCpuNanos();
             }
@@ -323,9 +327,7 @@ public record DriverCompletionInfo(
                 valuesLoaded += o.valuesLoaded();
                 rowsEmitted += o.rowsEmitted();
                 bytesRead += o.bytesRead();
-                if (o.status() instanceof CapturingExternalSourceStatus) {
-                    externalBytesRead += o.bytesRead();
-                }
+                externalBytesRead += externalBytesReadBy(o);
                 readNanos += o.readNanos();
                 readCpuNanos += o.readCpuNanos();
             }
@@ -482,7 +484,10 @@ public record DriverCompletionInfo(
         if (in.getTransportVersion().supports(SEARCH_LOAD_REPORT)) {
             searchLoad = new SearchLoadMetrics(in.readVLong(), in.readVLong(), in.readVLong());
         }
-        long externalBytesRead = in.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED) ? in.readVLong() : 0;
+        // An older node did not roll it up, but its profiles tell, and they are there whenever bytes_scanned is shown.
+        long externalBytesRead = in.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)
+            ? in.readVLong()
+            : driverProfiles.stream().flatMap(p -> p.operators().stream()).mapToLong(DriverCompletionInfo::externalBytesReadBy).sum();
         return new DriverCompletionInfo(
             documentsFound,
             valuesLoaded,

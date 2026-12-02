@@ -123,6 +123,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     /**
      * Bytes external-source operators actually read from storage, on every node of the query. Reflects pruning,
      * projection and early termination; excludes Lucene and planning reads (see {@link #externalPlanningBytesRead}).
+     * Also excludes, as they are not metered, the columns {@code ExternalFieldExtractOperator} reads after a TopN.
      */
     private final AtomicLong bytesScanned;
     /** Time elapsed discovering external splits (external source footer/metadata reads) */

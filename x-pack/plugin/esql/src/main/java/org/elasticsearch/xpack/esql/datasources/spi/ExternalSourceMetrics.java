@@ -117,11 +117,8 @@ public final class ExternalSourceMetrics {
     /** Number of files discovered by external-source listing per resolved path (a query may resolve several). */
     public static final String DISCOVERY_FILES_SCANNED = "es.esql.datasources.discovery.files_scanned.histogram";
 
-    /**
-     * Total size of the files found by external-source listing per resolved path (a query may resolve several). Despite
-     * the name these are listed, not read, bytes; the phone-home counterpart is {@code datasources.discovery.bytes_listed}.
-     */
-    public static final String DISCOVERY_BYTES_SCANNED = "es.esql.datasources.discovery.bytes_scanned.histogram";
+    /** Total size of the files found by external-source listing per resolved path (a query may resolve several): not bytes read. */
+    public static final String DISCOVERY_BYTES_LISTED = "es.esql.datasources.discovery.bytes_listed.histogram";
 
     /**
      * External-source discovery attempts that failed to resolve, dimensioned by {@link #TYPE_ATTRIBUTE},
@@ -384,7 +381,7 @@ public final class ExternalSourceMetrics {
     private final LongHistogram queryTimeToFirstRow;
     private final LongHistogram discoveryDuration;
     private final LongHistogram discoveryFilesScanned;
-    private final LongHistogram discoveryBytesScanned;
+    private final LongHistogram discoveryBytesListed;
     private final LongCounter discoveryFailuresTotal;
     private final LongCounter parseRowsTotal;
     private final LongHistogram parseDuration;
@@ -488,8 +485,8 @@ public final class ExternalSourceMetrics {
             "Files discovered by ES|QL external-data-source listing for one query",
             "unit"
         );
-        this.discoveryBytesScanned = meterRegistry.registerLongHistogram(
-            DISCOVERY_BYTES_SCANNED,
+        this.discoveryBytesListed = meterRegistry.registerLongHistogram(
+            DISCOVERY_BYTES_LISTED,
             "Total size of the files listed (not bytes read) by ES|QL external-data-source listing for one query",
             "bytes"
         );
@@ -778,7 +775,7 @@ public final class ExternalSourceMetrics {
             Map<String, Object> attributes = typeSchemaResolutionAttrs(scheme, schemaResolution, truncated);
             discoveryDuration.record(Math.max(0L, durationMillis), attributes);
             discoveryFilesScanned.record(Math.max(0L, filesScanned), attributes);
-            discoveryBytesScanned.record(Math.max(0L, bytesListed), attributes);
+            discoveryBytesListed.record(Math.max(0L, bytesListed), attributes);
             if (usageAccumulator != null) {
                 usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesListed);
             }

@@ -285,10 +285,10 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         // --- discovery (coordinator), multi-file listing path ---
         Measurement filesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_FILES_SCANNED), "local");
         assertThat("discovery.files_scanned must record the two-file listing", filesScanned.getLong(), equalTo(2L));
-        Measurement bytesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED), "local");
+        Measurement bytesListed = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_LISTED), "local");
         assertThat(
-            "discovery.bytes_scanned must be the size of the two listed files",
-            bytesScanned.getLong(),
+            "discovery.bytes_listed must be the size of the two listed files",
+            bytesListed.getLong(),
             equalTo(Files.size(dir.resolve("part-1.csv")) + Files.size(dir.resolve("part-2.csv")))
         );
         assertThat(
@@ -1527,7 +1527,7 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
     private void assertNoSchemeAttribute() {
         for (String name : List.of(
             ExternalSourceMetrics.DISCOVERY_FILES_SCANNED,
-            ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED,
+            ExternalSourceMetrics.DISCOVERY_BYTES_LISTED,
             ExternalSourceMetrics.DISCOVERY_DURATION,
             ExternalSourceMetrics.PARSE_ROWS_TOTAL,
             ExternalSourceMetrics.PARSE_DURATION,

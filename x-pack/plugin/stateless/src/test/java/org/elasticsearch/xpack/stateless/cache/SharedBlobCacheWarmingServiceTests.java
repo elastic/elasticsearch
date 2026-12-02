@@ -109,6 +109,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -212,15 +213,24 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
-    private static class InMemoryBlobUploadSource extends AbstractRefCounted implements BlobUploadSource {
+    /// The bytes are derived from `seed` rather than kept on heap.
+    private static class SeededBlobUploadSource extends AbstractRefCounted implements BlobUploadSource {
         private final ShardId shardId;
         private final MergeBlob blob;
-        private final byte[] bytes;
+        private final long seed;
+        private final int size;
 
-        InMemoryBlobUploadSource(ShardId shardId, long primaryTerm, byte[] bytes) {
+        SeededBlobUploadSource(ShardId shardId, long primaryTerm, long seed, int size) {
             this.shardId = shardId;
             this.blob = new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), primaryTerm);
-            this.bytes = bytes;
+            this.seed = seed;
+            this.size = size;
+        }
+
+        byte[] bytes() {
+            final var bytes = new byte[size];
+            new Random(seed).nextBytes(bytes);
+            return bytes;
         }
 
         @Override
@@ -238,7 +248,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
         @Override
         public long length() {
-            return bytes.length;
+            return size;
         }
 
         @Override
@@ -258,15 +268,19 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
         @Override
         public void getBytesByRange(long offset, long length, OutputStream output) throws IOException {
-            output.write(bytes, Math.toIntExact(offset), Math.toIntExact(length));
+            output.write(bytes(), Math.toIntExact(offset), Math.toIntExact(length));
         }
     }
 
     public void testUploadWarmingOfASourceThatIsNotACommit() throws IOException {
         var primaryTerm = randomLongBetween(1, 42);
         try (var fakeNode = createFakeNode(primaryTerm)) {
-            final var bytes = randomByteArrayOfLength(between(1, fakeNode.sharedCacheService.getRegionSize()));
-            final var source = new InMemoryBlobUploadSource(fakeNode.shardId, primaryTerm, bytes);
+            final var source = new SeededBlobUploadSource(
+                fakeNode.shardId,
+                primaryTerm,
+                randomLong(),
+                between(1, fakeNode.sharedCacheService.getRegionSize())
+            );
 
             PlainActionFuture<Void> future = new PlainActionFuture<>();
             fakeNode.warmingService.warmCacheBeforeUpload(source, future);
@@ -274,20 +288,20 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             SharedBlobCacheService<FileCacheKey>.CacheFile cacheFile = fakeNode.sharedCacheService.getCacheFile(
                 new FileCacheKey(fakeNode.shardId, primaryTerm, source.blob().blobName()),
-                bytes.length,
+                source.length(),
                 SharedBlobCacheService.CacheMissHandler.NOOP,
                 randomRegionTimestampMillis()
             );
-            ByteBuffer buffer = ByteBuffer.allocate(bytes.length);
+            ByteBuffer buffer = ByteBuffer.allocate(Math.toIntExact(source.length()));
             assertTrue(cacheFile.tryRead(buffer, 0));
-            assertArrayEquals(bytes, buffer.array());
+            assertArrayEquals(source.bytes(), buffer.array());
         }
     }
 
     public void testUploadWarmingOfAnEmptySourceDoesNothing() throws IOException {
         var primaryTerm = randomLongBetween(1, 42);
         try (var fakeNode = createFakeNode(primaryTerm)) {
-            final var source = new InMemoryBlobUploadSource(fakeNode.shardId, primaryTerm, new byte[0]);
+            final var source = new SeededBlobUploadSource(fakeNode.shardId, primaryTerm, randomLong(), 0);
 
             PlainActionFuture<Void> future = new PlainActionFuture<>();
             fakeNode.warmingService.warmCacheBeforeUpload(source, future);

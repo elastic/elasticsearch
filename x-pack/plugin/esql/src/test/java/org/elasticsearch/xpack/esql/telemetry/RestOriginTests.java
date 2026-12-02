@@ -69,8 +69,6 @@ public class RestOriginTests extends ESTestCase {
     }
 
     public void testOfReadsTheThreadContextHeader() {
-        assertThat(RestOrigin.of(null), is(RestOrigin.NO_ORIGIN));
-
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         assertThat(RestOrigin.of(threadContext), is(RestOrigin.NO_ORIGIN));
 

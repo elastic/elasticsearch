@@ -122,6 +122,8 @@ $$$partition-sample-size$$$
     - The dataset sets `file_sort_by` or `file_order` to a value other than the default.
     - The dataset uses `union_by_name` or `strict` schema resolution.
 
+    A query that reads rows is also bounded by [`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files). That cap counts files kept after partition value filters, case-sensitive `_file.*` LIKE, and closed-range folder filters, not every listed object. Its default is derived from node heap. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
+
 ### Schema resolution [schema-resolution-settings]
 
 These settings control how schemas are combined when a dataset spans multiple files. For concepts and examples, refer to [schema inference](esql-data-federation-schema.md).

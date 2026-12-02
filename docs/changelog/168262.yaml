@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 168262
+summary: Don't gzip small blob uploads to GCS
+type: bug

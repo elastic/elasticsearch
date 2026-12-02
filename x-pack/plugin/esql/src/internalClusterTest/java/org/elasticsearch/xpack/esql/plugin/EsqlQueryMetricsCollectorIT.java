@@ -245,8 +245,7 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * The query log carries every value metering received for the same query, and the total it was billed for, so the two
-     * cannot drift apart.
+     * The query log carries the values metering received for the same query, and the CPU it is billed for.
      */
     public void testQueryLogCarriesMeteredValues() throws Exception {
         assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
@@ -268,20 +267,30 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
             }
             assertThat(lastMetrics, notNullValue());
             Map<String, String> logged = getMessageData(appender.getLastEventAndReset());
-            for (var metered : lastMetrics.entrySet()) {
-                String field = EsqlLogProducer.PROFILE_PREFIX + metered.getKey();
-                assertThat(field, logged.get(field), equalTo(Long.toString(metered.getValue())));
-            }
-            long billed = QueryMetricsListener.totalCpuNanos(lastMetrics);
-            assertThat(billed, greaterThan(0L));
-            assertThat(logged.get(EsqlLogProducer.FQS_NANOS_FIELD), equalTo(Long.toString(billed)));
-            assertThat(logged.get(EsqlLogProducer.OUTCOME_FIELD), equalTo("success"));
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.PLANNING_CPU_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.CPU_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_CPU_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.DRIVER_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_NANOS);
+            assertLoggedMatchesBilled(logged, QueryMetricsListener.BYTES_READ);
+            long billedCpu = lastMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS) + lastMetrics.get(
+                QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS
+            ) + lastMetrics.get(QueryMetricsListener.CPU_NANOS) + lastMetrics.get(QueryMetricsListener.READ_CPU_NANOS);
+            assertThat(logged.get(EsqlLogProducer.PROFILE_PREFIX + "fqs_nanos"), equalTo(Long.toString(billedCpu)));
         } finally {
             ActivityLoggingUtils.disableLoggers();
             Loggers.removeAppender(queryLog, appender);
             appender.stop();
             Loggers.setLevel(queryLog, originalLevel);
         }
+    }
+
+    private static void assertLoggedMatchesBilled(Map<String, String> logged, String billingKey) {
+        long billed = lastMetrics.get(billingKey);
+        assertThat("billed " + billingKey + " > 0", billed, greaterThan(0L));
+        assertThat("logged " + billingKey, logged.get(EsqlLogProducer.PROFILE_PREFIX + billingKey), equalTo(Long.toString(billed)));
     }
 
     private static void assertApmCpuMatchesBilled(TestTelemetryPlugin telemetry, String component, String billingKey) {

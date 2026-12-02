@@ -87,8 +87,8 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
-    Optional<EsqlExecutionInfo> getExecutionInfo() {
-        return Optional.of(executionInfo);
+    boolean isExternalSource() {
+        return executionInfo.externalSource();
     }
 
     @Override

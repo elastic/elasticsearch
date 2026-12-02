@@ -15,14 +15,13 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.xcontent.ToXContent;
-import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -35,10 +34,6 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
      */
     public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "view_settings";
     public static final String PROFILE_PREFIX = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.profile.";
-    /** The CPU a query that read external sources is billed for: the sum of {@link QueryMetricsListener#CPU_COMPONENTS}. */
-    public static final String FQS_NANOS_FIELD = PROFILE_PREFIX + "fqs_nanos";
-    /** How the query ended, as metering sees it: success, failed or cancelled. */
-    public static final String OUTCOME_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.outcome";
     /**
      * The bounds of the {@code @timestamp} range the query asks for, through its request filter and the filters in the query itself,
      * with relative bounds resolved against the query's now. Each is absent if the query does not bound that end. Logged as dates rather
@@ -73,6 +68,14 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                     msg.field(namePrefix + ".took", timeTook.nanos());
                 }
             }
+            // Written as the profile writes them: planning CPU always, split discovery only for a query that discovered splits.
+            msg.field(PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU, profile.planningCpuNanos());
+            if (profile.splitDiscoveryNanos() > 0) {
+                msg.field(PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY, profile.splitDiscoveryNanos());
+            }
+            if (profile.splitDiscoveryCpuNanos() > 0) {
+                msg.field(PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU, profile.splitDiscoveryCpuNanos());
+            }
         });
         context.getResolvedSettings().ifPresent(settings -> addSettingsFields(msg, settings, Build.current().isSnapshot()));
         var viewSettings = ViewQuerySettings.logValues(context.getViewSettings());
@@ -99,18 +102,25 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_PREFIX + "documents_found", rollup.documentsFound());
             msg.field(PROFILE_PREFIX + "values_loaded", rollup.valuesLoaded());
             msg.field(PROFILE_PREFIX + "rows_emitted", rollup.rowsEmitted());
+            msg.field(PROFILE_PREFIX + "bytes_read", rollup.bytesRead());
+            msg.field(PROFILE_PREFIX + "read_nanos", rollup.readNanos());
+            msg.field(PROFILE_PREFIX + "read_cpu_nanos", rollup.readCpuNanos());
+            msg.field(PROFILE_PREFIX + "cpu_nanos", rollup.cpuNanos());
+            msg.field(PROFILE_PREFIX + "driver_nanos", rollup.driverNanos());
             msg.field(PROFILE_PREFIX + "search_load_nanos", rollup.searchLoad().loadNanos());
             msg.field(PROFILE_PREFIX + "search_cpu_nanos", rollup.searchLoad().cpuNanos());
             msg.field(PROFILE_PREFIX + "search_waiting_nanos", rollup.searchLoad().waitingNanos());
-        });
-        // Every value metering receives, under metering's own names, and for a query metering meters, the total it is billed for.
-        context.getMeteredMetrics().ifPresent(metrics -> {
-            metrics.forEach((name, value) -> msg.field(PROFILE_PREFIX + name, value));
+            // The CPU metering bills a query over external sources for: planning, split discovery, execution and reading.
             if (context.isExternalSource()) {
-                msg.field(FQS_NANOS_FIELD, QueryMetricsListener.totalCpuNanos(metrics));
+                context.getQueryProfile()
+                    .ifPresent(
+                        profile -> msg.field(
+                            PROFILE_PREFIX + "fqs_nanos",
+                            profile.planningCpuNanos() + profile.splitDiscoveryCpuNanos() + rollup.cpuNanos() + rollup.readCpuNanos()
+                        )
+                    );
             }
         });
-        msg.field(OUTCOME_FIELD, context.getOutcome().name().toLowerCase(Locale.ROOT));
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);
         if (remotes.isEmpty() == false) {

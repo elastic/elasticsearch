@@ -50,13 +50,15 @@ import static org.hamcrest.Matchers.nullValue;
  * For each concurrency K it runs a sustained burst: K threads issue the query back-to-back for a fixed window while a sampler
  * records the heap and the request-breaker size of every node, from the moment the workers are released until they have all
  * finished. The breaker is the memory the engine tracks; the gap {@code heap - breaker} is a heuristic for everything it does not,
- * including the block-array copies, and not a bound on it: it also counts garbage that has not been collected yet. A node caches
- * its JVM stats for about a second, and the interval cannot be lowered, and reads the breaker live. The cache is refreshed by the
- * request that finds it expired, so the response that carries a new {@code jvm.timestamp} read the heap and the breaker together.
- * Only such responses give a heap reading, and its gap is taken from that response; the other polls only add to the peak of the
- * breaker. The peak and median of these gaps over the burst are reported. Comparing them for {@code fillnull} against the
- * {@code baseline} (same query without {@code FILLNULL}) isolates FILLNULL's untracked footprint, since the JVM's steady-state
- * heap and the tracked block data are common to both.
+ * including the block-array copies, and not a bound on it: it also counts garbage that has not been collected yet. A node serves its
+ * JVM stats from a cache refreshed on {@code monitor.jvm.refresh_interval} (about a second, and the interval cannot be lowered) and
+ * reads the breaker live. Only a response that carries a new {@code jvm.timestamp} for the node gives a heap reading, so its cache was
+ * refreshed since the previous poll; the other polls only add to the peak of the breaker. The refresh is on demand, by whichever
+ * request first reads the cache once it has expired, which need not be this sampler, so a new {@code jvm.timestamp} does not mean this
+ * poll refreshed it: the heap can be from that earlier refresh and the breaker from this request, up to one refresh interval apart.
+ * That slack is why the gap is a heuristic and no assertion rests on it. The peak and median of these gaps over the burst are
+ * reported. Comparing them for {@code fillnull} against the {@code baseline} (same query without {@code FILLNULL}) isolates
+ * FILLNULL's untracked footprint, since the JVM's steady-state heap and the tracked block data are common to both.
  * <p>
  * A burst fails when a query fails for a reason other than a tripped breaker, when no query completes, when a node of the cluster
  * does not report in a sample, or when a node gives no heap reading inside the window, because its numbers would then not
@@ -271,9 +273,10 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
      * Samples request-breaker and heap usage on every node while a burst runs; breakers expose no peak of their own. Only the samples
      * taken between {@link #startRecording} and {@link #stopRecording} count towards the results: the samples that bracket the burst
      * are idle, and only supply the GC totals. A node caches its JVM stats for about a second and reads the breaker live, so a heap
-     * reading is only taken from a response that carries a new {@code jvm.timestamp} for the node: the request that refreshed the
-     * cache read the heap and the breaker together. A poll that reuses the cache, which may be from before the window, adds to the
-     * peak of the breaker only.
+     * reading is only taken from a response that carries a new {@code jvm.timestamp} for the node, which means the cache was refreshed
+     * since the previous poll. A poll that reuses the cache, which may be from before the window, adds to the peak of the breaker only.
+     * The heap and the breaker of a counted response need not be from the same instant - see the class Javadoc on why the gap is a
+     * heuristic.
      */
     private final class Sampler implements AutoCloseable {
         private static final String STATS = "/_nodes/stats/jvm,breaker";
@@ -358,11 +361,14 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
         /** Takes one sample, records it if the window is open, and returns the total GC time across all nodes and collectors. */
         @SuppressWarnings("unchecked")
         private synchronized long sample() throws IOException {
+            // Snapshot the window before the request: a poll that started while idle must not count even if recording turns on while it
+            // is in flight, and one still running when the window closes must not either. Counting only polls that both start and finish
+            // inside the window keeps an idle reading out of the burst peaks and the per-node in-window heap check.
+            boolean recordingAtStart = recording;
             Request request = new Request("GET", STATS);
             request.addParameter("filter_path", STATS_FILTER);
             Map<String, Object> response = responseAsMap(adminClient().performRequest(request));
-            // Read after the response, so that the window is not held open by a slow request.
-            boolean record = recording;
+            boolean record = recordingAtStart && recording;
             Map<String, Object> nodes = (Map<String, Object>) response.get("nodes");
             // Every sample must have every node, also the ones outside the window: the GC totals are the difference of two of them.
             if (nodes.keySet().equals(expectedNodeIds) == false || number(extractValue(response, "_nodes", "failed")) > 0) {
@@ -380,7 +386,8 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
                 Long previous = lastTimestamp.put(entry.getKey(), timestamp);
                 if (record) {
                     maxBreakerBytes = Math.max(maxBreakerBytes, breaker);
-                    // A new timestamp means that this request refreshed the cache, so the heap and the breaker were read together.
+                    // A new timestamp means the node's JVM-stats cache was refreshed since the last poll - by this request or another -
+                    // so this is a distinct heap reading. The heap is from that refresh and the breaker is live; see the class Javadoc.
                     if (previous == null || previous != timestamp) {
                         maxHeapBytes = Math.max(maxHeapBytes, heap);
                         residuals.add(heap - breaker);

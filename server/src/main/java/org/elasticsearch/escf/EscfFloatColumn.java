@@ -22,6 +22,9 @@ import org.elasticsearch.xcontent.Text;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.util.function.IntConsumer;
 
 /**
@@ -35,6 +38,8 @@ import java.util.function.IntConsumer;
  * between the two layouts.
  */
 final class EscfFloatColumn extends EscfColumn {
+
+    private static final ValueLayout.OfFloat LE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final BytesReference data;
 
@@ -101,9 +106,11 @@ final class EscfFloatColumn extends EscfColumn {
                         partialBytes = 0;
                     }
                 }
-                for (; off + Float.BYTES <= end; off += Float.BYTES) {
-                    dst[i++] = Float.intBitsToFloat(ByteUtils.readIntLE(chunk.bytes, off));
-                }
+                // the whole slots of the chunk in one bulk copy, a plain memory copy on little-endian machines
+                final int whole = (end - off) / Float.BYTES;
+                MemorySegment.copy(MemorySegment.ofArray(chunk.bytes), LE_FLOAT, off, dst, i, whole);
+                i += whole;
+                off += whole * Float.BYTES;
                 while (off < end) {
                     partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
                     partialBytes++;

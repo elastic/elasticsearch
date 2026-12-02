@@ -98,15 +98,16 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
      * reader the clustering uses and the abort comes back out of the clustering.
      */
     public void testAbortDuringClustering() throws IOException {
-        abortDuring(randomFormat(), new AbortSite(valuesClass().getSimpleName(), null));
+        abortDuring(randomFormat(), new AbortSite(valuesClass().getSimpleName(), null, 1));
     }
 
     /**
-     * Aborts the merge at the first per-centroid poll of the postings pass, which proves the writer still polls while
-     * it writes the posting lists and cleans up the quantized vectors temp file.
+     * Aborts the merge at the second per-centroid poll of the postings pass, so that one posting list has been written
+     * and the quantized vectors temp file exists when the abort hits. This proves the writer polls per centroid rather
+     * than once on entry, and that it cleans up the temp file.
      */
     public void testAbortDuringPostingsWrite() throws IOException {
-        AbortSite postingsWrite = new AbortSite(ESNextDiskBBQVectorsWriter.class.getSimpleName(), "buildAndWritePostingsLists");
+        AbortSite postingsWrite = new AbortSite(ESNextDiskBBQVectorsWriter.class.getSimpleName(), "buildAndWritePostingsLists", 2);
         abortDuring(randomDiskBBQFormat(elementType()), postingsWrite);
     }
 
@@ -230,9 +231,10 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
 
     /**
      * A poll site in the vectors code: the outer class of the innermost vectors frame on the stack and, when set, a
-     * method that must be on the stack above it.
+     * method that must be on the stack above it. {@code abortOnMatch} is the matching poll to abort at, counted from
+     * one, for sites whose first poll comes before the work the abort is meant to interrupt.
      */
-    private record AbortSite(String innermostClass, String enclosingMethod) {
+    private record AbortSite(String innermostClass, String enclosingMethod, int abortOnMatch) {
 
         boolean matches(List<StackWalker.StackFrame> frames) {
             return frames.isEmpty() == false
@@ -247,17 +249,18 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
     }
 
     /**
-     * Wraps every merge so that {@code isAborted()} marks the merge as aborted on the first poll made from {@code site},
-     * the same way the stateless {@code IndexEngine} marks a merge as aborted from its {@code isAborted()} override once
-     * a relocation starts.
+     * Wraps every merge so that {@code isAborted()} marks the merge as aborted on the {@code site.abortOnMatch()}th poll
+     * made from {@code site}.
      */
     private static class AbortingMergePolicy extends OneMergeWrappingMergePolicy {
 
         AbortingMergePolicy(AbortSite site) {
             super(new TieredMergePolicy(), toWrap -> new MergePolicy.OneMerge(toWrap) {
+                private int matches;
+
                 @Override
                 public boolean isAborted() {
-                    if (super.isAborted() == false && site.matches(vectorsFrames())) {
+                    if (super.isAborted() == false && site.matches(vectorsFrames()) && ++matches == site.abortOnMatch()) {
                         setAborted();
                     }
                     return super.isAborted();

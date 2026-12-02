@@ -44,7 +44,7 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.profile.properties.search_waiting_nanos: { type: long, index: false } }
 
 ---
-"Datasets and data sources are mapped as keywords, like indices":
+"Datasets, data sources and views are mapped as keywords, like indices":
   - do:
       index:
         index: logs-elasticsearch.querylog-default
@@ -55,6 +55,7 @@ teardown:
           elasticsearch.querylog.indices: [ "idx" ]
           elasticsearch.querylog.datasets: [ "ds" ]
           elasticsearch.querylog.data_sources: [ "src" ]
+          elasticsearch.querylog.views: [ "v" ]
 
   - do:
       indices.get_data_stream:
@@ -66,3 +67,4 @@ teardown:
         index: logs-elasticsearch.querylog-default
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.datasets: { type: keyword, ignore_above: 2048 } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.data_sources: { type: keyword, ignore_above: 2048 } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.views: { type: keyword, ignore_above: 2048 } }

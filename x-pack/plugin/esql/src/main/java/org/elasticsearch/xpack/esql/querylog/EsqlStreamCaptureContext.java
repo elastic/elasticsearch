@@ -97,6 +97,11 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
+    String[] getViews() {
+        return sorted(getViewSettings().keySet());
+    }
+
+    @Override
     Optional<RollupCounters> getRollupCounters() {
         var ci = result.completionInfo();
         return Optional.of(

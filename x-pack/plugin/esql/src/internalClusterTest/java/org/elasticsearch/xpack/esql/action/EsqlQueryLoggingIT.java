@@ -65,7 +65,9 @@ import static org.elasticsearch.test.ActivityLoggingUtils.getMessageField;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -295,17 +297,23 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                         )
                     )
                 );
+                assertThat(
+                    (String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD),
+                    arrayContaining("nullifying_view", "plain_view")
+                );
             }
 
             try (var resp = run("FROM plain_view | LIMIT 100")) {
                 var event = appender.getLastEventAndReset();
                 var viewSettings = (Map<String, Object>) getMessageField(event, EsqlLogProducer.VIEW_SETTINGS_FIELD);
                 assertThat(viewSettings, equalTo(Map.of("plain_view", PLAIN_VIEW_SETTINGS)));
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), arrayContaining("plain_view"));
             }
 
             try (var resp = run("FROM logged-view-source | LIMIT 100")) {
                 var event = appender.getLastEventAndReset();
                 assertNull(getMessageField(event, EsqlLogProducer.VIEW_SETTINGS_FIELD));
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), emptyArray());
             }
         } finally {
             client().execute(

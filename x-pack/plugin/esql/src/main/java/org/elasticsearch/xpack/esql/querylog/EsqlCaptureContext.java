@@ -128,6 +128,11 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return response == null ? null : sorted(response.getExecutionInfo().dataSources());
     }
 
+    /** The views the query read, at any depth, sorted; null without a response, as {@link #getIndices()} is. */
+    String[] getViews() {
+        return response == null ? null : sorted(getViewSettings().keySet());
+    }
+
     static String[] sorted(Set<String> names) {
         return names.stream().sorted().toArray(String[]::new);
     }

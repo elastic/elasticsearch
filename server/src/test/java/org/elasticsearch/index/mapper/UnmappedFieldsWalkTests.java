@@ -10,7 +10,6 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -33,10 +32,10 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests the object that {@link UnmappedFields#extract} writes for documents of every shape. Each document is read in
@@ -215,21 +214,12 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
         unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
         // The key of the mapped field starts with a dot, so the part of it before that dot is the empty string, which is the key of the
         // object. If the walk took the mapped field for an unmapped one, it would see an object that is also the start of a key, spelled
-        // in two ways, and start again holding the values until the end of the document. The breaker is charged for the values it holds
-        // from 64kB on, so the value is large enough to show it.
-        String value = "v".repeat(40_000);
-        String json = "{ \".p.loc\": \"41.12,-71.34\", \"\": { \"x\": \"" + value + "\" }, \"u\": 2 }";
-        List<String> labels = new ArrayList<>();
-        CircuitBreaker recording = new NoopCircuitBreaker("recording") {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                labels.add(label);
-            }
-        };
-        BytesRef written = unmappedFields.extract(new BytesArray(json), XContentType.JSON, recording);
-        assertThat(written.utf8ToString(), equalTo("{\".x\":\"" + value + "\",\"u\":2}"));
-        assertThat(labels, hasItem("unmapped fields written json"));
-        assertThat(labels, not(hasItem("unmapped fields held values")));
+        // in two ways, and need to start again holding the values until the end of the document.
+        BytesRef written = unmappedFields.extract(new BytesArray("""
+            { ".p.loc": "41.12,-71.34", "": { "x": 1 }, "u": 2 }"""), XContentType.JSON, false, NoopCircuitBreaker.INSTANCE);
+        assertThat(written, not(sameInstance(UnmappedFields.SPELLED_IN_TWO_WAYS)));
+        assertThat(written.utf8ToString(), equalTo("""
+            {".x":1,"u":2}"""));
     }
 
     public void testObjects() throws IOException {

@@ -403,8 +403,8 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                         throw new IllegalStateException("Unable to reconstruct geometry from doc values for field [" + name() + "]");
                     }
                     try {
-                        // Reconstructed longitudes are wrapped to [-180, 180], so split dateline crossings as from source
-                        return formatter.apply(List.of(geometryParser.normalizeFromSource(geometry)));
+                        // geometries are already normalized
+                        return formatter.apply(List.of(geometry));
                     } catch (Exception e) {
                         // Mirror fetching from source, which drops values that cannot be formatted
                         return List.of();

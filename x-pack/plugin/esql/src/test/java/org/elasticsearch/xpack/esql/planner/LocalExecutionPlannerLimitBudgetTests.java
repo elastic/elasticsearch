@@ -48,8 +48,10 @@ import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.canObse
 import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.capInstanceCountByCoveringSplits;
 import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.coveringSplitCount;
 import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.externalSourceBufferSize;
+import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.fullScanDriverCount;
 import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.limitDriverCount;
 import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.observeExternalLimit;
+import static org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.scanBoundingLimit;
 
 /**
  * Planner helpers for the shared node LIMIT budget: covering split count, n/k buffer, and
@@ -179,6 +181,34 @@ public class LocalExecutionPlannerLimitBudgetTests extends ESTestCase {
         );
         List<ExternalSplit> splits = List.of(coalesced, splitWithRowCount("c", 5000));
         assertEquals(5, capInstanceCountByCoveringSplits(5, 10_000, splits, Map.of()));
+    }
+
+    public void testScanBoundingLimitIgnoresALimitPushedWithAFilter() {
+        assertEquals(10_000, scanBoundingLimit(10_000, false));
+        assertEquals(FormatReader.NO_LIMIT, scanBoundingLimit(10_000, true));
+        assertEquals(FormatReader.NO_LIMIT, scanBoundingLimit(FormatReader.NO_LIMIT, randomBoolean()));
+    }
+
+    /**
+     * Split row counts bound how many splits an unfiltered LIMIT needs, but not one pushed with a filter: matches may
+     * sit in any split, so the driver count is not capped by covering splits.
+     */
+    public void testCoveringSplitCapSkippedForLimitWithPushedFilter() {
+        List<ExternalSplit> splits = splitsWithRowCounts(5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000);
+        assertEquals(2, capInstanceCountByCoveringSplits(8, scanBoundingLimit(10_000, false), splits, Map.of()));
+        assertEquals(8, capInstanceCountByCoveringSplits(8, scanBoundingLimit(10_000, true), splits, Map.of()));
+    }
+
+    public void testFullScanDriverCountIsOnePerSplitCappedByConcurrency() {
+        assertEquals(8, fullScanDriverCount(8, 19));
+        assertEquals(4, fullScanDriverCount(8, 4));
+        assertEquals(1, fullScanDriverCount(8, 0));
+    }
+
+    /** A LIMIT pushed with a filter buffers like a full scan rather than sizing the buffer to the LIMIT's share. */
+    public void testBufferSizeForLimitWithPushedFilterIsAFullScan() {
+        assertEquals(10, externalSourceBufferSize(scanBoundingLimit(10, true), 8, 1000));
+        assertEquals(2, externalSourceBufferSize(scanBoundingLimit(10, false), 8, 1000));
     }
 
     private static List<ExternalSplit> splitsWithRowCounts(int... rowCounts) {

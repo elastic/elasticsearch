@@ -329,7 +329,7 @@ public class SignificantTextAggregationBuilder extends AbstractAggregationBuilde
             builder.field(FILTER_DUPLICATE_TEXT_FIELD_NAME.getPreferredName(), filterDuplicateText);
         }
         if (filterBuilder != null) {
-            builder.field(SignificantTermsAggregationBuilder.BACKGROUND_FILTER.getPreferredName(), filterBuilder);
+            builder.field(SignificantTermsAggregationBuilder.BACKGROUND_FILTER.getPreferredName(), filterBuilder, params);
         }
         if (includeExclude != null) {
             includeExclude.toXContent(builder, params);

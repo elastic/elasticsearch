@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.ml.aggs.frequentitemsets;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
@@ -17,9 +19,11 @@ import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.BaseAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.search.aggregations.support.MultiValuesSourceFieldConfig;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ParseField;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
@@ -27,11 +31,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.ml.aggs.frequentitemsets.FrequentItemSetsAggregationBuilder.EXECUTION_HINT_ALLOWED_MODES;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 
 public class FrequentItemSetsAggregationBuilderTests extends AbstractXContentSerializingTestCase<FrequentItemSetsAggregationBuilder> {
@@ -66,6 +72,25 @@ public class FrequentItemSetsAggregationBuilderTests extends AbstractXContentSer
             randomBoolean() ? QueryBuilders.termQuery(randomAlphaOfLength(10), randomAlphaOfLength(10)) : null,
             randomFrom(EXECUTION_HINT_ALLOWED_MODES)
         );
+    }
+
+    public void testVectorFormatIsForwarded() {
+        var query = new KnnVectorQueryBuilder("vector", new float[] { randomFloat(), randomFloat() }, 5, 10, null, null, null);
+        var builder = new FrequentItemSetsAggregationBuilder(
+            "items",
+            List.of(new MultiValuesSourceFieldConfig.Builder().setFieldName("field").build()),
+            0.1,
+            1,
+            10,
+            query,
+            null
+        );
+        String raw = Strings.toString(builder);
+        var params = new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "elided"));
+        String elided = Strings.toString(builder, params);
+        String vector = "[" + query.queryVector().floatVector()[0] + "," + query.queryVector().floatVector()[1] + "]";
+        assertThat(raw, containsString("\"query_vector\":" + vector));
+        assertEquals(raw.replace("\"query_vector\":" + vector, "\"query_vector\":[]"), elided);
     }
 
     @Override

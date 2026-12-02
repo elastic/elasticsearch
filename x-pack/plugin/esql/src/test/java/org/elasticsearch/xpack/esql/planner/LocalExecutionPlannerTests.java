@@ -211,6 +211,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -495,6 +496,61 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             notNullValue()
         );
         assertThat(captured.get().sliceQueue().totalSlices(), equalTo(1));
+    }
+
+    /**
+     * A LIMIT pushed together with a filter cannot bound the scan, so it starts every driver the splits allow, where the
+     * same LIMIT without a filter starts fewer. Either way the reader keeps the LIMIT as its row cap.
+     */
+    public void testExternalSourceLimitWithPushedFilterStartsAllDrivers() throws IOException {
+        int splits = 8;
+        int limit = 10_000;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), splits).build());
+        PlannedExternalSource filtered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, "pushed-filter");
+        PlannedExternalSource unfiltered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null);
+
+        assertThat(filtered.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(splits));
+        assertThat(filtered.context().parallelism(), equalTo(splits));
+        assertThat(unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount(), lessThan(splits));
+        assertThat(filtered.context().rowLimit(), equalTo(limit));
+        assertThat(unfiltered.context().rowLimit(), equalTo(limit));
+        // The reader ramp starts at the drivers the unfiltered LIMIT starts, not below.
+        assertThat(
+            filtered.context().filteredLimitRampStart(),
+            equalTo(unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount())
+        );
+    }
+
+    /**
+     * With row-count statistics the unfiltered LIMIT starts only the drivers whose splits cover it. The filtered LIMIT still
+     * starts every driver, but its reader ramp starts at that covering-split count, not at the uncapped LIMIT driver count.
+     */
+    public void testExternalSourceLimitWithPushedFilterRampStartHonorsCoveringSplits() throws IOException {
+        int splits = 8;
+        int limit = 1_000_000;
+        long rowsPerSplit = 2L * limit;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), splits).build());
+        PlannedExternalSource withoutStats = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null, null);
+        assertThat(
+            "precondition: without stats the LIMIT starts more than one driver",
+            withoutStats.plan().driverFactories.get(0).driverParallelism().instanceCount(),
+            greaterThan(1)
+        );
+
+        PlannedExternalSource filtered = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            splits,
+            limit,
+            "pushed-filter",
+            rowsPerSplit
+        );
+        PlannedExternalSource unfiltered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null, rowsPerSplit);
+
+        int unfilteredDrivers = unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount();
+        assertThat("one split covers the LIMIT", unfilteredDrivers, equalTo(1));
+        assertThat(filtered.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(splits));
+        assertThat(filtered.context().filteredLimitRampStart(), equalTo(unfilteredDrivers));
     }
 
     /**
@@ -3180,6 +3236,22 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         int pushedLimit,
         @Nullable Object pushedFilter
     ) throws IOException {
+        return planExternalSourceWithSplits(extraNodeSettings, queryPragmas, splitCount, pushedLimit, pushedFilter, null);
+    }
+
+    /**
+     * Plans an external source over {@code splitCount} splits, with {@code pushedLimit} pushed into it
+     * ({@link FormatReader#NO_LIMIT} for none) and, when non-null, an opaque {@code pushedFilter} pushed with it. Each split
+     * carries {@code rowsPerSplit} row-count statistics, or none when it is null.
+     */
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter,
+        @Nullable Long rowsPerSplit
+    ) throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         SourceOperatorFactoryProvider provider = capturingProvider(captured);
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
@@ -3188,8 +3260,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         List<ExternalSplit> splits = new ArrayList<>(splitCount);
         for (int i = 0; i < splitCount; i++) {
+            StoragePath path = StoragePath.of("s3://test-bucket/data/part-" + i + ".csv");
             splits.add(
-                new FileSplit("file", StoragePath.of("s3://test-bucket/data/part-" + i + ".csv"), 0, 10, ".csv", Map.of(), Map.of())
+                rowsPerSplit == null
+                    ? new FileSplit("file", path, 0, 10, ".csv", Map.of(), Map.of())
+                    : FileSplit.withSplitStats(
+                        "file",
+                        path,
+                        0,
+                        10,
+                        ".csv",
+                        Map.of(),
+                        Map.of(),
+                        null,
+                        new SplitStats.Builder().rowCount(rowsPerSplit).build()
+                    )
             );
         }
         ExternalSourceExec exec = new ExternalSourceExec(

@@ -406,11 +406,6 @@ tests:
   - :test:test-clusters:test
   method: testNeverLosesOrDuplicatesLinesDuringRepeatedRollovers
   issue: https://github.com/elastic/elasticsearch/issues/163277
-- class: org.elasticsearch.telemetry.apm.internal.export.otelsdk.OtelSdkExportLogsSupplierTests
-  tasks:
-  - :modules:apm:test
-  method: testUnreachableDestinationReportsFailedExportMetric
-  issue: https://github.com/elastic/elasticsearch/issues/164184
 - class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -775,11 +770,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.security.EnableSecurityOnBasicLicenseIT
-  tasks:
-  - :x-pack:plugin:security:qa:basic-enable-security:javaRestTest
-  method: testSecurityEnabledSetup
-  issue: https://github.com/elastic/elasticsearch/issues/168185
 - class: org.elasticsearch.xpack.esql.CsvFillNullIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

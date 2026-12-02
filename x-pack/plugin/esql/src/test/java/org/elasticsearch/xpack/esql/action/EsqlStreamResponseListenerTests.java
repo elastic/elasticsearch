@@ -938,6 +938,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics
         );
         listener.resultStreamListener()
@@ -980,6 +981,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics,
             clock::get
         );
@@ -1020,6 +1022,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT),
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics
         );
         listener.resultStreamListener()
@@ -1209,7 +1212,17 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     }
 
     private EsqlStreamResponseListener newResponseListener(RestChannel channel, ThreadContext threadContext) {
-        return new EsqlStreamResponseListener(channel, threadContext, null, null, null, null, StreamOptions.NONE, streamMetrics);
+        return new EsqlStreamResponseListener(
+            channel,
+            threadContext,
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics
+        );
     }
 
     private Subscribed subscribe(StreamOptions options, ThreadContext threadContext) {
@@ -1274,6 +1287,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics,
             nanoTime
         );

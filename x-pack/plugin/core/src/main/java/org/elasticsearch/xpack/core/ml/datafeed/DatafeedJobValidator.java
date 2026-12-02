@@ -42,9 +42,6 @@ public final class DatafeedJobValidator {
         TimeValue bucketSpan = analysisConfig.getBucketSpan();
         if (delayedDataCheckConfig.isEnabled()) {
             checkValidDelayedDataCheckConfig(bucketSpan, delayedDataCheckConfig);
-            if (datafeedConfig.getEsqlQuery() != null) {
-                checkSummaryCountFieldNameIsSetForEsqlDelayedDataCheck(analysisConfig);
-            }
         }
 
         checkTimeFieldIsNotASearchRuntimeField(datafeedConfig, job.getDataDescription().getTimeField());
@@ -74,14 +71,6 @@ public final class DatafeedJobValidator {
         if (Strings.isNullOrEmpty(analysisConfig.getSummaryCountFieldName())) {
             throw ExceptionsHelper.badRequestException(
                 Messages.getMessage(Messages.DATAFEED_AGGREGATIONS_REQUIRES_JOB_WITH_SUMMARY_COUNT_FIELD)
-            );
-        }
-    }
-
-    private static void checkSummaryCountFieldNameIsSetForEsqlDelayedDataCheck(AnalysisConfig analysisConfig) {
-        if (Strings.isNullOrEmpty(analysisConfig.getSummaryCountFieldName())) {
-            throw ExceptionsHelper.badRequestException(
-                Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD)
             );
         }
     }

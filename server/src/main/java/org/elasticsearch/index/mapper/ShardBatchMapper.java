@@ -32,7 +32,6 @@ import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -77,16 +76,10 @@ public final class ShardBatchMapper {
      * <p>{@code columnGroups} holds one entry per group mapper (e.g. {@code flattened}), ordered by the
      * first schema leaf that mapped to that group.
      *
-     * <p>{@code absentRequiredFields} holds the {@code nullability=false} fields without a value in the batch. No mapper gets a
-     * column for them, so {@link #mapColumnBatch} does their check.
+     * <p>{@code leafHasValues} tells for each schema leaf whether a document of the batch has a value in it. A {@code nullability=false}
+     * field without such a leaf gets no mapper, so {@link #mapColumnBatch} does its check.
      */
-    public record BatchMapperResolution(
-        FieldMapper[] columnMappers,
-        ColumnGroupResolution[] columnGroups,
-        FieldMapper[] absentRequiredFields
-    ) {}
-
-    private static final FieldMapper[] NO_FIELD_MAPPERS = new FieldMapper[0];
+    public record BatchMapperResolution(FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups, boolean[] leafHasValues) {}
 
     /**
      * Resolve each schema leaf to a {@link FieldMapper}. Returns {@code null} if any scenario
@@ -185,8 +178,7 @@ public final class ShardBatchMapper {
         HashSet<String> mappedPaths = null;
         // Owner path → the one schema object a group that needs a single source object takes its leaves from.
         HashMap<String, Integer> groupObjects = null;
-        // Full paths of the leaves with values, to find the nullability=false fields without one.
-        final HashSet<String> pathsWithValues = lookup.hasRequiredFields() ? new HashSet<>(leafCount * 2) : null;
+        final boolean[] leafHasValues = new boolean[leafCount];
 
         for (int leaf = 0; leaf < leafCount; leaf++) {
             // The shards of a bulk share one schema, so a column can have values only in documents of other shards. It has the default
@@ -195,10 +187,8 @@ public final class ShardBatchMapper {
                 columnMappers[leaf] = null;
                 continue;
             }
+            leafHasValues[leaf] = true;
             final String fullPath = schema.getFullPath(leaf);
-            if (pathsWithValues != null) {
-                pathsWithValues.add(fullPath);
-            }
             if (hasBlankPathSegment(fullPath)) {
                 logger.debug("batch indexing disabled: malformed field name [{}]", fullPath);
                 return null;
@@ -376,37 +366,7 @@ public final class ShardBatchMapper {
                 return null;
             }
         }
-        return new BatchMapperResolution(columnMappers, columnGroups, absentRequiredFields(lookup, pathsWithValues));
-    }
-
-    /**
-     * The {@code nullability=false} fields that have no column with a value in the shard's batch. This is per batch, not per chunk:
-     * a column with values in other chunks only has a mapper, and {@link FieldMapper#mapColumnBatch} does the check.
-     *
-     * @param pathsWithValues full paths of the schema leaves with values, {@code null} when the mapping has no such field
-     */
-    private static FieldMapper[] absentRequiredFields(MappingLookup lookup, @Nullable Set<String> pathsWithValues) {
-        if (pathsWithValues == null) {
-            return NO_FIELD_MAPPERS;
-        }
-        final List<FieldMapper> absent = new ArrayList<>();
-        // TODO: requiredFields("") returns only top-level required fields. This is
-        // currently safe because resolveMappers() returns null for any mapping that
-        // contains nested fields, so nested batches never reach this code. When batch
-        // support is extended to nested fields, this will need to handle nested required
-        // fields as well.
-        for (String fieldName : lookup.requiredFields("")) {
-            // A multi-field has no column of its own: it is mapped from its parent's, so it is present whenever the parent is.
-            final String sourcePath = isMultiFieldSubField(fieldName, lookup)
-                ? fieldName.substring(0, fieldName.lastIndexOf('.'))
-                : fieldName;
-            if (pathsWithValues.contains(sourcePath) == false) {
-                final Mapper m = lookup.getMapper(fieldName);
-                assert m instanceof FieldMapper : "required field [" + fieldName + "] must be a FieldMapper";
-                absent.add((FieldMapper) m);
-            }
-        }
-        return absent.toArray(FieldMapper[]::new);
+        return new BatchMapperResolution(columnMappers, columnGroups, leafHasValues);
     }
 
     /**
@@ -640,17 +600,43 @@ public final class ShardBatchMapper {
                 // are present in the schema but carry null/absent values are checked by
                 // FieldMapper.mapColumnBatch(); this block covers the remaining case where the
                 // field produced no column at all because every document in the batch omitted it.
-                // A column without values in the shard's batch counts as absent, see resolveMappers.
-                final int batchDocCount = chunkEnd - chunkStart;
-                for (FieldMapper fieldMapper : resolution.absentRequiredFields()) {
-                    if (fieldMapper.onFailureBehavior() == FieldMapper.DocValuesParameter.Values.OnFailure.IGNORE) {
-                        for (int doc = 0; doc < batchDocCount; doc++) {
-                            context.addIgnoredFieldColumnar(doc, fieldMapper.fullPath());
+                if (mappingLookup.hasRequiredFields()) {
+                    final SourceSchema escfSchema = escfChunk.schema();
+                    final HashSet<String> schemaLeafPaths = new HashSet<>(escfSchema.leafCount() * 2);
+                    // A column without values in the shard's batch got no mapper in resolveMappers, so it counts as absent. This is
+                    // per batch, not per chunk: a column with values in other chunks only has a mapper, which does the check.
+                    final boolean[] leafHasValues = resolution.leafHasValues();
+                    for (int c = 0; c < escfSchema.leafCount(); c++) {
+                        if (leafHasValues[c]) {
+                            schemaLeafPaths.add(escfSchema.getFullPath(c));
                         }
-                    } else {
-                        throw new UnsupportedOperationException(
-                            "mapColumnBatch: nullability=false field [" + fieldMapper.fullPath() + "] is absent from the ESCF schema"
-                        );
+                    }
+                    final int batchDocCount = chunkEnd - chunkStart;
+                    // TODO: requiredFields("") returns only top-level required fields. This is
+                    // currently safe because resolveMappers() returns null for any mapping that
+                    // contains nested fields, so nested batches never reach this code. When batch
+                    // support is extended to nested fields, this will need to handle nested required
+                    // fields as well.
+                    // The mapping is that of this chunk, not that of resolveMappers: an update can add a required field between chunks.
+                    for (String fieldName : mappingLookup.requiredFields("")) {
+                        // A multi-field has no column of its own: it is mapped from its parent's, so it is present whenever the parent is.
+                        final String sourcePath = isMultiFieldSubField(fieldName, mappingLookup)
+                            ? fieldName.substring(0, fieldName.lastIndexOf('.'))
+                            : fieldName;
+                        if (schemaLeafPaths.contains(sourcePath) == false) {
+                            final Mapper m = mappingLookup.getMapper(fieldName);
+                            assert m instanceof FieldMapper : "required field [" + fieldName + "] must be a FieldMapper";
+                            final FieldMapper fieldMapper = (FieldMapper) m;
+                            if (fieldMapper.onFailureBehavior() == FieldMapper.DocValuesParameter.Values.OnFailure.IGNORE) {
+                                for (int doc = 0; doc < batchDocCount; doc++) {
+                                    context.addIgnoredFieldColumnar(doc, fieldName);
+                                }
+                            } else {
+                                throw new UnsupportedOperationException(
+                                    "mapColumnBatch: nullability=false field [" + fieldName + "] is absent from the ESCF schema"
+                                );
+                            }
+                        }
                     }
                 }
             } else {

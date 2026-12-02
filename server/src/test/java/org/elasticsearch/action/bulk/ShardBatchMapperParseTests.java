@@ -18,6 +18,7 @@ import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
@@ -32,6 +33,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper.BatchMapperResolution;
 import org.elasticsearch.index.shard.IndexShard;
@@ -1213,9 +1215,8 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                     shard.indexSettings()
                 );
                 assertNotNull("the batch must resolve", resolution);
-                final FieldMapper[] absent = resolution.absentRequiredFields();
-                assertEquals(1, absent.length);
-                assertEquals("f", absent[0].fullPath());
+                assertFalse(resolution.leafHasValues()[batch.schema().findLeaf("f", 0)]);
+                assertTrue(resolution.leafHasValues()[batch.schema().findLeaf("g", 0)]);
 
                 // one resolution for the two chunks, as a shard does
                 final int split = randomIntBetween(1, items.length - 1);
@@ -1227,6 +1228,72 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                     Collections.nCopies(items.length - split, Set.of("f")),
                     ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, split, items.length))
                 );
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredFieldAddedToMappingBetweenChunks() throws IOException {
+        final boolean ignore = randomBoolean();
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final int firstChunk = randomIntBetween(1, 5);
+            final int docCount = firstChunk + randomIntBetween(1, 5);
+            final List<BytesReference> docs = new ArrayList<>();
+            for (int doc = 0; doc < docCount; doc++) {
+                docs.add(doc("g", "v" + doc));
+            }
+            final BulkItemRequest[] items = itemsFor(docs);
+            try (EscfBatch batch = EscfEncoder.encode(docs, XContentType.JSON)) {
+                final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+                    batch,
+                    shard.mapperService().mappingLookup(),
+                    shard.indexSettings()
+                );
+                assertNotNull("the batch must resolve", resolution);
+                assertEquals(
+                    Collections.nCopies(firstChunk, Set.of()),
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, 0, firstChunk))
+                );
+
+                shard.mapperService().merge(MapperService.SINGLE_MAPPING_NAME, new CompressedXContent(Strings.format("""
+                    {
+                      "_doc": {
+                        "properties": {
+                          "h": { "type": "keyword", "nullability": false, "on_failure": "%s" }
+                        }
+                      }
+                    }""", ignore ? "ignore" : "fail")), MapperService.MergeReason.MAPPING_UPDATE);
+
+                // the second chunk gets the resolution from before the update, and its check must use the mapping after the update
+                if (ignore) {
+                    assertEquals(
+                        Collections.nCopies(docCount - firstChunk, Set.of("h")),
+                        ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, firstChunk, docCount))
+                    );
+                } else {
+                    MockLog.assertThatLogger(
+                        () -> assertNull(mapChunk(shard, items, batch, resolution, firstChunk, docCount)),
+                        ShardBatchMapper.class,
+                        new MockLog.PatternAndExceptionSeenEventExpectation(
+                            "nullability fallback",
+                            ShardBatchMapper.class.getCanonicalName(),
+                            Level.WARN,
+                            "columnar batch mapping failed on .*",
+                            UnsupportedOperationException.class,
+                            "mapColumnBatch: nullability=false field [h] is absent from the ESCF schema"
+                        )
+                    );
+                }
             }
         } finally {
             closeShards(shard);

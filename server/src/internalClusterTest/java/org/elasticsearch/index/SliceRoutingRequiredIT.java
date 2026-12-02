@@ -20,12 +20,10 @@ import org.junit.Before;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * A slice-enabled index requires routing by default, and that must hold for exactly that index in the cluster state: not for a plain
- * index that happens to have the same mapping, and still after the mapping is read back from disk
+ * A slice-enabled index requires routing, and that must hold for exactly that index in the cluster state: not for a plain index that
+ * happens to have the same mapping, with which it shares the mapping instance, and still after the metadata is read back from disk
  * (see https://github.com/elastic/elasticsearch/issues/167192).
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
@@ -61,12 +59,12 @@ public class SliceRoutingRequiredIT extends ESIntegTestCase {
     }
 
     /**
-     * After a full restart the mapping is read back from disk, from its source alone, and routing must still be required.
+     * After a full restart the metadata is read back from disk, and routing must still be required.
      */
     public void testRequiredRoutingSurvivesFullRestart() throws Exception {
         createSliceEnabledIndex("sliced");
         indexWithSlice("sliced", "1");
-        assertThat(indexMetadata("sliced").mapping().routingRequired(), equalTo(true));
+        assertRequiresRouting(indexMetadata("sliced"));
 
         internalCluster().fullRestart();
         ensureGreen("sliced");
@@ -77,10 +75,12 @@ public class SliceRoutingRequiredIT extends ESIntegTestCase {
     private void assertRoutingRequirements() {
         IndexMetadata sliced = indexMetadata("sliced");
         IndexMetadata plain = indexMetadata("plain");
-        // both indices got the same dynamic mapping from the same document, but the slice-enabled index requires routing
-        assertThat(sliced.mapping().routingRequired(), equalTo(true));
-        assertThat(plain.mapping().routingRequired(), equalTo(false));
-        assertThat(sliced.mapping(), not(sameInstance(plain.mapping())));
+        // both indices got the same dynamic mapping from the same document, with the same hash by which the cluster state shares
+        // mapping instances, but only the slice-enabled index requires routing, by its settings
+        assertThat(sliced.mapping(), equalTo(plain.mapping()));
+        assertThat(sliced.mapping().getSha256(), equalTo(plain.mapping().getSha256()));
+        assertThat(sliced.mapping().routingRequired(), equalTo(false));
+        assertThat(plain.isRoutingRequired(), equalTo(false));
 
         // the plain index accepts unrouted reads and writes, before and after the mapping was shared
         assertThat(client().get(new GetRequest("plain", "2")).actionGet().isExists(), equalTo(true));
@@ -95,7 +95,7 @@ public class SliceRoutingRequiredIT extends ESIntegTestCase {
      * derived from the metadata is checked directly: it is what the data path uses to demand routing.
      */
     private static void assertRequiresRouting(IndexMetadata indexMetadata) {
-        assertThat(indexMetadata.mapping().routingRequired(), equalTo(true));
+        assertThat(indexMetadata.isRoutingRequired(), equalTo(true));
         IndexRouting indexRouting = IndexRouting.fromIndexMetadata(indexMetadata);
         expectThrows(SliceMissingException.class, () -> indexRouting.getShard("1", null));
         assertThat(indexRouting.getShard("1", "tenant-a"), equalTo(0));

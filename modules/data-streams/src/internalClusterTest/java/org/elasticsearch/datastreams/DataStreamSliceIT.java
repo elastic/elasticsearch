@@ -20,6 +20,8 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
+import org.elasticsearch.action.datastreams.GetDataStreamMappingsAction;
+import org.elasticsearch.action.datastreams.GetDataStreamSettingsAction;
 import org.elasticsearch.action.datastreams.MigrateToDataStreamAction;
 import org.elasticsearch.action.datastreams.UpdateDataStreamMappingsAction;
 import org.elasticsearch.action.datastreams.UpdateDataStreamSettingsAction;
@@ -30,6 +32,7 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
@@ -44,6 +47,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -260,6 +264,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         client().index(createRequest("slice-ds", "a", null, "gen1-a")).actionGet();
 
         putTemplate("slice-ds*", false, randomBoolean());
+        assertThat(effectiveSliceEnabled("slice-ds"), equalTo("true"));
         rollover("slice-ds");
         DocWriteResponse gen2 = client().index(createRequest("slice-ds", "a", null, "gen2-a")).actionGet();
         refresh("slice-ds");
@@ -279,6 +284,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         createDataStream("slice-ds");
 
         putTemplate("slice-ds*", true, true);
+        assertThat(effectiveSliceEnabled("slice-ds"), equalTo("false"));
         rollover("slice-ds");
         IndexRequest plain = new IndexRequest("slice-ds").opType(DocWriteRequest.OpType.CREATE)
             .source("{\"@timestamp\": \"2020-12-12\", \"value\": \"gen2-plain\"}", XContentType.JSON);
@@ -292,6 +298,33 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         createDataStream("slice-ds-new");
         client().index(createRequest("slice-ds-new", "a", null, "gen1-a")).actionGet();
         assertThat(sliceEnabled(getDataStreamBackingIndexNames("slice-ds-new").get(0)), equalTo("true"));
+    }
+
+    /** Settings and mapping updates use the plain stream's slice setting after its template enables slices. */
+    public void testDataStreamUpdatesUseInheritedSliceSetting() throws Exception {
+        putTemplate("slice-ds*", false, false);
+        createDataStream("slice-ds");
+        putTemplate("slice-ds*", true, true);
+
+        var mappingsResponse = client().execute(
+            UpdateDataStreamMappingsAction.INSTANCE,
+            new UpdateDataStreamMappingsAction.Request(CompressedXContent.fromJSON("""
+                { "properties": { "extra": { "type": "keyword" } } }"""), false, TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).indices(
+                "slice-ds"
+            )
+        ).actionGet().getDataStreamMappingsResponses().getFirst();
+        assertTrue(mappingsResponse.dataStreamErrorMessage(), mappingsResponse.dataStreamSucceeded());
+
+        var settingsResponse = client().execute(
+            UpdateDataStreamSettingsAction.INSTANCE,
+            new UpdateDataStreamSettingsAction.Request(
+                Settings.builder().put("index.number_of_shards", 3).build(),
+                TEST_REQUEST_TIMEOUT,
+                TEST_REQUEST_TIMEOUT
+            ).indices("slice-ds")
+        ).actionGet().getDataStreamSettingsResponses().getFirst();
+        assertTrue(settingsResponse.dataStreamErrorMessage(), settingsResponse.dataStreamSucceeded());
+        assertThat(settingsResponse.effectiveSettings().get(IndexSettings.SLICE_ENABLED.getKey()), equalTo("false"));
     }
 
     /**
@@ -316,6 +349,36 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertThat("inherits routing requirement", routingRequired(backingIndices.get(1)), equalTo(routingRequired(backingIndices.get(0))));
         DocWriteResponse after = client().index(unroutedRequest("migrate-ds", "after")).actionGet();
         assertThat(after.getIndex(), equalTo(backingIndices.get(1)));
+    }
+
+    /** The mapping preview includes required routing before the first rollover of a migrated stream. */
+    public void testEffectiveMappingsBeforeFirstRolloverAfterMigration() throws Exception {
+        putTemplate(
+            "migrate-ds*",
+            true,
+            true,
+            Settings.builder().put("index.number_of_shards", 3).put("index.routing_partition_size", 2).build()
+        );
+        assertAcked(prepareCreate("plain-migrate-idx").setMapping("""
+            { "_routing": { "required": true }, "properties": { "@timestamp": { "type": "date" } } }
+            """).addAlias(new Alias("migrate-ds").writeIndex(true)));
+        client().execute(
+            MigrateToDataStreamAction.INSTANCE,
+            new MigrateToDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, "migrate-ds")
+        ).actionGet();
+
+        var response = client().execute(
+            GetDataStreamMappingsAction.INSTANCE,
+            new GetDataStreamMappingsAction.Request(TEST_REQUEST_TIMEOUT).indices("migrate-ds")
+        ).actionGet();
+        var mappings = response.getDataStreamMappingsResponses().getFirst().effectiveMappings();
+        assertThat(
+            XContentHelper.convertToMap(mappings.uncompressed(), true, XContentType.JSON).v2().get("_routing"),
+            equalTo(Map.of("required", true))
+        );
+
+        rollover("migrate-ds");
+        assertTrue(routingRequired(getDataStreamBackingIndexNames("migrate-ds").get(1)));
     }
 
     /**
@@ -346,6 +409,13 @@ public class DataStreamSliceIT extends ESIntegTestCase {
 
     private static String sliceEnabled(String index) {
         return indicesAdmin().prepareGetSettings(TEST_REQUEST_TIMEOUT, index).get().getSetting(index, IndexSettings.SLICE_ENABLED.getKey());
+    }
+
+    private static String effectiveSliceEnabled(String dataStream) {
+        return client().execute(
+            GetDataStreamSettingsAction.INSTANCE,
+            new GetDataStreamSettingsAction.Request(TEST_REQUEST_TIMEOUT).indices(dataStream)
+        ).actionGet().getDataStreamSettingsResponses().getFirst().effectiveSettings().get(IndexSettings.SLICE_ENABLED.getKey());
     }
 
     private static boolean routingRequired(String index) {

@@ -508,7 +508,11 @@ public class MetadataDataStreamsService {
         });
         Settings mergedDataStreamSettings = mergedSettingsBuilder.build();
 
-        final ComposableIndexTemplate template = lookupTemplateForDataStream(dataStreamName, projectMetadata);
+        final ComposableIndexTemplate template = DataStream.templateForNextBackingIndex(
+            projectMetadata,
+            dataStream,
+            lookupTemplateForDataStream(dataStreamName, projectMetadata)
+        );
         Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
         Settings mergedEffectiveSettings = templateSettings.merge(mergedDataStreamSettings);
         DataStream updatedDataStream = dataStream.copy().setSettings(mergedDataStreamSettings).build();
@@ -605,7 +609,11 @@ public class MetadataDataStreamsService {
      */
     public Settings getEffectiveSettings(ProjectMetadata projectMetadata, DataStream dataStream, CompressedXContent mappingOverrides)
         throws IOException {
-        ComposableIndexTemplate template = lookupTemplateForDataStream(dataStream.getName(), projectMetadata);
+        ComposableIndexTemplate template = DataStream.templateForNextBackingIndex(
+            projectMetadata,
+            dataStream,
+            lookupTemplateForDataStream(dataStream.getName(), projectMetadata)
+        );
         Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
         CompressedXContent effectiveMappings = DataStream.getEffectiveMappings(
             projectMetadata,

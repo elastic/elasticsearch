@@ -481,7 +481,6 @@ public class MasterService extends AbstractLifecycleComponent {
             publicationStartTime
         );
 
-        // new cluster state, notify all listeners
         if (logger.isInfoEnabled()
             && (newClusterState.term() != previousClusterState.term()
                 || Objects.equals(newClusterState.nodes().getMasterNodeId(), previousClusterState.nodes().getMasterNodeId()) == false)) {
@@ -489,6 +488,7 @@ public class MasterService extends AbstractLifecycleComponent {
             logger.info("{}, term: {}, version: {}", summary, newClusterState.term(), newClusterState.version());
         }
 
+        // new cluster state, notify all listeners
         logger.debug("publishing cluster state version [{}]", newClusterState.version());
         // initialize routing nodes and the indices lookup concurrently, we will need both of them for the cluster state
         // application and can compute them while we wait for the other nodes during publication

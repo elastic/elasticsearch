@@ -87,4 +87,12 @@ public class UnsignedLongColumnarOrderContractTests extends AbstractColumnarOrde
     public void testUnsignedLongBothHalvesSequenceKeptBatch() throws IOException {
         assertSequenceKept(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
     }
+
+    public void testUnsignedLongBothHalvesSequenceKeptAroundNullsDocument() throws IOException {
+        assertSequenceKeptAroundNulls(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+    }
+
+    public void testUnsignedLongBothHalvesSequenceKeptAroundNullsBatch() throws IOException {
+        assertSequenceKeptAroundNulls(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
+    }
 }

@@ -151,13 +151,15 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  43927172b - added shardCounts to EsRelation (1 byte for empty-map VInt)
          *  43927171b - make IndexProperties Writeable: 0 indices, -1 for removed trailing map header
          *  44189316b - added passthrough flag to EsField
+         *  7962302b - reduced childrenPerLevel from 8 to 6 (299593 -> 55987 fields) so the test fits in the test heap #167380
          */
 
+        // Keep this mapping modest: the test holds the plan, its serialized bytes and the deserialized copy on the heap at once.
         int depth = 6;
-        int childrenPerLevel = 8;
+        int childrenPerLevel = 6;
 
         EsIndex index = deeplyNestedIndex(depth, childrenPerLevel);
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(44189316L));
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(7962302L));
     }
 
     /**
@@ -181,8 +183,9 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  356b - added passthrough flag to EsField
          */
 
+        // The serialized size does not depend on the number of children, but building attributes for the whole mapping does use heap.
         int depth = 6;
-        int childrenPerLevel = 9;
+        int childrenPerLevel = 5;
 
         EsIndex index = deeplyNestedIndex(depth, childrenPerLevel);
         testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(356), false);

@@ -726,8 +726,3 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExecSerializationTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testDeeplyNestedFields
-  issue: https://github.com/elastic/elasticsearch/issues/168295

@@ -14,6 +14,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
@@ -158,7 +159,7 @@ public class ParamAnyValueParserTests extends ESTestCase {
     }
 
     /** The value of the setting can be a parameter: its string value is the reserved one, as a literal would be. */
-    public void testSetWithAParameterOverridesTheValue() {
+    public void testSetWithAParameterSetsTheValueAfterParsing() {
         QueryParams named = new QueryParams(List.of(paramAsConstant("v", "custom")));
         assertThat(valueAfterParsing("SET param_any_value = ?v; ROW x = 1", named, "__ANY__"), equalTo("custom"));
         // it is read as any other value: the last one wins
@@ -168,15 +169,41 @@ public class ParamAnyValueParserTests extends ESTestCase {
         );
     }
 
-    public void testSetWithAParameterOfAnotherTypeKeepsTheValue() {
+    /**
+     * The value of {@code SET param_any_value} can be a parameter: parameters in {@code SET} values are never taken for the reserved
+     * value, so the parameter doesn't depend on the value it sets.
+     */
+    public void testSetWithAParameterOverridesTheValue() {
+        String query = "SET param_any_value = ?v; FROM t | WHERE a == ?x";
+        assertThat(anyMarkers(query, new QueryParams(List.of(paramAsConstant("v", "custom"), paramAsConstant("x", "custom")))), equalTo(1));
+        // the default is not reserved anymore
+        assertThat(
+            anyMarkers(query, new QueryParams(List.of(paramAsConstant("v", "custom"), paramAsConstant("x", "__ANY__")))),
+            equalTo(0)
+        );
+    }
+
+    public void testSetWithAParameterWithTheReservedValue() {
+        // the parameter has the value it reserves: as a value of SET it is a plain string, and it stays the reserved value
+        QueryParams params = new QueryParams(List.of(paramAsConstant("v", "__ANY__"), paramAsConstant("x", "__ANY__")));
+        assertThat(anyMarkers("SET param_any_value = ?v; FROM t | WHERE a == ?x", params), equalTo(1));
+    }
+
+    public void testSetWithAParameterOfAnotherTypeIsRejected() {
         QueryParams params = new QueryParams(List.of(paramAsConstant("v", 1)));
+        // the value is kept as it is, and the settings validation rejects it right after the parsing
         assertThat(valueAfterParsing("SET param_any_value = ?v; ROW x = 1", params, "__ANY__"), equalTo("__ANY__"));
-        // the settings validation rejects it right after the parsing
         ParsingException e = expectThrows(
             ParsingException.class,
             () -> TEST_PARSER.createStatement("SET param_any_value = ?v; ROW x = 1", params)
         );
         assertThat(e.getMessage(), containsString("Setting [param_any_value] must be of type KEYWORD"));
+    }
+
+    private static int anyMarkers(String query, QueryParams params) {
+        int[] markers = new int[1];
+        TEST_PARSER.createStatement(query, params).plan().forEachExpressionDown(AnyParam.class, any -> markers[0]++);
+        return markers[0];
     }
 
     public void testSetWithAnotherTypeIsRejected() {

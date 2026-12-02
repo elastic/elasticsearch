@@ -184,7 +184,7 @@ public class EsqlParser {
             null,
             QueryPragmas.EMPTY,
             EsqlFlags.DEFAULTS,
-            Map.of(),
+            anyParamValue(Map.of()),
             warnReservedColumnNames
         );
         QuerySettings.validate(parsed, new SettingsValidationContext(false, config.isDevVersion())); // TODO: wire CPS in
@@ -200,7 +200,7 @@ public class EsqlParser {
             null,
             QueryPragmas.EMPTY,
             EsqlFlags.DEFAULTS,
-            Map.of(),
+            anyParamValue(Map.of()),
             true
         );
     }
@@ -248,7 +248,7 @@ public class EsqlParser {
         EsqlFlags flags,
         Map<QuerySettingDef<?>, Object> requestSettings
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags, requestSettings, true);
+        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags, anyParamValue(requestSettings), true);
         if (log.isDebugEnabled()) {
             log.debug("Parsed logical plan:\n{}", parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
@@ -265,6 +265,9 @@ public class EsqlParser {
      * setting is rejected with a {@link ParsingException} — see {@link ViewQuerySettings#validate}. A setting the
      * definition does not {@code SET} takes its cluster default, such as {@code esql.query.settings.unmapped_fields}, as it
      * would in a query run on its own; see {@link ViewQuerySettings}.
+     * <p>
+     * A view has no reserved value for {@link QuerySettings#PARAM_ANY_VALUE}: it can't take parameters, as they are not part of its
+     * definition, so there is nothing to recognize, and the value of the caller doesn't apply inside it.
      */
     public EsqlStatement parseView(
         String query,
@@ -292,7 +295,7 @@ public class EsqlParser {
         EsqlFlags flags,
         boolean warnReservedColumnNames
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags, Map.of(), warnReservedColumnNames);
+        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags, null, warnReservedColumnNames);
         if (log.isDebugEnabled()) {
             log.debug("Parsed view '{}' logical plan:\n{}", viewName, parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
@@ -311,7 +314,7 @@ public class EsqlParser {
         String viewName,
         QueryPragmas pragmas,
         EsqlFlags flags,
-        Map<QuerySettingDef<?>, Object> requestSettings,
+        @Nullable String anyParamValue,
         boolean warnReservedColumnNames
     ) {
         if (log.isDebugEnabled()) {
@@ -324,7 +327,7 @@ public class EsqlParser {
             viewName,
             pragmas,
             flags,
-            anyParamValue(requestSettings),
+            anyParamValue,
             warnReservedColumnNames,
             EsqlBaseParser::statements,
             AstBuilder::statement

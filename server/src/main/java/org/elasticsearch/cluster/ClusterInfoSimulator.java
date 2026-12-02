@@ -61,7 +61,7 @@ public class ClusterInfoSimulator {
         this.initialNodeHeapMetrics = allocation.clusterInfo().getNodeHeapMetrics();
         this.estimatedShardHeapUsages = allocation.clusterInfo().getEstimatedShardHeapUsages();
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
-        // Metrics are seeded from allocation.routingNodes() here, before any shard start is simulated.
+        // routing-derived metrics are seeded from allocation.routingNodes() here, before any shard start is simulated.
         this.nodeHeapCalculation = new NodeHeapUsageCalculator.IncrementalRoutingNodeHeapCalculation(
             allocation.routingNodes(),
             nonShardHeapUsage(),

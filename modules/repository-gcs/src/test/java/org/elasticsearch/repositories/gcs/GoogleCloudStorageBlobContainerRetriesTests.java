@@ -337,7 +337,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         final byte[] bytes = randomBlobContent(0);
         httpServer.createContext("/upload/storage/v1/b/bucket/o", safeHandler(exchange -> {
             assertThat(exchange.getRequestURI().getQuery(), containsString("uploadType=multipart"));
-            // blob contents are already compressed, so small blobs must be uploaded without gzip
+            // blob contents are usually already compressed, so small blobs must be uploaded without gzip
             assertThat(exchange.getRequestHeaders().getFirst("Content-Encoding"), nullValue());
             if (countDown.countDown()) {
                 MultipartUpload multipartUpload = MultipartUpload.parseBody(exchange, exchange.getRequestBody());
@@ -638,6 +638,39 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         assertEquals(0, requestHandlers.size());
         container.delete(randomPurpose());
+    }
+
+    public void testCompareAndExchangeRegisterUploadsWithoutGzip() {
+        final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
+        final AtomicInteger uploads = new AtomicInteger();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
+        httpServer.createContext("/", safeHandler(exchange -> {
+            if (exchange.getRequestMethod().equals("POST") && exchange.getRequestURI().getPath().equals("/upload/storage/v1/b/bucket/o")) {
+                uploads.incrementAndGet();
+                if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                    gzippedUploads.incrementAndGet();
+                }
+            }
+            handler.handle(exchange);
+        }));
+
+        final BlobContainer container = blobContainerBuilder().build();
+        final String key = randomIdentifier();
+        final byte[] data = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+        final byte[] updatedData = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+
+        final OptionalBytesReference createResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, BytesArray.EMPTY, new BytesArray(data), l)
+        );
+        assertEquals(OptionalBytesReference.EMPTY, createResult);
+        final OptionalBytesReference updateResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, new BytesArray(data), new BytesArray(updatedData), l)
+        );
+        assertThat(updateResult.bytesReference(), equalBytes(new BytesArray(data)));
+
+        // registers are tiny, so gzip would only make each upload bigger
+        assertThat(uploads.get(), greaterThanOrEqualTo(2));
+        assertEquals(0, gzippedUploads.get());
     }
 
     public void testContentsChangeWhileStreaming() throws IOException {

@@ -107,7 +107,6 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
-import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
 
@@ -335,10 +334,13 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         final BlobContainer blobContainer = blobContainerBuilder().maxRetries(maxRetries).build();
         final byte[] bytes = randomBlobContent(0);
+        final boolean failIfAlreadyExists = randomBoolean();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
         httpServer.createContext("/upload/storage/v1/b/bucket/o", safeHandler(exchange -> {
             assertThat(exchange.getRequestURI().getQuery(), containsString("uploadType=multipart"));
-            // blob contents are usually already compressed, so small blobs must be uploaded without gzip
-            assertThat(exchange.getRequestHeaders().getFirst("Content-Encoding"), nullValue());
+            if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                gzippedUploads.incrementAndGet();
+            }
             if (countDown.countDown()) {
                 MultipartUpload multipartUpload = MultipartUpload.parseBody(exchange, exchange.getRequestBody());
                 assertEquals(multipartUpload.name(), blobContainer.path().buildAsString() + "write_blob_max_retries");
@@ -368,9 +370,11 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         }));
 
         try (InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("desc", bytes), bytes.length)) {
-            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, false);
+            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, failIfAlreadyExists);
         }
         assertThat(countDown.isCountedDown(), is(true));
+        // blob contents are usually already compressed, so small blobs must be uploaded without gzip
+        assertEquals(0, gzippedUploads.get());
     }
 
     public void testWriteBlobWithReadTimeouts() {
@@ -668,7 +672,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         );
         assertThat(updateResult.bytesReference(), equalBytes(new BytesArray(data)));
 
-        // registers are tiny, so gzip would only make each upload bigger
+        // registers are tiny, so gzip would only cost CPU
         assertThat(uploads.get(), greaterThanOrEqualTo(2));
         assertEquals(0, gzippedUploads.get());
     }

@@ -1,5 +1,5 @@
 area: Aggregations
-issues: [ 166396 ]
+issues: []
 pr: 168257
 summary: Add breaker accounting for allocations in `significant_terms`
 type: enhancement

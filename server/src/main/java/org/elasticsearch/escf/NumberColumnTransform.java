@@ -100,7 +100,7 @@ public final class NumberColumnTransform {
                 yield result;
             }
             case EscfColumnKind.STRING -> {
-                // A scalar "" is a bare null, which records no offsets slot (see MultiValuedBinaryDocValuesField#keepsNullSlot).
+                // A scalar "" is a bare null, which records no offsets slot (see ColumnarNullPolicy#keepsNullSlot).
                 EscfColumnData result = fromString(source, type, coerce, recycler, nullReplacement, false);
                 ownedSink.accept(result);
                 yield result;

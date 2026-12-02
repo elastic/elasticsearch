@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.Loggers;
@@ -20,13 +21,19 @@ import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
+import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
+import org.elasticsearch.index.ActionLoggingFieldsContext;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.TimeSpan;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
@@ -52,6 +59,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_PREFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_QUERY;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX;
@@ -340,6 +348,42 @@ public class EsqlQueryLogTests extends ESTestCase {
         long startNanos = randomNonNegativeLong();
         long stopNanos = startNanos + randomLongBetween(1, 100_000);
         return new TimeSpan(startNanos / 1_000_000, startNanos, stopNanos / 1_000_000, stopNanos);
+    }
+
+    /** Planning CPU is always logged, and each split discovery field only when it is not zero, as the profile writes them. */
+    public void testProducerLogsPlanningAndSplitDiscovery() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.markEndQuery();
+        long planningCpu = randomLongBetween(1, 1_000_000);
+        long splitDiscovery = randomBoolean() ? 0 : randomLongBetween(1, 1_000_000);
+        long splitDiscoveryCpu = randomBoolean() ? 0 : randomLongBetween(1, 1_000_000);
+        executionInfo.queryProfile().planningCpuNanos(planningCpu);
+        executionInfo.queryProfile().addSplitDiscoveryNanos(splitDiscovery);
+        executionInfo.queryProfile().addSplitDiscoveryCpuNanos(splitDiscoveryCpu);
+        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, executionInfo, null);
+        EsqlCaptureContext context = new EsqlStreamCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            syncEsqlQueryRequest("FROM test"),
+            executionInfo,
+            new PageStreamPublisher(),
+            () -> result
+        ).build(ActionResponse.Empty.INSTANCE);
+
+        ESLogMessage msg = new EsqlLogProducer().produce(
+            context,
+            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
+            ToXContent.EMPTY_PARAMS
+        ).orElseThrow();
+
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo(Long.toString(planningCpu)));
+        assertThat(
+            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY),
+            splitDiscovery == 0 ? nullValue() : equalTo(Long.toString(splitDiscovery))
+        );
+        assertThat(
+            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU),
+            splitDiscoveryCpu == 0 ? nullValue() : equalTo(Long.toString(splitDiscoveryCpu))
+        );
     }
 
     public void testSinkDescriptionNamesTheProducer() {

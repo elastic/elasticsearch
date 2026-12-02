@@ -72,7 +72,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                     msg.field(namePrefix + ".took", timeTook.nanos());
                 }
             }
-            // Written as the profile writes them: planning CPU always, split discovery only for a query that discovered splits.
+            // Written as the profile writes them: planning CPU always, each split discovery field only when it is not zero.
             msg.field(PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU, profile.planningCpuNanos());
             if (profile.splitDiscoveryNanos() > 0) {
                 msg.field(PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY, profile.splitDiscoveryNanos());

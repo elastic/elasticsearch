@@ -295,7 +295,9 @@ In every other case, add a patch id on main first, using the next `PP` that main
 Backport patch ids in order: a release branch cannot have `9_107_0_02` without `9_107_0_01`, since a `between(9_107_0_01, ...)` check would assume its change is present.
 New indices are created with the branch's highest id, so a change that adds index versions to a release branch must raise it: backporting only another branch's patch id line is not enough, also add this branch's own patch id.
 Never renumber an index version to match main: a copied id claims every change main gated below it, including changes the release branch does not have.
-The `validateIndexVersions` precommit task enforces this. It compares with main only in PR builds whose target branch, read from `BUILDKITE_PULL_REQUEST_BASE_BRANCH`, is a release branch or the serverless patch branch; other builds, including local runs and builds after merge, only check that a released branch adds no id above its frozen base id's patch ids, and that 9.5 defines no id between `9_107_0_00` and `9_111_0_00`.
+Never remove an index version a branch has, on main or a release branch: any build of that branch may have created indices with it, and a removed id can later be reused for a different change. To revert a change, keep its index version and add a new one, on a release branch by adding it on main first and backporting it.
+The `validateIndexVersions` precommit task enforces this. Every build, including local runs and builds after merge, checks that a released branch adds no id above its frozen base id's patch ids, that the branch's own patch ids have no gaps, and that 9.5 defines no id between `9_107_0_00` and `9_111_0_00`.
+PR builds also read their target branch from `BUILDKITE_PULL_REQUEST_BASE_BRANCH`: if it is main, a release branch or the serverless patch branch, no id the target had where the change branched off may be removed, and if it is a release branch or the serverless patch branch, the change is also compared with main.
 
 ## Cluster Features
 

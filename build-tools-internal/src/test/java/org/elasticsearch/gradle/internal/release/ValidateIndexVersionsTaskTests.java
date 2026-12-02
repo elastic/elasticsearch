@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.FROZEN_BASE_ID_9_5;
@@ -25,6 +26,8 @@ import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTas
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.check;
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.checkAddedIds;
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.checkAgainstMain;
+import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.checkOwnPatchIdsContiguous;
+import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.checkRemovedIds;
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.checkOnlyPatchIdsAfterRelease;
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.comparedWithMain;
 import static org.elasticsearch.gradle.internal.release.ValidateIndexVersionsTask.firstReleaseBaseId;
@@ -178,16 +181,23 @@ public class ValidateIndexVersionsTaskTests {
         branch.remove(base - 999);
         assertThat(checkAgainstMain(branch, main, Set.of()), empty());
 
-        // two backports merged out of order: the branch has a later patch id without an earlier one
+        assertThat(checkOwnPatchIdsContiguous(branch.keySet()), empty());
+
+        // two backports merged out of order: the branch has a later patch id without an earlier one, which is caught without main, so
+        // main having the same gap does not hide it
         int skipped = base + ThreadLocalRandom.current().nextInt(1, patches);
         branch.remove(skipped);
-        List<String> errors = checkAgainstMain(branch, main, Set.of());
+        List<String> errors = checkOwnPatchIdsContiguous(branch.keySet());
         assertThat("patches [" + patches + "] skipped [" + skipped + "]", errors, hasSize(1));
-        assertThat(errors.get(0), containsString("[P" + (skipped - base) + " = " + format(skipped) + "] from main is missing"));
+        assertThat(errors.get(0), containsString("[" + format(skipped + 1) + "] skips patch id [" + format(skipped) + "]"));
+        // a branch may take only some of an older branch's patch ids
+        branch.put(skipped, main.get(skipped));
+        branch.put(base - 998, "OLD_PATCH_2");
+        assertThat(checkOwnPatchIdsContiguous(branch.keySet()), empty());
+        branch.remove(base - 998);
 
         // main's patch ids above the branch's highest id are not the branch's concern
         branch.remove(base + patches);
-        branch.put(skipped, main.get(skipped));
         assertThat(checkAgainstMain(branch, main, Set.of()), empty());
 
         // ids before 8.11's format have no patch part, so a missing one is a missing base id, like main's NEW_SPARSE_VECTOR = 8_500_001
@@ -222,29 +232,51 @@ public class ValidateIndexVersionsTaskTests {
     public void testAddedIdsRaiseHighestId() {
         int older = 9_000_0_00 + ThreadLocalRandom.current().nextInt(1, 100) * 1000;
         int base = older + ThreadLocalRandom.current().nextInt(1, 100) * 1000;
-        int olderPatch = older + ThreadLocalRandom.current().nextInt(1, 100);
+        int olderPatch = older + ThreadLocalRandom.current().nextInt(2, 100);
         int patch = base + ThreadLocalRandom.current().nextInt(1, 99);
         Set<Integer> target = Set.of(older, base, patch);
+        String expected = "Index versions [" + format(olderPatch) + "] do not raise this branch's highest id [" + format(patch) + "]";
         // backporting only another branch's patch id leaves new indices at the branch's highest id, like 9.6 taking only a 9.5 line
-        assertThat(
-            checkAddedIds(Set.of(older, olderPatch, base, patch), target),
-            contains(containsString("Index versions [" + format(olderPatch) + "] do not raise this branch's highest id [" + format(patch) + "]"))
-        );
+        assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch), target), contains(containsString(expected)));
         // with its own new patch id the branch can tell the change apart, like 9.5 adding 9.4's 9_094_0_01 and its own 9_111_0_01
         assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch, patch + 1), target), empty());
-        // replacing a wrong id corrects a mistake, like 9.2 replacing a copied 9_040_0_00 with 9_039_0_03
-        assertThat(checkAddedIds(Set.of(older, base, patch), Set.of(older, base, base + 1000)), empty());
-        // so does correcting an id below the highest, like backporting main renumbering it
-        int right = older + ThreadLocalRandom.current().nextInt(1, 50);
-        int wrong = right + ThreadLocalRandom.current().nextInt(1, 50);
-        assertThat(checkAddedIds(Set.of(older, right, base, patch), Set.of(older, wrong, base, patch)), empty());
         // ids before 8.11 are never the id new indices get, like 9.0 adding V_8_5_3 = 8_05_03_99
         assertThat(checkAddedIds(Set.of(8_05_03_99, older, base, patch), target), empty());
         // without a merge base the target's head is used, which may have ids the change lacks; adding only an older id still fails
+        assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch), Set.of(older, base, patch, patch + 1)), contains(containsString(expected)));
+        // an id the change lacks below the kept ids, such as an older branch's patch id the target's head gained, cancels out no added id
+        assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch), Set.of(older, older + 1, base, patch)), contains(containsString(expected)));
+    }
+
+    @Test
+    public void testRemovedIds() {
+        int base = 9_000_0_00 + ThreadLocalRandom.current().nextInt(1, 100) * 1000;
+        int patch = base + ThreadLocalRandom.current().nextInt(1, 99);
+        Map<Integer, String> target = new TreeMap<>(Map.of(base - 1000, "OLDER", base, "BASE", patch, "PATCH"));
+        assertThat(checkRemovedIds(target.keySet(), target, "main"), empty());
+        // the branch may add ids
+        assertThat(checkRemovedIds(Set.of(base - 1000, base, patch, patch + 1), target, "main"), empty());
+
+        // a revert of the highest id, or any other id, would let main reuse it for a different change, as it did with 9_091_0_00
+        int removed = randomFrom(target.keySet());
+        Set<Integer> branch = new TreeSet<>(target.keySet());
+        branch.remove(removed);
+        String releaseBranch = "9." + ThreadLocalRandom.current().nextInt(1, 10);
+        List<String> errors = checkRemovedIds(branch, target, releaseBranch);
+        assertThat("removed [" + removed + "]", errors, hasSize(1));
+        assertThat(errors.get(0), containsString("Index version [" + target.get(removed) + " = " + format(removed) + "] was removed."));
+        assertThat(errors.get(0), containsString("merge [" + releaseBranch + "] into this change"));
+        // renumbering is a removal too, like 9.2 replacing a copied 9_040_0_00 with 9_039_0_03
+        branch.add(removed + 1);
         assertThat(
-            checkAddedIds(Set.of(older, olderPatch, base, patch), Set.of(older, base, patch, patch + 1)),
-            contains(containsString("Index versions [" + format(olderPatch) + "] do not raise this branch's highest id [" + format(patch) + "]"))
+            checkRemovedIds(branch, target, releaseBranch),
+            contains(containsString("Index version [" + target.get(removed) + " = " + format(removed) + "] was removed."))
         );
+
+        // ids before 8.11's format are never the id new indices get, so unused ones may be cleaned up, like V_8_9_2
+        Set<Integer> cleanedUp = new TreeSet<>(target.keySet());
+        target.put(8_09_02_99, "V_8_9_2");
+        assertThat(checkRemovedIds(cleanedUp, target, "main"), empty());
     }
 
     @Test
@@ -264,11 +296,12 @@ public class ValidateIndexVersionsTaskTests {
 
         // 9.5 uses its hard-coded frozen base id and may miss 9_108_0_00 to 9_110_0_00
         assertThat(check(v95, source(on95), csv, "9.5", "patch/serverless-fix", () -> elastic.get("main"), () -> elastic.get("9.5")), empty());
-        // any other branch with the same ids gets its frozen base id from the csv and no exceptions
+        // any other branch with the same ids gets its frozen base id from the csv and no exceptions, and 9.6 had 9_108_0_00 to 9_110_0_00
         List<String> errors = check(Version.fromString("9.6.1"), source(on95), csv, "9.6", null, () -> elastic.get("main"), () -> elastic.get("9.6"));
-        assertThat("patches [" + patches + "]", errors, hasSize(1 + patches + 3));
+        assertThat("patches [" + patches + "]", errors, hasSize(1 + patches + 3 + 3));
         assertThat(errors.get(0), containsString("[9_111_0_00] is above [9_107_0_00]"));
-        assertThat(errors.get(1 + patches), containsString("[V9108000 (Lucene 10.4.0) = 9_108_0_00] from main is missing"));
+        assertThat(errors.get(1 + patches), containsString("[V9108000 (Lucene 10.4.0) = 9_108_0_00] was removed"));
+        assertThat(errors.get(1 + patches + 3), containsString("[V9108000 (Lucene 10.4.0) = 9_108_0_00] from main is missing"));
 
         // a target that is not compared with main reads nothing from git
         assertThat(check(v95, source(on95), csv, "stack/9.5-fix", null, ValidateIndexVersionsTaskTests::unread, ValidateIndexVersionsTaskTests::unread), empty());
@@ -285,11 +318,48 @@ public class ValidateIndexVersionsTaskTests {
             contains(containsString("[V" + skipped + " (Lucene 10.4.0) = " + format(skipped) + "] must stay off 9.5"))
         );
 
+        // a gap in the branch's own patch ids is caught in every build, without main
+        List<Integer> gap = new ArrayList<>(on95);
+        gap.add(9_111_0_02 + patches);
+        assertThat(
+            check(v95, source(gap), csv, null, null, ValidateIndexVersionsTaskTests::unread, ValidateIndexVersionsTaskTests::unread),
+            contains(containsString("[" + format(9_111_0_02 + patches) + "] skips patch id [" + format(9_111_0_01 + patches) + "]"))
+        );
+
         // the target branch, not main, decides which base ids the change adds
         List<Integer> afterPatch = new ArrayList<>(on96);
         afterPatch.add(9_112_0_00);
         errors = check(Version.fromString("9.6.0"), source(afterPatch), "", "9.6", null, () -> elastic.get("main"), () -> elastic.get("9.6"));
         assertThat(errors, contains(containsString("[9_112_0_00] cannot follow patch id [9_111_0_01]")));
+
+        // without a merge base the target's head is used: an older patch id it gained after the change branched off reads as removed, and
+        // does not cancel out the different one the change adds without raising its highest id
+        List<Integer> mainWithOlderPatches = new ArrayList<>(main);
+        mainWithOlderPatches.addAll(List.of(9_107_0_01, 9_107_0_02));
+        List<Integer> targetHead = new ArrayList<>(on96);
+        targetHead.add(9_107_0_01);
+        List<Integer> change = new ArrayList<>(on96);
+        change.add(9_107_0_02);
+        errors = check(Version.fromString("9.6.0"), source(change), "", "9.6", null, () -> source(mainWithOlderPatches), () -> source(targetHead));
+        assertThat(
+            errors,
+            contains(
+                containsString("[V9107001 (Lucene 10.4.0) = 9_107_0_01] was removed"),
+                containsString("Index versions [9_107_0_02] do not raise this branch's highest id")
+            )
+        );
+
+        // a PR to main is checked for removed ids against main where it branched off, without reading main's head
+        List<Integer> mainChange = new ArrayList<>(main);
+        mainChange.remove(Integer.valueOf(9_112_0_00));
+        Version current = Version.fromString("9.7.0");
+        assertThat(
+            check(current, source(mainChange), csv, "main", null, ValidateIndexVersionsTaskTests::unread, () -> source(main)),
+            contains(containsString("[V9112000 (Lucene 10.4.0) = 9_112_0_00] was removed"))
+        );
+        mainChange.add(9_112_0_00);
+        mainChange.add(9_113_0_00);
+        assertThat(check(current, source(mainChange), csv, "main", null, ValidateIndexVersionsTaskTests::unread, () -> source(main)), empty());
 
         assertThat(
             check(v95, "class IndexVersions {}", csv, "9.5", null, () -> elastic.get("main"), () -> elastic.get("9.5")),

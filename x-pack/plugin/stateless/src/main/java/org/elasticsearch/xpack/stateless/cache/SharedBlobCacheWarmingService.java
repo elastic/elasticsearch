@@ -603,6 +603,10 @@ public class SharedBlobCacheWarmingService {
     public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
         long totalSizeInBytes = source.length();
         long warmSize = Math.min(totalSizeInBytes, maxUploadPrewarmSize);
+        if (warmSize == 0) {
+            listener.onResponse(null);
+            return;
+        }
         var cacheKey = new FileCacheKey(source.shardId(), source.blob().primaryTerm(), source.blob().blobName());
         int endingRegion = cacheService.getEndingRegion(warmSize);
         int regionSize = cacheService.getRegionSize();

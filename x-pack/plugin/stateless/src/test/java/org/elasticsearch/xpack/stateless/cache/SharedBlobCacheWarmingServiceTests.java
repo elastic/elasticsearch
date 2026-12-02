@@ -284,6 +284,17 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
+    public void testUploadWarmingOfAnEmptySourceDoesNothing() throws IOException {
+        var primaryTerm = randomLongBetween(1, 42);
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            final var source = new InMemoryBlobUploadSource(fakeNode.shardId, primaryTerm, new byte[0]);
+
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            fakeNode.warmingService.warmCacheBeforeUpload(source, future);
+            safeGet(future);
+        }
+    }
+
     public void testUploadWarmingMultiRegionCommit() throws IOException {
         var primaryTerm = 1;
         try (var fakeNode = createFakeNode(primaryTerm)) {

@@ -99,9 +99,9 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onRecoveryWarmingComplete,
-            ActionListener<Void> allWarmingListener
+            ActionListener<Void> fullWarmingListener
         ) {
-            if (endTargetsToWarm != null && allWarmingListener != ActionListener.<Void>noop()) {
+            if (endTargetsToWarm != null && fullWarmingListener != ActionListener.<Void>noop()) {
                 TimeValue nonRelocation = clusterSettings.get(
                     SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING
                 );
@@ -120,7 +120,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
                 warmingRatioProvider,
                 endTargetsToWarm,
                 onRecoveryWarmingComplete,
-                allWarmingListener
+                fullWarmingListener
             );
         }
     }

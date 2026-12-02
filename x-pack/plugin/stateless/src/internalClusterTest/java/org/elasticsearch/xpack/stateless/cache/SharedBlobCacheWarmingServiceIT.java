@@ -2255,21 +2255,21 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onRecoveryWarmingComplete,
-            ActionListener<Void> allWarmingListener
+            ActionListener<Void> fullWarmingListener
         ) {
             final var gate = searchWarmingCompletionGate.get();
             final var effectiveListener = gate != null && endTargetsToWarm != null ? new ActionListener<Void>() {
                 @Override
                 public void onResponse(Void unused) {
-                    gate.addListener(allWarmingListener);
+                    gate.addListener(fullWarmingListener);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     // warming is not expected to fail here; propagate at once so a test fails fast rather than hanging on the gate
-                    allWarmingListener.onFailure(e);
+                    fullWarmingListener.onFailure(e);
                 }
-            } : allWarmingListener;
+            } : fullWarmingListener;
             super.warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -2295,7 +2295,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             SourceShardWarmingInfo sourceShardWarmingInfo,
             ActionListener<Void> recoveryWarmingListener,
-            ActionListener<Void> allWarmingListener
+            ActionListener<Void> fullWarmingListener
         ) {
             final var barrier = sourceWarmingInfoBarrier;
             if (barrier != null && sourceShardWarmingInfo.isRequested()) {
@@ -2308,7 +2308,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                         safeAwait(barrier);
                     } catch (Throwable t) {
                         recoveryWarmingListener.onResponse(null);
-                        allWarmingListener.onResponse(null);
+                        fullWarmingListener.onResponse(null);
                         throw t;
                     }
                     super.warmCacheForSearchShardRecovery(
@@ -2320,7 +2320,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                         endTargetsToWarm,
                         sourceShardWarmingInfo,
                         recoveryWarmingListener,
-                        allWarmingListener
+                        fullWarmingListener
                     );
                 });
                 return;
@@ -2342,7 +2342,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                         indexShard,
                         directory,
                         totalBytesToWarm(endTargetsToWarm),
-                        ActionListener.runBefore(allWarmingListener, () -> recoveryWarmingListener.onResponse(null))
+                        ActionListener.runBefore(fullWarmingListener, () -> recoveryWarmingListener.onResponse(null))
                     )
                 );
             } else {
@@ -2355,7 +2355,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                     endTargetsToWarm,
                     sourceShardWarmingInfo,
                     recoveryWarmingListener,
-                    allWarmingListener
+                    fullWarmingListener
                 );
             }
         }

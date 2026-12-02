@@ -807,7 +807,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 WarmingRatioProvider warmingRatioProvider,
                 @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
                 Runnable onRecoveryWarmingComplete,
-                ActionListener<Void> allWarmingListener
+                ActionListener<Void> fullWarmingListener
             ) {}
         };
     }
@@ -1393,22 +1393,22 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
     }
 
-    public void testTwoPhaseWarmingCompletesRecoveryWarmingBeforeOffline() throws Exception {
+    public void testTwoPhaseWarmingCompletesRecoveryWarmingBeforeOffline() {
         try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
             fixture.start();
             assertNotNull(fixture.headerListener());
             assertNotNull(fixture.offlineListener());
-            assertFalse(fixture.phase1.isDone());
-            assertFalse(fixture.phase2.isDone());
+            assertFalse(fixture.recoveryWarming.isDone());
+            assertFalse(fixture.fullWarming.isDone());
             assertTrue(fixture.isAwaitingWarming());
 
             fixture.headerListener().onResponse(null);
-            safeGet(fixture.phase1);
-            assertFalse(fixture.phase2.isDone());
+            safeGet(fixture.recoveryWarming);
+            assertFalse(fixture.fullWarming.isDone());
             assertTrue(fixture.isAwaitingWarming());
 
             fixture.offlineListener().onResponse(null);
-            safeGet(fixture.phase2);
+            safeGet(fixture.fullWarming);
             fixture.assertBothRanOnGenericInOrder();
             assertFalse(fixture.isAwaitingWarming());
             assertTrue(fixture.awaitingWarmingEmpty());
@@ -1416,44 +1416,50 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
     }
 
-    public void testTwoPhaseWarmingWhenOfflineFinishesBeforeRecoveryWarming() throws Exception {
+    public void testTwoPhaseWarmingWhenOfflineFinishesBeforeRecoveryWarming() {
         try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
-            fixture.holdPhase1();
+            fixture.holdRecoveryWarming();
             fixture.start();
             fixture.offlineListener().onResponse(null);
-            assertFalse(fixture.phase1.isDone());
-            assertFalse(fixture.phase2.isDone());
+            assertFalse(fixture.recoveryWarming.isDone());
+            assertFalse(fixture.fullWarming.isDone());
             assertTrue(fixture.isAwaitingWarming());
 
             fixture.headerListener().onResponse(null);
-            fixture.awaitPhase1Entered();
-            assertFalse("expected phase2 to wait until phase1 returns, but phase2 completed early", fixture.phase2.isDone());
-            assertThat(fixture.phase2Calls.get(), equalTo(0));
+            fixture.awaitRecoveryWarmingEntered();
+            assertFalse(
+                "expected fullWarming to wait until recoveryWarming returns, but fullWarming completed early",
+                fixture.fullWarming.isDone()
+            );
+            assertThat(fixture.fullWarmingCalls.get(), equalTo(0));
 
-            fixture.releasePhase1();
-            safeGet(fixture.phase1);
-            safeGet(fixture.phase2);
+            fixture.releaseRecoveryWarming();
+            safeGet(fixture.recoveryWarming);
+            safeGet(fixture.fullWarming);
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
     }
 
-    public void testSharedTimeoutUnblocksBothPhasesOnce() throws Exception {
+    public void testSharedTimeoutUnblocksBothListenersOnce() {
         try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
-            fixture.holdPhase1();
+            fixture.holdRecoveryWarming();
             fixture.start();
-            assertFalse(fixture.phase1.isDone());
-            assertFalse(fixture.phase2.isDone());
+            assertFalse(fixture.recoveryWarming.isDone());
+            assertFalse(fixture.fullWarming.isDone());
 
             fixture.timeoutCommand().run();
-            fixture.awaitPhase1Entered();
-            assertFalse("expected phase2 to wait until phase1 returns, but phase2 completed early", fixture.phase2.isDone());
-            assertThat(fixture.phase2Calls.get(), equalTo(0));
+            fixture.awaitRecoveryWarmingEntered();
+            assertFalse(
+                "expected fullWarming to wait until recoveryWarming returns, but fullWarming completed early",
+                fixture.fullWarming.isDone()
+            );
+            assertThat(fixture.fullWarmingCalls.get(), equalTo(0));
 
-            fixture.releasePhase1();
-            safeGet(fixture.phase1);
-            safeGet(fixture.phase2);
+            fixture.releaseRecoveryWarming();
+            safeGet(fixture.recoveryWarming);
+            safeGet(fixture.fullWarming);
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
 
@@ -1461,38 +1467,38 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.headerListener().onResponse(null);
             fixture.offlineListener().onResponse(null);
             fixture.close();
-            fixture.assertEachPhaseCalledOnce();
+            fixture.assertEachListenerCalledOnce();
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
         }
     }
 
-    public void testTimeoutBetweenRecoveryAndOfflineWarmingUnblocksPhase2Once() throws Exception {
+    public void testTimeoutBetweenRecoveryAndOfflineWarmingUnblocksFullWarmingOnce() {
         try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
             fixture.start();
             fixture.headerListener().onResponse(null);
-            safeGet(fixture.phase1);
-            assertFalse(fixture.phase2.isDone());
+            safeGet(fixture.recoveryWarming);
+            assertFalse(fixture.fullWarming.isDone());
             assertTrue(fixture.isAwaitingWarming());
 
             fixture.timeoutCommand().run();
 
-            safeGet(fixture.phase2);
+            safeGet(fixture.fullWarming);
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
 
             fixture.offlineListener().onResponse(null);
             fixture.close();
-            fixture.assertEachPhaseCalledOnce();
+            fixture.assertEachListenerCalledOnce();
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
         }
     }
 
-    public void testRecoveryAndOfflineWarmingFailureRouting() throws Exception {
+    public void testRecoveryAndOfflineWarmingFailureRouting() {
         final boolean failHeader = randomBoolean();
         final boolean completeOfflineFirst = randomBoolean();
         final var failure = new ElasticsearchException(randomAlphaOfLength(10));
         try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
-            fixture.holdPhase1();
+            fixture.holdRecoveryWarming();
             fixture.start();
             Runnable completeHeader = failHeader
                 ? () -> fixture.headerListener().onFailure(failure)
@@ -1509,13 +1515,16 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 completeOffline.run();
             }
 
-            fixture.awaitPhase1Entered();
-            assertFalse("expected phase2 failure to wait until phase1 returns, but phase2 completed early", fixture.phase2.isDone());
-            assertThat(fixture.phase2Calls.get(), equalTo(0));
+            fixture.awaitRecoveryWarmingEntered();
+            assertFalse(
+                "expected fullWarming failure to wait until recoveryWarming returns, but fullWarming completed early",
+                fixture.fullWarming.isDone()
+            );
+            assertThat(fixture.fullWarmingCalls.get(), equalTo(0));
 
-            fixture.releasePhase1();
-            safeGet(fixture.phase1);
-            Exception thrown = expectThrows(ElasticsearchException.class, () -> fixture.phase2.actionGet(SAFE_AWAIT_TIMEOUT));
+            fixture.releaseRecoveryWarming();
+            safeGet(fixture.recoveryWarming);
+            Exception thrown = expectThrows(ElasticsearchException.class, () -> fixture.fullWarming.actionGet(SAFE_AWAIT_TIMEOUT));
             assertSame(failure, thrown);
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
@@ -1531,43 +1540,43 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final IndexShard indexShard;
         final AtomicReference<ActionListener<Void>> headerListener = new AtomicReference<>();
         final AtomicReference<ActionListener<Void>> offlineListener = new AtomicReference<>();
-        final AtomicReference<String> phase1Executor = new AtomicReference<>();
-        final AtomicReference<String> phase2Executor = new AtomicReference<>();
-        final AtomicInteger phase1Calls = new AtomicInteger();
-        final AtomicInteger phase2Calls = new AtomicInteger();
-        final AtomicBoolean phase1Finished = new AtomicBoolean(false);
-        final AtomicBoolean phase2SawPhase1Finished = new AtomicBoolean(false);
-        final AtomicReference<CountDownLatch> phase1Entered = new AtomicReference<>();
-        final AtomicReference<CountDownLatch> allowPhase1Finish = new AtomicReference<>();
+        final AtomicReference<String> recoveryWarmingExecutor = new AtomicReference<>();
+        final AtomicReference<String> fullWarmingExecutor = new AtomicReference<>();
+        final AtomicInteger recoveryWarmingCalls = new AtomicInteger();
+        final AtomicInteger fullWarmingCalls = new AtomicInteger();
+        final AtomicBoolean recoveryWarmingFinished = new AtomicBoolean(false);
+        final AtomicBoolean fullWarmingSawRecoveryWarmingFinished = new AtomicBoolean(false);
+        final AtomicReference<CountDownLatch> recoveryWarmingEntered = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> allowRecoveryWarmingFinish = new AtomicReference<>();
         final AtomicBoolean closed = new AtomicBoolean(false);
-        final PlainActionFuture<Void> phase1 = new PlainActionFuture<>() {
+        final PlainActionFuture<Void> recoveryWarming = new PlainActionFuture<>() {
             @Override
             public void onResponse(Void result) {
-                phase1Calls.incrementAndGet();
-                phase1Executor.set(EsExecutors.executorName(Thread.currentThread()));
-                CountDownLatch entered = phase1Entered.get();
+                recoveryWarmingCalls.incrementAndGet();
+                recoveryWarmingExecutor.set(EsExecutors.executorName(Thread.currentThread()));
+                CountDownLatch entered = recoveryWarmingEntered.get();
                 if (entered != null) {
                     entered.countDown();
-                    safeAwait(allowPhase1Finish.get());
+                    safeAwait(allowRecoveryWarmingFinish.get());
                 }
-                phase1Finished.set(true);
+                recoveryWarmingFinished.set(true);
                 super.onResponse(result);
             }
         };
-        final PlainActionFuture<Void> phase2 = new PlainActionFuture<>() {
+        final PlainActionFuture<Void> fullWarming = new PlainActionFuture<>() {
             @Override
             public void onResponse(Void result) {
-                phase2Calls.incrementAndGet();
-                phase2Executor.set(EsExecutors.executorName(Thread.currentThread()));
-                phase2SawPhase1Finished.set(phase1Finished.get());
+                fullWarmingCalls.incrementAndGet();
+                fullWarmingExecutor.set(EsExecutors.executorName(Thread.currentThread()));
+                fullWarmingSawRecoveryWarmingFinished.set(recoveryWarmingFinished.get());
                 super.onResponse(result);
             }
 
             @Override
             public void onFailure(Exception e) {
-                phase2Calls.incrementAndGet();
-                phase2Executor.set(EsExecutors.executorName(Thread.currentThread()));
-                phase2SawPhase1Finished.set(phase1Finished.get());
+                fullWarmingCalls.incrementAndGet();
+                fullWarmingExecutor.set(EsExecutors.executorName(Thread.currentThread()));
+                fullWarmingSawRecoveryWarmingFinished.set(recoveryWarmingFinished.get());
                 super.onFailure(e);
             }
         };
@@ -1645,22 +1654,22 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     WarmTarget.withUnknownTimestamp(1L, 1L)
                 ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
-                phase1,
-                phase2
+                recoveryWarming,
+                fullWarming
             );
         }
 
-        void holdPhase1() {
-            phase1Entered.set(new CountDownLatch(1));
-            allowPhase1Finish.set(new CountDownLatch(1));
+        void holdRecoveryWarming() {
+            recoveryWarmingEntered.set(new CountDownLatch(1));
+            allowRecoveryWarmingFinish.set(new CountDownLatch(1));
         }
 
-        void awaitPhase1Entered() {
-            safeAwait(phase1Entered.get());
+        void awaitRecoveryWarmingEntered() {
+            safeAwait(recoveryWarmingEntered.get());
         }
 
-        void releasePhase1() {
-            allowPhase1Finish.get().countDown();
+        void releaseRecoveryWarming() {
+            allowRecoveryWarmingFinish.get().countDown();
         }
 
         ActionListener<Void> headerListener() {
@@ -1686,14 +1695,17 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         void assertBothRanOnGenericInOrder() {
-            assertThat(phase1Executor.get(), equalTo(ThreadPool.Names.GENERIC));
-            assertThat(phase2Executor.get(), equalTo(ThreadPool.Names.GENERIC));
-            assertTrue("expected phase1 to finish before phase2, but phase2 ran first", phase2SawPhase1Finished.get());
+            assertThat(recoveryWarmingExecutor.get(), equalTo(ThreadPool.Names.GENERIC));
+            assertThat(fullWarmingExecutor.get(), equalTo(ThreadPool.Names.GENERIC));
+            assertTrue(
+                "expected recoveryWarming to finish before fullWarming, but fullWarming ran first",
+                fullWarmingSawRecoveryWarmingFinished.get()
+            );
         }
 
-        void assertEachPhaseCalledOnce() {
-            assertThat(phase1Calls.get(), equalTo(1));
-            assertThat(phase2Calls.get(), equalTo(1));
+        void assertEachListenerCalledOnce() {
+            assertThat(recoveryWarmingCalls.get(), equalTo(1));
+            assertThat(fullWarmingCalls.get(), equalTo(1));
         }
 
         void assertSingleWaitOutcome(SearchRecoveryWaitOutcome expected) {
@@ -1706,7 +1718,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
-                CountDownLatch release = allowPhase1Finish.get();
+                CountDownLatch release = allowRecoveryWarmingFinish.get();
                 if (release != null) {
                     release.countDown();
                 }

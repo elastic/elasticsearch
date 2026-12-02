@@ -5,7 +5,8 @@
 # (https://github.com/elastic/promcheck) on the PR and its merge base, then reports
 # regressions, improvements, and flaky cases on the build and the PR.
 # Regressions fail the step; comparisons that cannot run are reported as warnings.
-# The grafanalabs-top100.tar.gz release asset supplies the dataset and queries.
+# A <corpus>.tar.gz release asset supplies the dataset and queries: PROMCHECK_WORKLOAD, or for oneshot the corpus the
+# PR comment names after the trigger phrase, as in "buildkite run promcheck prometheus-go".
 #
 # Required environment for oneshot:
 #   GITHUB_PR_TARGET_BRANCH          PR target branch used to find the merge base.
@@ -15,6 +16,8 @@
 # Nightly also requires BUILDKITE_BUILD_ID and the results namespace, URL, and Vault secret
 # configured by that YAML (or PROMCHECK_RESULTS_API_KEY in place of the Vault secret).
 # Optional environment:
+#   GITHUB_PR_COMMENT_VAR_WORKLOAD   Corpus named in the PR comment, set by the build bot from the workload group of
+#                                    trigger_comment_regex in .buildkite/pull-requests.json; replaces PROMCHECK_WORKLOAD.
 #   PROMCHECK_CONCURRENCY            Cases and seeding writes promcheck keeps in flight (default: the CPU count).
 #   PROMETHEUS_COMPLIANCE_TMPDIR     Scratch/artifact parent directory (default /tmp).
 #   BUILDKITE_BUILD_URL              Build link included in the report.
@@ -22,7 +25,7 @@
 # When buildkite-agent is available, the report is annotated and saved as PR-comment
 # metadata for the build bot (the pipeline enables ELASTIC_PR_COMMENTS_ENABLED).
 # With oneshot notify, it only posts the running note as an early PR comment and exits;
-# that needs only PROMCHECK_VER from the shared YAML configuration.
+# that needs only PROMCHECK_VER and PROMCHECK_WORKLOAD from the shared YAML configuration.
 
 # Requires Bash 4.4+ (the Buildkite agent runs Linux).
 set -euo pipefail
@@ -77,7 +80,8 @@ promcheck_github_curl() {
 promcheck_download_asset() {
   local release="$1" name="$2" target="$3" url
   url=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .url' <<< "$release") \
-    || { promcheck_error "The promcheck v$PROMCHECK_VER release has no $name"; return 1; }
+    || { promcheck_error "The promcheck v$PROMCHECK_VER release has no $name; it has $(jq -r '[.assets[].name] | join(", ")' <<< "$release")"
+         return 1; }
   promcheck_github_curl -H 'Accept: application/octet-stream' -o "$target" -- "$url" \
     || { promcheck_error "Could not download $name"; return 1; }
 }
@@ -166,6 +170,11 @@ die() {
 configure_report() {
   local link_job="$1" build_url
   [[ -n "${PROMCHECK_VER:-}" ]] || die "PROMCHECK_VER must be set"
+  # The corpus the PR comment names takes the place of the default one. Its name becomes a release asset and the
+  # artifact file names.
+  PROMCHECK_WORKLOAD="${GITHUB_PR_COMMENT_VAR_WORKLOAD:-${PROMCHECK_WORKLOAD:-}}"
+  [[ "$PROMCHECK_WORKLOAD" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || die "PROMCHECK_WORKLOAD must be a corpus name: ${PROMCHECK_WORKLOAD:-<unset>}"
   declare -gr RELEASE_URL="https://github.com/elastic/promcheck/releases/tag/v$PROMCHECK_VER"
   declare -gr ANNOTATION_CONTEXT="ctx-validate-prometheus-compliance"
   declare -gr PR_COMMENT_KEY="pr_comment:validate-prometheus-compliance:body"
@@ -224,7 +233,7 @@ report() {
   if [[ -n "$BUILD_URL" ]]; then
     printf '[Buildkite run](%s) | ' "$BUILD_URL"
   fi
-  printf '[promcheck v%s](%s)\n' "$PROMCHECK_VER" "$RELEASE_URL"
+  printf '[promcheck v%s](%s), corpus `%s`\n' "$PROMCHECK_VER" "$RELEASE_URL" "$PROMCHECK_WORKLOAD"
 }
 
 # The note shown while the comparison runs. The final report reuses the same annotation context and comment key, so
@@ -472,7 +481,7 @@ run_oneshot() (
   announce_running
 
   log "--- Downloading promcheck v$PROMCHECK_VER"
-  promcheck_download "$PROMCHECK_BIN" "$BUNDLE" || not_compared "Could not prepare promcheck"
+  promcheck_download "$PROMCHECK_BIN" "$BUNDLE" || not_compared "Could not prepare promcheck with the \`$WORKLOAD\` corpus"
 
   log "--- Checking out the merge base with $GITHUB_PR_TARGET_BRANCH"
   git fetch --no-tags -- origin "+refs/heads/$GITHUB_PR_TARGET_BRANCH:refs/remotes/origin/$GITHUB_PR_TARGET_BRANCH" \

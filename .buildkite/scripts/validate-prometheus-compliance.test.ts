@@ -103,9 +103,8 @@ while (($#)); do
 done
 case $url in
   */releases/tags/*)
-    printf '{"assets":[{"name":"promcheck-linux-amd64","url":"https://assets/promcheck-linux-amd64"},'
-    printf '{"name":"promcheck-linux-arm64","url":"https://assets/promcheck-linux-arm64"},'
-    printf '{"name":"${WORKLOAD}.tar.gz","url":"https://assets/${WORKLOAD}.tar.gz"}]}' ;;
+    for asset in "${assets}"/*; do printf '{"name":"%s","url":"https://assets/%s"}\n' "\${asset##*/}" "\${asset##*/}"; done |
+      "${JQ}" -sc '{assets: .}' ;;
   https://assets/*) cp "${assets}/\${url##*/}" "$out" ;;
   *) exit 22 ;;
 esac
@@ -124,7 +123,8 @@ esac
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   /** Runs the script with the given control and test logs, returning what CI would see. */
-  function run(control: Case[], tested: Case[], opts: { controlRc?: number; testRc?: number; controlLog?: string; testLog?: string; env?: Record<string, string>; args?: string[] } = {}) {
+  function run(control: Case[], tested: Case[], opts: { controlRc?: number; testRc?: number; controlLog?: string; testLog?: string; env?: Record<string, string>; args?: string[]; workload?: string } = {}) {
+    const workload = opts.workload ?? WORKLOAD;
     writeFileSync(join(dir, "control.log"), opts.controlLog ?? promcheckLog(control));
     writeFileSync(join(dir, "test.log"), opts.testLog ?? promcheckLog(tested));
     if (opts.controlRc !== undefined) writeFileSync(join(dir, "control.rc"), String(opts.controlRc));
@@ -145,7 +145,7 @@ esac
       },
       encoding: "utf8",
     });
-    const report = join(dir, "tmp", "validate-prometheus-compliance-output", `@${WORKLOAD}-report.md`);
+    const report = join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-report.md`);
     const read = (f: string) => (existsSync(f) ? readFileSync(f, "utf8") : "");
     return {
       status: result.status,
@@ -153,10 +153,10 @@ esac
       stdout: result.stdout,
       stderr: result.stderr,
       report: read(report),
-      controlStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${WORKLOAD}-control.stderr.log`)),
-      testStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${WORKLOAD}-test.stderr.log`)),
-      controlLog: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${WORKLOAD}-control.log`)),
-      changes: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${WORKLOAD}-changes.json`)),
+      controlStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-control.stderr.log`)),
+      testStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-test.stderr.log`)),
+      controlLog: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-control.log`)),
+      changes: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-changes.json`)),
       agent: read(join(dir, "agent.log")),
       controlHead: read(join(dir, "control.head")).trim(),
       args: read(join(dir, "args.log")),
@@ -350,14 +350,16 @@ esac
     expect(r.report).toContain(`**Compared** \`${r.controlHead.slice(0, 10)}\` -> \`${head.slice(0, 10)}\`  \n`);
     expect(r.report).toContain(
       `[Buildkite run](https://buildkite.com/elastic/elasticsearch-pull-request/builds/42#job-7) | ` +
-        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION})\n`
+        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION}), corpus \`${WORKLOAD}\`\n`
     );
   });
 
   test("without a build there is no Buildkite link", () => {
     const r = run(STABLE, STABLE);
     expect(r.report).not.toContain("Buildkite run");
-    expect(r.report.trimEnd().endsWith(`[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION})`)).toBe(true);
+    expect(
+      r.report.trimEnd().endsWith(`[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION}), corpus \`${WORKLOAD}\``)
+    ).toBe(true);
   });
 
   test("the same runs give the same report", () => {
@@ -436,7 +438,7 @@ esac
     expect(r.agent).toContain("== annotate --context ctx-validate-prometheus-compliance --style warning");
     expect(r.agent).toContain(
       "<!-- promcheck-pr-report -->\n## Promcheck\n\n**Not compared**\n\nThe control run failed.\n\n" +
-        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION})\n`
+        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION}), corpus \`${WORKLOAD}\`\n`
     );
     expect(r.agent).toContain("== meta-data set pr_comment:validate-prometheus-compliance:body");
     expect(r.report).toBe("");
@@ -588,6 +590,42 @@ exec "${JQ}" "$@"
     expect(r.agent.indexOf("pr_comment:early_comment_job_id")).toBeGreaterThan(
       r.agent.indexOf("pr_comment:validate-prometheus-compliance:body"),
     );
+  });
+
+  test("the corpus the PR comment names takes the place of the default one", () => {
+    writeFileSync(join(dir, "assets", "prometheus-go.tar.gz"), "bundle");
+    const r = run(STABLE, STABLE, { env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: "prometheus-go" }, workload: "prometheus-go" });
+    expect(r.status, r.output).toBe(0);
+    expect(readFileSync(join(dir, "curl-args.log"), "utf8")).toContain("https://assets/prometheus-go.tar.gz");
+    expect(readFileSync(join(dir, "curl-args.log"), "utf8")).not.toContain(`https://assets/${WORKLOAD}.tar.gz`);
+    expect(r.report).toContain("**No regressions**");
+    expect(r.report.trimEnd().endsWith("corpus `prometheus-go`")).toBe(true);
+    expect(r.controlLog).not.toBe("");
+  });
+
+  test("a corpus the release lacks is reported as not compared, with the corpora it has", () => {
+    const r = run(STABLE, STABLE, { env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: "prometheus-gone" }, workload: "prometheus-gone" });
+    expect(r.status, r.output).toBe(0);
+    expect(r.output).toContain(`release has no prometheus-gone.tar.gz; it has ${WORKLOAD}.tar.gz, promcheck-linux-amd64, promcheck-linux-arm64`);
+    expect(r.agent).toContain("**Not compared**\n\nCould not prepare promcheck with the `prometheus-gone` corpus.\n\n");
+    expect(r.args).toBe("");
+  });
+
+  test("a corpus name that is not a file name fails the job before any download", () => {
+    for (const name of ["../main", "a/b", ".hidden", "two words"]) {
+      const r = run(STABLE, STABLE, { env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: name } });
+      expect(r.status).toBe(1);
+      expect(r.output).toContain(`PROMCHECK_WORKLOAD must be a corpus name: ${name}`);
+      expect(existsSync(join(dir, "curl-args.log"))).toBe(false);
+      expect(r.agent).toBe("");
+    }
+  });
+
+  test("notify names the corpus of the PR comment", () => {
+    const r = run(STABLE, STABLE, { args: ["notify"], env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: "prometheus-go" } });
+    expect(r.status).toBe(0);
+    expect(r.agent).toContain("**Promcheck running**");
+    expect(r.agent).toContain("corpus `prometheus-go`\n");
   });
 
   test("a misconfigured pipeline fails the job", () => {

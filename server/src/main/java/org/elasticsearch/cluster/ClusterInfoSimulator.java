@@ -46,7 +46,6 @@ public class ClusterInfoSimulator {
     private final Map<String, NodeHeapMetrics> initialNodeHeapMetrics;
     private final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
-    /** Seeded from the routing table in the constructor, then moved only by {@link #simulateShardStarted}. */
     private final List<RoutingDerivedMetric> derivedMetrics;
     @Nullable
     private final NodeHeapUsageCalculator.IncrementalRoutingNodeHeapCalculation nodeHeapCalculation;

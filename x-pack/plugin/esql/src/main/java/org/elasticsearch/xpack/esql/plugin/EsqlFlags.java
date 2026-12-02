@@ -167,7 +167,7 @@ public class EsqlFlags {
      * these commands is narrowed to the most recent part of the requested range: {@code [max(t1, t2 - cap), t2]} for a
      * requested range {@code [t1, t2]}, and {@code [now - cap, now]} when no range is requested. The requested range is the one
      * of the request filter and of a {@code WHERE} on {@code @timestamp} ahead of the command, or what both allow if the
-     * request has both. A {@code WHERE} with no upper bound ends now.
+     * request has both. A requested range with no upper bound ends now.
      * A warning is returned if the time range is narrowed. Defaults to uncapped.
      */
     public static final Setting<TimeValue> ESQL_METRICS_INFO_MAX_TIME_RANGE = Setting.timeSetting(

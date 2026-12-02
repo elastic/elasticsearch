@@ -173,6 +173,56 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     }
 
     /**
+     * The request filter and the {@code WHERE} can each carry one end of the time range. Here the range is half an hour in
+     * the past: reading either of the two as a range with no other end would cap it as if it ended now, and leave nothing.
+     */
+    public void testWhereAndRequestFilterEachWithOneEnd() {
+        String from = "TS k8s | WHERE @timestamp >= \"2024-05-10T00:00:00Z\" | METRICS_INFO";
+        LogicalPlan plan = analyze(k8s(), from);
+        QueryBuilder to = QueryBuilders.rangeQuery("@timestamp").lte(Instant.parse("2024-05-10T00:30:00Z").toEpochMilli());
+        assertSame(plan, cap(plan, from, to));
+
+        String until = "TS k8s | WHERE @timestamp <= \"2024-05-10T00:30:00Z\" | METRICS_INFO";
+        plan = analyze(k8s(), until);
+        QueryBuilder since = QueryBuilders.rangeQuery("@timestamp").gte(Instant.parse("2024-05-10T00:00:00Z").toEpochMilli());
+        assertSame(plan, cap(plan, until, since));
+    }
+
+    /**
+     * A request filter with one end is read like a {@code WHERE} with one end.
+     */
+    public void testRequestFilterWithOneEnd() {
+        LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
+        QueryBuilder until = QueryBuilders.rangeQuery("@timestamp").lte(Instant.parse("2024-05-10T05:00:00Z").toEpochMilli());
+        assertLimitedFrom(
+            Instant.parse("2024-05-10T04:00:00Z"),
+            MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, until, TimeRange.UNBOUNDED, NOW)
+        );
+        assertWarnings(WARNING);
+
+        QueryBuilder since = QueryBuilders.rangeQuery("@timestamp").gte(NOW.minus(6, ChronoUnit.HOURS).toEpochMilli());
+        assertLimitedFrom(
+            NOW.minus(1, ChronoUnit.HOURS),
+            MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, since, TimeRange.UNBOUNDED, NOW)
+        );
+        assertWarnings(WARNING);
+
+        QueryBuilder withinTheCap = QueryBuilders.rangeQuery("@timestamp").gte(NOW.minus(30, ChronoUnit.MINUTES).toEpochMilli());
+        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, withinTheCap, TimeRange.UNBOUNDED, NOW));
+    }
+
+    /**
+     * {@code DATE_TRUNC(1 day, @timestamp) < day} leaves that day out, so the most recent part of the range is the end of the
+     * day before. Taking the range to end with the day itself would read an hour that no row of the query is in.
+     */
+    public void testWhereOnTruncatedTimestampEndsBeforeTheBucket() {
+        String query = "TS k8s | WHERE DATE_TRUNC(1 day, @timestamp) < \"2024-05-10T00:00:00Z\" | METRICS_INFO";
+        LogicalPlan plan = analyze(k8s(), query);
+        assertLimitedFrom(Instant.parse("2024-05-09T22:59:59.999Z"), cap(plan, query, null));
+        assertWarnings(WARNING);
+    }
+
+    /**
      * Only a {@code WHERE} that filters what the info command reads counts.
      */
     public void testOnlyWhereAheadOfTheInfoCommandCounts() {

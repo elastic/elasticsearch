@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.BoundSemantics;
-import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.OpenTimestampBounds;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -83,28 +83,29 @@ final class MetricsInfoTimeRangeRewriter {
         if (maxTimeRange.millis() <= 0 || plan.anyMatch(MetricsInfoTimeRangeRewriter::isInfoCommand) == false) {
             return plan;
         }
-        TimestampBounds filterBounds = requestedRange(requestFilter, now);
-        TimeRange requested = filterBounds == null ? queryTimeRange : queryTimeRange.intersect(TimeRange.of(filterBounds));
-        return capTimeRange(plan, maxTimeRange, requested, now);
+        return capTimeRange(plan, maxTimeRange, queryTimeRange.intersect(requestedRange(requestFilter, now)), now);
     }
 
     private static boolean isInfoCommand(LogicalPlan plan) {
         return plan instanceof TsInfo || plan instanceof MetricsInfo;
     }
 
-    @Nullable
-    private static TimestampBounds requestedRange(@Nullable QueryBuilder requestFilter, Instant now) {
+    /**
+     * The time range of the request filter. An end that the filter leaves open is open here too, for the {@code WHERE} of the
+     * query to set: the two can each carry one end of the time range.
+     */
+    private static TimeRange requestedRange(@Nullable QueryBuilder requestFilter, Instant now) {
         LongSupplier nowMillis = now::toEpochMilli;
-        TimestampBounds bounds = QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+        OpenTimestampBounds bounds = QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(
             requestFilter,
             nowMillis,
             BoundSemantics.RANGE_QUERY
         );
-        if (bounds != null) {
-            return bounds;
+        if (bounds == null) {
+            // retry with legacy semantic
+            bounds = QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(requestFilter, nowMillis, BoundSemantics.LEGACY);
         }
-        // retry with legacy semantic
-        return QueryDslTimestampBoundsExtractor.extractTimestampBounds(requestFilter, nowMillis, BoundSemantics.LEGACY);
+        return bounds == null ? TimeRange.UNBOUNDED : TimeRange.of(bounds.start(), bounds.end());
     }
 
     /**

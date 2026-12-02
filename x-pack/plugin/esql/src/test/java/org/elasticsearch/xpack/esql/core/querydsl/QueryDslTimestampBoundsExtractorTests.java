@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.BoundSemantics;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.OpenTimestampBounds;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -235,6 +236,46 @@ public class QueryDslTimestampBoundsExtractorTests extends ESTestCase {
         var filter = new BoolQueryBuilder().filter(wide).filter(narrow);
 
         assertThat(QueryDslTimestampBoundsExtractor.extractTimestampBounds(filter), nullValue());
+    }
+
+    /**
+     * A filter with one end has no {@link TimestampBounds}, but the end that it does set is there for a caller that gets the
+     * other one elsewhere.
+     */
+    public void testExtractOpenTimestampBounds() {
+        Instant start = Instant.parse("2025-01-01T00:00:00Z");
+        Instant end = Instant.parse("2025-01-02T00:00:00Z");
+        LongSupplier now = () -> end.toEpochMilli();
+        var from = new RangeQueryBuilder("@timestamp").gte(start.toEpochMilli());
+        var to = new RangeQueryBuilder("@timestamp").lte(end.toEpochMilli());
+
+        assertThat(QueryDslTimestampBoundsExtractor.extractTimestampBounds(from, now, BoundSemantics.RANGE_QUERY), nullValue());
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(from, now, BoundSemantics.RANGE_QUERY),
+            equalTo(new OpenTimestampBounds(start, null))
+        );
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(to, now, BoundSemantics.RANGE_QUERY),
+            equalTo(new OpenTimestampBounds(null, end))
+        );
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(
+                new BoolQueryBuilder().filter(from).filter(to),
+                now,
+                BoundSemantics.RANGE_QUERY
+            ),
+            equalTo(new OpenTimestampBounds(start, end))
+        );
+
+        // No bounds at all, or bounds that cannot be read, are no bounds here either
+        var noTimestamp = new TermQueryBuilder("host", "a");
+        assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(null, now, BoundSemantics.RANGE_QUERY), nullValue());
+        assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(noTimestamp, now, BoundSemantics.RANGE_QUERY), nullValue());
+        var unparseable = new RangeQueryBuilder("@timestamp").format("strict_date_optional_time").gte("not-a-date");
+        assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(unparseable, now, BoundSemantics.RANGE_QUERY), nullValue());
+        var inverted = new BoolQueryBuilder().filter(new RangeQueryBuilder("@timestamp").gte(end.toEpochMilli()))
+            .filter(new RangeQueryBuilder("@timestamp").lte(start.toEpochMilli()));
+        assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY), nullValue());
     }
 
     public void testExtractTimestampBoundsReturnsNullForUnparseableValue() {

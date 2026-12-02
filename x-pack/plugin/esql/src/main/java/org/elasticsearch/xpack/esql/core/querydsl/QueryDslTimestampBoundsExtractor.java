@@ -54,6 +54,34 @@ public final class QueryDslTimestampBoundsExtractor {
     public record TimestampBounds(Instant start, Instant end) {}
 
     /**
+     * The {@code @timestamp} bounds of a query DSL filter that may leave an end open, unlike {@link TimestampBounds}. At
+     * least one of the two is set.
+     *
+     * @param start the lower bound, {@code null} if the filter has none
+     * @param end   the upper bound, {@code null} if the filter has none
+     */
+    public record OpenTimestampBounds(@Nullable Instant start, @Nullable Instant end) {}
+
+    /**
+     * Like {@link #extractTimestampBounds(QueryBuilder, LongSupplier, BoundSemantics)}, for a filter that may bound only one
+     * end of {@code @timestamp}. A caller that combines the filter with another range needs the end that the filter does
+     * set, rather than no bounds at all.
+     */
+    @Nullable
+    public static OpenTimestampBounds extractOpenTimestampBounds(
+        @Nullable QueryBuilder filter,
+        LongSupplier nowSupplier,
+        BoundSemantics semantics
+    ) {
+        if (filter == null) {
+            return null;
+        }
+        var bounds = new Builder(semantics);
+        collectTimestampBounds(filter, nowSupplier, bounds);
+        return bounds.buildOpen();
+    }
+
+    /**
      * Extracts the {@code @timestamp} range bounds from a query DSL filter.
      * <p>
      * Supports:
@@ -207,6 +235,17 @@ public final class QueryDslTimestampBoundsExtractor {
                 return null;
             }
             return new TimestampBounds(start, end);
+        }
+
+        @Nullable
+        OpenTimestampBounds buildOpen() {
+            if (invalid || foundTimestampRange == false || (start == null && end == null)) {
+                return null;
+            }
+            if (start != null && end != null && start.isAfter(end)) {
+                return null;
+            }
+            return new OpenTimestampBounds(start, end);
         }
     }
 }

@@ -371,14 +371,17 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
     }
 
     /**
-     * Covering range on a column with nulls: {@code matchableColumn} refuses MATCH, so the query
-     * still scans even though min/max contain the predicate. Pin {@code documentsFound} to the
-     * full file — a later "covering min/max is MATCH" change would drop this to 0.
+     * Covering range on a nullable long: {@code matchableColumn} refuses MATCH because
+     * {@code null_count != 0}, so the query still scans even though min/max contain the
+     * predicate. Uses integer bounds (not DOUBLE) so a NaN-hidden-range refusal cannot
+     * masquerade as the null-count fallback. Residual filter emits the 4 non-null rows
+     * ({@code documentsFound == 4}); a later "covering min/max is MATCH" fold would drop
+     * this to 0 and answer {@code COUNT(*) == 200}.
      */
     public void testCoveringRangeOnNullableColumnStillScans() throws Exception {
         int totalRows = 200;
         int rareNonNull = 4;
-        Path parquetFile = writeNullableParquetFile(totalRows, rareNonNull);
+        Path parquetFile = writeNullableLongParquetFile(totalRows, rareNonNull);
         try {
             String dataset = registerDataset("nullable_covering", StoragePath.fileUri(parquetFile), Map.of());
             String stats = "STATS mn = MIN(rare), mx = MAX(rare), c = COUNT(*)";
@@ -387,21 +390,21 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 stats,
                 QueryBuilders.rangeQuery("rare").gte(-1).lte(100),
                 null,
-                0.0,
-                3.0,
+                0L,
+                3L,
                 4L,
-                totalRows,
+                rareNonNull,
                 null
             );
             assertCoveringMinMaxCount(
                 dataset,
                 stats,
                 null,
-                "WHERE mv_in_range(rare, -1::double, 100::double) | ",
-                0.0,
-                3.0,
+                "WHERE mv_in_range(rare, -1::long, 100::long) | ",
+                0L,
+                3L,
                 4L,
-                totalRows,
+                rareNonNull,
                 null
             );
         } finally {
@@ -633,6 +636,42 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
         }
 
         Path tempFile = createTempDir().resolve("null_count_test.parquet");
+        Files.write(tempFile, baos.toByteArray());
+        return tempFile;
+    }
+
+    /**
+     * Same mixed-null layout as {@link #writeNullableParquetFile} but {@code rare} is {@code int64},
+     * so a covering range MATCH can only be refused by {@code null_count}, not by floating-point NaN
+     * bounds.
+     */
+    private Path writeNullableLongParquetFile(int rowCount, int rareNonNull) throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message test { required int64 id; optional int64 rare; optional double always_null; }"
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        OutputFile outputFile = createOutputFile(baos);
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile)
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withStatisticsEnabled("always_null", false)
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                if (i < rareNonNull) {
+                    g.add("rare", (long) i);
+                }
+                writer.write(g);
+            }
+        }
+
+        Path tempFile = createTempDir().resolve("nullable_long_covering.parquet");
         Files.write(tempFile, baos.toByteArray());
         return tempFile;
     }

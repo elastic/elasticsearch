@@ -13,6 +13,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
@@ -28,6 +29,7 @@ public interface StoredStreamWriter {
     String createStarted(
         TaskId taskId,
         @Nullable Instant expiration,
+        ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings

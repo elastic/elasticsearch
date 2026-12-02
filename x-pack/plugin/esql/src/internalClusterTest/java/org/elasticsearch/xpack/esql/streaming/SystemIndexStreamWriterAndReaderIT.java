@@ -157,7 +157,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
         Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
         ZoneId zoneId = randomZone();
-        String storedStreamId = writer.createStarted(taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        String storedStreamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
         awaitCapacity(writer);
         assertMetadata(storedStreamId, StreamMetadata.started(storedStreamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
         String streamId = randomIdentifier();

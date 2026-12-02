@@ -349,6 +349,7 @@ public class IndexVersions {
      *
      * If you revert a commit with an index version change, you MUST ensure there is a NEW index version representing the reverted
      * change. DO NOT let the index version go backwards, it must ALWAYS be incremented.
+     * Keep the reverted change's index version: builds may have created indices with its id, so it must never be removed or reused.
      *
      * DETERMINING INDEX VERSIONS FROM GIT HISTORY
      *

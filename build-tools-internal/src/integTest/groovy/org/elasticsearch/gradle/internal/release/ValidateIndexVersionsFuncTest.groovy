@@ -46,11 +46,20 @@ class ValidateIndexVersionsFuncTest extends AbstractTransportVersionFuncTest {
         ssh.text = "#!/bin/sh\nexec git-upload-pack '${testProjectDir.root}'\n"
         ssh.setExecutable(true)
         execute("git remote add -t 9.6 origin git@github.com:elastic/elasticsearch.git")
-        execute("git config core.sshCommand ${ssh}")
-        execute("git config ssh.variant simple")
 
-        when:
-        def result = gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "9.6"), ":precommit", "-x", ":validateChangelogs").buildAndFail()
+        when: "the ssh command is set in the environment, which overrides any GIT_SSH_COMMAND the runner has, and quoted for git's shell"
+        // the runner's git config is ignored, since CI's rewrites GitHub's ssh urls to https, which would fetch from GitHub instead
+        def emptyGitConfig = file("empty-gitconfig")
+        emptyGitConfig.text = ""
+        def env = Map.of(
+            "BUILDKITE_PULL_REQUEST_BASE_BRANCH", "9.6",
+            "GIT_SSH_COMMAND", "'${ssh}'".toString(),
+            "GIT_SSH_VARIANT", "simple",
+            "GIT_CONFIG_GLOBAL", emptyGitConfig.toString(),
+            "GIT_CONFIG_NOSYSTEM", "1",
+            "GIT_CONFIG_COUNT", "0"
+        )
+        def result = gradleRunnerWithEnv(env, ":precommit", "-x", ":validateChangelogs").buildAndFail()
 
         then:
         result.output.contains("Index version [FIRST (Lucene 10.5.0) = 9_107_0_00] is [RENAMED (Lucene 10.5.0)] on main.")

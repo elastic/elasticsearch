@@ -52,12 +52,15 @@ import static org.elasticsearch.gradle.internal.release.AbstractVersionsTask.IND
  * has every change gated at or below that id. A release branch breaks that assumption when it adds an id that skips ids main has, or that
  * main uses for a different change: 9.5.2 shipped {@code 9_111_0_00} without main's {@code 9_108_0_00} to {@code 9_110_0_00}.
  *
- * <p>Two checks run:
+ * <p>Four checks run:
  * <ul>
  *   <li>Once the branch's {@code x.y.0} is released (listed in {@code IndexVersions.csv}), no id may have a higher server version part
  *   than the id {@code x.y.0} shipped with, so the branch can only add patch ids.</li>
+ *   <li>The branch's own patch ids, those above its highest base id, must follow each other without a gap.</li>
+ *   <li>In a PR build whose target branch is main, a release branch or the serverless patch branch, no id the target had at the commit the
+ *   change branched from may be removed.</li>
  *   <li>In a PR build whose target branch is a release branch or the serverless patch branch, every id must exist on main with the same
- *   name and Lucene version, and every main id below the branch's highest id must exist on the branch, except patch ids of older branches.
+ *   name and Lucene version, and every main base id below the branch's highest id must exist on the branch.
  *   A base id the change adds must not follow a patch id, and a change that adds ids must raise the branch's highest id. Reads main, and
  *   the target branch at the commit the change branched from, from git.</li>
  * </ul>
@@ -78,7 +81,7 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
 
     // appended once after all errors, since every error has the same cause and fix
     private static final String HOW_TO_FIX =
-        "Do not renumber an index version to match main. On a release branch, add a patch id on main first and"
+        "Do not remove an index version or renumber one to match main. On a release branch, add a patch id on main first and"
             + " then backport that exact line. See docs/internal/Versioning.md#backporting-an-index-version";
 
     private final Path rootDir;
@@ -114,7 +117,10 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
         }
     }
 
-    /** Runs every check. {@code main} and {@code targetBase} return {@code IndexVersions.java} of main and of the target branch where the change branched off, and are only called for targets compared with main. */
+    /**
+     * Runs every check. {@code main} and {@code targetBase} return {@code IndexVersions.java} of main and of the target branch where the change branched off.
+     * {@code main} is only called for targets compared with main, and {@code targetBase} also for main itself.
+     */
     static List<String> check(
         Version version,
         String branchSource,
@@ -145,9 +151,65 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
                 );
             }
         }
-        if (comparedWithMain(target, patchBranch)) {
-            errors.addAll(checkAgainstMain(branch, readDefinitions(main.get()), on95 ? MISSING_FROM_MAIN_ON_9_5 : Set.of()));
-            errors.addAll(checkAddedIds(branch.keySet(), readDefinitions(targetBase.get()).keySet()));
+        errors.addAll(checkOwnPatchIdsContiguous(branch.keySet()));
+        boolean followsMain = comparedWithMain(target, patchBranch);
+        // main is included since serverless creates indices with main's highest id, and main has reused the id of a reverted change
+        if (followsMain || "main".equals(target)) {
+            Map<Integer, String> onTarget = readDefinitions(targetBase.get());
+            errors.addAll(checkRemovedIds(branch.keySet(), onTarget, target));
+            if (followsMain) {
+                errors.addAll(checkAgainstMain(branch, readDefinitions(main.get()), on95 ? MISSING_FROM_MAIN_ON_9_5 : Set.of()));
+                errors.addAll(checkAddedIds(branch.keySet(), onTarget.keySet()));
+            }
+        }
+        return errors;
+    }
+
+    /**
+     * No id the target had may be removed. Once a commit is pushed, any build of it may have created indices with its ids, and an id that is
+     * removed can later be reused for a different change, as main did with {@code 9_091_0_00}. Ids before 8.11's format are exempt, since
+     * they are never the id new indices get. A wrong id that must go, such as one pushed without this check, needs this task changed.
+     */
+    static List<String> checkRemovedIds(Set<Integer> branch, Map<Integer, String> targetBase, String target) {
+        List<String> errors = new ArrayList<>();
+        for (var definition : targetBase.entrySet()) {
+            if (definition.getKey() >= FIRST_DETACHED_ID && branch.contains(definition.getKey()) == false) {
+                errors.add(
+                    String.format(
+                        Locale.ROOT,
+                        "Index version [%s] was removed. Builds that had it may have created indices with it, so it must stay and its id"
+                            + " cannot be reused. To revert its change, keep this line and add a new index version, see REVERTING AN INDEX"
+                            + " VERSION in IndexVersions.java. If this change did not remove it, [%s] gained it after this change branched"
+                            + " off: merge [%s] into this change.",
+                        label(definition),
+                        target,
+                        target
+                    )
+                );
+            }
+        }
+        return errors;
+    }
+
+    /**
+     * The branch's own patch ids, those above its highest base id, must follow each other without a gap, since main checks a patch's change with {@code between(PATCH, ...)}.
+     * Checked on the branch alone rather than against main, so a gap on main cannot be copied to the branch. Patch ids of older branches are exempt, since a branch may take only some of them.
+     */
+    static List<String> checkOwnPatchIdsContiguous(Set<Integer> ids) {
+        int highestBaseId = ids.stream().filter(id -> id % 100 == 0).max(Integer::compare).orElse(0);
+        List<String> errors = new ArrayList<>();
+        for (int id : ids) {
+            if (id > highestBaseId && id >= FIRST_PATCH_FORMAT_ID && id % 100 != 0 && ids.contains(id - 1) == false) {
+                errors.add(
+                    String.format(
+                        Locale.ROOT,
+                        "Index version [%s] skips patch id [%s]. Patch ids of [%s] must follow each other.",
+                        format(id),
+                        format(id - 1),
+                        format(highestBaseId)
+                    )
+                );
+            }
         }
         return errors;
     }
@@ -239,7 +301,6 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
 
     static List<String> checkAgainstMain(Map<Integer, String> branch, Map<Integer, String> main, Set<Integer> allowedMissing) {
         List<String> errors = new ArrayList<>();
-        int highestBaseId = 0;
         int highestId = 0;
         for (var definition : branch.entrySet()) {
             String onMain = main.get(definition.getKey());
@@ -250,16 +311,13 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
                     "Index version [" + label(definition) + "] is [" + onMain + "] on main. If main changed it, backport that change."
                 );
             }
-            if (definition.getKey() % 100 == 0) {
-                highestBaseId = Math.max(highestBaseId, definition.getKey());
-            }
             highestId = Math.max(highestId, definition.getKey());
         }
-        // Every main id below the branch's highest id must be on the branch. Patch ids below the branch's highest base id belong to older
-        // branches, so they are exempt; patch ids above it are this branch's own, and skipping one is the same bug as skipping a base id.
+        // Every main base id below the branch's highest id must be on the branch. Patch ids below the branch's highest base id belong to
+        // older branches, so they are exempt. Patch ids above it are this branch's own, which checkOwnPatchIdsContiguous checks.
         for (var definition : main.entrySet()) {
             int id = definition.getKey();
-            boolean required = id < highestId && (id < FIRST_PATCH_FORMAT_ID || id % 100 == 0 || id > highestBaseId);
+            boolean required = id < highestId && (id < FIRST_PATCH_FORMAT_ID || id % 100 == 0);
             if (required && branch.containsKey(id) == false && allowedMissing.contains(id) == false) {
                 errors.add(
                     "Index version [" + label(definition) + "] from main is missing, but this branch has [" + format(highestId) + "]."
@@ -295,14 +353,11 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
                 );
             }
         }
-        // Compared with the kept ids rather than the target's, since a change may remove a wrong id, as 9.1 and 9.2 did by replacing a
-        // copied base id with a patch id, and the target may have ids the change lacks when the merge base is unknown and the target's
-        // head is used. Those ids are above the kept ids, so an id the change removes below them is a correction, such as backporting
-        // main renumbering an id, and the id that replaces it adds no change.
+        // Compared with the kept ids rather than the target's, since the target may have ids the change lacks when the merge base is
+        // unknown and the target's head is used. checkRemovedIds reports those.
         List<Integer> added = branch.stream().filter(id -> id >= FIRST_DETACHED_ID && targetBase.contains(id) == false).sorted().toList();
         int targetHighest = branch.stream().filter(targetBase::contains).max(Integer::compare).orElse(0);
-        long replaced = targetBase.stream().filter(id -> id < targetHighest && branch.contains(id) == false).count();
-        if (added.size() > replaced && Collections.max(added) < targetHighest) {
+        if (added.isEmpty() == false && Collections.max(added) < targetHighest) {
             errors.add(
                 String.format(
                     Locale.ROOT,

@@ -911,6 +911,23 @@ public class ESVectorUtil {
     }
 
     /**
+     * Finds the first occurrence of {@code term} within {@code value}.
+     *
+     * @return the index into {@code value} of the first occurrence, or -1 if there is none
+     */
+    public static int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
+        Objects.checkFromIndexSize(valueOffset, valueLength, value.length);
+        Objects.checkFromIndexSize(termOffset, termLength, term.length);
+        if (termLength == 0) {
+            return valueOffset;
+        }
+        if (termLength > valueLength) {
+            return -1;
+        }
+        return IMPL.indexOf(value, valueOffset, valueLength, term, termOffset, termLength);
+    }
+
+    /**
      * Whether {@code value} may contain {@code term}, treating upper and lower case ASCII letters as equal.
      *
      * <p>A {@code false} is final: no ASCII casing of the term appears in the value. A {@code true} is a candidate

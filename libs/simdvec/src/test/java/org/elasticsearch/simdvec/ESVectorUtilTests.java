@@ -1323,6 +1323,31 @@ public class ESVectorUtilTests extends BaseVectorizationTests {
         }
     }
 
+    public void testRandomIndexOfTerm() {
+        int iterations = atLeast(200);
+        for (int iter = 0; iter < iterations; iter++) {
+            int padding = randomIntBetween(0, 20);
+            int valueLen = randomIntBetween(1, 300);
+            byte[] value = randomByteArrayOfLength(padding + valueLen);
+            for (int i = 0; i < value.length; i++) {
+                value[i] = (byte) ('a' + Math.floorMod(value[i], 3)); // small alphabet: repeated occurrences
+            }
+            int termLen = randomIntBetween(1, Math.min(valueLen, 6));
+            int start = padding + randomIntBetween(0, valueLen - termLen);
+            byte[] term = Arrays.copyOfRange(value, start, start + termLen);
+            int expected = -1;
+            for (int i = padding; i <= padding + valueLen - termLen; i++) {
+                if (Arrays.equals(value, i, i + termLen, term, 0, termLen)) {
+                    expected = i;
+                    break;
+                }
+            }
+            assertEquals(expected, ESVectorUtil.indexOf(value, padding, valueLen, term, 0, termLen));
+            assertEquals(expected, defaultedProvider.getVectorUtilSupport().indexOf(value, padding, valueLen, term, 0, termLen));
+            assertEquals(expected, panamaProvider.getVectorUtilSupport().indexOf(value, padding, valueLen, term, 0, termLen));
+        }
+    }
+
     private void assertContains(String value, String term, boolean expected) {
         byte[] valueBytes = value.getBytes(UTF_8);
         byte[] termBytes = term.getBytes(UTF_8);

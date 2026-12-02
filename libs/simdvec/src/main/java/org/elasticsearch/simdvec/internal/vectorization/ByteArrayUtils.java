@@ -125,11 +125,16 @@ final class ByteArrayUtils {
         return length - continuations;
     }
 
+    /** Checks whether {@code term} appears as a contiguous subsequence within {@code value}. */
+    static boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
+        return indexOf(value, valueOffset, valueLength, term, termOffset, termLength) >= 0;
+    }
+
     /**
-     * Checks whether {@code term} appears as a contiguous subsequence within {@code value}.
+     * The index of the first occurrence of {@code term} within {@code value}, or -1 if there is none.
      * Adapted from {@code StringUTF16.indexOfLatin1Unsafe}.
      */
-    static boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
+    static int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
         byte first = term[termOffset];
         int max = valueOffset + valueLength - termLength;
         for (int i = valueOffset; i <= max; i++) {
@@ -143,14 +148,14 @@ final class ByteArrayUtils {
                 for (int k = termOffset + 1; j < end && value[j] == term[k]; j++, k++)
                     ;
                 if (j == end) {
-                    return true;
+                    return i;
                 }
             }
         }
-        return false;
+        return -1;
     }
 
-    /** The walk of {@link #contains} with both sides folded onto one case as they are compared. */
+    /** The walk of {@link #indexOf} with both sides folded onto one case as they are compared. */
     static boolean mayContainIgnoringAsciiCase(
         byte[] value,
         int valueOffset,

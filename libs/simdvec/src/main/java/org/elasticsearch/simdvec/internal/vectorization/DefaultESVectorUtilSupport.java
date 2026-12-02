@@ -689,6 +689,11 @@ public final class DefaultESVectorUtilSupport implements ESVectorUtilSupport {
     }
 
     @Override
+    public int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
+        return ByteArrayUtils.indexOf(value, valueOffset, valueLength, term, termOffset, termLength);
+    }
+
+    @Override
     public boolean mayContainIgnoringAsciiCase(
         byte[] value,
         int valueOffset,

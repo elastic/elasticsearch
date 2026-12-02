@@ -32,6 +32,7 @@ import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -48,7 +49,9 @@ import org.elasticsearch.lucene.queries.BinaryDocValuesContainsTermQuery;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -468,14 +471,34 @@ public class ES819TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTe
 
         try (var dir = newDirectory(); var iw = new IndexWriter(dir, config)) {
             int numDocs = 256 + random().nextInt(4096);
+            byte[] termBytes = containsTerm.getBytes(StandardCharsets.UTF_8);
+            BytesRef pendingPrefix = null;
             for (int i = 0; i < numDocs; i++) {
                 var d = new Document();
                 d.add(SortedNumericDocValuesField.indexedField(timestampField, currentTimestamp));
 
-                String value = randomBoolean()
-                    ? matchingValues[random().nextInt(matchingValues.length)]
-                    : randomUnicodeOfCodepointLengthBetween(1, 100);
-                d.add(new BinaryDocValuesField(binaryField, new BytesRef(value)));
+                BytesRef value;
+                if (pendingPrefix != null) {
+                    value = pendingPrefix;
+                    pendingPrefix = null;
+                } else if (termBytes.length >= 2 && random().nextInt(10) == 0) {
+                    // the timestamp sort reverses doc order, so the prefix added next lands right before this suffix
+                    int split = randomIntBetween(1, termBytes.length - 1);
+                    value = new BytesRef(Arrays.copyOfRange(termBytes, split, termBytes.length));
+                    byte[] prefix = Arrays.copyOf(
+                        randomAlphaOfLength(termBytes.length).getBytes(StandardCharsets.UTF_8),
+                        termBytes.length + split
+                    );
+                    System.arraycopy(termBytes, 0, prefix, termBytes.length, split);
+                    pendingPrefix = new BytesRef(prefix);
+                } else {
+                    value = new BytesRef(
+                        randomBoolean()
+                            ? matchingValues[random().nextInt(matchingValues.length)]
+                            : randomUnicodeOfCodepointLengthBetween(1, 100)
+                    );
+                }
+                d.add(new BinaryDocValuesField(binaryField, value));
 
                 iw.addDocument(d);
                 if (i % 100 == 0) {
@@ -539,6 +562,18 @@ public class ES819TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTe
                 for (int expected : expectedDocIds.stream().sorted().toList()) {
                     int result = containsIter.advance(expected);
                     assertEquals("advance(" + expected + ") should land on that doc", expected, result);
+                }
+
+                // intoBitSet over random windows, short and long, starting anywhere in a block
+                binaryDV = getTSDBBinaryValues(leafReader, binaryField);
+                TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(binaryDV.tryContainsIterator(containsTermRef));
+                FixedBitSet bits = new FixedBitSet(numDocs);
+                for (int from = twoPhase.approximation().nextDoc(); from < numDocs; from = twoPhase.approximation().docID()) {
+                    twoPhase.intoBitSet(Math.min(numDocs, from + randomIntBetween(1, 300)), bits, 0);
+                }
+                assertEquals(expectedDocIds.size(), bits.cardinality());
+                for (int expected : expectedDocIds) {
+                    assertTrue("doc " + expected, bits.get(expected));
                 }
             }
         }

@@ -2174,11 +2174,15 @@ public sealed class PanamaESVectorUtilSupport implements ESVectorUtilSupport per
 
     @Override
     public boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
+        return indexOf(value, valueOffset, valueLength, term, termOffset, termLength) >= 0;
+    }
+
+    @Override
+    public int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
         // Scalar logic is faster for short values (below approximately 24 bytes)
         if (valueLength < 24) {
-            return ByteArrayUtils.contains(value, valueOffset, valueLength, term, termOffset, termLength);
+            return ByteArrayUtils.indexOf(value, valueOffset, valueLength, term, termOffset, termLength);
         }
-
         byte first = term[termOffset];
         byte last = term[termOffset + termLength - 1];
         int maxPos = valueOffset + valueLength - termLength;
@@ -2195,12 +2199,12 @@ public sealed class PanamaESVectorUtilSupport implements ESVectorUtilSupport per
             while (mask != 0) {
                 int absPos = i + Long.numberOfTrailingZeros(mask);
                 if (middleBytesMatch(value, absPos, term, termOffset, termLength)) {
-                    return true;
+                    return absPos;
                 }
                 mask &= mask - 1;
             }
         }
-        return ByteArrayUtils.contains(value, i, valueOffset + valueLength - i, term, termOffset, termLength);
+        return ByteArrayUtils.indexOf(value, i, valueOffset + valueLength - i, term, termOffset, termLength);
     }
 
     /** Checks bytes between first and last (exclusive) since those were already verified by the SIMD masks. */

@@ -169,6 +169,9 @@ public interface ESVectorUtilSupport {
 
     boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength);
 
+    /** See {@link org.elasticsearch.simdvec.ESVectorUtil#indexOf}. */
+    int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength);
+
     /** See {@link org.elasticsearch.simdvec.ESVectorUtil#mayContainIgnoringAsciiCase}. */
     boolean mayContainIgnoringAsciiCase(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength);
 

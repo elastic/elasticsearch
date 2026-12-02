@@ -847,6 +847,35 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 return matchesInBlock(doc - blockStart);
             }
 
+            final void rangeIntoBitSet(int upTo, FixedBitSet bitSet, int offset) throws IOException {
+                assert approximation.cost() >= docOffsets.get(numBlocks) : "approximation must match every doc";
+                int doc = approximation.docID();
+                assert doc != -1 : "approximation must be positioned";
+                final int max = (int) Math.min(upTo, docOffsets.get(numBlocks));
+                while (doc < max) {
+                    if (blockId == -1 || doc >= blockEnd) {
+                        blockId = findBlock(doc, numBlocks, blockId == -1 ? 0 : blockId);
+                        blockStart = (int) docOffsets.get(blockId);
+                        blockEnd = (int) docOffsets.get(blockId + 1);
+                        loadBlock(blockId, blockEnd - blockStart);
+                    }
+                    final int end = Math.min(max, blockEnd);
+                    matchesInBlock(doc - blockStart, end - blockStart, bitSet, doc - offset);
+                    doc = end;
+                }
+                if (approximation.docID() < upTo) {
+                    approximation.advance(upTo);
+                }
+            }
+
+            void matchesInBlock(int fromIdx, int toIdx, FixedBitSet bitSet, int firstBit) throws IOException {
+                for (int idx = fromIdx; idx < toIdx; idx++) {
+                    if (matchesInBlock(idx)) {
+                        bitSet.set(firstBit + idx - fromIdx);
+                    }
+                }
+            }
+
             /**
              * Loads {@code blockId} into the decoder's per-block buffers. Subclasses that only need
              * offsets call {@link #decompressOffsets}; subclasses that read value bytes call
@@ -888,9 +917,21 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
          */
         DocIdSetIterator containsTermTwoPhase(int numBlocks, BytesRef containsTerm, int leafMaxDoc) {
             return TwoPhaseIterator.asDocIdSetIterator(new BlockAwareTwoPhase(DocIdSetIterator.all(leafMaxDoc), numBlocks) {
+                // Ranges shorter than this check each value instead of searching them in one pass.
+                private static final int MIN_DOCS_FOR_BLOCK_SEARCH = 16;
+
                 @Override
                 void loadBlock(long blockId, int numDocsInBlock) throws IOException {
                     decompressBlock(blockId, numDocsInBlock);
+                }
+
+                @Override
+                public void intoBitSet(int upTo, FixedBitSet bitSet, int offset) throws IOException {
+                    if (upTo - approximation.docID() < MIN_DOCS_FOR_BLOCK_SEARCH) {
+                        super.intoBitSet(upTo, bitSet, offset);
+                    } else {
+                        rangeIntoBitSet(upTo, bitSet, offset);
+                    }
                 }
 
                 @Override
@@ -899,6 +940,50 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                     int length = uncompressedDocStarts[idx + 1] - offset;
                     return length >= containsTerm.length
                         && BinaryDocValuesContainsTermQuery.contains(uncompressedBlock, offset, length, containsTerm);
+                }
+
+                @Override
+                void matchesInBlock(int fromIdx, int toIdx, FixedBitSet bitSet, int firstBit) throws IOException {
+                    if (toIdx - fromIdx < MIN_DOCS_FOR_BLOCK_SEARCH) {
+                        super.matchesInBlock(fromIdx, toIdx, bitSet, firstBit);
+                        return;
+                    }
+                    final int termLength = containsTerm.length;
+                    if (termLength == 0) {
+                        bitSet.set(firstBit, firstBit + toIdx - fromIdx);
+                        return;
+                    }
+                    final int[] starts = uncompressedDocStarts;
+                    final int end = starts[toIdx];
+                    int idx = fromIdx;
+                    while (true) {
+                        // a match can't start in a value shorter than the term
+                        while (idx < toIdx && starts[idx + 1] - starts[idx] < termLength) {
+                            idx++;
+                        }
+                        if (idx == toIdx) {
+                            return;
+                        }
+                        final int from = starts[idx];
+                        final int pos = ESVectorUtil.indexOf(
+                            uncompressedBlock,
+                            from,
+                            end - from,
+                            containsTerm.bytes,
+                            containsTerm.offset,
+                            termLength
+                        );
+                        if (pos < 0) {
+                            return;
+                        }
+                        while (starts[idx + 1] <= pos) {
+                            idx++;
+                        }
+                        if (pos + termLength <= starts[idx + 1]) {
+                            bitSet.set(firstBit + idx - fromIdx);
+                        }
+                        idx++;
+                    }
                 }
 
                 @Override

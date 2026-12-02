@@ -26,6 +26,7 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -132,9 +133,10 @@ public final class EsqlStreamTestUtils {
         try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, raw)) {
             XContentParser.Token token = parser.nextToken();
             return switch (token) {
-                // ordered, so nested objects (e.g. FLATTENED/_source values) keep the server's key order like the sync path
+                // ordered, so nested objects (e.g. FLATTENED/_source values, which live inside row arrays) keep the server's key order
+                // like the sync path
                 case START_OBJECT -> parser.mapOrdered();
-                case START_ARRAY -> parser.list();
+                case START_ARRAY -> parser.listOrderedMap();
                 default -> throw new IllegalArgumentException("NDJSON line is neither an object nor an array: " + raw);
             };
         }
@@ -382,7 +384,8 @@ public final class EsqlStreamTestUtils {
 
         private final StreamGate gate;
         private final List<Object> lines = new ArrayList<>();
-        private final StringBuilder lineBuffer = new StringBuilder();
+        /** Raw bytes of the line being assembled; decoded only once the full line has arrived so a multibyte character is never split. */
+        private final ByteArrayOutputStream lineBuffer = new ByteArrayOutputStream();
 
         private HttpResponse receivedResponse;
         private IOControl ioControl;
@@ -420,15 +423,21 @@ public final class EsqlStreamTestUtils {
             int n = decoder.read(buf);
             if (n > 0) {
                 buf.flip();
-                byte[] bytes = new byte[buf.remaining()];
-                buf.get(bytes);
-                String chunk = new String(bytes, StandardCharsets.UTF_8);
+                byte[] bytes = buf.array();
+                int end = buf.limit();
                 int start = 0;
-                int nl;
-                while ((nl = chunk.indexOf('\n', start)) >= 0) {
-                    lineBuffer.append(chunk, start, nl);
-                    String raw = lineBuffer.toString().trim();
-                    lineBuffer.setLength(0);
+                while (start < end) {
+                    // 0x0A never occurs inside a multibyte UTF-8 sequence, so splitting on the raw byte is safe
+                    int nl = start;
+                    while (nl < end && bytes[nl] != '\n') {
+                        nl++;
+                    }
+                    if (nl == end) {
+                        break;
+                    }
+                    lineBuffer.write(bytes, start, nl - start);
+                    String raw = lineBuffer.toString(StandardCharsets.UTF_8).trim();
+                    lineBuffer.reset();
                     start = nl + 1;
                     if (raw.isEmpty() == false) {
                         Object line = parseLine(raw);
@@ -455,16 +464,16 @@ public final class EsqlStreamTestUtils {
                         }
                     }
                 }
-                if (start < chunk.length()) {
-                    lineBuffer.append(chunk, start, chunk.length());
+                if (clientAborted == false && start < end) {
+                    lineBuffer.write(bytes, start, end - start);
                 }
             }
             if (clientAborted) {
-                lineBuffer.setLength(0);
+                lineBuffer.reset();
                 done = true;
             } else if (decoder.isCompleted()) {
-                truncated = lineBuffer.length() > 0;
-                lineBuffer.setLength(0);
+                truncated = lineBuffer.size() > 0;
+                lineBuffer.reset();
                 done = true;
             }
         }

@@ -599,7 +599,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     );
 
     protected String streamingIncompatibility(String query) {
-        if (clusterHasCapability(EsqlCapabilities.Cap.STREAMING) == false) {
+        if (clusterHasCapability(EsqlCapabilities.Cap.STREAMING_V2) == false) {
             return "streaming is not supported by the cluster under test";
         }
         if (UNMAPPED_FIELDS_LOAD_ALL.matcher(query).find()) {

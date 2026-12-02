@@ -1528,10 +1528,11 @@ public class ObjectMapper extends Mapper {
                 }
 
                 /**
-                 * The configuration to parse an object or an array value with, so that it is filtered. Compiling the filter costs time in the
-                 * number of paths it has, and is only needed for a value that is parsed: a single scalar is written as it is. It is compiled
-                 * here, when the first such value is written, rather than for every ignored value of every document, which took time in the
-                 * square of the number of unmapped fields that a query names. A field with several values, which is an array, still needs it.
+                 * The configuration to parse a value with, so that it is filtered, when it is an object or an array as a whole. Compiling the
+                 * filter costs time in the number of paths it has, and is only needed for such a value: a single scalar is written as it is,
+                 * and so are several scalars, which are merged into an array that is assembled when it is written and not parsed. It is
+                 * compiled here, when the first value that is parsed is written, rather than for every ignored value of every document,
+                 * which took time in the square of the number of unmapped fields that a query names.
                  */
                 private XContentParserConfiguration parserConfig() {
                     if (parserConfig == null) {

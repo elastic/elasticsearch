@@ -302,6 +302,7 @@ public class XContentDataHelperTests extends ESTestCase {
 
     /**
      * A plain value is written as it is, so the parser configuration, which can be costly to make when it filters, is not asked for.
+     * This holds for the two parts of the field too, which are merged into an array that is assembled, not parsed.
      */
     public void testWriteMergedDoesNotMakeTheParserConfigurationForPlainValues() throws IOException {
         for (Object value : List.of(randomAlphaOfLength(5), randomInt(), randomBoolean(), randomDouble())) {
@@ -332,7 +333,8 @@ public class XContentDataHelperTests extends ESTestCase {
     }
 
     /**
-     * An array is parsed, so that it is flattened and filtered, even when it holds only scalars: the configuration is made for it.
+     * A part that is an array as a whole is parsed, so that it is flattened and filtered, even when it holds only scalars: the
+     * configuration is made for it. This differs from two scalar parts, which are merged into an array without it.
      */
     public void testWriteMergedMakesTheParserConfigurationForAnArrayOfScalars() throws IOException {
         List<Object> array = List.of(randomAlphaOfLength(5), randomAlphaOfLength(5));

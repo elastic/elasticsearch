@@ -322,13 +322,14 @@ public final class UnmappedFields {
      */
     private boolean skipped(String prefix, String key, String path, XContentParser.Token token) {
         assert prefix.isEmpty() || prefix.endsWith(".") : prefix;
-        for (int dot = key.indexOf('.'); dot > 0; dot = key.indexOf('.', dot + 1)) {
+        int firstDot = key.indexOf('.');
+        for (int dot = firstDot; dot > 0; dot = key.indexOf('.', dot + 1)) {
             if (skipped(prefix + key.substring(0, dot))) {
                 return true;
             }
         }
         // Any dot rules the fast path out, also a leading one that the loop above does not look at: such a key is checked as before.
-        if (token.isValue() && key.indexOf('.') < 0) {
+        if (token.isValue() && firstDot < 0) {
             return false;
         }
         return skipped(path);

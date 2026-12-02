@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -32,7 +33,9 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
@@ -204,18 +207,29 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
             {"ptx":"y"}"""));
     }
 
-    public void testMappedFieldWithALeadingDotIsLeftOut() throws IOException {
+    public void testMappedFieldWithALeadingDotDoesNotSendTheWalkToHoldTheValues() throws IOException {
         MapperService mapperService = createMapperService(topMapping(b -> {
             b.field("dynamic", false).field("subobjects", false);
             b.startObject("properties").startObject(".p.loc").field("type", "geo_point").endObject().endObject();
         }));
         unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
-        // The mapped field takes nothing at or below it, and an object with the name that precedes the dots of its key is a field of its
-        // own.
-        String json = """
-            { ".p.loc": "41.12,-71.34", ".p": { "x": 1 }, "u": 2 }""";
-        assertThat(walk(json), equalTo("""
-            {".p.x":1,"u":2}"""));
+        // The key of the mapped field starts with a dot, so the part of it before that dot is the empty string, which is the key of the
+        // object. If the walk took the mapped field for an unmapped one, it would see an object that is also the start of a key, spelled
+        // in two ways, and start again holding the values until the end of the document. The breaker is charged for the values it holds
+        // from 64kB on, so the value is large enough to show it.
+        String value = "v".repeat(40_000);
+        String json = "{ \".p.loc\": \"41.12,-71.34\", \"\": { \"x\": \"" + value + "\" }, \"u\": 2 }";
+        List<String> labels = new ArrayList<>();
+        CircuitBreaker recording = new NoopCircuitBreaker("recording") {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                labels.add(label);
+            }
+        };
+        BytesRef written = unmappedFields.extract(new BytesArray(json), XContentType.JSON, recording);
+        assertThat(written.utf8ToString(), equalTo("{\".x\":\"" + value + "\",\"u\":2}"));
+        assertThat(labels, hasItem("unmapped fields written json"));
+        assertThat(labels, not(hasItem("unmapped fields held values")));
     }
 
     public void testObjects() throws IOException {

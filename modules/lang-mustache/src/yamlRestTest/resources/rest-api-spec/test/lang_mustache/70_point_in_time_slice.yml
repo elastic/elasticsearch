@@ -5,7 +5,10 @@ setup:
         - method: POST
           path: /_search
           capabilities: [point_in_time_slice_in_every_search]
-      reason: the slice of a pit object was only applied by the search endpoint
+        - method: PUT
+          path: /{index}
+          capabilities: [slice_indexing]
+      reason: the slice of a pit object was only applied by the search endpoint, and slices need slice indexing
 
   - do:
       indices.create:

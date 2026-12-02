@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168068
+summary: Keep hidden indices when a wildcard excludes
+type: bug

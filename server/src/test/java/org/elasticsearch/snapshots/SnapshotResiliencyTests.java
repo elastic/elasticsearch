@@ -58,6 +58,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.command.AllocateEmptyPrimaryAllocationCommand;
+import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
@@ -79,6 +80,7 @@ import org.elasticsearch.snapshots.SnapshotResiliencyTestHelper.TestClusterNodes
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.hamcrest.OptionalMatchers;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.transport.TestTransportChannel;
 import org.elasticsearch.transport.TransportInterceptor;
@@ -109,7 +111,9 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.ExceptionsHelper.unwrapCausesAndSuppressed;
 import static org.elasticsearch.action.support.ActionTestUtils.assertNoFailureListener;
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresent;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -530,6 +534,13 @@ public class SnapshotResiliencyTests extends ESTestCase {
             // and then it is up to the client to retry, so the snapshot may still be in the repository.
             final Repository repository = randomMaster.repositoriesService().repository(repoName);
             assertThat(getRepositoryData(repository).getSnapshotIds(), empty());
+        } else {
+            final Exception failure = safeAwaitFailure(deleteSnapshotListener);
+            assertThat(
+                "unexpected failure deleting snapshot: " + failure,
+                unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e)),
+                isPresent()
+            );
         }
     }
 

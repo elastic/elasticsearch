@@ -41,6 +41,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Differential tests for the SIMD JSON parser path in {@link EscfEncoder}.
@@ -696,6 +698,18 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     public void testMixedNestedArrays() throws IOException {
         assertSameOutputAllSourceShapes("""
             {"data":[[1,"two"],[true,null]]}""");
+    }
+
+    public void testArraysReuseElementBuffersOfLongerArraysOfOtherTypes() throws IOException {
+        String longArray = IntStream.range(0, 40).mapToObj(Integer::toString).collect(Collectors.joining(",", "[", "]"));
+        assertSameOutputAllSourceShapes("{\"a\":" + longArray + ",\"m\":[[1,2,3],[\"x\",{\"k\":[4,5]}]],\"b\":[\"p\",\"q\"]}", """
+            {"a":["s","t"],"m":[[true]],"b":[1.5]}""", """
+            {"a":[2.5],"m":[],"b":["r"]}""");
+    }
+
+    public void testArraysAfterAWalkThatFailedInAnArray() throws IOException {
+        assertSameOutputAllSourceShapes("{\"a\":[1,2,3,[\"x\"," + nestedObjectJson(65, 1) + "]]}", """
+            {"a":[4],"m":[["y"]]}""");
     }
 
     // -----------------------------------------------------------------------

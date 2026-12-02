@@ -39,28 +39,28 @@ public interface SimulatedShardStarter {
 
     /**
      * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
-     * a change before it decides on another. A new instance is needed for each call of the allocator.
+     * a change before it decides on another. It relies on the allocator asking {@link #shouldContinue()} only after a change.
      */
+    SimulatedShardStarter STOPS_AFTER_FIRST_CHANGE = new SimulatedShardStarter() {
+        @Override
+        public ShardRouting shardMoved(ShardRouting initializingShard) {
+            return initializingShard;
+        }
+
+        @Override
+        public boolean startsShardsInline() {
+            return false;
+        }
+
+        @Override
+        public boolean shouldContinue() {
+            return false;
+        }
+    };
+
+    /** The starter to use when shards are not started inline, see {@link #STOPS_AFTER_FIRST_CHANGE}. */
     static SimulatedShardStarter stopsAfterFirstChange() {
-        return new SimulatedShardStarter() {
-            private boolean changed = false;
-
-            @Override
-            public ShardRouting shardMoved(ShardRouting initializingShard) {
-                changed = true;
-                return initializingShard;
-            }
-
-            @Override
-            public boolean startsShardsInline() {
-                return false;
-            }
-
-            @Override
-            public boolean shouldContinue() {
-                return changed == false;
-            }
-        };
+        return STOPS_AFTER_FIRST_CHANGE;
     }
 
     /**
@@ -82,9 +82,10 @@ public interface SimulatedShardStarter {
     ShardRouting shardMoved(ShardRouting initializingShard);
 
     /**
-     * Whether the allocator should carry on making changes within this call. It is asked wherever the allocator may stop early, and once it
-     * has said {@code false} the allocator makes no further changes and returns. This bounds the time between the simulation's own
-     * checks, for example that its result is still wanted.
+     * Whether the allocator should carry on making changes within this call. It is asked wherever the allocator may stop early, but only
+     * once it has made a change since it was last asked, so it is never asked before the first change. Once it has said {@code false} the
+     * allocator makes no further changes and returns. This bounds the time between the simulation's own checks, for example that its
+     * result is still wanted.
      */
     boolean shouldContinue();
 }

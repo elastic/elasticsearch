@@ -284,7 +284,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             PlainActionFuture<Void> future = new PlainActionFuture<>();
             fakeNode.warmingService.warmCacheBeforeUpload(source, future);
-            future.actionGet();
+            safeGet(future);
 
             SharedBlobCacheService<FileCacheKey>.CacheFile cacheFile = fakeNode.sharedCacheService.getCacheFile(
                 new FileCacheKey(fakeNode.shardId, primaryTerm, source.blob().blobName()),

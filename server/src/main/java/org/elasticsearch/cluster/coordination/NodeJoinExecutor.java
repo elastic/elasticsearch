@@ -333,7 +333,7 @@ public class NodeJoinExecutor implements ClusterStateTaskExecutor<JoinTask> {
                 }
                 final DiscoveryNode nodeWithSameAddress = currentNodes.findByAddress(joiningNode.getAddress());
                 if (nodeWithSameAddress != null && nodeWithSameAddress.equals(joiningNode) == false) {
-                    if (Objects.equals(nodeWithSameId, nodeWithSameAddress) == false) {
+                    if (nodesBuilder.get(nodeWithSameAddress.getId()) != null) {
                         logger.info(
                             "removing existing node [{}], which conflicts with incoming join from [{}]",
                             nodeWithSameAddress.descriptionWithoutAttributes(),

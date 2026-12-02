@@ -12,6 +12,7 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesBuilder;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -756,6 +757,23 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         assertFalse("an index that does not map the name may read it as a key", result[0]);
     }
 
+    public void testKeepFlattenedKeysWithIndicesSharingAMapping() {
+        // Indices a and b share one map, as indices with the same mapping hash do in a field caps response
+        Map<String, IndexFieldCapabilities> shared = AnalyzerTestUtils.fieldResponseMap(Map.of("attributes", "flattened"));
+        FieldCapabilitiesResponse mapping = unmergedResponse(
+            AnalyzerTestUtils.fieldCapabilitiesIndexResponse("a", shared),
+            AnalyzerTestUtils.fieldCapabilitiesIndexResponse("b", shared),
+            indexMapping("c", Map.of("attributes", "object", "attributes.status_code", "long"))
+        );
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true, true },
+            new String[] { "attributes.status_code", "plain.x" }
+        );
+        assertFalse("the shared mapping flattens the parent and does not map the name", result[0]);
+        assertTrue("a name with no mapped parent is not a key", result[1]);
+    }
+
     public void testKeepFlattenedKeysKeepsKeyOfMappedFlattenedRoot() {
         // The root has no footprint with index:false, so the emptiness probe flagged the key; the mapping has the root
         FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("attributes", "flattened")));
@@ -788,13 +806,15 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
     }
 
     public void testKeepFlattenedKeysDropsWhenParentIsNotMapped() {
-        FieldCapabilitiesResponse mapping = new FieldCapabilitiesResponse(new String[] { "a" }, Map.of(), List.of());
+        // Index a has a flattened field, so the names are checked against its mapping; it does not map attributes
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("labels", "flattened")));
         boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
             mapping,
-            new boolean[] { true },
-            new String[] { "attributes.host" }
+            new boolean[] { true, true },
+            new String[] { "attributes.host", "labels.env" }
         );
         assertTrue("a name with no mapped parent is not a key", result[0]);
+        assertFalse("a key of the flattened field in the same mapping is kept", result[1]);
     }
 
     public void testKeepFlattenedKeysKeepsDottedNamesWhenMappingIsIncomplete() {
@@ -809,15 +829,26 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         assertTrue("an undotted name can not be a key", result[1]);
     }
 
+    public void testKeepNamesUnderOtherFieldsKeepsOnlyDottedNames() {
+        // The fallback for a lookup that failed outright: the same result as for an incomplete mapping
+        boolean[] result = TransportEsqlStreamQueryAction.keepNamesUnderOtherFields(
+            new boolean[] { true, true, false },
+            new String[] { "attributes.host", "plain", "x.y" }
+        );
+        assertFalse("a dotted name may be a flattened key", result[0]);
+        assertTrue("an undotted name can not be a key", result[1]);
+        assertFalse("a column that was not flagged stays kept", result[2]);
+    }
+
     public void testKeepFlattenedKeysNeverFlagsAColumn() {
-        FieldCapabilitiesResponse mapping = new FieldCapabilitiesResponse(new String[] { "a" }, Map.of(), List.of());
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("attributes", "flattened")));
         boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
             mapping,
             new boolean[] { false, true },
             new String[] { "attributes.host", "x.y" }
         );
         assertFalse("a column that was not flagged stays kept", result[0]);
-        assertTrue(result[1]);
+        assertTrue("a name with no flattened parent stays flagged", result[1]);
     }
 
     public void testParentPaths() {

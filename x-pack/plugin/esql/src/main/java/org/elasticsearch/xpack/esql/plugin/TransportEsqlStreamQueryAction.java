@@ -11,7 +11,6 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionRunnable;
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
@@ -84,6 +83,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -406,10 +406,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                                             mapping -> startCompute.accept(keepFlattenedKeys(mapping, nullColumns, fieldNames)),
                                             ex -> {
                                                 logger.warn(
-                                                    "drop_null_columns: failed to look up flattened fields; all columns will be shown",
+                                                    "drop_null_columns: failed to look up flattened fields; keys will be shown",
                                                     ex
                                                 );
-                                                startCompute.accept(noColumnsDropped);
+                                                startCompute.accept(keepNamesUnderOtherFields(nullColumns, fieldNames));
                                             }
                                         )
                                     );
@@ -757,9 +757,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             );
             return nullColumns;
         }
-        Map<String, Map<String, FieldCapabilities>> nonEmptyFields = response.get();
+        Set<String> nonEmptyFields = response.get().keySet();
         for (int i = 0; i < fieldNames.length; i++) {
-            if (fieldNames[i] != null && nonEmptyFields.containsKey(fieldNames[i]) == false) {
+            if (fieldNames[i] != null && nonEmptyFields.contains(fieldNames[i]) == false) {
                 nullColumns[i] = true;
             }
         }
@@ -796,10 +796,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * flagged name under a field that an index maps as {@code flattened} may be a key with values, and is kept.
      *
      * <p>An index reads a name as a key only if it does not map the name itself, as an explicit mapping wins over the key.
-     * So the name is kept only if some index maps a flattened parent and not the name.
+     * So the name is kept only if some index maps a flattened parent and not the name. Indices that share a mapping share one
+     * map, so each distinct mapping is checked once, not each index.
      *
-     * <p>An incomplete {@code mapping} can not rule a flattened parent out, so it keeps every flagged name that is under
-     * another field.
+     * <p>An incomplete {@code mapping} can not rule a flattened parent out, so it falls back to
+     * {@link #keepNamesUnderOtherFields}.
      *
      * @param mapping     the unmerged response to a request for {@link #flattenedKeyLookupFields}, with empty fields included
      * @param nullColumns the flags from {@link #computeNullColumns}
@@ -807,43 +808,78 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * @return a copy of {@code nullColumns} without the columns that may be flattened keys
      */
     static boolean[] keepFlattenedKeys(FieldCapabilitiesResponse mapping, boolean[] nullColumns, String[] fieldNames) {
-        boolean[] trimmable = nullColumns.clone();
         List<FieldCapabilitiesFailure> failures = mapping.getFailures();
-        boolean incomplete = failures.isEmpty() == false;
-        if (incomplete) {
+        if (failures.isEmpty() == false) {
             logger.warn(
                 "drop_null_columns: flattened-field check did not reach [{}] index(es), first failed {}; keys will be shown",
                 mapping.getFailedIndicesCount(),
                 Arrays.toString(failures.get(0).getIndices()),
                 failures.get(0).getException()
             );
+            return keepNamesUnderOtherFields(nullColumns, fieldNames);
+        }
+        // Indices with the same mapping share one map, so each distinct mapping is checked once
+        Map<Map<String, IndexFieldCapabilities>, Set<String>> flattenedByMapping = new IdentityHashMap<>();
+        for (FieldCapabilitiesIndexResponse index : mapping.getIndexResponses()) {
+            flattenedByMapping.computeIfAbsent(index.get(), TransportEsqlStreamQueryAction::flattenedNames);
+        }
+        // A mapping with no flattened field holds no keys
+        flattenedByMapping.values().removeIf(Set::isEmpty);
+        boolean[] trimmable = nullColumns.clone();
+        if (flattenedByMapping.isEmpty()) {
+            return trimmable;
         }
         for (int i = 0; i < fieldNames.length; i++) {
-            if (trimmable[i] == false) {
-                continue;
-            }
-            List<String> parents = parentPaths(fieldNames[i]);
-            if (incomplete && parents.isEmpty() == false) {
-                trimmable[i] = false;
-                continue;
-            }
-            if (mayBeKeyInSomeIndex(mapping.getIndexResponses(), fieldNames[i], parents)) {
+            if (trimmable[i] && mayBeKeyInSomeMapping(flattenedByMapping, fieldNames[i], parentPaths(fieldNames[i]))) {
                 trimmable[i] = false;
             }
         }
         return trimmable;
     }
 
-    /** Whether an index maps a path in {@code parents} as {@code flattened} and does not map {@code name} itself. */
-    private static boolean mayBeKeyInSomeIndex(List<FieldCapabilitiesIndexResponse> indices, String name, List<String> parents) {
-        for (FieldCapabilitiesIndexResponse index : indices) {
-            Map<String, IndexFieldCapabilities> fields = index.get();
-            if (fields.containsKey(name)) {
+    /** The names that a mapping maps as {@code flattened}. */
+    private static Set<String> flattenedNames(Map<String, IndexFieldCapabilities> fields) {
+        Set<String> names = new HashSet<>();
+        for (Map.Entry<String, IndexFieldCapabilities> field : fields.entrySet()) {
+            if (FlattenedFieldMapper.CONTENT_TYPE.equals(field.getValue().type())) {
+                names.add(field.getKey());
+            }
+        }
+        return names;
+    }
+
+    /**
+     * The fallback when the flattened-field mapping is unknown for some index: a flagged name under another field
+     * may be a key there, so it is kept; a name with no parent can not be a key, and stays flagged.
+     *
+     * @return a copy of {@code nullColumns} without the columns whose names are under another field
+     */
+    static boolean[] keepNamesUnderOtherFields(boolean[] nullColumns, String[] fieldNames) {
+        boolean[] trimmable = nullColumns.clone();
+        for (int i = 0; i < fieldNames.length; i++) {
+            if (trimmable[i] && parentPaths(fieldNames[i]).isEmpty() == false) {
+                trimmable[i] = false;
+            }
+        }
+        return trimmable;
+    }
+
+    /**
+     * Whether a mapping maps a path in {@code parents} as {@code flattened} and does not map {@code name} itself.
+     *
+     * @param flattenedByMapping each distinct mapping, with the names it maps as {@code flattened}
+     */
+    private static boolean mayBeKeyInSomeMapping(
+        Map<Map<String, IndexFieldCapabilities>, Set<String>> flattenedByMapping,
+        String name,
+        List<String> parents
+    ) {
+        for (Map.Entry<Map<String, IndexFieldCapabilities>, Set<String>> mapping : flattenedByMapping.entrySet()) {
+            if (mapping.getKey().containsKey(name)) {
                 continue;
             }
             for (String parent : parents) {
-                IndexFieldCapabilities parentCaps = fields.get(parent);
-                if (parentCaps != null && FlattenedFieldMapper.CONTENT_TYPE.equals(parentCaps.type())) {
+                if (mapping.getValue().contains(parent)) {
                     return true;
                 }
             }

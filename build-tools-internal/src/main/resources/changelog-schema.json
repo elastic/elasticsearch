@@ -34,6 +34,7 @@
             "Cluster Coordination",
             "Codec",
             "Columnar",
+            "Context Engine",
             "Data streams",
             "DLM",
             "Discovery-Plugins",

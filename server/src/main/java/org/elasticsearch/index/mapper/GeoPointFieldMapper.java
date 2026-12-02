@@ -103,6 +103,10 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
 
     private static final String LON_KEY = "lon";
 
+    private static final SubFieldPath LAT_PATH = SubFieldPath.of(LAT_KEY);
+
+    private static final SubFieldPath LON_PATH = SubFieldPath.of(LON_KEY);
+
     public static final class Builder extends FieldMapper.Builder {
 
         final Parameter<Explicit<Boolean>> ignoreMalformed;
@@ -382,8 +386,8 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
      * {@code type} and {@code coordinates} keys, and treats any other key as malformed, so a batch with any of those falls back.
      */
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
-        return (relativeKeys.isEmpty() || relativeKeys.equals(Set.of(LAT_KEY, LON_KEY)))
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return (relativePaths.isEmpty() || relativePaths.equals(Set.of(LAT_PATH, LON_PATH)))
             && multiFields().iterator().hasNext() == false
             && fieldType().hasDocValues()
             && fieldType().indexType.hasPoints() == false
@@ -392,21 +396,21 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
     }
 
     @Override
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
-        assert columns.length == relativeKeys.length : columns.length + " columns vs " + relativeKeys.length + " keys";
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
 
         int latIdx = -1;
         int lonIdx = -1;
-        for (int k = 0; k < relativeKeys.length; k++) {
-            String key = relativeKeys[k];
-            if (LAT_KEY.equals(key)) {
+        for (int k = 0; k < relativePaths.length; k++) {
+            SubFieldPath path = relativePaths[k];
+            if (LAT_PATH.equals(path)) {
                 if (latIdx != -1) {
                     throw new UnsupportedOperationException(
                         "geo_point column group has duplicate [" + LAT_KEY + "] key for [" + fullPath() + "]"
                     );
                 }
                 latIdx = k;
-            } else if (LON_KEY.equals(key)) {
+            } else if (LON_PATH.equals(path)) {
                 if (lonIdx != -1) {
                     throw new UnsupportedOperationException(
                         "geo_point column group has duplicate [" + LON_KEY + "] key for [" + fullPath() + "]"
@@ -415,7 +419,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
                 lonIdx = k;
             } else {
                 throw new UnsupportedOperationException(
-                    "geo_point column group has unexpected relative key [" + key + "] for [" + fullPath() + "]"
+                    "geo_point column group has unexpected relative path " + path + " for [" + fullPath() + "]"
                 );
             }
         }

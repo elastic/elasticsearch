@@ -24,6 +24,7 @@ import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.junit.After;
+import org.junit.Before;
 
 import java.util.Collection;
 import java.util.List;
@@ -40,12 +41,17 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 public class SearchHitsCircuitBreakerTests extends ESSingleNodeTestCase {
 
     private static final int BATCH_SIZE = 5;
-    // Big enough for a page to reach the minimum cluster.reindex.memory_accounting_threshold
-    private static final int SOURCE_BYTES = 256_000;
+    private static final int SOURCE_BYTES = 2_000;
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
         return List.of(ReindexPlugin.class);
+    }
+
+    @Before
+    public void lowerThreshold() {
+        // So that a page of these small docs is reserved
+        updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), "1kb"));
     }
 
     @After

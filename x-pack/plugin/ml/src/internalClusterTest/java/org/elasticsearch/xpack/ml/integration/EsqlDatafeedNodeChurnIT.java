@@ -52,9 +52,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Proves that the ES|QL datafeed node-failure retry (see {@code EsqlQueryRunner#isRetryableNodeFailure})
@@ -304,10 +304,12 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
             GetJobsStatsAction.INSTANCE,
             new GetJobsStatsAction.Request(jobId)
         ).actionGet();
-        // A node failure means the stats fell back to persisted data counts instead of the job's live counts.
-        assertThat(response.getNodeFailures(), empty());
         assertThat(response.getResponse().results(), hasSize(1));
-        return response.getResponse().results().get(0).getDataCounts().getProcessedRecordCount();
+        GetJobsStatsAction.Response.JobStats jobStats = response.getResponse().results().get(0);
+        // Live stats name the node running the job. Persisted fallback stats have no node. A node failure on the
+        // isolated victim does not matter here, because the job does not run there.
+        assertThat(jobStats.getNode(), notNullValue());
+        return jobStats.getDataCounts().getProcessedRecordCount();
     }
 
     /**

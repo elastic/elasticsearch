@@ -349,10 +349,9 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         );
 
         final long beforeInitialFlush = threadPool.relativeTimeInMillis();
-        final SubscribableListener<Engine.FlushResult> preFlushStep = flush(preFlushEngine, beforeInitialFlush);
 
         final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
-        preFlushStep.<TimeValue>andThen((l, preFlushResult) -> {
+        flush(preFlushEngine, beforeInitialFlush).<TimeValue>andThen((l, preFlushResult) -> {
             prewarmBestEffort(parentClient, request, indexShard, beforeInitialFlush, l);
 
         }).addListener(listener.delegateFailureAndWrap((listener0, initialFlushDuration) -> {

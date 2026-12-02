@@ -669,7 +669,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
         assertEquals("meta", resolution.columnGroups()[1].mapper().fullPath());
     }
 
-    /** A nested object inside the flattened value yields one segment per object, which join to the flattened key. */
+    /** A nested object inside the flattened value yields one path name per object, which join to the flattened key. */
     public void testNestedKeyProducesCompoundRelativeKey() throws IOException {
         MapperService ms = columnarMapperService(mapping(b -> b.startObject("flat").field("type", "flattened").endObject()));
         SourceSchema schema = schemaOfJson("{\"flat\":{\"outer\":{\"inner\":\"v\"}}}");
@@ -733,7 +733,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
      * {@link ColumnGroupResolver#locate} keeps the source spelling of every name below the owner path, cuts a name that
      * crosses the owner path down to its remainder, and only reports an owner object when no name crosses it.
      */
-    public void testLocateKeepsSegmentsBelowOwnerPath() throws IOException {
+    public void testLocateKeepsPathNamesBelowOwnerPath() throws IOException {
         assertLocated("{\"h\":{\"a\":{\"b\":1}}}", "h", SubFieldPath.of("a", "b"), true);
         assertLocated("{\"h\":{\"a.b\":1}}", "h", SubFieldPath.of("a.b"), true);
         assertLocated("{\"h\":{\"a.b\":{\"c\":1}}}", "h", SubFieldPath.of("a.b", "c"), true);
@@ -747,7 +747,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
         throws IOException {
         final SourceSchema schema = schemaOfJson(json);
         assertEquals(1, schema.leafCount());
-        final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, 0, ownerPath);
+        final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, 0, schema.getFullPath(0).length(), ownerPath);
         assertEquals(json, expectedPath, groupLeaf.relativePath());
         if (expectOwnerObject == false) {
             assertEquals(json, -1, groupLeaf.ownerObject());
@@ -782,7 +782,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
 
     /**
      * A literal dotted key inside the flattened object ({@code {"flat":{"a.b":"v"}}}) and the
-     * equivalent nested object ({@code {"flat":{"a":{"b":"v"}}}}) keep their segments apart, but both join to {@code a.b}.
+     * equivalent nested object ({@code {"flat":{"a":{"b":"v"}}}}) keep their path names apart, but both join to {@code a.b}.
      */
     public void testLiteralDottedKeyAndNestedObjectYieldSameRelativeKey() throws IOException {
         MapperService ms = columnarMapperService(mapping(b -> b.startObject("flat").field("type", "flattened").endObject()));

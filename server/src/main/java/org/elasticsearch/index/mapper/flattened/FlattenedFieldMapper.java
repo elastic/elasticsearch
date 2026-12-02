@@ -2159,8 +2159,8 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
             // depth_limit mirrors FlattenedFieldParser.validateDepthLimit: path.length() + 1 > depthLimit, checked on entering each
             // object, where path.length() counts the objects entered. Those are the source objects, so a dotted field name like
             // {"flat":{"a.b":1}} counts once and a value outside any object is never checked.
-            final int segmentCount = relativePaths[k].segments().size();
-            if (segmentCount > 1 && segmentCount > depthLimit()) {
+            final int pathNameCount = relativePaths[k].pathNames().size();
+            if (pathNameCount > 1 && pathNameCount > depthLimit()) {
                 throw new IllegalArgumentException(
                     "The provided [flattened] field [" + fullPath() + "] exceeds the maximum depth limit of [" + depthLimit() + "]."
                 );

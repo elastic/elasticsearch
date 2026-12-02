@@ -119,31 +119,29 @@ public final class ColumnGroupResolver {
      * the owner do not matter, so for an owner at {@code a.h} both {@code {"a.h":{"values":[1]}}} and {@code {"a":{"h":{"values":[1]}}}}
      * have one. The two are still different objects, which callers that need a single object must check themselves.
      *
-     * @param ownerPath the group owner's full path, a dotted prefix of the leaf's {@link SourceSchema#getFullPath}, or empty to locate
-     *                  the leaf below the root
+     * @param leafPathLength the length of the leaf's {@link SourceSchema#getFullPath}, which callers have already built. Knowing it,
+     *                       this walks the parents only up to the owner rather than to the root.
+     * @param ownerPath      the group owner's full path, a dotted prefix of the leaf's {@link SourceSchema#getFullPath}, or empty to
+     *                       locate the leaf below the root
      */
-    public static GroupLeaf locate(SourceSchema schema, int leaf, String ownerPath) {
+    public static GroupLeaf locate(SourceSchema schema, int leaf, int leafPathLength, String ownerPath) {
         assert ownerPath.isEmpty() || schema.getFullPath(leaf).startsWith(ownerPath + ".")
             : schema.getFullPath(leaf) + " is not under " + ownerPath;
-        // The length of the leaf's full path, summed from the names rather than built, as getFullPath would.
-        int leafPathLength = schema.getLeafName(leaf).length();
-        for (int object = schema.getLeafParent(leaf); object != 0; object = schema.getNonLeafParent(object)) {
-            leafPathLength += 1 + schema.getNonLeafName(object).length();
-        }
+        assert leafPathLength == schema.getFullPath(leaf).length() : leafPathLength + " is not the length of " + schema.getFullPath(leaf);
         // Consume the relative path from its end, one schema name at a time.
         int remaining = ownerPath.isEmpty() ? leafPathLength : leafPathLength - ownerPath.length() - 1;
-        final List<String> segments = new ArrayList<>();
+        final List<String> pathNames = new ArrayList<>();
         String name = schema.getLeafName(leaf);
         int object = schema.getLeafParent(leaf);
         while (true) {
             if (name.length() > remaining) {
-                segments.add(name.substring(name.length() - remaining));
-                return new GroupLeaf(new SubFieldPath(segments.reversed()), -1);
+                pathNames.add(name.substring(name.length() - remaining));
+                return new GroupLeaf(new SubFieldPath(pathNames.reversed()), -1);
             }
-            segments.add(name);
+            pathNames.add(name);
             remaining -= name.length();
             if (remaining == 0) {
-                return new GroupLeaf(new SubFieldPath(segments.reversed()), object);
+                return new GroupLeaf(new SubFieldPath(pathNames.reversed()), object);
             }
             assert object != 0 : "[" + schema.getFullPath(leaf) + "] ends at the root before reaching [" + ownerPath + "]";
             // the dot between this name and its parent's

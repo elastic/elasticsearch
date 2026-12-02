@@ -633,7 +633,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 }
             } else if (mapper == null) {
                 if (ColumnGroupResolver.findColumnGroup(path, mappingLookup) instanceof ColumnGroupResolver.ColumnGroupLookup.Owned owned) {
-                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, c, owned.ownerPath());
+                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, c, path.length(), owned.ownerPath());
                     groupPaths.computeIfAbsent(owned.mapper(), m -> new HashSet<>()).add(groupLeaf.relativePath());
                     if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT && groupLeaf.ownerObject() < 0) {
                         causes.add("leaf [" + path + "] is not in an object at the group mapper's path [" + owned.ownerPath() + "]");

@@ -203,7 +203,12 @@ public final class ShardBatchMapper {
                 }
                 if (group instanceof ColumnGroupLookup.Owned owned) {
                     // Whether the group mapper supports columnar parse is checked once all of its keys are known, below.
-                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, leaf, owned.ownerPath());
+                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(
+                        schema,
+                        leaf,
+                        fullPath.length(),
+                        owned.ownerPath()
+                    );
                     if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT) {
                         final int ownerObject = groupLeaf.ownerObject();
                         if (ownerObject < 0) {
@@ -286,7 +291,7 @@ public final class ShardBatchMapper {
                     groupBuilder.add(
                         new ColumnGroupLookup.Owned(sink, FlattenedFieldMapper.UNMAPPED_SINK_NAME),
                         leaf,
-                        ColumnGroupResolver.locate(schema, leaf, "").relativePath()
+                        ColumnGroupResolver.locate(schema, leaf, fullPath.length(), "").relativePath()
                     );
                     columnMappers[leaf] = null;
                     continue;

@@ -65,7 +65,7 @@ import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpect
 public class ExponentialHistogramParser {
 
     /**
-     * Every leaf of a histogram object that {@link #parse} accepts, one path segment per object. {@link #parse} takes no dotted
+     * Every leaf of a histogram object that {@link #parse} accepts, one path name per object. {@link #parse} takes no dotted
      * field names, so neither does {@link #parseColumns}: {@code [zero, count]} is a sub-field, {@code [zero.count]} is not.
      */
     private enum SubField {
@@ -85,17 +85,17 @@ public class ExponentialHistogramParser {
         NEGATIVE_COUNTS(ExponentialHistogramXContent.NEGATIVE_FIELD, ExponentialHistogramXContent.BUCKET_COUNTS_FIELD);
 
         private final SubFieldPath path;
-        /** The last segment of {@link #path}, the field name {@link #parse} matches within the enclosing object. */
+        /** The last path name of {@link #path}, the field name {@link #parse} matches within the enclosing object. */
         private final ParseField parseField;
 
-        SubField(String... segments) {
-            this.path = SubFieldPath.of(segments);
-            this.parseField = new ParseField(segments[segments.length - 1]);
+        SubField(String... pathNames) {
+            this.path = SubFieldPath.of(pathNames);
+            this.parseField = new ParseField(pathNames[pathNames.length - 1]);
         }
 
         /** Whether this sub-field sits directly in the histogram object rather than in one of its sub-objects. */
         boolean isRoot() {
-            return path.segments().size() == 1;
+            return path.pathNames().size() == 1;
         }
 
         boolean leafNameMatches(String fieldName) {

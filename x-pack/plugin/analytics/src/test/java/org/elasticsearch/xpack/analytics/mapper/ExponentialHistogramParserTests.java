@@ -513,7 +513,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
 
     /**
      * {@link ExponentialHistogramParser#parse} takes field names as they are, so a dotted name is unknown rather than a path into a
-     * sub-object. The columns path sees the dotted name as one segment and must reject it the same way.
+     * sub-object. The columns path sees the dotted name as one path name and must reject it the same way.
      */
     public void testParseDottedSubFieldNames() {
         assertParseFails(
@@ -719,6 +719,6 @@ public class ExponentialHistogramParserTests extends ESTestCase {
         if (schema.getFullPath(leaf).equals(TEST_FIELD_NAME)) {
             return SubFieldPath.of("");
         }
-        return ColumnGroupResolver.locate(schema, leaf, TEST_FIELD_NAME).relativePath();
+        return ColumnGroupResolver.locate(schema, leaf, schema.getFullPath(leaf).length(), TEST_FIELD_NAME).relativePath();
     }
 }

@@ -1952,6 +1952,15 @@ public class JinaAIServiceTests extends InferenceServiceTestCase {
                                     "type": "str",
                                     "supported_task_types": ["text_embedding", "embedding"]
                                 },
+                                "url": {
+                                    "description": "The full URL of the embeddings endpoint, for example https://my-host/v1/embeddings. Use this to send requests to a self-hosted server that implements the JinaAI embeddings API instead of the default JinaAI endpoint.",
+                                    "label": "URL",
+                                    "required": false,
+                                    "sensitive": false,
+                                    "updatable": false,
+                                    "type": "str",
+                                    "supported_task_types": ["text_embedding", "embedding"]
+                                },
                                 "model_id": {
                                     "description": "The name of the model to use for the inference task.",
                                     "label": "Model ID",

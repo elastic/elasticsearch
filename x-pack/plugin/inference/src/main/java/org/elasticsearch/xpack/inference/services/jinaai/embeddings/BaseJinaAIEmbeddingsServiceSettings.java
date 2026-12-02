@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.inference.services.jinaai.JinaAIServiceSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.EnumSet;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -34,6 +35,8 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.DIMENSION
 import static org.elasticsearch.xpack.inference.services.ServiceFields.EMBEDDING_TYPE;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MAX_INPUT_TOKENS;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
+import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
+import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
 
 /**
  * Abstract base for the JinaAI embeddings service settings. Extends {@link JinaAIServiceSettings} and adds the embeddings-specific
@@ -43,6 +46,8 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARIT
 public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceSettings {
 
     static final TransportVersion JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED = TransportVersion.fromName("jina_ai_embedding_type_support_added");
+
+    static final TransportVersion JINA_AI_CUSTOM_URL_SUPPORT_ADDED = TransportVersion.fromName("jina_ai_custom_url_support_added");
 
     static final TransportVersion JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED = TransportVersion.fromName(
         "jina_ai_embedding_dimensions_support_added"
@@ -63,6 +68,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         parser.declareString(Builder::setSimilarity, EnumParser::parseSimilarity, new ParseField(SIMILARITY));
         parser.declareInt(Builder::setDimensions, new ParseField(DIMENSIONS));
         parser.declareInt(Builder::setMaxInputTokens, new ParseField(MAX_INPUT_TOKENS));
+        parser.declareString(Builder::setUrl, new ParseField(URL));
         parser.declareString(
             Builder::setEmbeddingType,
             BaseJinaAIEmbeddingsServiceSettings::parseEmbeddingType,
@@ -114,6 +120,8 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
     private final JinaAIEmbeddingType embeddingType;
     private final boolean dimensionsSetByUser;
     private final boolean multimodalModel;
+    @Nullable
+    private final URI url;
 
     protected BaseJinaAIEmbeddingsServiceSettings(
         String modelId,
@@ -123,6 +131,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         @Nullable JinaAIEmbeddingType embeddingType,
         boolean dimensionsSetByUser,
         boolean multimodalModel,
+        @Nullable URI url,
         @Nullable RateLimitSettings rateLimitSettings
     ) {
         super(modelId, rateLimitSettings);
@@ -132,6 +141,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         this.embeddingType = embeddingType != null ? embeddingType : JinaAIEmbeddingType.FLOAT;
         this.dimensionsSetByUser = dimensionsSetByUser;
         this.multimodalModel = multimodalModel;
+        this.url = url;
     }
 
     protected BaseJinaAIEmbeddingsServiceSettings(StreamInput in) throws IOException {
@@ -155,6 +165,13 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             this.multimodalModel = in.readBoolean();
         } else {
             this.multimodalModel = false;
+        }
+
+        if (in.getTransportVersion().supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED)) {
+            var urlString = in.readOptionalString();
+            this.url = urlString != null ? createUri(urlString) : null;
+        } else {
+            this.url = null;
         }
     }
 
@@ -185,6 +202,17 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
 
     public Integer maxInputTokens() {
         return maxInputTokens;
+    }
+
+    /**
+     * The full endpoint URL to send embeddings requests to, overriding the default JinaAI endpoint. Allows pointing the service at a
+     * self-hosted server that implements the JinaAI embeddings API.
+     *
+     * @return the custom URL, or {@code null} if the default JinaAI endpoint should be used
+     */
+    @Nullable
+    public URI url() {
+        return url;
     }
 
     public JinaAIEmbeddingType getEmbeddingType() {
@@ -230,6 +258,10 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             builder.field(SIMILARITY, similarity);
         }
 
+        if (url != null) {
+            builder.field(URL, url.toString());
+        }
+
         optionallyWriteMultimodalField(builder);
 
         return builder;
@@ -252,6 +284,10 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         if (out.getTransportVersion().supports(JINA_AI_EMBEDDING_TASK_ADDED)) {
             out.writeOptionalBoolean(multimodalModel);
         }
+
+        if (out.getTransportVersion().supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED)) {
+            out.writeOptionalString(url != null ? url.toString() : null);
+        }
     }
 
     @Override
@@ -264,12 +300,22 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             && Objects.equals(maxInputTokens, that.maxInputTokens)
             && Objects.equals(embeddingType, that.embeddingType)
             && dimensionsSetByUser == that.dimensionsSetByUser
-            && multimodalModel == that.multimodalModel;
+            && multimodalModel == that.multimodalModel
+            && Objects.equals(url, that.url);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), similarity, dimensions, maxInputTokens, embeddingType, dimensionsSetByUser, multimodalModel);
+        return Objects.hash(
+            super.hashCode(),
+            similarity,
+            dimensions,
+            maxInputTokens,
+            embeddingType,
+            dimensionsSetByUser,
+            multimodalModel,
+            url
+        );
     }
 
     /**
@@ -287,6 +333,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         private JinaAIEmbeddingType embeddingType;
         private Boolean dimensionsSetByUser;
         protected boolean multimodalModel;
+        private URI url;
 
         protected Builder(ConfigurationParseContext context) {
             super(context);
@@ -318,6 +365,10 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             this.multimodalModel = multimodalModel;
         }
 
+        public void setUrl(String url) {
+            this.url = createUri(url, URL);
+        }
+
         protected abstract T construct(
             String modelId,
             @Nullable SimilarityMeasure similarity,
@@ -325,6 +376,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             @Nullable Integer maxInputTokens,
             @Nullable JinaAIEmbeddingType embeddingType,
             boolean dimensionsSetByUser,
+            @Nullable URI url,
             @Nullable RateLimitSettings rateLimitSettings
         );
 
@@ -342,6 +394,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
                 maxInputTokens,
                 embeddingType,
                 resolvedDimensionsSetByUser,
+                url,
                 rateLimitSettings
             );
         }

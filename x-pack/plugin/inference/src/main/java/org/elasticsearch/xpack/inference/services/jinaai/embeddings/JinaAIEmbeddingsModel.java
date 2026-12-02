@@ -22,8 +22,8 @@ import org.elasticsearch.xpack.inference.services.jinaai.action.JinaAIActionVisi
 import org.elasticsearch.xpack.inference.services.jinaai.request.JinaAIUtils;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 
+import java.net.URI;
 import java.util.Map;
-import java.util.Objects;
 
 import static org.elasticsearch.xpack.inference.external.request.RequestUtils.buildUri;
 
@@ -73,8 +73,23 @@ public class JinaAIEmbeddingsModel extends JinaAIModel {
         super(
             new ModelConfigurations(inferenceId, taskType, JinaAIService.NAME, serviceSettings, taskSettings, chunkingSettings),
             new ModelSecrets(secretSettings),
-            Objects.requireNonNullElse(ServiceUtils.createOptionalUri(uri), buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build))
+            resolveUri(uri, serviceSettings)
         );
+    }
+
+    /**
+     * Resolves the endpoint to call. An explicit {@code uri} (used by tests) wins over the {@code url} service setting, which in turn
+     * wins over the default JinaAI endpoint.
+     */
+    private static URI resolveUri(@Nullable String uri, BaseJinaAIEmbeddingsServiceSettings serviceSettings) {
+        var explicitUri = ServiceUtils.createOptionalUri(uri);
+        if (explicitUri != null) {
+            return explicitUri;
+        }
+        if (serviceSettings.url() != null) {
+            return serviceSettings.url();
+        }
+        return buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build);
     }
 
     /**
@@ -84,7 +99,7 @@ public class JinaAIEmbeddingsModel extends JinaAIModel {
      * @param secrets a model secrets object
      */
     public JinaAIEmbeddingsModel(ModelConfigurations config, ModelSecrets secrets) {
-        super(config, secrets, buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build));
+        super(config, secrets, resolveUri(null, (BaseJinaAIEmbeddingsServiceSettings) config.getServiceSettings()));
     }
 
     private JinaAIEmbeddingsModel(JinaAIEmbeddingsModel model, JinaAIEmbeddingsTaskSettings taskSettings) {

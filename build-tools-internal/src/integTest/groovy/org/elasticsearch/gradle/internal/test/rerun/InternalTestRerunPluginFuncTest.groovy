@@ -136,11 +136,11 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         def result = gradleRunner("test", "--warning-mode", "all").build()
         then:
         result.task(":subproject1:test").outcome == TaskOutcome.SUCCESS
-        testNotExecuted(result.output, "someTest1 > someTest1 {phase=0}")
-        testExecuted(result.output, "someTest1 > someTest1 {phase=1}")
-        testExecuted(result.output, "someTest1 > someTest1 {phase=2}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=0}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=1}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=2}")
         // Only the excluded parameter is filtered out: the other method still runs
-        testExecuted(result.output, "someTest2 > someTest2 {phase=0}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest2 {phase=0}")
     }
 
     def "excludes a plain method of a randomized runner suite that has no parameters"() {
@@ -172,10 +172,10 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         then:
         result.task(":subproject1:test").outcome == TaskOutcome.SUCCESS
         result.output.contains("excluding 1 successful suites and 0 successful tests")
-        testNotExecuted(result.output, "someTest1 > someTest1 {phase=0}")
-        testNotExecuted(result.output, "someTest1 > someTest1 {phase=1}")
-        testNotExecuted(result.output, "someTest1 > someTest1 {phase=2}")
-        testNotExecuted(result.output, "someTest2 > someTest2 {phase=0}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=0}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=1}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=2}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest2 {phase=0}")
         // The plain suite in the same task is untouched
         testExecuted(result.output, "SubProject1TestClazz1 > someTest1")
     }
@@ -192,8 +192,8 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         then:
         result.task(":subproject1:test").outcome == TaskOutcome.SUCCESS
         result.output.contains("project opted out of individual test pruning")
-        testExecuted(result.output, "someTest1 > someTest1 {phase=0}")
-        testExecuted(result.output, "someTest1 > someTest1 {phase=1}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=0}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=1}")
     }
 
     def "suite level pruning still applies when the project opted out of individual test pruning"() {
@@ -215,7 +215,7 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         )
         result.output.contains("rerunning 1 successful tests in :subproject1:test") == false
         testNotExecuted(result.output, "SubProject1TestClazz1 > someTest1")
-        testExecuted(result.output, "someTest1 > someTest1 {phase=0}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=0}")
     }
 
     def "task level pruning still applies when the project opted out of individual test pruning"() {
@@ -386,7 +386,7 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
      * exclude exactly the ones that were successful.
      */
     void parameterizedTestSetup(boolean optOutOfIndividualTestPruning = false) {
-        String runnerSource = esRandomizedRunnerSource()
+        Map<String, String> runnerSources = esRandomizedRunnerSources()
         buildFile << """
         allprojects {
                 apply plugin: 'java'
@@ -419,7 +419,7 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
                 """
             }
             createTest("SubProject1TestClazz1")
-            file("src/test/java/org/elasticsearch/test/junit/runner/ESRandomizedRunner.java") << runnerSource
+            runnerSources.each { path, source -> file("src/test/java/${path}") << source }
             file("src/test/java/org/acme/RandomizedTestClazz.java") << """
             package org.acme;
 
@@ -476,10 +476,13 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
     }
 
     /**
-     * The source of the runner of the Elasticsearch tests, which the fixture projects compile. It cannot be a dependency of this
-     * build, see the integTest task definition in build.gradle.
+     * The sources of the runner of the Elasticsearch tests, by their path below a source directory, which the fixture projects
+     * compile. They cannot be a dependency of this build, see the integTest task definition in build.gradle.
      */
-    static String esRandomizedRunnerSource() {
-        new File(System.getProperty("es.randomized.runner.source")).text
+    static Map<String, String> esRandomizedRunnerSources() {
+        [
+            "org/elasticsearch/test/junit/runner/ESRandomizedRunner.java": new File(System.getProperty("es.randomized.runner.source")).text,
+            "org/elasticsearch/test/junit/runner/IterationSeeds.java": new File(System.getProperty("es.randomized.runner.iteration.seeds.source")).text
+        ]
     }
 }

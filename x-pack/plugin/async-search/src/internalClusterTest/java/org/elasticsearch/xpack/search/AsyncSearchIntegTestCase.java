@@ -118,10 +118,6 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         }
     }
 
-    /**
-     * Stops the maintenance service and waits for its in-flight cleanup, whose scroll phases hold search contexts that would
-     * otherwise outlive the test and be reported as leaks.
-     */
     @After
     public void pauseMaintenanceServiceAndAwaitCleanup() throws Exception {
         pauseMaintenanceService();
@@ -134,10 +130,6 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         }
     }
 
-    /**
-     * {@link AsyncTaskMaintenanceService#pause()} only cancels the next scheduled run. Waits for a delete-by-query already in
-     * flight: that task is removed only after its scroll is cleared.
-     */
     private void awaitMaintenanceDeleteByQuery() throws Exception {
         assertBusy(() -> {
             for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
@@ -186,6 +178,8 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         final ClusterStateResponse clusterState = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).clear().setNodes(true).get();
         DiscoveryNode node = clusterState.getState().nodes().get(searchId.getTaskId().getNodeId());
 
+        // pause() only cancels the next scheduled run. Wait for a delete-by-query already in
+        // flight: that task is removed only after its scroll is cleared.
         pauseMaintenanceService();
         awaitMaintenanceDeleteByQuery();
         ensureAllSearchContextsReleased();

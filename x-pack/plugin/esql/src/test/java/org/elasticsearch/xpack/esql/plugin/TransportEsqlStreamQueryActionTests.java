@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesBuilder;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -639,6 +640,44 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         boolean[] failedResult = TransportEsqlStreamQueryAction.computeNullColumns(failedResponse, fieldNames);
         assertFalse("no column must be dropped on an incomplete probe", failedResult[0]);
         assertFalse("null fieldName must never be dropped on an incomplete probe", failedResult[1]);
+    }
+
+    public void testComputeNullColumnsKeepsKeyOfNonEmptyFlattenedRoot() {
+        FieldCapabilitiesResponse response = responseWithField("attributes", "flattened");
+        boolean[] result = TransportEsqlStreamQueryAction.computeNullColumns(response, new String[] { "attributes.host" });
+        assertFalse("field caps does not report flattened keys, so a key of a non-empty flattened field must be kept", result[0]);
+    }
+
+    public void testComputeNullColumnsKeepsDeepKeyOfNonEmptyFlattenedRoot() {
+        FieldCapabilitiesResponse response = responseWithField("attributes", "flattened");
+        boolean[] result = TransportEsqlStreamQueryAction.computeNullColumns(response, new String[] { "attributes.host.name" });
+        assertFalse("a key at any depth under a non-empty flattened field must be kept", result[0]);
+    }
+
+    public void testComputeNullColumnsDropsKeyOfEmptyFlattenedRoot() {
+        FieldCapabilitiesResponse response = new FieldCapabilitiesResponse(new String[] {}, Map.of(), List.of());
+        boolean[] result = TransportEsqlStreamQueryAction.computeNullColumns(response, new String[] { "attributes.host" });
+        assertTrue("a key of a flattened field that has no values anywhere has none either", result[0]);
+    }
+
+    public void testComputeNullColumnsDropsChildOfNonFlattenedParent() {
+        FieldCapabilitiesResponse response = responseWithField("attributes", "keyword");
+        boolean[] result = TransportEsqlStreamQueryAction.computeNullColumns(response, new String[] { "attributes.host" });
+        assertTrue("only a flattened parent holds the names below it as keys", result[0]);
+    }
+
+    public void testParentPaths() {
+        assertEquals(List.of("a", "a.b"), TransportEsqlStreamQueryAction.parentPaths("a.b.c"));
+        assertEquals(List.of("a"), TransportEsqlStreamQueryAction.parentPaths("a.b"));
+        assertEquals(List.of(), TransportEsqlStreamQueryAction.parentPaths("x"));
+    }
+
+    private static FieldCapabilitiesResponse responseWithField(String name, String type) {
+        return new FieldCapabilitiesResponse(
+            new String[] { "a" },
+            Map.of(name, Map.of(type, new FieldCapabilitiesBuilder(name, type).build())),
+            List.of()
+        );
     }
 
     public void testTookMillisUsesOverallTookWhenSet() {

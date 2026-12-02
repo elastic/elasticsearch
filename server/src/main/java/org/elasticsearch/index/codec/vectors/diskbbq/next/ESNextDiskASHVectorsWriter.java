@@ -65,7 +65,7 @@ import org.elasticsearch.simdvec.ES940OSQVectorsScorer;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -352,25 +352,23 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
      * @param candidates the {@link #inheritanceCandidates}
      */
     static InheritanceCandidate selectShareableCandidate(int requiredSampleSize, List<InheritanceCandidate> candidates) {
-        record SharedMatrix(InheritanceCandidate first, long vectors) {}
-        Map<UUID, SharedMatrix> byId = new LinkedHashMap<>();
+        Map<UUID, Long> vectorsById = new HashMap<>();
         for (InheritanceCandidate candidate : candidates) {
-            AshProjectionMatrix.Header header = candidate.header();
-            if (header.learnedFromAtLeast(requiredSampleSize)) {
-                byId.merge(
-                    header.id(),
-                    new SharedMatrix(candidate, candidate.size()),
-                    (shared, other) -> new SharedMatrix(shared.first(), shared.vectors() + other.vectors())
-                );
+            if (candidate.header().learnedFromAtLeast(requiredSampleSize)) {
+                vectorsById.merge(candidate.header().id(), candidate.size(), Long::sum);
             }
         }
-        SharedMatrix best = null;
-        for (SharedMatrix shared : byId.values()) {
-            if (best == null || shared.vectors() > best.vectors()) {
-                best = shared;
+        InheritanceCandidate best = null;
+        long bestVectors = -1;
+        // in the candidates' order, so that ties go to the first
+        for (InheritanceCandidate candidate : candidates) {
+            Long vectors = vectorsById.get(candidate.header().id());
+            if (vectors != null && vectors > bestVectors) {
+                best = candidate;
+                bestVectors = vectors;
             }
         }
-        return best == null ? null : best.first();
+        return best;
     }
 
     /**

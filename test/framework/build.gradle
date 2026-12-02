@@ -19,6 +19,7 @@ dependencies {
   api project(":libs:native")
   api project(":libs:cli")
   api project(":libs:entitlement:bridge")
+  implementation project(":libs:simdvec")
 
   api project(":test:vintage-randomized-runner")
   api("org.apache.lucene:lucene-test-framework:${versions.lucene}") {

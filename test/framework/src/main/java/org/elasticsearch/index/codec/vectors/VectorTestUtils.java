@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors;
 
+import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Arrays;
@@ -49,23 +50,11 @@ public class VectorTestUtils {
             // Gram-Schmidt against the rows before it, twice, so that the rows stay orthogonal in float
             for (int pass = 0; pass < 2; pass++) {
                 for (int previous = 0; previous < r; previous++) {
-                    double dot = 0;
-                    for (int i = 0; i < dims; i++) {
-                        dot += rows[row + i] * rows[previous * dims + i];
-                    }
-                    for (int i = 0; i < dims; i++) {
-                        rows[row + i] -= (float) (dot * rows[previous * dims + i]);
-                    }
+                    float dot = ESVectorUtil.dotProduct(rows, row, rows, previous * dims, dims);
+                    ESVectorUtil.linearCombination(-dot, rows, previous * dims, rows, row, dims);
                 }
             }
-            double norm = 0;
-            for (int i = 0; i < dims; i++) {
-                norm += rows[row + i] * rows[row + i];
-            }
-            norm = Math.sqrt(norm);
-            for (int i = 0; i < dims; i++) {
-                rows[row + i] = (float) (rows[row + i] / norm);
-            }
+            ESVectorUtil.l2Normalize(rows, row, dims);
         }
         return rows;
     }
@@ -79,10 +68,7 @@ public class VectorTestUtils {
         float[][] vectors = new float[count][dims];
         for (float[] vector : vectors) {
             for (int r = 0; r < rank; r++) {
-                float coefficient = 3f * (float) random.nextGaussian();
-                for (int i = 0; i < dims; i++) {
-                    vector[i] += coefficient * planted[r * dims + i];
-                }
+                ESVectorUtil.linearCombination(3f * (float) random.nextGaussian(), planted, r * dims, vector, 0, dims);
             }
             for (int i = 0; i < dims; i++) {
                 vector[i] += 0.05f * (float) random.nextGaussian();

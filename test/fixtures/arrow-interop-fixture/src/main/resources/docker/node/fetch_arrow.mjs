@@ -2,9 +2,15 @@
 // apache-arrow library, and prints a JSON description of what was read to stdout. Exits non-zero
 // (message on stderr) if the request fails or the stream cannot be decoded.
 //
-// Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body).
+// Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body), and optionally:
+// - ARROW_HEADERS: additional request headers, one "Name: value" per line, that replace the default ones (Content-Type and
+//   Accept: application/vnd.apache.arrow.stream);
+// - ARROW_ABORT_AFTER: a number of batches, after which the client closes the connection instead of reading the whole response.
 //
-// Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
+// Output: {"contentType", "contentEncoding", "batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
+//
+// "contentType" and "contentEncoding" are the headers of the response (null if absent), and the stream is decompressed if needed. If the
+// client aborted, "aborted" is true and "batches" and "columns" only have what it read before.
 //
 // Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
 // "rawValues" if it is a timestamp, or a list of timestamps, with a microsecond or nanosecond unit (the exact integers of that unit, which
@@ -213,14 +219,26 @@ function toJson(_key, value) {
   return value;
 }
 
+function requestHeaders() {
+  const headers = { "content-type": "application/json", accept: "application/vnd.apache.arrow.stream" };
+  for (const line of (process.env.ARROW_HEADERS ?? "").split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon > 0) {
+      headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+    }
+  }
+  return headers;
+}
+
 async function main() {
+  const abortAfter = Number(process.env.ARROW_ABORT_AFTER ?? 0);
+  const controller = new AbortController();
+  // fetch decompresses responses itself
   const response = await fetch(process.env.ARROW_URL, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/vnd.apache.arrow.stream",
-    },
+    headers: requestHeaders(),
     body: process.env.ARROW_BODY,
+    signal: controller.signal,
   });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${await response.text()}`);
@@ -233,6 +251,7 @@ async function main() {
   const values = schema.fields.map(() => []);
   const rawValues = schema.fields.map(() => []);
   const nullCounts = schema.fields.map(() => 0);
+  let aborted = false;
   for await (const batch of reader) {
     batches.push(batch.numRows);
     for (let i = 0; i < schema.fields.length; i++) {
@@ -245,6 +264,10 @@ async function main() {
       if (hasRawValues(schema.fields[i].type)) {
         rawValues[i].push(...rawTimestamps(vector));
       }
+    }
+    if (abortAfter > 0 && batches.length >= abortAfter) {
+      aborted = true;
+      break;
     }
   }
 
@@ -266,7 +289,26 @@ async function main() {
     }
     return column;
   });
-  process.stdout.write(JSON.stringify({ batches, columns }, toJson));
+  const output = {
+    contentType: response.headers.get("content-type"),
+    contentEncoding: response.headers.get("content-encoding"),
+    batches,
+    columns,
+  };
+  if (aborted) {
+    output.aborted = true;
+  }
+  const json = JSON.stringify(output, toJson);
+  if (aborted) {
+    // Once the output is written, close the connection, which is still open, and exit without waiting for what the server was
+    // going to send
+    process.stdout.write(json, () => {
+      controller.abort();
+      process.exit(0);
+    });
+  } else {
+    process.stdout.write(json);
+  }
 }
 
 main().catch((e) => {

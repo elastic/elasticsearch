@@ -17,6 +17,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
@@ -28,6 +29,7 @@ import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.rules.ExternalResource;
@@ -43,13 +45,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.IntStream;
 
 import static java.util.stream.Collectors.joining;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -75,6 +81,9 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 public class ArrowInteropIT extends ESRestTestCase {
 
     private static final String INDEX = "arrow-interop";
+
+    /** The number of rows of the large results. */
+    private static final int LARGE_ROWS = 200_000;
 
     /**
      * Details that a client reports for some columns only. They are compared only for the columns whose expectations have them,
@@ -141,6 +150,8 @@ public class ArrowInteropIT extends ESRestTestCase {
         .module("x-pack-ilm")
         .setting("xpack.security.enabled", "false")
         .setting("xpack.license.self_generated.type", "trial")
+        // Results are truncated to 10,000 rows by default
+        .setting("esql.query.result_truncation_max_size", Integer.toString(LARGE_ROWS))
         // The relay forwards connections to "localhost", whose loopback address (IPv4 or IPv6) depends on the JVM settings
         .setting("http.host", localhostAddress())
         .build();
@@ -182,6 +193,27 @@ public class ArrowInteropIT extends ESRestTestCase {
     @Before
     public void initIndex() throws IOException {
         indexResources(INDEX, "mapping.json", "bulk.ndjson");
+    }
+
+    /**
+     * Arrow responses hold on to the pages of the result until they are sent, or the connection is closed. Check that nothing is
+     * leaked, which would stay in the request circuit breaker.
+     */
+    @Before
+    @After
+    public void assertRequestBreakerEmpty() throws Exception {
+        assertBusy(() -> {
+            Map<String, Object> stats = entityAsMap(client().performRequest(new Request("GET", "/_nodes/stats/breaker")));
+            for (Map.Entry<?, ?> node : ((Map<?, ?>) stats.get("nodes")).entrySet()) {
+                Map<?, ?> breakers = (Map<?, ?>) ((Map<?, ?>) node.getValue()).get("breakers");
+                Map<?, ?> request = (Map<?, ?>) breakers.get("request");
+                assertEquals(
+                    "Request circuit breaker of node " + node.getKey(),
+                    0,
+                    ((Number) request.get("estimated_size_in_bytes")).intValue()
+                );
+            }
+        });
     }
 
     /** Creates an index with the mapping of a resource, and loads the documents of another one. */
@@ -312,22 +344,48 @@ public class ArrowInteropIT extends ESRestTestCase {
 
     /**
      * Every other test asks for Arrow with {@code format=arrow}, which has precedence: this one only has the {@code Accept} header,
-     * and checks the content type of the response too.
+     * and checks the content type of the response that the clients got too.
      */
     public void testAcceptHeaderNegotiation() throws IOException {
-        // The clients only report the body they decoded, so the content type is checked separately
-        Request request = new Request("POST", "/_query");
-        request.setJsonEntity("{\"query\": \"FROM arrow-interop | SORT i | KEEP ip | LIMIT 10\"}");
-        request.setOptions(request.getOptions().toBuilder().addHeader("Accept", "application/vnd.apache.arrow.stream"));
-        // Exact media type, ignoring parameters
-        assertEquals(
-            "application/vnd.apache.arrow.stream",
-            ContentType.parse(client().performRequest(request).getEntity().getContentType().getValue()).getMimeType()
-        );
-
         List<?> expected = expectedColumns("ip");
         for (ArrowInteropContainer client : clients()) {
             Map<String, Object> result = fetch(client, "FROM arrow-interop | SORT i | KEEP ip", Map.of(), false);
+            // Exact media type, ignoring parameters
+            assertEquals(
+                "Content type seen by " + client.language(),
+                "application/vnd.apache.arrow.stream",
+                ContentType.parse((String) result.get("contentType")).getMimeType()
+            );
+            assertEquals("Columns decoded by " + client.language(), expected, decodedColumns(result, expected, Set.of(), client));
+        }
+    }
+
+    /**
+     * A client that asks for a compatible version of the API, which requires the vendor media types on both the {@code Accept} and
+     * {@code Content-Type} headers, gets the same stream, with the same content type.
+     */
+    public void testVendorMediaType() throws IOException {
+        String compatible = "; compatible-with=" + RestApiVersion.current().major;
+        List<?> expected = expectedColumns("ip");
+        for (ArrowInteropContainer client : clients()) {
+            Map<String, Object> result = fetch(
+                client,
+                "FROM arrow-interop | SORT i | KEEP ip",
+                Map.of(),
+                false,
+                Map.of(
+                    "Accept",
+                    "application/vnd.elasticsearch+arrow+stream" + compatible,
+                    "Content-Type",
+                    "application/vnd.elasticsearch+json" + compatible
+                ),
+                0
+            );
+            assertEquals(
+                "Content type seen by " + client.language(),
+                "application/vnd.apache.arrow.stream",
+                ContentType.parse((String) result.get("contentType")).getMimeType()
+            );
             assertEquals("Columns decoded by " + client.language(), expected, decodedColumns(result, expected, Set.of(), client));
         }
     }
@@ -448,6 +506,140 @@ public class ArrowInteropIT extends ESRestTestCase {
     /** The {@code pragma} that sets the number of rows of ES|QL pages, and so of Arrow batches. */
     private static Map<String, Object> pageSize(int rows) {
         return Map.of("pragma", Map.of("page_size", rows), "accept_pragma_risks", true);
+    }
+
+    /** A request that fails has an error as its response, that the clients report instead of trying to read it as Arrow. */
+    public void testErrorResponse() {
+        for (ArrowInteropContainer client : clients()) {
+            AssertionError error = expectThrows(AssertionError.class, () -> fetch(client, "FROM arrow-interop | KEEP missing"));
+            assertThat("Error reported by " + client.language(), error.getMessage(), containsString("HTTP 400"));
+            assertThat("Error reported by " + client.language(), error.getMessage(), containsString("Unknown column [missing]"));
+        }
+    }
+
+    /**
+     * Responses are compressed when the client accepts it, which the clients must undo before they decode the stream. The result
+     * has several batches, so that the compressed stream is made of several chunks.
+     */
+    public void testCompression() throws IOException {
+        int docCount = 4_999;
+        indexGeneratedDocuments("arrow-interop-big", docCount);
+        List<Integer> numbers = IntStream.range(0, docCount).boxed().toList();
+
+        for (ArrowInteropContainer client : clients()) {
+            for (String encoding : List.of("gzip", "identity")) {
+                String description = " by " + client.language() + " with Accept-Encoding: " + encoding;
+                Map<String, Object> result = fetch(
+                    client,
+                    "FROM arrow-interop-big | SORT n | KEEP n | LIMIT " + docCount,
+                    pageSize(777),
+                    true,
+                    Map.of("Accept-Encoding", encoding),
+                    0
+                );
+                assertEquals("Content encoding seen" + description, encoding.equals("gzip") ? "gzip" : null, result.get("contentEncoding"));
+                assertThat("Batches decoded" + description, ((List<?>) result.get("batches")).size(), greaterThan(1));
+                assertEquals("Numbers decoded" + description, numbers, values(decodedColumns(result, List.of(), Set.of(), client), 0));
+            }
+        }
+    }
+
+    private static String largeKeyword(int n) {
+        return String.format(Locale.ROOT, "row-%07d-", n) + "abcdefghij".repeat(9);
+    }
+
+    /** Never a whole number, so that every client prints it with a decimal part. */
+    private static double largeDouble(int n) {
+        return n + 0.5;
+    }
+
+    /**
+     * Creates an index of {@code count} documents with an integer {@code n}, a keyword {@code k} of about 100 bytes and a double
+     * {@code d}.
+     */
+    private void indexLargeDocuments(String index, int count) throws IOException {
+        Request request = new Request("PUT", "/" + index);
+        request.setJsonEntity("""
+            { "mappings": { "properties": {
+              "n": { "type": "integer" },
+              "k": { "type": "keyword" },
+              "d": { "type": "double" }
+            } } }""");
+        assertOK(client().performRequest(request));
+
+        for (int from = 0; from < count; from += 10_000) {
+            StringBuilder bulk = new StringBuilder();
+            for (int n = from; n < Math.min(count, from + 10_000); n++) {
+                bulk.append("{\"index\": {}}\n{\"n\": ").append(n);
+                bulk.append(", \"k\": \"").append(largeKeyword(n)).append("\", \"d\": ").append(largeDouble(n)).append("}\n");
+            }
+            request = new Request("POST", "/_bulk?index=" + index);
+            request.setJsonEntity(bulk.toString());
+            assertBulkSuccess(client().performRequest(request));
+        }
+        assertOK(client().performRequest(new Request("POST", "/" + index + "/_refresh")));
+    }
+
+    private static final String LARGE_QUERY = "FROM arrow-interop-large | SORT n | KEEP n, k, d | LIMIT " + LARGE_ROWS;
+
+    /**
+     * A result of tens of megabytes, with the default page size. It is much larger than what the network buffers hold, so the server
+     * writes it while the client reads it, in many chunks and batches.
+     */
+    public void testLargeResult() throws IOException {
+        indexLargeDocuments("arrow-interop-large", LARGE_ROWS);
+        List<Integer> numbers = IntStream.range(0, LARGE_ROWS).boxed().toList();
+
+        for (ArrowInteropContainer client : clients()) {
+            String language = client.language().toString();
+            Map<String, Object> result = fetch(client, LARGE_QUERY);
+            assertThat("Batches decoded by " + language, ((List<?>) result.get("batches")).size(), greaterThan(1));
+
+            List<?> columns = decodedColumns(result, List.of(), Set.of(), client);
+            assertSameValues("Numbers decoded by " + language, numbers, values(columns, 0));
+            assertSameValues(
+                "Keywords decoded by " + language,
+                numbers.stream().map(ArrowInteropIT::largeKeyword).toList(),
+                values(columns, 1)
+            );
+            assertSameValues(
+                "Doubles decoded by " + language,
+                numbers.stream().map(ArrowInteropIT::largeDouble).toList(),
+                values(columns, 2)
+            );
+        }
+    }
+
+    /** Like {@code assertEquals} on lists, but that doesn't print the lists, which are too large to be read. */
+    private static void assertSameValues(String description, List<?> expected, List<?> actual) {
+        assertEquals(description + ": number of values", expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            if (Objects.equals(expected.get(i), actual.get(i)) == false) {
+                assertEquals(description + ": value at " + i, expected.get(i), actual.get(i));
+            }
+        }
+    }
+
+    /**
+     * A client that stops reading and closes the connection while the server is still sending a large response. The server must
+     * then release what it hasn't sent, which the circuit breaker check that is done after each test makes sure of, and still work.
+     */
+    public void testClientAbortsStream() throws Exception {
+        indexLargeDocuments("arrow-interop-large", LARGE_ROWS);
+
+        for (ArrowInteropContainer client : clients()) {
+            String language = client.language().toString();
+            Map<String, Object> result = fetch(client, LARGE_QUERY, Map.of(), true, Map.of(), 1);
+            assertEquals("Client " + language + " aborted", true, result.get("aborted"));
+            List<?> batches = (List<?>) result.get("batches");
+            assertEquals("Batches read by " + language, 1, batches.size());
+            assertThat("Rows read by " + language, (Integer) batches.get(0), lessThan(LARGE_ROWS));
+
+            assertRequestBreakerEmpty();
+            // The node still serves the same result to a client that reads it all
+            Map<String, Object> full = fetch(client, LARGE_QUERY);
+            assertEquals("Rows read by " + language, LARGE_ROWS, ((List<?>) full.get("batches")).stream().mapToInt(b -> (Integer) b).sum());
+        }
     }
 
     /** A bulk request that has failing items still returns HTTP 200, which would silently drop test documents. */
@@ -629,11 +821,23 @@ public class ArrowInteropIT extends ESRestTestCase {
     /** Same, optionally leaving the {@code format} parameter out so that the format is chosen from the {@code Accept} header only. */
     private Map<String, Object> fetch(ArrowInteropContainer client, String query, Map<String, Object> extraBody, boolean formatParam)
         throws IOException {
+        return fetch(client, query, extraBody, formatParam, Map.of(), 0);
+    }
+
+    /** Same, with additional request headers, and the number of batches after which the client closes the connection, if not 0. */
+    private Map<String, Object> fetch(
+        ArrowInteropContainer client,
+        String query,
+        Map<String, Object> extraBody,
+        boolean formatParam,
+        Map<String, String> headers,
+        int abortAfterBatches
+    ) throws IOException {
         String url = "http://" + ArrowInteropContainer.HOST_ADDRESS + ":" + httpPort() + "/_query" + (formatParam ? "?format=arrow" : "");
         String body = Strings.toString(
             JsonXContent.contentBuilder().startObject().field("query", query).mapContents(extraBody).endObject()
         );
-        return parseJson(client.fetch(url, body));
+        return parseJson(client.fetch(url, body, headers, abortAfterBatches));
     }
 
     private static int httpPort() {

@@ -52,7 +52,10 @@ String json = pythonClient.fetch(url, "{\"query\": \"FROM my-index | LIMIT 10\"}
 * The request is made by the client itself, not by Java, so that the HTTP part (content negotiation, chunked
   streaming of the response) is also exercised from the client's side.
 * The client gets its inputs from two environment variables: `ARROW_URL` and `ARROW_BODY` (the JSON request
-  body, which also allows setting things like `pragma`).
+  body, which also allows setting things like `pragma`). Two optional ones are set by `fetch(url, body, headers, abortAfterBatches)`:
+  `ARROW_HEADERS` (request headers, one `Name: value` per line, that replace the default `Content-Type` and `Accept`
+  ones, or are added to them), and `ARROW_ABORT_AFTER` (a number of batches, after which the client closes the connection
+  instead of reading the whole response, and prints what it has read).
 
 ### Requirements on the test
 
@@ -84,6 +87,8 @@ a single table of expected values for all languages:
 
 ```json
 {
+  "contentType": "application/vnd.apache.arrow.stream",
+  "contentEncoding": null,
   "batches": [2, 1],
   "columns": [
     {
@@ -110,6 +115,9 @@ a single table of expected values for all languages:
 
 | Field                | Description |
 |----------------------|-------------|
+| `contentType`        | The `Content-Type` of the response, as the client got it (`null` if absent). |
+| `contentEncoding`    | The `Content-Encoding` of the response (`null` if absent, e.g. when the client didn't ask for compression). The clients decompress the stream themselves, whatever the encoding, as real clients do. |
+| `aborted`            | Only if the client closed the connection because of `ARROW_ABORT_AFTER`: `true`. `batches` and `columns` only have what was read before. |
 | `batches`            | Number of rows of each record batch of the stream, in order. Its length is the number of batches, and its sum is the total number of rows. An empty result still has its `columns`, with empty `values`. |
 | `columns`            | One entry per field of the schema, in order. Duplicate names are possible, so this is an array and not an object. |
 | `columns[].name`     | Name of the field. |

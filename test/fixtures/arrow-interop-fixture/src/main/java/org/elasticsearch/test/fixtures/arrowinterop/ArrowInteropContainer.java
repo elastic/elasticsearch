@@ -21,7 +21,10 @@ import org.testcontainers.utility.DockerImageName;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
+
+import static java.util.stream.Collectors.joining;
 
 /**
  * A container with an official Apache Arrow client ({@code pyarrow} or {@code apache-arrow} for Node.js), that
@@ -234,6 +237,27 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
      * @throws AssertionError if the client failed, with its output as the message
      */
     public String fetch(String url, String jsonBody) {
+        return fetch(url, jsonBody, Map.of(), 0);
+    }
+
+    /**
+     * Same, with options.
+     *
+     * @param headers request headers that replace the ones of the client ({@code Content-Type}, and {@code Accept} that asks for an Arrow stream),
+     *                or are added to them
+     * @param abortAfterBatches if not 0, the number of batches after which the client closes the connection, instead of reading
+     *                          the whole response. It then prints what it has read
+     */
+    public String fetch(String url, String jsonBody, Map<String, String> headers, int abortAfterBatches) {
+        Map<String, String> env = new HashMap<>();
+        env.put("ARROW_URL", url);
+        env.put("ARROW_BODY", jsonBody);
+        if (headers.isEmpty() == false) {
+            env.put("ARROW_HEADERS", headers.entrySet().stream().map(e -> e.getKey() + ": " + e.getValue()).collect(joining("\n")));
+        }
+        if (abortAfterBatches > 0) {
+            env.put("ARROW_ABORT_AFTER", Integer.toString(abortAfterBatches));
+        }
         ExecResult result;
         try {
             result = execInContainer(
@@ -241,7 +265,7 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
                 ExecConfig.builder()
                     // "timeout" kills a client that hangs, which would otherwise block the test until the suite times out
                     .command(withTimeout(language.clientCommand()))
-                    .envVars(Map.of("ARROW_URL", url, "ARROW_BODY", jsonBody))
+                    .envVars(env)
                     .build()
             );
         } catch (IOException e) {

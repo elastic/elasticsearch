@@ -3,9 +3,15 @@ POSTs an ES|QL query to Elasticsearch, reads the Arrow IPC stream response with 
 library, and prints a JSON description of what was read to stdout. Exits non-zero (message on stderr)
 if the request fails or the stream cannot be decoded.
 
-Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body).
+Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body), and optionally:
+- ARROW_HEADERS: additional request headers, one "Name: value" per line, that replace the default ones (Content-Type and
+  Accept: application/vnd.apache.arrow.stream);
+- ARROW_ABORT_AFTER: a number of batches, after which the client closes the connection instead of reading the whole response.
 
-Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
+Output: {"contentType", "contentEncoding", "batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
+
+"contentType" and "contentEncoding" are the headers of the response (null if absent), and the stream is decompressed if needed. If the
+client aborted, "aborted" is true and "batches" and "columns" only have what it read before.
 
 Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
 "rawValues" if it is a timestamp, or a list of timestamps, with a microsecond or nanosecond unit (the exact integers of that unit, which
@@ -29,6 +35,7 @@ lets tests keep a single table of expected values. Keep both scripts in sync. Th
 """
 import base64
 import decimal
+import gzip
 import json
 import math
 import os
@@ -184,14 +191,20 @@ def convert(scalar):
     return str(value)  # decimals, times, ...
 
 
+def request_headers():
+    headers = {"content-type": "application/json", "accept": "application/vnd.apache.arrow.stream"}
+    for line in os.environ.get("ARROW_HEADERS", "").splitlines():
+        name, _, value = line.partition(":")
+        if name.strip():
+            headers[name.strip().lower()] = value.strip()
+    return headers
+
+
 def main():
     request = urllib.request.Request(
         os.environ["ARROW_URL"],
         data=os.environ["ARROW_BODY"].encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/vnd.apache.arrow.stream",
-        },
+        headers=request_headers(),
         method="POST",
     )
     try:
@@ -199,8 +212,19 @@ def main():
     except urllib.error.HTTPError as e:
         sys.exit("HTTP %d: %s" % (e.code, e.read().decode("utf-8", "replace")))
 
+    abort_after = int(os.environ.get("ARROW_ABORT_AFTER", "0"))
+    aborted = False
+    content_type = response.headers.get("Content-Type")
+    content_encoding = response.headers.get("Content-Encoding")
     with response:
-        reader = ipc.open_stream(response)
+        # urllib doesn't decompress responses
+        if content_encoding == "gzip":
+            stream = gzip.GzipFile(fileobj=response)
+        elif content_encoding is None or content_encoding == "identity":
+            stream = response
+        else:
+            sys.exit("Unsupported Content-Encoding: %s" % content_encoding)
+        reader = ipc.open_stream(stream)
         schema = reader.schema
         batch_sizes = []
         values = [[] for _ in schema]
@@ -214,6 +238,10 @@ def main():
                 null_counts[i] += column.null_count
                 if has_raw_values(schema.field(i).type):
                     raw_values[i].extend(raw_value(s) for s in column)
+            if abort_after > 0 and len(batch_sizes) >= abort_after:
+                aborted = True
+                break
+        # Leaving the block closes the connection
 
     columns = []
     for i, field in enumerate(schema):
@@ -231,7 +259,10 @@ def main():
         if has_raw_values(field.type):
             column["rawValues"] = raw_values[i]
         columns.append(column)
-    json.dump({"batches": batch_sizes, "columns": columns}, sys.stdout, allow_nan=False)
+    output = {"contentType": content_type, "contentEncoding": content_encoding, "batches": batch_sizes, "columns": columns}
+    if aborted:
+        output["aborted"] = True
+    json.dump(output, sys.stdout, allow_nan=False)
 
 
 if __name__ == "__main__":

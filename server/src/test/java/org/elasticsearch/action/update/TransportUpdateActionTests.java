@@ -690,14 +690,15 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     private BytesReference expectedFilteredSource(UpdateRequest request, SampleDocument document, XContentType contentType) {
-        // Built from a new copy of the document so the test never holds the map the action is working on.
+        // Built from a new copy of the document so the test never holds the map the action is working on. Only the source is read from
+        // the result, so the seq no, primary term and version are arbitrary.
         return UpdateHelper.extractGetResult(
             request,
             shardId.getIndexName(),
             MappingLookup.EMPTY,
-            0,
-            1,
-            2,
+            randomNonNegativeLong(),
+            randomLongBetween(1, Long.MAX_VALUE),
+            randomLongBetween(1, Long.MAX_VALUE),
             document.build(),
             contentType,
             null

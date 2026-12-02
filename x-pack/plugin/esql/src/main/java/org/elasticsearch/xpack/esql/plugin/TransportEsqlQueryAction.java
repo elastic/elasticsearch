@@ -403,9 +403,6 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
     }
 
     private void innerExecuteWithLogging(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
-        if (request.allowPartialResults() == null) {
-            request.defaultAllowPartialResults(defaultAllowPartialResults);
-        }
         EsqlExecutionInfo executionInfo;
         try {
             // async-query uses EsqlQueryTask, so pull the EsqlExecutionInfo out of the task
@@ -446,6 +443,9 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
         ActionListener<EsqlQueryResponse> listener = ActionListener.releaseAfter(queryListener, coordination);
+        if (request.allowPartialResults() == null) {
+            request.defaultAllowPartialResults(defaultAllowPartialResults);
+        }
         TransportVersion localMinimumVersion = clusterService.state().getMinTransportVersion();
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);

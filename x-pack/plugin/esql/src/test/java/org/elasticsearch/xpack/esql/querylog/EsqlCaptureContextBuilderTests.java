@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.querylog;
 
-import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -15,12 +14,11 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 
-import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -31,25 +29,7 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         executionInfo.initCluster("", "local", "orders");
         executionInfo.addDataset("sales", "s3_main");
-        executionInfo.addFailedWork(
-            new DriverCompletionInfo(
-                1,
-                2,
-                3,
-                4,
-                5,
-                6,
-                70,
-                8,
-                SearchLoadMetrics.EMPTY,
-                List.of(),
-                List.of(),
-                Map.of(),
-                false,
-                false,
-                Set.of()
-            )
-        );
+        executionInfo.addFailedWork(EsqlStreamCaptureContextBuilderTests.work(70));
         EsqlCaptureContextBuilder builder = new EsqlCaptureContextBuilder(
             new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
             syncEsqlQueryRequest("FROM orders, sales | LIMIT 1"),
@@ -63,7 +43,10 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getQueryProfile().orElseThrow(), sameInstance(executionInfo.queryProfile()));
         assertThat(context.getDatasets(), arrayContaining("sales"));
         assertThat(context.getDataSources(), arrayContaining("s3_main"));
-        assertThat(context.getRollupCounters().orElseThrow().cpuNanos(), equalTo(70L));
+        assertThat(
+            context.getRollupCounters().orElseThrow(),
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY))
+        );
     }
 
     /** A request refused before its query had an execution info is logged with just the error. */
@@ -79,7 +62,7 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
         assertFalse(context.isSuccess());
         assertNull(context.getIndices());
         assertNull(context.getDatasets());
-        assertNull(context.getViews());
+        assertThat(context.getViews(), emptyArray());
         assertTrue(context.getQueryProfile().isEmpty());
         assertTrue(context.getRollupCounters().isEmpty());
     }

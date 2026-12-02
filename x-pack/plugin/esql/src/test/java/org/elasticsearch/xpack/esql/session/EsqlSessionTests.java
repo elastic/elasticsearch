@@ -113,8 +113,10 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
@@ -1743,8 +1745,15 @@ public class EsqlSessionTests extends ESTestCase {
     public void testClosedDatasetRefusalFlagsTheQueryAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(
+                DatasetMetadata.TYPE,
+                new DatasetMetadata(Map.of("logs", new Dataset("logs", new DataSourceReference("s3_main"), "*", null, Map.of())))
+            )
+            .build();
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            project,
             executionInfo
         );
 
@@ -1752,14 +1761,17 @@ public class EsqlSessionTests extends ESTestCase {
         listener.onFailure(refusal);
 
         assertTrue(executionInfo.externalSource());
+        assertThat(executionInfo.datasets(), contains("logs"));
+        assertThat(executionInfo.dataSources(), contains("s3_main"));
         assertThat(failure.get(), sameInstance(refusal));
     }
 
     public void testOtherFailuresAreNotFlaggedAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
             executionInfo
         );
 
@@ -1767,6 +1779,7 @@ public class EsqlSessionTests extends ESTestCase {
         listener.onFailure(other);
 
         assertFalse(executionInfo.externalSource());
+        assertThat(executionInfo.datasets(), empty());
         assertThat(failure.get(), sameInstance(other));
     }
 
@@ -1786,7 +1799,11 @@ public class EsqlSessionTests extends ESTestCase {
             }
         };
 
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(throwing, executionInfo);
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            throwing,
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+            executionInfo
+        );
 
         expectThrows(IllegalStateException.class, () -> listener.onResponse("ok"));
         assertThat(failures.get(), equalTo(0));

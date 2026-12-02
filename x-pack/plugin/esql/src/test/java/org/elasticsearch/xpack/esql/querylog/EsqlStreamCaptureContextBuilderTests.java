@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -110,7 +111,10 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getQueryProfile().orElseThrow(), sameInstance(executionInfo.queryProfile()));
         assertThat(context.getDatasets(), arrayContaining("ds"));
         assertThat(context.getDataSources(), arrayContaining("src"));
-        assertThat(context.getRollupCounters().orElseThrow().cpuNanos(), equalTo(70L));
+        assertThat(
+            context.getRollupCounters().orElseThrow(),
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY))
+        );
     }
 
     /** A failure after the compute completed, while the stream was written: the log has what the compute did, as metering does. */
@@ -128,10 +132,13 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         EsqlCaptureContext context = builder.build(new RuntimeException("footer failed"));
 
         assertFalse(context.isSuccess());
-        assertThat(context.getRollupCounters().orElseThrow().cpuNanos(), equalTo(90L));
+        assertThat(
+            context.getRollupCounters().orElseThrow(),
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 90, 8, SearchLoadMetrics.EMPTY))
+        );
     }
 
-    private static DriverCompletionInfo work(long cpuNanos) {
+    static DriverCompletionInfo work(long cpuNanos) {
         return new DriverCompletionInfo(
             1,
             2,

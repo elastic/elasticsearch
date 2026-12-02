@@ -222,6 +222,51 @@ public class FileSourceFactoryTests extends ESTestCase {
         assertEquals("the cache on carries the configured scope", StripeColumnScope.COUNT, on.statsColumnScope());
     }
 
+    /**
+     * The planner hands a LIMIT pushed with a filter to the operator factory as a row limit plus a pushed filter; the
+     * factory built from that context must open splits through the filtered-LIMIT reader ramp, starting at the readers
+     * the planner asked for. Without the pushed filter the same LIMIT bounds the scan and does not ramp.
+     */
+    public void testPushedFilterLimitBuildsARampingFactory() {
+        Settings settings = Settings.EMPTY;
+        FormatReader reader = new StubFormatReader("test-csv", ".csv", new AtomicReference<>());
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy("test-csv", (s, bf) -> reader, settings, null);
+        formatRegistry.registerExtension(".csv", "test-csv");
+        StorageProviderRegistry storageRegistry = new StorageProviderRegistry(settings);
+        storageRegistry.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+        FileSourceFactory factory = new FileSourceFactory(
+            storageRegistry,
+            formatRegistry,
+            new DecompressionCodecRegistry(),
+            settings,
+            null,
+            null,
+            null,
+            null,
+            AdmissionTracker.NOOP,
+            () -> false
+        );
+
+        for (boolean filterPushed : new boolean[] { true, false }) {
+            SourceOperatorContext context = SourceOperatorContext.builder()
+                .sourceType("file")
+                .path(StoragePath.of("s3://bucket/data.csv"))
+                .attributes(List.of(field("value", DataType.INTEGER)))
+                .executor(Runnable::run)
+                .rowLimit(10_000)
+                .pushedFilter(filterPushed ? "pushed-filter" : null)
+                .parallelism(8)
+                .filteredLimitRampStart(3)
+                .build();
+            AsyncExternalSourceOperatorFactory built = (AsyncExternalSourceOperatorFactory) factory.operatorFactory().create(context);
+            assertEquals("filterPushed=" + filterPushed, filterPushed, built.filteredLimitRampEnabled());
+            if (filterPushed) {
+                assertEquals(3, built.filteredLimitRampCap());
+            }
+        }
+    }
+
     /** Opens one read through the whole factory and hands back the context the reader was called with. */
     private static FormatReadContext readContextWithCache(boolean cacheEnabled, Settings settings) {
         AtomicReference<FormatReadContext> captured = new AtomicReference<>();

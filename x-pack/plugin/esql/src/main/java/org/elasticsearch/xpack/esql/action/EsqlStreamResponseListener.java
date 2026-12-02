@@ -28,6 +28,8 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
@@ -41,9 +43,11 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Iterator;
 import java.util.List;
@@ -54,6 +58,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.ElasticsearchException.REST_EXCEPTION_SKIP_STACK_TRACE;
@@ -113,15 +118,56 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private static final Logger logger = LogManager.getLogger(EsqlStreamResponseListener.class);
 
     private final RestChannel channel;
+    private final HttpChannel httpChannel;
     private final ThreadContext threadContext;
     private final Client client;
     private final ProjectId projectId;
     private final EscfBulkService escfBulkService;
     private final CircuitBreaker breaker;
     private final StreamOptions options;
+    private final TimeValue keepAlive;
+    private final StreamMetrics metrics;
 
-    private final long startNanos = System.nanoTime();
+    private final LongSupplier nanoTime;
+    private final long startNanos;
     private final AtomicBoolean terminalEmitted = new AtomicBoolean(false);
+    /**
+     * How the response ended. It is set once, by whichever path wins {@link #terminalEmitted}, so it names what the response did
+     * and not what the query did afterwards: a response that ends at a limit cancels the query, which fails with a cancellation
+     * that must not overwrite the limit. Still {@code null} when the response is released before any of those paths ran.
+     * The exceptions are a failure while encoding a chunk, see {@link #onEncodingFailure()}, and a failed send of the first part,
+     * see {@link #onDeferredSendFailure} (a {@code sendResponse} that throws while sending the first part): in both the response
+     * fails after an outcome may already have been set.
+     * An outcome picked after the connection has closed is recorded as {@code CLIENT_CLOSED}, see {@link #decideTermination}.
+     */
+    private final AtomicReference<StreamMetrics.Termination> termination = new AtomicReference<>();
+    private final AtomicBoolean metricsRecorded = new AtomicBoolean(false);
+
+    private enum SendState {
+        IDLE,
+        IN_PROGRESS,
+        RELEASED_IN_PROGRESS
+    }
+
+    /**
+     * Whether a deferred send ({@link #sendDeferred}) is in progress, and whether the response was released during it. When a send
+     * throws, {@code DefaultRestChannel} closes the response before rethrowing, which runs {@link #release()} before
+     * {@link #onDeferredSendFailure} can set the failure outcome. So while a send is in progress {@link #release()} does not record
+     * the metrics, it only notes the release, and {@link #sendDeferred} records them once the send has ended and the outcome is final.
+     * Only recording the sample is deferred: its duration is still taken at the release, see {@link #releasedMillis}.
+     */
+    private final AtomicReference<SendState> deferredSendState = new AtomicReference<>(SendState.IDLE);
+    /**
+     * Milliseconds after {@link #startNanos} at which the response was first released, or {@code -1} before then. It is taken
+     * when the response is released, even when recording the metrics is deferred (see {@link #deferredSendState}), so the
+     * duration ends when the response closed and does not include the cleanup and failure handling that run after it.
+     */
+    private final AtomicLong releasedMillis = new AtomicLong(-1);
+    /**
+     * Milliseconds after {@link #startNanos} at which the first chunk with a row was encoded (before the HTTP write), or {@code -1}
+     * while none has been.
+     */
+    private final AtomicLong firstRowMillis = new AtomicLong(-1);
     private volatile boolean subscribed = false;
     private final StreamingSubscriber subscriber = new StreamingSubscriber();
 
@@ -160,15 +206,88 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         ProjectId projectId,
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
-        StreamOptions options
+        StreamOptions options,
+        TimeValue keepAlive,
+        StreamMetrics metrics
     ) {
+        this(channel, threadContext, client, projectId, escfBulkService, breaker, options, keepAlive, metrics, System::nanoTime);
+    }
+
+    /** The clock is a parameter so that tests can control the durations this listener reports. */
+    EsqlStreamResponseListener(
+        RestChannel channel,
+        ThreadContext threadContext,
+        Client client,
+        ProjectId projectId,
+        EscfBulkService escfBulkService,
+        CircuitBreaker breaker,
+        StreamOptions options,
+        TimeValue keepAlive,
+        StreamMetrics metrics,
+        LongSupplier nanoTime
+    ) {
+        this.nanoTime = nanoTime;
+        this.startNanos = nanoTime.getAsLong();
         this.channel = channel;
+        this.httpChannel = channel.request().getHttpChannel();
         this.threadContext = threadContext;
         this.client = client;
         this.projectId = projectId;
         this.escfBulkService = escfBulkService;
         this.breaker = breaker;
         this.options = options;
+        this.keepAlive = keepAlive;
+        this.metrics = metrics;
+    }
+
+    /** How a response that ended with {@code e} is reported: a cancellation is a client that went away, anything else a failure. */
+    private static StreamMetrics.Termination terminationOf(Exception e) {
+        return ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null
+            ? StreamMetrics.Termination.CLIENT_CLOSED
+            : StreamMetrics.Termination.FAILED;
+    }
+
+    /**
+     * Sets how the response ended, unless an outcome was already set. If the connection is already closed, the client went away
+     * before this outcome was picked, so the response is recorded as {@code CLIENT_CLOSED}. The query's cancellation, which the
+     * close requests, arrives asynchronously and may come after a page or the end of the result has already picked an outcome.
+     * A close after this call does not change the outcome.
+     */
+    private void decideTermination(StreamMetrics.Termination outcome) {
+        termination.compareAndSet(null, httpChannel.isOpen() ? outcome : StreamMetrics.Termination.CLIENT_CLOSED);
+    }
+
+    /**
+     * Records that encoding a chunk failed on the server. The connection is closed right after, so the client gets a body with no
+     * valid last line: the response failed, whatever was decided before (see {@link StreamMetrics.Termination#FAILED}, which
+     * covers this truncated case). This overwrites an outcome that was already set (for
+     * example {@code COMPLETED}, set when the success footer was published but not yet encoded), where the other paths only set
+     * it if none was set. Without it a failure here would be recorded as a client that went away, or as a success.
+     */
+    private void onEncodingFailure() {
+        termination.set(StreamMetrics.Termination.FAILED);
+    }
+
+    /**
+     * Reports the response to the metrics, once: this runs from {@link #release()}, which can run more than once, and after the
+     * last row and byte are counted. A response released with no outcome decided was cut off by the client.
+     */
+    private void recordMetrics() {
+        if (metricsRecorded.compareAndSet(false, true) == false) {
+            return;
+        }
+        assert releasedMillis.get() >= 0 : "metrics recorded before the response was released";
+        StreamMetrics.Termination ended = termination.get();
+        metrics.recordResponse(
+            options.store().toString(),
+            ended != null ? ended : StreamMetrics.Termination.CLIENT_CLOSED,
+            options.hasRowLimit(),
+            options.hasByteLimit(),
+            rowsWritten.get(),
+            bytesWritten.get(),
+            releasedMillis.get(),
+            firstRowMillis.get()
+        );
     }
 
     /** Whether the rows and bytes written so far already fill {@code max_rows} or {@code max_bytes}. */
@@ -179,14 +298,14 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * The last line of a response that ended at {@code max_rows} or {@code max_bytes}. The query did not finish, so there is
      * no completion info, {@code _clusters} or profile, and {@code complete} is false. The warnings come from the query's
-     * captured context, so the line is the same whichever thread ends the response.
+     * captured context, so the line is the same whichever thread ends the response. If the store failed ({@code failure} is not
+     * null), the line is an error footer instead.
      */
-    private ChunkedRestResponseBodyPart limitFooterPart() {
-        Exception failure = storeFailure;
+    private ChunkedRestResponseBodyPart limitFooterPart(Exception failure) {
         if (failure != null) {
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
-        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
         PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
             RestStatus.OK.getStatus(),
             elapsedMillis,
@@ -203,13 +322,21 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * Ends the response at a limit. The caller has already seen that the result has more rows (a page, or the rest of the
      * current page), so the response is incomplete. Only one last line is ever written: if the response already ended some
-     * other way, this does nothing. The query is cancelled when the response is released.
+     * other way, this does nothing. The query is cancelled when the response is released. If the store failed, the last line is an
+     * error, so the response is recorded as {@code FAILED} (as {@code onComplete} does) and not as ending at a limit.
      */
     private void finishAtLimit() {
         if (terminalEmitted.compareAndSet(false, true) == false) {
             return;
         }
-        ChunkedRestResponseBodyPart footerPart = limitFooterPart();
+        // Read once, so the metric and the last line agree even if the store fails while this runs.
+        Exception failure = storeFailure;
+        decideTermination(
+            failure != null ? StreamMetrics.Termination.FAILED
+                : options.rowLimitReached(rowsWritten.get()) ? StreamMetrics.Termination.LIMIT_ROWS
+                : StreamMetrics.Termination.LIMIT_BYTES
+        );
+        ChunkedRestResponseBodyPart footerPart = limitFooterPart(failure);
         if (responseSent == false) {
             // Nothing was sent yet (max_rows is 0): the response is the columns line and this last line.
             responseSent = true;
@@ -243,7 +370,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private PageStreamPublisher.StreamFooter fallbackFailureFooter(Exception e) {
-        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
         return new PageStreamPublisher.StreamFooter(
             ExceptionsHelper.status(e).getStatus(),
             elapsedMillis,
@@ -317,7 +444,14 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 TransportVersion.current(),
                 this::onStoreFailure
             );
-            streamId = writer.createStarted(resultStream.taskId(), null, List.copyOf(columns), Map.of(), List.of());
+            streamId = writer.createStarted(
+                resultStream.taskId(),
+                Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
+                zoneId,
+                List.copyOf(columns),
+                resultStream.originHeaders(),
+                List.of()
+            );
         }
         resultStream.publisher().subscribe(subscriber);
         subscribed = true;
@@ -355,6 +489,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void release() {
+        releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
+        if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
+            recordMetrics();
+        }
         Flow.Subscription subscription = subscriber.subscription;
         try {
             if (subscription != null && writer == null) {
@@ -383,6 +521,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 logger.debug("failure response already sent; discarding duplicate onFailure", e);
                 return;
             }
+            decideTermination(terminationOf(e));
             PageStreamPublisher.StreamFooter footer = preHeaderFailureFooter != null ? preHeaderFailureFooter : fallbackFailureFooter(e);
             RestStatus status = RestStatus.fromCode(footer.status());
             RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(footer, false), this::release);
@@ -408,16 +547,37 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 if (error instanceof ElasticsearchException ese) {
                     response.copyHeaders(ese);
                 }
+                deferredSendState.set(SendState.IN_PROGRESS);
                 channel.sendResponse(response);
             } catch (Exception e) {
                 onDeferredSendFailure(status, e);
+            } finally {
+                if (deferredSendState.getAndSet(SendState.IDLE) == SendState.RELEASED_IN_PROGRESS) {
+                    recordMetrics();
+                }
             }
         }
     }
 
+    /**
+     * Handles a {@code sendResponse} that throws while sending the first part. A write failure that the HTTP layer reports later,
+     * through the response's completion listener, does not come here: it only runs {@link #release()}, so the outcome decided
+     * before the send stands. This overwrites the outcome with {@code set}, where most paths only set it if none
+     * was set: {@code onComplete}, {@code finishAtLimit} and {@code onError} decide the outcome before they send, but when the
+     * send fails what they decided never reached the client, so the response must not be recorded as completed or as ended
+     * at a limit. This takes effect because the metrics are not recorded while the send is in progress, see
+     * {@link #deferredSendState}.
+     *
+     * <p>The error response sent at the end is best effort. On the real REST path the channel has already marked the response as
+     * sent, so it rejects this second send and the client gets no error body. In production the rejection is an
+     * {@code IllegalStateException}, which is only logged here. With assertions enabled, as in tests, {@code RestController}
+     * throws an {@code AssertionError} instead, which escapes this method, so this method does not return normally there.
+     * The cleanup above has already run by then. See {@link StreamMetrics.Termination#FAILED}.</p>
+     */
     private void onDeferredSendFailure(RestStatus status, Exception e) {
         logger.warn("failed to send streaming response", e);
         terminalEmitted.set(true);
+        termination.set(terminationOf(e));
         synchronized (continuationMonitor) {
             pendingPagePart = null;
             pendingTerminalPart = null;
@@ -530,10 +690,11 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
                     writer.markCanceled();
                 } else {
-                    writer.markFailed(isPartial.getAsBoolean(), (System.nanoTime() - startNanos) / 1_000_000L, e);
+                    writer.markFailed(isPartial.getAsBoolean(), (nanoTime.getAsLong() - startNanos) / 1_000_000L, e);
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
+                decideTermination(terminationOf(e));
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
                 if (footer == null) {
                     footer = fallbackFailureFooter(e);
@@ -561,6 +722,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             if (terminalEmitted.compareAndSet(false, true)) {
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
                 Exception failure = storeFailure;
+                decideTermination(failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
                 ChunkedRestResponseBodyPart footerPart = failure == null
                     ? new NdjsonFooterBodyPart(footer, true)
                     : new NdjsonFooterBodyPart(footerWithError(footer, failure), false);
@@ -638,6 +800,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 bytesWritten.addAndGet(out.size());
                 return out.moveToBytesReference();
             } catch (Exception e) {
+                onEncodingFailure();
                 logger.error("failure encoding columns chunk", e);
                 IOUtils.closeWhileHandlingException(out);
                 throw e;
@@ -697,6 +860,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 final boolean limitInsidePage = rows.stoppedAtLimit();
                 rowsWritten.addAndGet(written);
                 bytesWritten.addAndGet(chunkStream.size());
+                if (written > 0) {
+                    firstRowMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
+                }
                 if (rows.allRowsWritten() || limitInsidePage) {
                     encoded = true;
                     if (limitInsidePage || options.store() == StreamOptions.Store.ALL) {
@@ -713,6 +879,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
                 return chunkStream.moveToBytesReference();
             } catch (Exception e) {
+                onEncodingFailure();
                 logger.error("failure encoding page chunk", e);
                 encoded = true; // part is dead; never re-enter it
                 IOUtils.closeWhileHandlingException(chunkStream);
@@ -843,10 +1010,16 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 target = null;
                 return result;
             } catch (Exception e) {
+                onEncodingFailure();
                 logger.error("failure encoding footer chunk", e);
                 encoded = true;
                 if (builder != null) {
-                    IOUtils.closeWhileHandlingException(builder);
+                    // The footer object is half written, so skip the check that the JSON is well-formed.
+                    try {
+                        builder.closeAllowIllFormed();
+                    } catch (Exception closeFailure) {
+                        e.addSuppressed(closeFailure);
+                    }
                     builder = null;
                 }
                 IOUtils.closeWhileHandlingException(chunkStream);

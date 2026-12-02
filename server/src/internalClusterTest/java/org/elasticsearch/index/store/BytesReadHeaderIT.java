@@ -66,6 +66,14 @@ import static org.hamcrest.Matchers.notNullValue;
 public class BytesReadHeaderIT extends ESIntegTestCase {
 
     @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true)
+            .build();
+    }
+
+    @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         // registers the ThrowingQueryBuilder used to simulate shard failures
         return CollectionUtils.appendToCopy(super.nodePlugins(), TestQueryBuilderPlugin.class);

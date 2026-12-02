@@ -14,11 +14,13 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
@@ -68,7 +70,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     }
 
     @Override
-    public String getQuery() {
+    public String getQuery(ToXContent.Params params) {
         return request.queryDescription();
     }
 
@@ -99,6 +101,11 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     /** The settings the query resolved to, if it got far enough to resolve them. */
     Optional<ResolvedSettings> getResolvedSettings() {
         return Optional.ofNullable(request.resolvedSettings());
+    }
+
+    /** The {@code @timestamp} range the query asks for; available on failures too, once the query has started planning. */
+    Optional<RequestedTimeRange> getRequestedTimeRange() {
+        return Optional.ofNullable(request.requestedTimeRange());
     }
 
     /** The settings each resolved view's definition applies, by view name; empty if the query resolved no views. */

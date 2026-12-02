@@ -159,6 +159,9 @@ public class MapperFeatures implements FeatureSpecification {
     );
     public static final NodeFeature COLUMNAR_REJECTS_RUNTIME_DYNAMIC = new NodeFeature("mapper.columnar_rejects_runtime_dynamic");
     public static final NodeFeature COLUMNAR_ACCEPTS_SUBOBJECTS_FALSE = new NodeFeature("mapper.columnar.accepts_subobjects_false");
+    public static final NodeFeature COLUMNAR_REJECTS_UNREACHABLE_DOTTED_FIELD = new NodeFeature(
+        "mapper.columnar.rejects_unreachable_dotted_field"
+    );
     public static final NodeFeature COLUMNAR_MAINTAIN_ARRAY_ORDER = new NodeFeature("mapper.columnar.maintain_array_order");
     public static final NodeFeature KEYWORD_COLUMNAR_DEFAULT_HIGH_CARDINALITY = new NodeFeature(
         "mapper.keyword.columnar_default_high_cardinality"
@@ -211,6 +214,9 @@ public class MapperFeatures implements FeatureSpecification {
      */
     public static final NodeFeature OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK = new NodeFeature(
         "mapper.oversized_array_offsets_ignored_source_fallback"
+    );
+    public static final NodeFeature EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE = new NodeFeature(
+        "mapper.exclude_source_vectors_from_ignored_source"
     );
 
     @Override
@@ -305,6 +311,7 @@ public class MapperFeatures implements FeatureSpecification {
             COLUMNAR_MAINTAIN_ARRAY_ORDER,
             COLUMNAR_REJECTS_RUNTIME_DYNAMIC,
             COLUMNAR_ACCEPTS_SUBOBJECTS_FALSE,
+            COLUMNAR_REJECTS_UNREACHABLE_DOTTED_FIELD,
             KEYWORD_COLUMNAR_DEFAULT_HIGH_CARDINALITY,
             TEXT_FIELDS_ENABLE_DOC_VALUES_BY_DEFAULT_IN_COLUMNAR_MODE,
             COLUMNAR_MAINTAIN_ARRAY_ORDER_IP_TEXT,
@@ -338,7 +345,8 @@ public class MapperFeatures implements FeatureSpecification {
             MULTI_VALUED_BINARY_INDEX_SORT_SPARSE_FIX,
             RANGE_DOCVALUE_FIELDS_FIX,
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
-            OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK
+            OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
+            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE
         );
     }
 }

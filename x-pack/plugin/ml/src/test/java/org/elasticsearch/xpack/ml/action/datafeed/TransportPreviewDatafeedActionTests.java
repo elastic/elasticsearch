@@ -113,9 +113,9 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(
             failure.get().getMessage(),
             equalTo(
-                "Cannot preview datafeed [df]. A project named in the query or the indices is not linked "
-                    + "(No such project: [remote1]). Link the missing project in Elastic Cloud project settings or correct the project "
-                    + "name in the query or indices."
+                "Cannot preview datafeed [df]. A project named in the query or the indices does not match "
+                    + "the search scope (No such project: [remote1]). Link the missing project in Elastic Cloud project settings, "
+                    + "correct the project name in the query or the indices, or correct the project routing in the query."
             )
         );
     }

@@ -68,10 +68,11 @@ public final class DatafeedProjectRoutingDiagnostics {
             message.append("Cannot ").append(action.verb).append(" datafeed [").append(datafeedId).append("]. ");
         }
         if (projectRouting == null) {
-            message.append("A project named in the query or the indices is not linked (")
+            message.append("A project named in the query or the indices does not match the search scope (")
                 .append(cause.getMessage())
                 .append(
-                    "). Link the missing project in Elastic Cloud project settings or correct the project name in the query or indices."
+                    "). Link the missing project in Elastic Cloud project settings, "
+                        + "correct the project name in the query or the indices, or correct the project routing in the query."
                 );
         } else {
             message.append("project_routing [").append(projectRouting).append("] matched no linked project");

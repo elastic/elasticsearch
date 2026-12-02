@@ -29,7 +29,8 @@ import static org.hamcrest.Matchers.equalTo;
  * empty, header flags, corrupt FHCRC, multi-member, bad CRC, bad ISIZE, truncation, trailing junk, destLen
  * too small or too large. Extra uncompressed bytes keep today's page-header error; trailing
  * junk after a complete member is ignored like {@link java.util.zip.GZIPInputStream}, not rejected like the
- * text-codec decoder.
+ * text-codec decoder. The one exception is a header-only suffix after a complete member: JDK 21 and JDK 25
+ * disagree there, so the fast path is pinned to end of stream without an oracle.
  */
 public class GzipPageInflaterTests extends ESTestCase {
 
@@ -127,6 +128,15 @@ public class GzipPageInflaterTests extends ESTestCase {
         byte[] data = compressibleBytes(between(1, 256));
         byte[] headerOnly = new byte[] { 0x1f, (byte) 0x8b, 8, 0, 0, 0, 0, 0, 0, (byte) 0xff };
         byte[] gz = concat(gzip(data), headerOnly);
+        // No GZIPInputStream oracle: JDK 21 and JDK 25 disagree on this input (see class Javadoc).
+        assertArrayEquals(data, inflateViaFastPath(gz, data.length));
+        assertInflatesIntoOversizedDest(gz, data);
+    }
+
+    public void testPartialHeaderSuffixAfterCompleteMemberIsEos() throws IOException {
+        byte[] data = compressibleBytes(between(1, 256));
+        byte[] headerOnly = new byte[] { 0x1f, (byte) 0x8b, 8, 0, 0, 0, 0, 0, 0, (byte) 0xff };
+        byte[] gz = concat(gzip(data), Arrays.copyOf(headerOnly, between(1, headerOnly.length - 1)));
         assertFastMatchesInputStream(gz, data.length);
     }
 
@@ -238,18 +248,22 @@ public class GzipPageInflaterTests extends ESTestCase {
         byte[] viaFast = inflateViaFastPath(gz, destLen);
         assertArrayEquals(viaStream, viaFast);
         if (destLen > 0) {
-            byte[] oversized = new byte[destLen + between(1, 32)];
-            Arrays.fill(oversized, (byte) 0x5A);
-            Inflater inflater = new Inflater(true);
-            try {
-                GzipPageInflater.inflate(inflater, BytesInput.from(gz), oversized, destLen);
-            } finally {
-                inflater.end();
-            }
-            assertArrayEquals(viaStream, Arrays.copyOf(oversized, destLen));
-            for (int i = destLen; i < oversized.length; i++) {
-                assertEquals((byte) 0x5A, oversized[i]);
-            }
+            assertInflatesIntoOversizedDest(gz, viaStream);
+        }
+    }
+
+    private void assertInflatesIntoOversizedDest(byte[] gz, byte[] expected) throws IOException {
+        byte[] oversized = new byte[expected.length + between(1, 32)];
+        Arrays.fill(oversized, (byte) 0x5A);
+        Inflater inflater = new Inflater(true);
+        try {
+            GzipPageInflater.inflate(inflater, BytesInput.from(gz), oversized, expected.length);
+        } finally {
+            inflater.end();
+        }
+        assertArrayEquals(expected, Arrays.copyOf(oversized, expected.length));
+        for (int i = expected.length; i < oversized.length; i++) {
+            assertEquals((byte) 0x5A, oversized[i]);
         }
     }
 

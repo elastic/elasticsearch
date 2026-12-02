@@ -408,7 +408,7 @@ public final class FetchService {
                 searchService.getIndicesService().getAnalysis(),
                 // a slice already bounds its documents, so the reader never cuts its page, and each slice is one page
                 plannerSettings.get().valuesLoadingJumboSize(NO_JUMBO_SIZE),
-                searchService.getIndicesService()::currentStoreBytesRead,
+                searchService.getIndicesService().storeBytesReadSupplier(),
                 QueryWarnings.EMIT
             );
             ValuesSourceReaderOperator.Factory reader = operationProviders.valuesSourceReader(request.attributes(), 0);

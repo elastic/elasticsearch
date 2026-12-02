@@ -913,6 +913,48 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         assertThat(simulator.getClusterInfo().getNodeHeapMetrics().get(nodeB).nodeHeapEstimates().hostedShardsHeapUsage(), equalTo(60L));
     }
 
+    /** Shards that routing already placed are in the seed, so replaying them as already started must not change node heap again. */
+    public void testNodeHeapIsNotChangedBySimulatingAlreadyStartedShards() {
+        final String nodeA = "index-a";
+        final String nodeB = "index-b";
+        final String indexName = "test-index";
+        // The poll saw both shards on A, but routing has since moved shard 1 to B.
+        final ClusterState clusterState = clusterStateWithRoles(
+            indexName,
+            Map.of(nodeA, Set.of(DiscoveryNodeRole.INDEX_ROLE), nodeB, Set.of(DiscoveryNodeRole.INDEX_ROLE)),
+            nodeA,
+            Map.of(0, nodeA, 1, nodeB)
+        );
+        final var indexRoutingTable = clusterState.routingTable(ProjectId.DEFAULT).index(indexName);
+        final ShardId shard0 = indexRoutingTable.shard(0).shardId();
+        final ShardId shard1 = indexRoutingTable.shard(1).shardId();
+        final ClusterInfo clusterInfo = ClusterInfo.builder()
+            .nodeHeapMetrics(
+                Map.of(
+                    nodeA,
+                    new NodeHeapMetrics(nodeA, 10_000, new NodeHeapEstimates(0, 0, 40)),
+                    nodeB,
+                    new NodeHeapMetrics(nodeB, 10_000, new NodeHeapEstimates(0, 0, 40))
+                )
+            )
+            .estimatedShardHeapUsages(Map.of(shard0, new ShardAndIndexHeapUsage(50, 10, 5), shard1, new ShardAndIndexHeapUsage(80, 10, 20)))
+            .build();
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .clusterInfo(clusterInfo)
+            .build()
+            .mutableCloneForSimulation();
+        final var simulator = new ClusterInfoSimulator(allocation);
+        final var seeded = simulator.getClusterInfo().getNodeHeapMetrics();
+
+        // a relocation that already completed in routing
+        simulator.simulateAlreadyStartedShard(allocation.routingNodes().node(nodeB).getByShardId(shard1), nodeA);
+        assertThat(simulator.getClusterInfo().getNodeHeapMetrics(), equalTo(seeded));
+
+        // a new shard that already started in routing
+        simulator.simulateAlreadyStartedShard(allocation.routingNodes().node(nodeA).getByShardId(shard0), null);
+        assertThat(simulator.getClusterInfo().getNodeHeapMetrics(), equalTo(seeded));
+    }
+
     /**
      * Search nodes publish hosted-shards heap only. Nodes that are neither indexing nor search nodes keep the snapshot, because their
      * heap is not part of the routing-table calculation. A node with no snapshot entry is not given one: capacity lives on the snapshot.

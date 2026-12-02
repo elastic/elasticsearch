@@ -538,30 +538,6 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         );
     }
 
-    public void testEqlFailureFromARemoteClusterIsLocated() {
-        Exception remoteFailure = fromRemote(
-            new org.elasticsearch.xpack.eql.analysis.VerificationException(List.of(eqlProblem(1, 14, "Unknown column [a]")))
-        );
-        assertLocatedFailure(
-            new Source(1, 0, "eqlq"),
-            remoteFailure,
-            remoteFailure.getCause(),
-            "line 1:1: EQL query failed: line 1:15 of the EQL query: Unknown column [a]"
-        );
-    }
-
-    public void testEqlFailureWithSeveralProblemsFromARemoteClusterIsLocated() {
-        Exception remoteFailure = fromRemote(
-            new org.elasticsearch.xpack.eql.analysis.VerificationException(
-                List.of(eqlProblem(1, 14, "Unknown column [a]"), eqlProblem(2, 0, "Unknown column [b]"))
-            )
-        );
-        assertLocatedFailure(new Source(1, 0, "eqlq"), remoteFailure, remoteFailure.getCause(), """
-            line 1:1: EQL query failed with 2 problems:
-                line 1:15 of the EQL query: Unknown column [a]
-                line 2:1 of the EQL query: Unknown column [b]""");
-    }
-
     public void testRemoteFailureThatIsNotAClientErrorIsPassedThrough() {
         CapturingEqlClient client = new CapturingEqlClient(threadPool);
         DriverContext driverContext = driverContext();
@@ -592,9 +568,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             new EqlClientException("line 1:15: Unknown column [a]"),
             new EqlClientException("Unknown column [a] near line 2:3: x"),
             new org.elasticsearch.xpack.eql.analysis.VerificationException(List.of(eqlProblem(1, 14, "see line 2:3: x"))),
-            new InvalidArgumentException("Invalid sequence - escape character is not followed by special wildcard char"),
-            fromRemote(new org.elasticsearch.xpack.eql.analysis.VerificationException(List.of(eqlProblem(1, 14, "Unknown column [a]")))),
-            fromRemote(new org.elasticsearch.xpack.eql.parser.ParsingException("mismatched input", null, 1, 14))
+            new InvalidArgumentException("Invalid sequence - escape character is not followed by special wildcard char")
         );
         for (Exception failure : failures) {
             String message = locate(randomFrom(new Source(1, 0, "eqlq"), new Source(3, 6, "eqlq")), failure).getMessage();
@@ -610,8 +584,6 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             + "     1)] must be [string]\n"
             + "    no position";
         assertLocatedFailure(new Source(1, 0, "eqlq"), new EqlClientException(eqlText), expected);
-        Exception remoteFailure = fromRemote(new EqlClientException(eqlText));
-        assertLocatedFailure(new Source(1, 0, "eqlq"), remoteFailure, remoteFailure.getCause(), expected);
     }
 
     private static Exception fromRemote(Exception eqlFailure) {

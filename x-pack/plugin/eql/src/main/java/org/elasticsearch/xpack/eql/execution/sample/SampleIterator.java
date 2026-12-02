@@ -305,8 +305,8 @@ public class SampleIterator implements Executable {
     Payload samplesFromFetch(List<Sample> samples, List<List<SearchHit>> listOfHits) {
         List<Sample> kept = new ArrayList<>();
         List<List<SearchHit>> keptHits = new ArrayList<>();
-        int dropped = FetchedHits.dropIncomplete(samples, listOfHits, kept, keptHits);
-        return new SamplePayload(kept, keptHits, false, timeTook(), FetchedHits.reportDrops(shardFailures.values(), dropped));
+        List<ShardSearchFailure> drops = FetchedHits.dropIncomplete(samples, Sample::hits, listOfHits, kept, keptHits);
+        return new SamplePayload(kept, keptHits, false, timeTook(), FetchedHits.reportDrops(shardFailures.values(), drops));
     }
 
     Iterable<List<HitReference>> hits(List<Sample> samples) {

@@ -19,6 +19,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Merge-branch status transitions for a shared {@link EsqlExecutionInfo}. Covers the two CCS orders that used to leave {@code SKIPPED}
@@ -165,6 +166,102 @@ public class ComputeServiceBranchStatusTests extends ESTestCase {
         ComputeService.markClusterAfterRuntimeBranchFailure(noFailures, REMOTE, false, List.of());
         assertThat(noFailures.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
         assertThat(noFailures.getCluster(REMOTE).getFailures(), empty());
+    }
+
+    public void testCoordinatorOnlyMergeBranchLeavesTheMergeRootToSettleAClusterItNeverRead() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of()));
+
+        ComputeService.updateExecutionInfoAfterCoordinatorOnlyQuery(executionInfo, false);
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL));
+    }
+
+    public void testARemoteSkippedAfterACoordinatorOnlyBranchFinishedStaysSkipped() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of()));
+
+        ComputeService.updateExecutionInfoAfterCoordinatorOnlyQuery(executionInfo, false);
+        ComputeService.markClusterAfterRuntimeBranchFailure(executionInfo, REMOTE, false, new IllegalStateException("unreachable"));
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+    }
+
+    public void testARemoteSkippedBeforeACoordinatorOnlyBranchFinishedStaysSkipped() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of()));
+
+        ComputeService.markClusterAfterRuntimeBranchFailure(executionInfo, REMOTE, false, new IllegalStateException("unreachable"));
+        ComputeService.updateExecutionInfoAfterCoordinatorOnlyQuery(executionInfo, false);
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+    }
+
+    public void testTheMergeRootSettlesAClusterWithFailedShardsAsPartial() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 2, 1, 1, List.of()));
+
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+    }
+
+    public void testTheMergeRootSettlesAStoppedQueryLikeACoordinatorOnlyOne() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of()));
+        executionInfo.markAsStopped();
+
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL));
+        assertFalse(executionInfo.isPartial());
+    }
+
+    public void testTheMergeRootFillsAMissingTookAndKeepsAnExistingOne() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(
+            new EsqlExecutionInfo.Cluster(REMOTE, REMOTE, "logs-*", EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, 0, List.of(), null)
+        );
+        executionInfo.queryProfile().total().start();
+
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+        assertThat(executionInfo.getCluster(REMOTE).getTook(), notNullValue());
+
+        EsqlExecutionInfo withTook = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of()));
+        ComputeService.settleRunningClustersAfterMerge(withTook);
+        assertThat(withTook.getCluster(REMOTE).getTook(), equalTo(TimeValue.timeValueMillis(5)));
+    }
+
+    public void testTheMergeRootKeepsASettledStatus() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.SKIPPED, 0, 0, 0, List.of()));
+
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+    }
+
+    public void testTheMergeRootOfASubplanLeavesItsClustersToTheMainPlan() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of()));
+        executionInfo.startSubPlans(false);
+
+        ComputeService.settleRunningClustersAfterMerge(executionInfo);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+    }
+
+    public void testFinalizingACoordinatorOnlyQuerySettlesARunningCluster() {
+        EsqlExecutionInfo executionInfo = plannedExecutionInfoWith(
+            cluster(EsqlExecutionInfo.Cluster.Status.RUNNING, 0, 0, 0, List.of(new ShardSearchFailure(new IllegalStateException("lost"))))
+        );
+
+        ComputeService.updateExecutionInfoAfterCoordinatorOnlyQuery(executionInfo, true);
+
+        assertThat(executionInfo.getCluster(REMOTE).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+    }
+
+    private static EsqlExecutionInfo plannedExecutionInfoWith(EsqlExecutionInfo.Cluster cluster) {
+        EsqlExecutionInfo executionInfo = executionInfoWith(cluster);
+        executionInfo.queryProfile().planning().start();
+        executionInfo.queryProfile().planning().stop();
+        return executionInfo;
     }
 
     private static void assertStatusAfterBranch(

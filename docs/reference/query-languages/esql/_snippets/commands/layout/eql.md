@@ -123,8 +123,12 @@ A remote cluster that is unavailable follows its `skip_unavailable` setting. Whe
 search leaves the cluster out, or skips it if it becomes unavailable during the search, and returns the events of
 the other clusters. The response marks the cluster `skipped` under `_clusters` when it contributed no events, or
 `partial` when it already contributed events, with the failure, and sets `is_partial` to `true`. When the setting
-is `false`, the query fails. A remote cluster lost while a `sequence` or
-`sample` query is already searching it counts as failed shards instead (see [Partial results](#partial-results)).
+is `false`, the query fails. When it is `true` and a remote cluster is lost after the EQL search matched some of
+its documents, the `sequence` or `sample` matches holding those documents are dropped and reported on that cluster,
+which is marked `partial`; a `sequence` query then returns no sequences unless partial sequence results are
+allowed (see [Partial results](#partial-results)). A remote cluster lost while its shards are being searched counts
+as failed shards instead. When partial results are not allowed, a shard failure on a remote cluster fails the query
+whatever its `skip_unavailable` setting, while `FROM` skips that cluster when the setting is `true`.
 
 ### Unmapped fields
 
@@ -153,8 +157,8 @@ line 1:1: EQL query failed with 2 problems:
 ```
 
 When the EQL command is in the body of a view, the {{esql}} position names the view, as `line l:c (in view [v])`.
-An error from the EQL engine of a remote cluster has the same form. A failure that is not about the EQL
-query, such as a shard failure when [partial results](#partial-results) are not allowed, is returned unchanged.
+A failure that is not about the EQL query, such as a shard failure when [partial results](#partial-results) are not
+allowed, is returned unchanged.
 
 ## Metadata [metadata]
 
@@ -320,3 +324,8 @@ EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WIT
   reuse the field list {{esql}} resolved, which leaves out nested fields. When it does, a query that names one fails
   with a different error than `_eql/search` returns, and one named with the optional `?` syntax is treated as
   missing instead of failing the query.
+* **A remote cluster lost before the EQL search resolves its fields can fail the query.** The EQL search resolves
+  the fields of a pattern with a remote cluster again. If a remote cluster became unavailable after {{esql}}
+  planned the query, the pattern also targets a cluster that is still available, and the EQL query uses a field
+  mapped only on the lost cluster, the query fails with an unknown-column error instead of skipping the cluster
+  under `skip_unavailable`.

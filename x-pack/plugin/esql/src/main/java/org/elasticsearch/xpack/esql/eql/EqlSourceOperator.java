@@ -12,14 +12,12 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.common.io.stream.NotSerializableExceptionWrapper;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.eql.EqlClientException;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
@@ -219,18 +217,10 @@ public class EqlSourceOperator extends SourceOperator {
     }
 
     private Exception located(Exception e) {
-        Throwable cause = ExceptionsHelper.unwrapCause(e);
-        List<String> problems;
-        if (cause instanceof QlClientException clientError) {
-            problems = problems(clientError);
-        } else if (cause instanceof NotSerializableExceptionWrapper remote && remote.status() == RestStatus.BAD_REQUEST) {
-            // A remote cluster's EQL client error arrives as text only: EQL's exceptions are not registered for the wire.
-            String prefix = remote.getExceptionName() + ": ";
-            String message = remote.getMessage();
-            problems = problemsFromText(message.startsWith(prefix) ? message.substring(prefix.length()) : message);
-        } else {
+        if (!(ExceptionsHelper.unwrapCause(e) instanceof QlClientException cause)) {
             return e;
         }
+        List<String> problems = problems(cause);
         String location = source.viewName() == null
             ? Strings.format("line %s:%s: ", source.lineNumber(), source.columnNumber())
             : Strings.format("line %s:%s (in view [%s]): ", source.lineNumber(), source.columnNumber(), source.viewName());
@@ -401,7 +391,6 @@ public class EqlSourceOperator extends SourceOperator {
     }
 
     private boolean skipUnavailableClusters(Exception e) {
-        // Not through causes: EQL fails a search that lost a shard with the shard's own failure as the cause.
         if (ExceptionsHelper.isTopLevelRemoteUnavailableException(e) == false) {
             return false;
         }

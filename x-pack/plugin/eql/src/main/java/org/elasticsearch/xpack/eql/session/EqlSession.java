@@ -118,7 +118,7 @@ public class EqlSession {
                     }
                 }
                 if (failures.isEmpty() == false || cluster.getFailures().isEmpty()) {
-                    skippedClusters.putIfAbsent(clusterAlias, failures);
+                    skippedClusters.putIfAbsent(clusterAlias, List.copyOf(failures));
                 }
             }
         }

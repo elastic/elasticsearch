@@ -775,9 +775,15 @@ public class TumblingWindow implements Executable {
         }
         List<Sequence> kept = new ArrayList<>();
         List<List<SearchHit>> keptHits = new ArrayList<>();
-        int dropped = FetchedHits.dropIncomplete(completed, listOfHits, kept, keptHits);
-        List<ShardSearchFailure> failures = FetchedHits.reportDrops(shardFailures.values(), dropped);
-        if (dropped > 0 && allowPartialSequenceResults == false) {
+        List<ShardSearchFailure> drops = FetchedHits.dropIncomplete(
+            completed,
+            sequence -> FetchedHits.fetchedReferences(sequence.hits()),
+            listOfHits,
+            kept,
+            keptHits
+        );
+        List<ShardSearchFailure> failures = FetchedHits.reportDrops(shardFailures.values(), drops);
+        if (drops.isEmpty() == false && allowPartialSequenceResults == false) {
             FetchedHits.releaseRows(keptHits);
             return new EmptyPayload(Type.SEQUENCE, timeTook(), failures);
         }
@@ -851,14 +857,7 @@ public class TumblingWindow implements Executable {
 
                 @Override
                 public List<HitReference> next() {
-                    List<HitReference> result = new ArrayList<>();
-                    List<HitReference> originalHits = delegate.next().hits();
-                    for (HitReference hit : originalHits) {
-                        if (hit != null) {
-                            result.add(hit);
-                        }
-                    }
-                    return result;
+                    return FetchedHits.fetchedReferences(delegate.next().hits());
                 }
             };
         };

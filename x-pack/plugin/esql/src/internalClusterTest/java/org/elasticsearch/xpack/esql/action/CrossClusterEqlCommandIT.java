@@ -29,6 +29,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.eql.plugin.EqlPlugin;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -120,7 +121,7 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
         }
     }
 
-    public void testEqlFailureOnTheRemoteClusterIsLocatedInTheEsqlQuery() throws Exception {
+    public void testEqlFailureOverARemotePatternIsLocatedInTheEsqlQuery() throws Exception {
         setupRemoteEvents();
         String query = "EQL " + REMOTE_CLUSTER_1 + ":eql_events \"process where process.nam == \\\"x\\\" and zzz == 1\"";
         Throwable located = ExceptionsHelper.unwrapCause(expectThrows(Exception.class, () -> runQuery(query, false).close()));
@@ -229,6 +230,10 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
                     assertThat(eql, getValuesList(resp), equalTo(List.of(List.of(carolEvents(eql), "carol"))));
                     assertSkipped(resp, eql);
                 }
+                try (EsqlQueryResponse resp = runQuery(eventsByUser(REMOTE_USER_EVENTS, eql))) {
+                    assertThat(eql, getValuesList(resp), empty());
+                    assertSkipped(resp, eql);
+                }
             }
         } finally {
             clearRemoteRules();
@@ -250,6 +255,35 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
                     assertThat(eql, getValuesList(resp), equalTo(List.of(List.of(carolEvents(eql), "carol"))));
                     assertSkipped(resp, eql);
                     assertThat(eql, resp.getExecutionInfo().getCluster(LOCAL_CLUSTER).getStatus(), equalTo(Cluster.Status.SUCCESSFUL));
+                }
+            }
+        } finally {
+            clearRemoteRules();
+            setSkipUnavailable(REMOTE_CLUSTER_1, false);
+        }
+    }
+
+    public void testRemoteLostAfterPlanningIsSkippedInAUnionWhicheverBranchFinishesFirst() throws Exception {
+        setupUserEvents();
+        setSkipUnavailable(REMOTE_CLUSTER_1, true);
+        try {
+            failRemoteSearches();
+            for (List<String> branchOrder : List.of(List.of(USER_EVENTS, REMOTE_USER_EVENTS), List.of(REMOTE_USER_EVENTS, USER_EVENTS))) {
+                String query = "FROM (EQL "
+                    + branchOrder.get(0)
+                    + " \""
+                    + PROCESSES
+                    + "\" | KEEP user), (EQL "
+                    + branchOrder.get(1)
+                    + " \""
+                    + PROCESSES
+                    + "\" | KEEP user) | STATS events = COUNT(*) BY user | SORT user";
+                EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query)
+                    .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build()));
+                try (EsqlQueryResponse resp = runQuery(request)) {
+                    assertThat(query, getValuesList(resp), equalTo(List.of(List.of(1L, "carol"))));
+                    assertSkipped(resp, query);
+                    assertThat(query, resp.getExecutionInfo().getCluster(LOCAL_CLUSTER).getStatus(), equalTo(Cluster.Status.SUCCESSFUL));
                 }
             }
         } finally {

@@ -103,6 +103,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
         runSequence(null, SearchResponse.Clusters.EMPTY, SearchResponse.Clusters.EMPTY, true, missed::add);
         assertEquals(0, missed.get(0).values().size());
         assertEquals(1, missed.get(0).shardFailures().size());
+        assertEquals("test1", missed.get(0).shardFailures().get(0).index());
         List<Payload> complete = new ArrayList<>();
         runSequence(null, SearchResponse.Clusters.EMPTY, SearchResponse.Clusters.EMPTY, false, complete::add);
         assertEquals(1, complete.get(0).values().size());
@@ -420,6 +421,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
         <Response extends ActionResponse> void handleSearchRequest(ActionListener<Response> listener, SearchRequest searchRequest) {
             int ordinal = searchRequest.source().terminateAfter();
             SearchHit searchHit = new SearchHit(ordinal, String.valueOf(ordinal));
+            searchHit.shard(new SearchShardTarget("n1", new ShardId(INDICES[0], "_na_", 0), null));
             searchHit.sortValues(
                 new SearchSortValues(new Long[] { (long) ordinal, 1L }, new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW })
             );

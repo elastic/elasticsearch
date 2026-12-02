@@ -1946,7 +1946,7 @@ public class ComputeService {
 
     // For queries like: FROM logs* | LIMIT 0 (including cross-cluster LIMIT 0 queries).
     // Merge leaves share one EsqlExecutionInfo; only the root (or a standalone plan) should stop query timers.
-    private static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
+    static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
         if (finalizeQuery) {
             execInfo.markEndQuery();
         }
@@ -1961,8 +1961,26 @@ public class ComputeService {
                     } else if (v.getTook() == null) {
                         builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
                     }
-                    if (v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                    // Merge branches leave RUNNING clusters to the merge root, which settles them after every branch reported.
+                    if (finalizeQuery && v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
                         builder.setStatus(EsqlCCSUtils.completedStatus(v));
+                    }
+                    return builder.build();
+                });
+            }
+        }
+    }
+
+    static void settleRunningClustersAfterMerge(EsqlExecutionInfo execInfo) {
+        if ((execInfo.isCrossClusterSearch() || execInfo.includeExecutionMetadata() == ALWAYS) && execInfo.isMainPlan()) {
+            for (String clusterAlias : execInfo.clusterAliases()) {
+                execInfo.swapCluster(clusterAlias, (k, v) -> {
+                    if (v.getStatus() != EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        return v;
+                    }
+                    var builder = new EsqlExecutionInfo.Cluster.Builder(v).setStatus(EsqlCCSUtils.completedStatus(v));
+                    if (v.getTook() == null) {
+                        builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
                     }
                     return builder.build();
                 });

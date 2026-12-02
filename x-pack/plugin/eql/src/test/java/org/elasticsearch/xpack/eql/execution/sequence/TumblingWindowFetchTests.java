@@ -44,7 +44,7 @@ public class TumblingWindowFetchTests extends ESTestCase {
 
     public void testADescendingFetchDropsTheSequenceWhoseDocumentIsMissing() {
         Sequence early = sequence("early", "1", "2");
-        Sequence late = sequence("late", "3", "4");
+        Sequence late = sequence("late", "3", "4", "remote1:logs");
         Payload payload = window(new boolean[] { false, false }, true, true).sequencesFromFetch(
             completed(early, late),
             List.of(Arrays.asList(new SearchHit(1, "late"), null), List.of(new SearchHit(2, "early"), new SearchHit(3, "early-2")))
@@ -52,6 +52,18 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertEquals(1, payload.values().size());
         assertEquals(List.of("early"), ((EqlSearchResponse.Sequence) payload.values().get(0)).joinKeys());
         assertEquals(1, payload.shardFailures().size());
+        assertEquals("remote1", payload.shardFailures().get(0).shard().getClusterAlias());
+    }
+
+    public void testADropIsReportedOnTheRemoteClusterThatLostTheDocument() {
+        Payload payload = window(new boolean[] { false, false }, false, true).sequencesFromFetch(
+            completed(sequence("kept", "1", "2"), sequence("lost", "3", "4", "remote1:logs")),
+            List.of(List.of(new SearchHit(1, "kept"), new SearchHit(2, "kept-2")), Arrays.asList(new SearchHit(3, "lost"), null))
+        );
+        assertEquals(1, payload.values().size());
+        assertEquals(1, payload.shardFailures().size());
+        assertEquals("remote1", payload.shardFailures().get(0).shard().getClusterAlias());
+        assertEquals("remote1:logs", payload.shardFailures().get(0).index());
     }
 
     public void testDisallowingPartialSequencesReturnsNoneWhenAFetchMisses() {
@@ -63,6 +75,21 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertEquals(0, payload.values().size());
         assertEquals(1, payload.shardFailures().size());
         assertFalse(kept.hasReferences());
+    }
+
+    public void testADropBehindAMissingEventStageIsReportedOnTheClusterThatLostTheDocument() {
+        Ordinal first = new Ordinal(Timestamp.of("1"), null, 1L);
+        Sequence sequence = new Sequence(new SequenceKey("k"), 3, 0, first, new HitReference("logs", "k"));
+        sequence.putMatch(2, new Ordinal(Timestamp.of("3"), null, 3L), new HitReference("remote1:logs", "k-3"));
+
+        Payload payload = window(new boolean[] { false, true, false }, false, true).sequencesFromFetch(
+            completed(sequence),
+            List.of(Arrays.asList(new SearchHit(1, "k"), null))
+        );
+
+        assertEquals(0, payload.values().size());
+        assertEquals(1, payload.shardFailures().size());
+        assertEquals("remote1", payload.shardFailures().get(0).shard().getClusterAlias());
     }
 
     private static List<Sequence> completed(Sequence... sequences) {
@@ -115,6 +142,10 @@ public class TumblingWindowFetchTests extends ESTestCase {
     }
 
     private static Sequence sequence(String key, String startTimestamp, String endTimestamp) {
+        return sequence(key, startTimestamp, endTimestamp, "logs");
+    }
+
+    private static Sequence sequence(String key, String startTimestamp, String endTimestamp, String endIndex) {
         Sequence sequence = new Sequence(
             new SequenceKey(key),
             2,
@@ -122,7 +153,7 @@ public class TumblingWindowFetchTests extends ESTestCase {
             new Ordinal(Timestamp.of(startTimestamp), null, 1L),
             new HitReference("logs", key)
         );
-        sequence.putMatch(1, new Ordinal(Timestamp.of(endTimestamp), null, 2L), new HitReference("logs", key + "-2"));
+        sequence.putMatch(1, new Ordinal(Timestamp.of(endTimestamp), null, 2L), new HitReference(endIndex, key + "-2"));
         return sequence;
     }
 }

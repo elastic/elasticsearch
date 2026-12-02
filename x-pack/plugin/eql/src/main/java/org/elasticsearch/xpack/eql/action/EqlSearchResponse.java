@@ -48,7 +48,9 @@ import static org.elasticsearch.xpack.eql.util.SearchHitUtils.qualifiedIndex;
 
 public class EqlSearchResponse extends ActionResponse implements ToXContentObject, QlStatusResponse.AsyncStatus {
 
-    static final TransportVersion EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS = TransportVersion.fromName("eql_search_response_skipped_clusters");
+    public static final TransportVersion EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS = TransportVersion.fromName(
+        "eql_search_response_skipped_clusters"
+    );
 
     private final Hits hits;
     private final RefCounted refCounted = LeakTracker.wrap(new SimpleRefCounted());

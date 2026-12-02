@@ -134,7 +134,7 @@ public class DocCountFieldMapper extends MetadataFieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // No preParse/postParse override — nothing to port for the columnar path.
         return true;
     }

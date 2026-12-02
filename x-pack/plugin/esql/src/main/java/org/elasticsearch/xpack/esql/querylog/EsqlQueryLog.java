@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.Build;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.ESLogMessage;
@@ -189,10 +190,26 @@ public final class EsqlQueryLog {
             ResolvedSettings settings,
             Map<String, ViewQuerySettings> viewSettings
         ) {
+            addSettingsFields(fieldMap, settings, viewSettings, Build.current().isSnapshot());
+        }
+
+        /**
+         * @param isSnapshot whether this is a snapshot build: a snapshot-only setting doesn't exist on a release build, so its default
+         *                   is not logged there
+         */
+        static void addSettingsFields(
+            Map<String, Object> fieldMap,
+            ResolvedSettings settings,
+            Map<String, ViewQuerySettings> viewSettings,
+            boolean isSnapshot
+        ) {
             if (settings == null) {
                 return;
             }
             for (QuerySettingDef<?> def : QuerySettings.all()) {
+                if (def.snapshotOnly() && isSnapshot == false) {
+                    continue;
+                }
                 Object value = def.get(settings);
                 if (value != null) {
                     fieldMap.put(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + "." + def.name(), value.toString());

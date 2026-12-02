@@ -101,7 +101,12 @@ Synonym sets are limited to 100,000 rules per set by default.
 ::::
 
 ::::{warning}
-Synonym sets must exist before they can be added to indices. If an index is created referencing a nonexistent synonym set, the index remains in a partially created and inoperable state. The only way to recover from this scenario is to ensure the synonym set exists then either delete and re-create the index, or close and re-open the index.
+Synonym sets must exist before they can be added to indices. If an index is created referencing a nonexistent synonym set, the index can remain in a partially created and inoperable state.
+
+To recover, create the missing synonym set. If the index remains unavailable, use one of the following options:
+
+* {applies_to}`serverless: unavailable` Close and reopen the index.
+* As a last resort, delete and recreate the index.
 
 ::::
 
@@ -139,7 +144,7 @@ Use `synonyms` to define inline rules. In {{serverless-full}}, use inline rules 
 
 ### Additional settings
 
-* `updateable` (defaults to `false`). Set to `true` on a token filter used in a search analyzer to allow synonym rules to reload. Changes to managed synonym sets reload the associated analyzers automatically. For file-based rules, call the [reload search analyzers API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-reload-search-analyzers) after updating the file.
+* `updateable` (defaults to `false`). Set to `true` on a token filter used in a search analyzer to allow synonym rules to reload. By default, updating a managed synonym set or rule reloads the associated search analyzers. In {{stack}} 9.1 and later, if you pass `refresh=false` as a query parameter to the synonyms API, existing analyzers use the previous rules until the next reload. For file-based rules, call the [reload search analyzers API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-reload-search-analyzers) after updating the file.
 * `expand` (defaults to `true`). Expands definitions for equivalent synonym rules. See [expand equivalent synonyms](#synonym-tokenizer-expand-equivalent-synonyms).
 * `lenient` (defaults to the value of the `updateable` setting). If `true` ignores errors while parsing the synonym rules. It is important to note that only those synonym rules which cannot get parsed are ignored. See [synonyms and stop token filters](#synonym-tokenizer-stop-token-filter) for an example of `lenient` behaviour for invalid synonym rules.
 

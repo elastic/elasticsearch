@@ -993,6 +993,39 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         }
     }
 
+    /**
+     * A batch size at or above the external-source default (4,096 rows, or a larger {@code page_size} pragma) shapes the
+     * emitted pages exactly.
+     */
+    public void testLargeBatchSizeShapesPages() throws IOException {
+        int batchSize = randomFrom(4096, 8192);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        StringBuilder ndjson = new StringBuilder(totalRows * 24);
+        for (int i = 0; i < totalRows; i++) {
+            ndjson.append("{\"id\":").append(i).append(",\"tag\":\"tag-").append(i % 7).append("\"}\n");
+        }
+        var object = new BytesStorageObject("memory://large-batch.ndjson", ndjson.toString().getBytes(StandardCharsets.UTF_8));
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        var ctx = FormatReadContext.builder().projectedColumns(List.of("id", "tag")).batchSize(batchSize).build();
+        List<Integer> pageSizes = new ArrayList<>();
+        int nextId = 0;
+        try (var iterator = reader.read(object, ctx)) {
+            while (iterator.hasNext()) {
+                Page page = iterator.next();
+                try {
+                    pageSizes.add(page.getPositionCount());
+                    IntBlock ids = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        assertEquals(nextId++, ids.getInt(ids.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
+    }
+
     public void testRowLimitTrimsLastPage() throws IOException {
         StringBuilder ndjson = new StringBuilder();
         for (int i = 1; i <= 20; i++) {

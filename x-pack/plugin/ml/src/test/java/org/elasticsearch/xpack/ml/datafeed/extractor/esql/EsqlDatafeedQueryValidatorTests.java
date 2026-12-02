@@ -43,6 +43,7 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -51,6 +52,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -96,6 +98,135 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(failure.getMessage(), containsString("time column [@timestamp] has type [keyword]. It must be date or date_nanos."));
     }
 
+    public void testRenamedTimeColumnShouldFailValidationAndNameTheSourceField() {
+        Exception failure = assertValidationFails(
+            harness(Arrays.asList("@timestamp", "date", null, "event.ingested", "renamed", null, null)),
+            validation()
+        );
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(failure.getMessage(), containsString("time column [@timestamp] is the field [event.ingested] renamed"));
+        assertThat(failure.getMessage(), containsString("set data_description.time_field to [event.ingested]"));
+    }
+
+    public void testMappedTimeColumnShouldPassValidation() {
+        assertValidationSucceeds(harness(Arrays.asList("@timestamp", "date", "time", "@timestamp", "mapped", null, null)), validation());
+    }
+
+    public void testCheckDescriptionShouldReturnTheTimeColumnWithItsInterval() {
+        EsqlQueryDescription description = new EsqlQueryDescription(
+            Map.of("@timestamp", "date"),
+            Map.of("@timestamp", "computed"),
+            Map.of(),
+            Map.of("@timestamp", "2 hours"),
+            Map.of("@timestamp", "UTC")
+        );
+
+        TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkDescription(description, "@timestamp", null, "datafeed-1");
+
+        assertThat(timeColumn, equalTo(new TimeColumn("@timestamp", TimeValue.timeValueHours(2).millis())));
+    }
+
+    public void testCheckDescriptionWithoutOriginShouldAcceptTheTimeColumn() {
+        // A DESCRIBE without the origin column (an older ES|QL) cannot show a rename, so the column is taken by its name.
+        EsqlQueryDescription description = new EsqlQueryDescription(Map.of("@timestamp", "date"), Map.of(), Map.of(), Map.of(), Map.of());
+
+        TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkDescription(description, "@timestamp", null, null);
+
+        assertThat(timeColumn, equalTo(new TimeColumn("@timestamp", 0L)));
+    }
+
+    public void testFixedIntervalTimeColumnShouldPassValidation() {
+        assertValidationSucceeds(
+            harness(row("@timestamp", "date", "90 minutes"), row(SUMMARY_COUNT_FIELD, "long")),
+            validation().summaryCountField(SUMMARY_COUNT_FIELD)
+        );
+    }
+
+    public void testBucketedTimeColumnWithoutJobSummaryCountFieldShouldFailValidation() {
+        Exception failure = assertValidationFails(harness(row("@timestamp", "date", "1 hour")), validation().summaryCountField(null));
+
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(failure.getMessage(), containsString("time column [@timestamp] is bucketed"));
+        assertThat(failure.getMessage(), containsString("summary_count_field_name"));
+    }
+
+    public void testBucketedTimeColumnWithJobSummaryCountFieldShouldPassValidation() {
+        assertValidationSucceeds(
+            harness(row("@timestamp", "date", "1 hour"), row(SUMMARY_COUNT_FIELD, "long")),
+            validation().summaryCountField(SUMMARY_COUNT_FIELD)
+        );
+    }
+
+    public void testUnbucketedTimeColumnWithoutJobSummaryCountFieldShouldPassValidation() {
+        assertValidationSucceeds(harness(row("@timestamp", "date")), validation().summaryCountField(null));
+    }
+
+    public void testCalendarIntervalTimeColumnShouldFailValidation() {
+        for (String interval : List.of("1 week", "2 weeks", "1 month", "3 months", "1 quarter", "1 year")) {
+            Exception failure = assertValidationFails(harness(row("@timestamp", "date", interval)), validation());
+            assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+            assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
+            assertThat(failure.getMessage(), containsString("calendar interval [" + interval + "]"));
+        }
+    }
+
+    public void testBucketInATimeZoneOtherThanUtcShouldFailValidation() {
+        Exception failure = assertValidationFails(harness(row("@timestamp", "date", "1 day", "Europe/Berlin")), validation());
+
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(failure.getMessage(), containsString("time zone [Europe/Berlin]"));
+        assertThat(failure.getMessage(), containsString("Set the time zone of the query to UTC explicitly"));
+    }
+
+    public void testBucketWithoutReportedTimeZoneShouldPassValidation() {
+        assertValidationSucceeds(
+            harness(row("@timestamp", "date", "1 day", null), row(SUMMARY_COUNT_FIELD, "long")),
+            validation().summaryCountField(SUMMARY_COUNT_FIELD)
+        );
+    }
+
+    public void testUnknownIntervalUnitShouldFailValidationWithoutCallingItCalendar() {
+        Exception failure = assertValidationFails(harness(row("@timestamp", "date", "1 fortnight")), validation());
+
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(failure.getMessage(), containsString("does not support this interval"));
+        assertThat(failure.getMessage(), not(containsString("calendar")));
+    }
+
+    public void testFixedIntervalMillisShouldParseDescribeIntervals() {
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("1 millisecond"), equalTo(OptionalLong.of(1L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("500 milliseconds"), equalTo(OptionalLong.of(500L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("1 second"), equalTo(OptionalLong.of(1_000L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("30 seconds"), equalTo(OptionalLong.of(30_000L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("1 minute"), equalTo(OptionalLong.of(60_000L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("90 minutes"), equalTo(OptionalLong.of(5_400_000L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("1 hour"), equalTo(OptionalLong.of(3_600_000L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("1 day"), equalTo(OptionalLong.of(86_400_000L)));
+        assertThat(EsqlDatafeedQueryValidator.fixedIntervalMillis("2 days"), equalTo(OptionalLong.of(172_800_000L)));
+    }
+
+    public void testFixedIntervalMillisShouldRejectCalendarAndUnknownIntervals() {
+        for (String interval : List.of(
+            "1 week",
+            "2 weeks",
+            "1 month",
+            "6 months",
+            "1 quarter",
+            "1 year",
+            "1 fortnight",
+            "1h",
+            "hour",
+            "x hours",
+            "0 hours",
+            ""
+        )) {
+            assertThat(interval, EsqlDatafeedQueryValidator.fixedIntervalMillis(interval), equalTo(OptionalLong.empty()));
+        }
+    }
+
     public void testMissingTimeColumnShouldFailValidation() {
         Exception failure = assertValidationFails(harness(row("other_field", "keyword")), validation());
 
@@ -109,8 +240,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
 
         assertThat(failure, instanceOf(IllegalArgumentException.class));
         assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
-        assertThat(failure.getMessage(), containsString("numeric count column"));
-        assertThat(failure.getMessage(), containsString("disable delayed-data checking"));
+        assertThat(failure.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testNonIntegerSummaryCountColumnShouldFailValidation() {
@@ -119,15 +249,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             validation().summaryCountField(SUMMARY_COUNT_FIELD)
         );
         assertThat(failure.getMessage(), containsString("has type [double]"));
-    }
-
-    public void testOuterLimitShouldWarn() {
-        assertValidationSucceeds(harness(row("@timestamp", "date")), validation().query("FROM logs | LIMIT 10"));
-
-        assertWarnings(
-            "ES|QL datafeed query contains an outer LIMIT clause. It caps every extraction chunk and the delayed data check, "
-                + "so remove it."
-        );
     }
 
     public void testRemoteClusterSourceShouldPassValidation() {
@@ -307,6 +428,9 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
     }
 
+    /** A bucket span that every fixed interval the harness responses report divides. */
+    private static final TimeValue HARNESS_BUCKET_SPAN = TimeValue.timeValueDays(1);
+
     private List<String> validateAtStart(ValidatorHarness harness) {
         AtomicReference<List<String>> remote = new AtomicReference<>();
         harness.validator.validateAtStart(
@@ -315,6 +439,8 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             ESQL_QUERY,
             null,
             TIME_FIELD,
+            null,
+            HARNESS_BUCKET_SPAN,
             null,
             ActionListener.wrap(remote::set, e -> fail("unexpected failure " + e)),
             null
@@ -331,6 +457,8 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             ESQL_QUERY,
             null,
             TIME_FIELD,
+            null,
+            HARNESS_BUCKET_SPAN,
             null,
             ActionListener.wrap(remote -> fail("expected failure"), failure::set),
             null
@@ -375,7 +503,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(ExceptionsHelper.status(failure), equalTo(RestStatus.FORBIDDEN));
     }
 
-    public void testValidationQueryShouldAppendDescribeWithCcsOnlyMetadata() {
+    public void testValidationQueryShouldAppendDescribeWithoutClusterMetadata() {
         ValidatorHarness harness = harness(row("@timestamp", "date"));
 
         assertValidationSucceeds(harness, validation());
@@ -437,7 +565,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             harness.capturedQuery,
             equalTo(
                 "FROM logs | KEEP @timestamp // hourly\n"
-                    + "\n| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2"
+                    + "| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2"
             )
         );
     }
@@ -476,7 +604,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
 
         assertThat(succeeded.get(), is(true));
-        assertThat(harness.capturedQuery, equalTo(ESQL_QUERY + " | LIMIT 0"));
+        assertThat(harness.capturedQuery, equalTo(ESQL_QUERY + "\n| LIMIT 0"));
         assertThat(harness.capturedRouting, equalTo("_alias:_origin"));
     }
 
@@ -494,7 +622,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             null
         );
 
-        assertThat(harness.capturedQuery, equalTo("FROM logs | WHERE a > 1 // filter\n | LIMIT 0"));
+        assertThat(harness.capturedQuery, equalTo("FROM logs | WHERE a > 1 // filter\n| LIMIT 0"));
     }
 
     public void testNoProjectAfterRoutingMessageMatchesServerText() {
@@ -665,6 +793,14 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
     }
 
+    public void testNumericEmittedTimeInSourceWindowShouldBeUnsupportedBecauseOnlyDatesAreAccepted() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> EsqlDatafeedQueryValidator.validateEmittedTimeValueInSourceWindow("job-1", TIME_FIELD, 150L, 100L, 200L)
+        );
+        assertThat(e.getMessage(), containsString("unsupported type"));
+    }
+
     private static void checkColumns(List<ColumnInfo> columns, String timeField, String requiredSummaryCountField, String datafeedId) {
         Map<String, String> types = new LinkedHashMap<>();
         columns.forEach(column -> types.put(column.name(), column.outputType()));
@@ -701,7 +837,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
         assertThat(
             e.getMessage(),
-            equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER, SUMMARY_COUNT_FIELD, "double"))
+            equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_SUMMARY_COUNT_NOT_INTEGER, SUMMARY_COUNT_FIELD, "double"))
         );
     }
 
@@ -717,7 +853,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
         assertThat(
             e.getMessage(),
-            equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER, SUMMARY_COUNT_FIELD, "keyword"))
+            equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_SUMMARY_COUNT_NOT_INTEGER, SUMMARY_COUNT_FIELD, "keyword"))
         );
     }
 
@@ -750,7 +886,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             () -> checkColumns(columns, TIME_FIELD, SUMMARY_COUNT_FIELD, null)
         );
         assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
-        assertThat(e.getMessage(), containsString("numeric count column"));
+        assertThat(e.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testBothRequiredColumnsMissingShouldListBothInError() {
@@ -762,7 +898,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), containsString(TIME_FIELD));
         assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
         assertThat(e.getMessage(), containsString("final ES|QL output"));
-        assertThat(e.getMessage(), containsString("numeric count column"));
+        assertThat(e.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testEmptyColumnsShouldThrowFromColumnCheck() {
@@ -770,37 +906,15 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), containsString(TIME_FIELD));
     }
 
-    public void testRequiredSummaryCountFieldShouldStayNullUnlessDelayedCheckIsEnabled() {
-        Job jobWithField = buildJob("job-1", SUMMARY_COUNT_FIELD);
+    public void testSummaryCountFieldShouldBeRequiredWheneverTheJobSetsItUnlessEmpty() {
         assertThat(
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(
-                buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig()),
-                jobWithField
-            ),
+            EsqlDatafeedQueryValidator.requiredSummaryCountField(buildJob("job-1", SUMMARY_COUNT_FIELD)),
             equalTo(SUMMARY_COUNT_FIELD)
         );
-        assertThat(
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(
-                buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.disabledDelayedDataCheckConfig()),
-                jobWithField
-            ),
-            nullValue()
-        );
-        Job jobWithoutField = buildJob("job-1", null);
-        assertThat(
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(
-                buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig()),
-                jobWithoutField
-            ),
-            nullValue()
-        );
-        assertThat(
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(
-                buildDatafeedWithNullDelayedDataCheckConfig("datafeed-1", "job-1"),
-                jobWithField
-            ),
-            nullValue()
-        );
+        assertThat(EsqlDatafeedQueryValidator.requiredSummaryCountField(buildJob("job-1", null)), nullValue());
+        assertThat(EsqlDatafeedQueryValidator.requiredSummaryCountField(buildJob("job-1", "")), nullValue());
+        // Autodetect uses a whitespace-only name as a column name, so the probe must require that column too.
+        assertThat(EsqlDatafeedQueryValidator.requiredSummaryCountField(buildJob("job-1", "  ")), equalTo("  "));
     }
 
     private static Job buildJob(String jobId, String summaryCountFieldName) {
@@ -814,20 +928,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         builder.setAnalysisConfig(ac);
         builder.setDataDescription(new DataDescription.Builder());
         return builder.build(new Date());
-    }
-
-    private static DatafeedConfig buildDatafeed(String datafeedId, String jobId, DelayedDataCheckConfig delayedDataCheckConfig) {
-        DatafeedConfig.Builder builder = new DatafeedConfig.Builder(datafeedId, jobId);
-        builder.setIndices(Collections.singletonList("logs"));
-        builder.setDelayedDataCheckConfig(delayedDataCheckConfig);
-        return builder.build();
-    }
-
-    private static DatafeedConfig buildDatafeedWithNullDelayedDataCheckConfig(String datafeedId, String jobId) {
-        DatafeedConfig.Builder builder = new DatafeedConfig.Builder(datafeedId, jobId);
-        builder.setIndices(Collections.singletonList("logs"));
-        builder.setDelayedDataCheckConfig(null);
-        return builder.build();
     }
 
     private ColumnInfo mockColumn(String name, String type) {
@@ -873,11 +973,19 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(harness.response.hasReferences(), is(false));
     }
 
-    private static final List<String> DESCRIBE_COLUMNS = List.of("name", "type", "role", "field", "origin");
+    private static final List<String> DESCRIBE_COLUMNS = List.of("name", "type", "role", "field", "origin", "interval", "time_zone");
 
-    /** A DESCRIBE row: name and type are the columns the validator reads, the rest are reported but ignored. */
+    /** A DESCRIBE row of a computed column: the validator reads name, type, field, origin, interval and time zone. */
     private static List<Object> row(String name, String type) {
-        return Arrays.asList(name, type, null, null, "computed");
+        return row(name, type, null);
+    }
+
+    private static List<Object> row(String name, String type, String interval) {
+        return row(name, type, interval, interval == null ? null : "UTC");
+    }
+
+    private static List<Object> row(String name, String type, String interval, String timeZone) {
+        return Arrays.asList(name, type, null, null, "computed", interval, timeZone);
     }
 
     @SafeVarargs
@@ -953,6 +1061,8 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
                 projectRouting,
                 timeField,
                 summaryCountField,
+                HARNESS_BUCKET_SPAN,
+                null,
                 listener,
                 null
             );
@@ -1066,19 +1176,8 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
 
     private static final String UPDATE_ESQL_QUERY = "FROM logs-* | STATS c = COUNT(*) BY time = BUCKET(@timestamp, 1h)";
 
-    private static Job jobWithSummaryField(String summaryCountField) {
-        AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(
-            Collections.singletonList(new Detector.Builder("count", null).build())
-        );
-        analysisConfig.setSummaryCountFieldName(summaryCountField);
-        analysisConfig.setBucketSpan(TimeValue.timeValueHours(1));
-        return new Job.Builder("job").setAnalysisConfig(analysisConfig).setDataDescription(new DataDescription.Builder()).build(new Date());
-    }
-
     private static DatafeedConfig.Builder updateDatafeed() {
         return new DatafeedConfig.Builder("df", "job").setEsqlQuery(UPDATE_ESQL_QUERY)
-            .setSourceTimeField("@timestamp")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
             .setDelayedDataCheckConfig(DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(1)));
     }
 
@@ -1087,16 +1186,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setDelayedDataCheckConfig(
             DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(2))
         ).build();
-        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
-    }
-
-    public void testDelayedDataCheckEnabledWithJobSummaryFieldShouldRunProbe() {
-        DatafeedConfig current = updateDatafeed().setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
-            .build();
-        DatafeedConfig updated = new DatafeedConfig.Builder(current).setDelayedDataCheckConfig(
-            DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(1))
-        ).build();
-        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testDelayedDataCheckDisabledShouldRunNoProbe() {
@@ -1104,22 +1194,13 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setDelayedDataCheckConfig(
             DelayedDataCheckConfig.disabledDelayedDataCheckConfig()
         ).build();
-        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
-    }
-
-    public void testDelayedDataCheckEnabledWithoutJobSummaryFieldShouldRunNoProbe() {
-        DatafeedConfig current = updateDatafeed().setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
-            .build();
-        DatafeedConfig updated = new DatafeedConfig.Builder(current).setDelayedDataCheckConfig(
-            DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(1))
-        ).build();
-        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField(null)));
+        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testProjectRoutingChangedShouldRunProbe() {
         DatafeedConfig current = updateDatafeed().setProjectRouting("_alias:_origin").build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setProjectRouting("_alias:prod-*").build();
-        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testCredentialReplacedWithSameRoutingShouldRunProbe() {
@@ -1128,37 +1209,111 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             .build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setCloudInternalCredential(randomPersistedCloudCredential("new-key"))
             .build();
-        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testCredentialMintedFirstTimeShouldRunProbe() {
         DatafeedConfig current = updateDatafeed().build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setCloudInternalCredential(randomPersistedCloudCredential("new-key"))
             .build();
-        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testCredentialClearedShouldRunProbe() {
         DatafeedConfig current = updateDatafeed().setCloudInternalCredential(randomPersistedCloudCredential("old-key")).build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setCloudInternalCredential(null).build();
-        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testHeadersChangedWithSameCredentialShouldRunNoProbe() {
         DatafeedConfig current = updateDatafeed().setHeaders(Map.of("es-security-runas-user", "a")).build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setHeaders(Map.of("es-security-runas-user", "b")).build();
-        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
+    }
+
+    public void testFrequencyChangedShouldRunProbe() {
+        DatafeedConfig current = updateDatafeed().build();
+        DatafeedConfig updated = new DatafeedConfig.Builder(current).setFrequency(TimeValue.timeValueMinutes(10)).build();
+        assertTrue(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
+    }
+
+    public void testRawTimeColumnShouldFitAnyBucketSpanAndFrequency() {
+        EsqlDatafeedQueryValidator.checkTimeBucketFitsJob(0, TIME_FIELD, TimeValue.timeValueHours(1), TimeValue.timeValueSeconds(7), "df");
+    }
+
+    public void testTimeBucketDividingBucketSpanAndFrequencyShouldFit() {
+        long quarterHour = TimeValue.timeValueMinutes(15).millis();
+        EsqlDatafeedQueryValidator.checkTimeBucketFitsJob(quarterHour, TIME_FIELD, TimeValue.timeValueHours(1), null, "df");
+        EsqlDatafeedQueryValidator.checkTimeBucketFitsJob(
+            quarterHour,
+            TIME_FIELD,
+            TimeValue.timeValueHours(1),
+            TimeValue.timeValueMinutes(30),
+            "df"
+        );
+    }
+
+    public void testTimeBucketNotDividingBucketSpanShouldBeRejected() {
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> EsqlDatafeedQueryValidator.checkTimeBucketFitsJob(
+                TimeValue.timeValueMinutes(40).millis(),
+                TIME_FIELD,
+                TimeValue.timeValueHours(1),
+                null,
+                "df"
+            )
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                Messages.getMessage(
+                    Messages.DATAFEED_ESQL_TIME_BUCKET_NOT_DIVISOR_OF_BUCKET_SPAN,
+                    Messages.getMessage(Messages.DATAFEED_ESQL_SUBJECT_WITH_ID, "df"),
+                    TIME_FIELD,
+                    "40m",
+                    "1h"
+                )
+            )
+        );
+    }
+
+    public void testFrequencyNotMultipleOfTimeBucketShouldBeRejected() {
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> EsqlDatafeedQueryValidator.checkTimeBucketFitsJob(
+                TimeValue.timeValueMinutes(15).millis(),
+                TIME_FIELD,
+                TimeValue.timeValueHours(1),
+                TimeValue.timeValueMinutes(10),
+                "df"
+            )
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                Messages.getMessage(
+                    Messages.DATAFEED_ESQL_FREQUENCY_NOT_MULTIPLE_OF_TIME_BUCKET,
+                    Messages.getMessage(Messages.DATAFEED_ESQL_SUBJECT_WITH_ID, "df"),
+                    "10m",
+                    "15m",
+                    TIME_FIELD
+                )
+            )
+        );
     }
 
     public void testOnlyQueryDelayChangedShouldRunNoProbe() {
         DatafeedConfig current = updateDatafeed().build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setQueryDelay(TimeValue.timeValueSeconds(90)).build();
-        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 
     public void testDslDatafeedShouldRunNoProbe() {
         DatafeedConfig current = new DatafeedConfig.Builder("df", "job").setIndices(List.of("logs-*")).build();
         DatafeedConfig updated = new DatafeedConfig.Builder(current).setProjectRouting("_alias:prod-*").build();
-        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, jobWithSummaryField("c")));
+        assertFalse(EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated));
     }
 }

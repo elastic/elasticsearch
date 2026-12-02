@@ -27,6 +27,7 @@ import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.aggregation.blockhash.LongBytesRefBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.ElementType;
@@ -37,15 +38,32 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.expression.DictionaryPredicateEvaluator;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.planner.Layout;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
@@ -82,6 +100,65 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     @Before
     public void initBlockFactory() throws Exception {
         blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+    }
+
+    /**
+     * {@code WHERE f != "-"} on a dictionary-encoded file must match the same predicate on a
+     * plain-encoded file. No csv-spec and no capability — this is a reader-level smoke test.
+     */
+    public void testNotEqualsDashDictionaryMatchesPlain() throws IOException {
+        int numRows = 2_000;
+        IntFunction<String> valueFor = row -> row % 11 == 0 ? "-" : "v_" + (row % 8);
+        byte[] dictFile = writeStringFile(numRows, false, valueFor);
+        byte[] plainFile = writePlainStringFile(numRows, valueFor);
+
+        FieldAttribute f = new FieldAttribute(
+            Source.EMPTY,
+            "name",
+            new EsField("name", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Layout layout = new Layout.Builder().append(f).build();
+        ExpressionEvaluator.Factory factory = EvalMapper.toEvaluator(
+            FoldContext.small(),
+            new NotEquals(Source.EMPTY, f, Literal.keyword(Source.EMPTY, "-")),
+            layout
+        );
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
+        boolean[] dictResults = evalAll(factory, ctx, dictFile, true);
+        boolean[] plainResults = evalAll(factory, ctx, plainFile, false);
+        assertEquals(numRows, dictResults.length);
+        assertEquals(numRows, plainResults.length);
+        for (int i = 0; i < numRows; i++) {
+            assertEquals("row " + i, plainResults[i], dictResults[i]);
+            assertEquals("row " + i, valueFor.apply(i).equals("-") == false, dictResults[i]);
+        }
+    }
+
+    public void testWildcardLikeDictionaryMatchesPlain() throws IOException {
+        int numRows = 2_000;
+        IntFunction<String> valueFor = row -> row % 11 == 0 ? "-" : "v_" + (row % 8);
+        byte[] dictFile = writeStringFile(numRows, false, valueFor);
+        byte[] plainFile = writePlainStringFile(numRows, valueFor);
+
+        FieldAttribute f = new FieldAttribute(
+            Source.EMPTY,
+            "name",
+            new EsField("name", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Layout layout = new Layout.Builder().append(f).build();
+        ExpressionEvaluator.Factory factory = EvalMapper.toEvaluator(
+            FoldContext.small(),
+            new WildcardLike(Source.EMPTY, f, new WildcardPattern("v_*")),
+            layout
+        );
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
+        boolean[] dictResults = evalAll(factory, ctx, dictFile, true);
+        boolean[] plainResults = evalAll(factory, ctx, plainFile, false);
+        assertEquals(numRows, dictResults.length);
+        for (int i = 0; i < numRows; i++) {
+            assertEquals("row " + i, plainResults[i], dictResults[i]);
+            assertEquals("row " + i, valueFor.apply(i).startsWith("v_"), dictResults[i]);
+        }
     }
 
     public void testDictionaryEncodedColumnEmitsOrdinalBlock() throws IOException {
@@ -324,6 +401,152 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         }
     }
 
+    /**
+     * Late materialization compacts a keyword predicate column to the filter's survivors. When
+     * they are dense over the dictionary, the compacted block must stay an
+     * {@link OrdinalBytesRefBlock} over the column chunk's shared dictionary vector instead of
+     * copying each survivor's bytes, so downstream rechecks can keep working on ordinals.
+     */
+    public void testLateMaterializedKeywordPredicateKeepsSharedDictionary() throws IOException {
+        // Small enough for one row group, so every batch is a full 1000 rows over one dictionary.
+        int numRows = 3_000;
+        // Small dictionary: each 1000-row batch keeps 750 survivors over three values, dense over 4 entries.
+        int dictSize = 4;
+        Types.MessageTypeBuilder schemaBuilder = Types.buildMessage();
+        schemaBuilder.addField(Types.required(INT64).named("id"));
+        schemaBuilder.addField(Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("name"));
+        MessageType schema = schemaBuilder.named("ordinal_predicate");
+        byte[] data = writeFile(schema, numRows, (g, i) -> {
+            g.append("id", (long) i);
+            g.append("name", "v_" + (i % dictSize));
+        });
+
+        ReferenceAttribute nameAttr = new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD);
+        Expression filter = new NotEquals(Source.EMPTY, nameAttr, new Literal(Source.EMPTY, new BytesRef("v_0"), DataType.KEYWORD), null);
+        SharedDictionaryCounts counts = readCheckingSharedDictionary(data, filter, List.of("id", "name"), (id, name) -> {
+            assertEquals(new BytesRef("v_" + (id % dictSize)), name);
+            assertNotEquals(new BytesRef("v_0"), name);
+        });
+        assertEquals(numRows - numRows / dictSize, counts.rows);
+        assertTrue("batches of one column chunk must share its dictionary vector", counts.pagesSharingPreviousDictionary > 0);
+    }
+
+    /**
+     * Late materialization decodes a keyword projection column for scattered survivors through
+     * {@code readBatchSparse}, one chunk per run of consecutive survivors, joined by
+     * {@link BlockChunks#concat}. Runs of two distinct values (no constant run) that are dense over
+     * the dictionary must join into one {@link OrdinalBytesRefBlock} over the shared dictionary.
+     */
+    public void testLateMaterializedSparseProjectionKeepsSharedDictionary() throws IOException {
+        // Small enough for one row group, so every batch is a full 1000 rows over one dictionary.
+        int numRows = 3_000;
+        int dictSize = 4;
+        Types.MessageTypeBuilder schemaBuilder = Types.buildMessage();
+        schemaBuilder.addField(Types.required(INT64).named("id"));
+        schemaBuilder.addField(Types.required(INT64).named("keep"));
+        schemaBuilder.addField(Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("name"));
+        MessageType schema = schemaBuilder.named("ordinal_sparse_projection");
+        byte[] data = writeFile(schema, numRows, (g, i) -> {
+            g.append("id", (long) i);
+            // Runs of two consecutive survivors per ten rows; consecutive rows never share a name.
+            g.append("keep", i % 10 < 2 ? 1L : 0L);
+            g.append("name", "v_" + (i % dictSize));
+        });
+
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        SharedDictionaryCounts counts = readCheckingSharedDictionary(
+            data,
+            filter,
+            List.of("id", "keep", "name"),
+            (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
+        );
+        assertEquals(numRows / 5, counts.rows);
+        assertTrue("batches of one column chunk must share its dictionary vector", counts.pagesSharingPreviousDictionary > 0);
+    }
+
+    /**
+     * A dictionary-keeping filtered page references only some dictionary entries. Grouping by it
+     * must produce groups for the referenced entries only, never for the rest of the dictionary.
+     */
+    public void testFilteredOrdinalPageGroupsOnlyReferencedEntries() {
+        BytesRefVector dictionary;
+        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(4)) {
+            for (String term : List.of("a", "b", "c", "d")) {
+                builder.appendBytesRef(new BytesRef(term));
+            }
+            dictionary = builder.build();
+        }
+        int[] values = new int[20];
+        for (int p = 0; p < values.length; p++) {
+            values[p] = p % 4;
+        }
+        Block source = new OrdinalBytesRefBlock(blockFactory.newIntArrayVector(values, values.length).asBlock(), dictionary);
+        // Keep the ten rows holding "a" or "b": dense over four entries, two distinct values.
+        int[] positions = { 0, 1, 4, 5, 8, 9, 12, 13, 16, 17 };
+        Block filtered = PageColumnReader.filterBlock(source, positions, positions.length, blockFactory);
+        int[] groupIds = new int[positions.length];
+        try (BlockHash hash = newBytesRefHash()) {
+            try (Page page = new Page(filtered)) {
+                assertNotNull("the filtered page must keep the dictionary", ((BytesRefBlock) page.getBlock(0)).asOrdinals());
+                hash.add(page, new CapturingAddInput(groupIds, 0));
+            }
+            assertEquals("only the referenced entries become groups", 2, hash.numKeys());
+            BytesRef[] keys = readKeys(hash);
+            for (int i = 0; i < positions.length; i++) {
+                assertEquals(new BytesRef(i % 2 == 0 ? "a" : "b"), keys[groupIds[i]]);
+            }
+        }
+    }
+
+    private record SharedDictionaryCounts(int rows, int pagesSharingPreviousDictionary) {}
+
+    /**
+     * Reads {@code columns} under the pushed {@code filter} and checks that every non-empty page's
+     * {@code name} column (the last column) is ordinal, passing each row's {@code id} (the first)
+     * and name to {@code checkRow}.
+     */
+    private SharedDictionaryCounts readCheckingSharedDictionary(
+        byte[] data,
+        Expression filter,
+        List<String> columns,
+        BiConsumer<Long, BytesRef> checkRow
+    ) throws IOException {
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+        int rows = 0;
+        int pagesSharingPreviousDictionary = 0;
+        BytesRefVector previousDictionary = null;
+        try (
+            CloseableIterator<Page> iter = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .read(storageObject(data), FormatReadContext.of(columns, BATCH_SIZE))
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    if (page.getPositionCount() == 0) {
+                        continue;
+                    }
+                    LongBlock id = page.getBlock(0);
+                    BytesRefBlock name = page.getBlock(columns.size() - 1);
+                    OrdinalBytesRefBlock ordinal = name.asOrdinals();
+                    assertNotNull("dense keyword column must stay ordinal", ordinal);
+                    BytesRef scratch = new BytesRef();
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        checkRow.accept(id.getLong(p), name.getBytesRef(p, scratch));
+                    }
+                    if (ordinal.getDictionaryVector() == previousDictionary) {
+                        pagesSharingPreviousDictionary++;
+                    }
+                    previousDictionary = ordinal.getDictionaryVector();
+                    rows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return new SharedDictionaryCounts(rows, pagesSharingPreviousDictionary);
+    }
+
     public void testUniqueStringsRemainCorrectAcrossPages() throws IOException {
         // High-cardinality input: every value distinct. Whether the writer keeps the column
         // dictionary-encoded or falls back to PLAIN depends on parquet-mr's per-column
@@ -513,6 +736,72 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
             g.append("user_id", userFor.apply(i));
             g.append("search_phrase", phraseFor.apply(i));
         });
+    }
+
+    private boolean[] evalAll(ExpressionEvaluator.Factory factory, DriverContext ctx, byte[] data, boolean expectOrdinals)
+        throws IOException {
+        List<Boolean> out = new ArrayList<>();
+        boolean sawOrdinals = false;
+        boolean sawDictionaryPath = false;
+        try (ExpressionEvaluator eval = factory.get(ctx); CloseableIterator<Page> iter = openIterator(data)) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try (BooleanBlock result = (BooleanBlock) eval.eval(page)) {
+                    BytesRefBlock col = page.getBlock(0);
+                    if (col.asOrdinals() != null) {
+                        sawOrdinals = true;
+                    }
+                    if (eval instanceof DictionaryPredicateEvaluator dpe
+                        && dpe.lastPath() == DictionaryPredicateEvaluator.Path.DICTIONARY) {
+                        sawDictionaryPath = true;
+                    }
+                    for (int i = 0; i < result.getPositionCount(); i++) {
+                        assertFalse("null at " + out.size(), result.isNull(i));
+                        out.add(result.getBoolean(result.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        if (expectOrdinals) {
+            assertTrue("dictionary file should emit ordinals", sawOrdinals);
+            assertTrue("dictionary predicate path should run", sawDictionaryPath);
+        }
+        boolean[] arr = new boolean[out.size()];
+        for (int i = 0; i < out.size(); i++) {
+            arr[i] = out.get(i);
+        }
+        return arr;
+    }
+
+    private byte[] writePlainStringFile(int numRows, IntFunction<String> valueFor) throws IOException {
+        Types.MessageTypeBuilder schemaBuilder = Types.buildMessage();
+        schemaBuilder.addField(Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("name"));
+        MessageType schema = schemaBuilder.named("plain_test");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        PlainParquetConfiguration conf = new PlainParquetConfiguration();
+        conf.set("parquet.enable.dictionary", "false");
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(conf)
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withWriterVersion(ParquetProperties.WriterVersion.PARQUET_1_0)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024L)
+                .withPageSize(4 * 1024)
+                .build()
+        ) {
+            for (int i = 0; i < numRows; i++) {
+                Group g = factory.newGroup();
+                g.append("name", valueFor.apply(i));
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
     }
 
     private byte[] writeStringFile(int numRows, boolean optional, IntFunction<String> valueFor) throws IOException {

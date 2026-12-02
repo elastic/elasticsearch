@@ -19,7 +19,6 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.tests.util.LuceneTestCase;
-import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -94,7 +93,6 @@ import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
-import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -130,12 +128,14 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.env.Environment.PATH_REPO_SETTING;
+import static org.elasticsearch.xpack.stateless.commits.MergeBlobTests.randomMergeBlobName;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommitTestUtils.randomNonZeroPositiveLong;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.BUCKET_SETTING;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.OBJECT_STORE_FILE_DELETION_DELAY;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.AZURE;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.FS;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.GCS;
+import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.MOCK;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.S3;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.anEmptyMap;
@@ -334,11 +334,11 @@ public class ObjectStoreServiceTests extends ESTestCase {
     }
 
     /**
-     * The service passes briefly through {@link Lifecycle.State#STOPPED} on its way to {@code CLOSED}. Enqueueing an upload during that
-     * window must be treated the same as enqueueing after close: the liveness check considers the service not running and notifies the
-     * listener rather than letting the upload proceed against a service that is shutting down.
+     * On node shutdown the service is stopped before the shards are closed, and closing shards may still depend on uploads completing.
+     * So uploads must still go through while the service is {@link Lifecycle.State#STOPPED}; it only rejects them once closed, after
+     * waiting for the in-flight ones.
      */
-    public void testEnqueueWhileStoppedNotifiesListener() throws IOException {
+    public void testEnqueueWhileStoppedStillUploads() throws IOException {
         try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry())) {
             final var objectStoreService = testHarness.objectStoreService;
 
@@ -347,9 +347,7 @@ public class ObjectStoreServiceTests extends ESTestCase {
 
             final var future = new PlainActionFuture<Void>();
             objectStoreService.uploadTranslogFile("translog-1", new BytesArray(new byte[] { 1, 2, 3 }), () -> false, () -> {}, future);
-
-            final var e = expectThrows(IllegalStateException.class, future::actionGet);
-            assertThat(e.getMessage(), startsWith("Object store service is not running"));
+            future.actionGet();
         }
     }
 
@@ -1725,6 +1723,79 @@ public class ObjectStoreServiceTests extends ESTestCase {
         }
     }
 
+    public void testTranslogUploadsRunInTheOrderTheyAreRequested() throws Exception {
+        final var firstUploadStarted = new CountDownLatch(1);
+        final var releaseFirstUpload = new CountDownLatch(1);
+        final List<String> written = Collections.synchronizedList(new ArrayList<>());
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry()) {
+            @Override
+            protected Settings nodeSettings() {
+                // a single translog-upload slot
+                return Settings.builder()
+                    .put(super.nodeSettings())
+                    .put(StatelessThreadPools.TRANSLOG_THREAD_POOL_SETTING + ".core", 1)
+                    .put(StatelessThreadPools.TRANSLOG_THREAD_POOL_SETTING + ".max", 1)
+                    .build();
+            }
+
+            @Override
+            public BlobContainer wrapBlobContainer(BlobPath path, BlobContainer innerContainer) {
+                return new FilterBlobContainer(innerContainer) {
+                    @Override
+                    protected BlobContainer wrapChild(BlobContainer child) {
+                        return child;
+                    }
+
+                    @Override
+                    public void writeBlob(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists)
+                        throws IOException {
+                        if (purpose == OperationPurpose.TRANSLOG) {
+                            if (blobName.equals("translog-0")) {
+                                firstUploadStarted.countDown();
+                                safeAwait(releaseFirstUpload);
+                            }
+                            written.add(blobName);
+                        }
+                        super.writeBlob(purpose, blobName, bytes, failIfAlreadyExists);
+                    }
+                };
+            }
+        }) {
+            final var objectStoreService = testHarness.objectStoreService;
+            final int uploads = between(4, 10);
+            final var futures = new ArrayList<PlainActionFuture<Void>>();
+            final var requested = new ArrayList<String>();
+            try {
+                for (int i = 0; i < uploads; i++) {
+                    final var future = new PlainActionFuture<Void>();
+                    futures.add(future);
+                    requested.add("translog-" + i);
+                    objectStoreService.uploadTranslogFile(
+                        "translog-" + i,
+                        new BytesArray(new byte[] { (byte) i }),
+                        () -> false,
+                        () -> {},
+                        future
+                    );
+                    if (i == 0) {
+                        // the first upload holds the single slot, so the next ones wait in the task runner's queue
+                        safeAwait(firstUploadStarted);
+                    }
+                }
+                for (var future : futures) {
+                    assertFalse(future.isDone());
+                }
+                assertThat(written, equalTo(List.of()));
+            } finally {
+                releaseFirstUpload.countDown();
+            }
+            for (var future : futures) {
+                safeGet(future);
+            }
+            assertThat(written, equalTo(requested));
+        }
+    }
+
     public void testBccMultipartUploadRecordsBccMultipartUploadPartStartLatency() throws Exception {
         final var time = new AtomicLong(0);
         final var meterRegistry = new RecordingMeterRegistry();
@@ -1841,9 +1912,53 @@ public class ObjectStoreServiceTests extends ESTestCase {
                 .getMeasurements(InstrumentType.LONG_HISTOGRAM, BccUploadMetrics.BCC_OBJECT_STORE_UPLOAD_DURATION_HISTOGRAM_METRIC);
             assertThat(objectStoreUploads.size(), equalTo(1));
             assertThat(objectStoreUploads.getFirst().getLong(), greaterThanOrEqualTo(0L));
-            assertThat(objectStoreUploads.getFirst().attributes().get(BccUploadMetrics.BCC_UPLOAD_SUCCESS_ATTRIBUTE_KEY), equalTo(true));
+            assertThat(objectStoreUploads.getFirst().attributes().get(ObjectStoreService.UPLOAD_SUCCESS_ATTRIBUTE_KEY), equalTo(true));
             assertThat(objectStoreUploads.getFirst().attributes().get(BccUploadMetrics.BCC_SIZE_ATTRIBUTE_KEY), notNullValue());
         }
+    }
+
+    public void testConnectionPoolSettings() {
+        var config = new StatelessThreadPools.ThreadPoolConfig(10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 10, 0, 10, 0, 10);
+        // This is what the `config` above should produce plus buffer added inside `connectionPoolSettings`.
+        int expected = 6 * 10 + 6;
+
+        var s3Settings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), S3)
+            .put(ObjectStoreService.CLIENT_SETTING.getKey(), "my_client")
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var s3ConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(s3Settings, config);
+        assertEquals(Integer.toString(expected), s3ConnectionPoolsSettings.get("s3.client.my_client.max_connections"));
+
+        var azureSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), AZURE)
+            .put(ObjectStoreService.CLIENT_SETTING.getKey(), "my_client")
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var azureConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(azureSettings, config);
+        assertEquals(Integer.toString(expected), azureConnectionPoolsSettings.get("azure.client.my_client.max_connections"));
+
+        var gcsSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), GCS)
+            .put(ObjectStoreService.CLIENT_SETTING.getKey(), "my_client")
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var gcsConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(gcsSettings, config);
+        assertTrue(gcsConnectionPoolsSettings.isEmpty());
+
+        var fsSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), FS)
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var fsConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(fsSettings, config);
+        assertTrue(fsConnectionPoolsSettings.isEmpty());
+
+        var mockSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), MOCK)
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var mockConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(mockSettings, config);
+        assertTrue(mockConnectionPoolsSettings.isEmpty());
     }
 
     public void testListBlobsIgnoresMergeBlobsWithoutWarning() throws Exception {
@@ -1902,10 +2017,6 @@ public class ObjectStoreServiceTests extends ESTestCase {
 
     private static void writeRandomBlob(BlobContainer blobContainer, String blobName) throws IOException {
         blobContainer.writeBlob(OperationPurpose.INDICES, blobName, new BytesArray(randomByteArrayOfLength(between(1, 64))), true);
-    }
-
-    private static String randomMergeBlobName() {
-        return MergeBlob.blobName(randomByteArrayOfLength(StringHelper.ID_LENGTH));
     }
 
     private void assertProjectObjectStoreNotFound(ObjectStoreService objectStoreService, ProjectId projectId) {

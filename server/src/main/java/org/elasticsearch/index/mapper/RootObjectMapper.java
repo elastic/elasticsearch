@@ -729,6 +729,18 @@ public class RootObjectMapper extends ObjectMapper {
                 Object enabledVal = facets.get("enabled");
                 if (enabledVal != null) {
                     enabled = parsePrefixEnabled(prefix, enabledVal);
+                    // Same gate as for [enabled] on regular objects: older indices keep accepting it so they stay readable.
+                    if (enabled == false
+                        && parserContext.getIndexSettings().getMode().isStrictColumnar()
+                        && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS)) {
+                        throw new MapperParsingException(
+                            "parameter [enabled] cannot be [false] on prefix_properties ["
+                                + prefix
+                                + "] in index using ["
+                                + parserContext.getIndexSettings().getMode()
+                                + "] index mode"
+                        );
+                    }
                 }
                 builder.prefixProperties.put(prefix, new PrefixProperties(dynamic, passthrough, enabled));
             }

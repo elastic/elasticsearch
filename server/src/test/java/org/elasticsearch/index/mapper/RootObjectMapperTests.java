@@ -1038,6 +1038,52 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    public void testStrictColumnarRejectsPrefixPropertiesEnabledFalse() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
+            })));
+            assertThat(
+                e.getMessage(),
+                containsString("parameter [enabled] cannot be [false] on prefix_properties [attributes] in index using [" + indexMode + "]")
+            );
+        }
+    }
+
+    public void testStrictColumnarAcceptsPrefixPropertiesEnabledTrue() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", true).endObject();
+                b.endObject();
+            }));
+            assertEquals(
+                Boolean.TRUE,
+                mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get("attributes").enabled()
+            );
+        }
+    }
+
+    public void testStrictColumnarBeforeGateAcceptsPrefixPropertiesEnabledFalse() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            // Indices created before the gate must stay readable.
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
+            }));
+            assertEquals(
+                Boolean.FALSE,
+                mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get("attributes").enabled()
+            );
+        }
+    }
+
     public void testColumnarRejectsRootEnabledFalse() {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();

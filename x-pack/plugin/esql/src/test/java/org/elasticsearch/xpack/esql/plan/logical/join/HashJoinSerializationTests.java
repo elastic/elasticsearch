@@ -161,7 +161,10 @@ public class HashJoinSerializationTests extends AbstractLogicalPlanSerialization
         HashJoin anywhere = createTestInstance();
         EsRelation subquery = randomEsRelation();
         HashJoin hashJoin = anywhere.replaceChildren(anywhere.left(), subquery);
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> copyInstance(hashJoin));
-        assertThat(e.getMessage(), containsString("only sent to other nodes once its right side is replaced by its result"));
+        expectThrows(
+            IllegalStateException.class,
+            containsString("only sent to other nodes once its right side is replaced by its result"),
+            () -> copyInstance(hashJoin)
+        );
     }
 }

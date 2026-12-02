@@ -533,10 +533,6 @@ tests:
   - :x-pack:plugin:inference:internalClusterTest
   method: testCreatesEisChatCompletionEndpoint
   issue: https://github.com/elastic/elasticsearch/issues/160826
-- class: org.elasticsearch.xpack.esql.action.LookupJoinTypesIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  issue: https://github.com/elastic/elasticsearch/issues/160421
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   tasks:
   - :x-pack:plugin:yamlRestCompatTest

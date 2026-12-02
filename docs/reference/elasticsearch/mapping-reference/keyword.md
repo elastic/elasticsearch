@@ -448,7 +448,10 @@ The following [static](docs-content://deploy-manage/stack-settings.md#static-clu
 `wildcard.automaton_cache.max_entry_bytes`
 :   Automata larger than this are not cached. Defaults to `2mb`.
 
-Cached automata are not charged to a [circuit breaker](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md), but the cache never uses more than `wildcard.automaton_cache.max_bytes` of heap, and queries are still charged for the automata they use. The cache does not evict entries. When it is full, automata that are not in it are built for each query, as without a cache, and the node logs a message once. Entries are kept until the node restarts, so size the cache for the patterns your queries use over time. Set the `org.elasticsearch.xpack.wildcard.mapper.WildcardAutomatonCache` logger to `DEBUG` to log the number of entries, the bytes used and the hit and miss counts every minute.
+`wildcard.automaton_cache.expire_after_access`
+:   Automata that were not used for this long are dropped from the cache, for example `1d`. Defaults to `-1`, which keeps them until the cache needs the space.
+
+Cached automata are not charged to a [circuit breaker](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md), but the cache never uses more than `wildcard.automaton_cache.max_bytes` of heap, and queries are still charged for the automata they use. When the cache is full, it drops the automata that were used least recently to make room for new ones. Size it for the patterns your queries use, because a cache that is smaller than that set keeps replacing entries that are needed again soon, which can cost more than having no cache. Use `wildcard.automaton_cache.expire_after_access` to let the automata of deleted or changed queries go sooner. Set the `org.elasticsearch.xpack.wildcard.mapper.WildcardAutomatonCache` logger to `DEBUG` to log the number of entries, the bytes used and the hit and miss counts and the number of evicted entries every minute.
 
 
 ### Limitations [_limitations]

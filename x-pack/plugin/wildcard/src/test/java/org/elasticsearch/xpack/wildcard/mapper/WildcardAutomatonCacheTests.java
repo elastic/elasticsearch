@@ -27,6 +27,8 @@ import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
@@ -167,7 +169,7 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
                 }
                 assertThat(cache.size(), greaterThan(0));
                 assertThat(cache.tooLargeRejections(), equalTo(0L));
-                assertThat(cache.fullRejections(), equalTo(0L));
+                assertThat(cache.evictions(), equalTo(0L));
             }
         }
     }
@@ -303,7 +305,7 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         cache.insert("too large", (Accountable) () -> maxEntryBytes + 1);
         assertNull(cache.lookup("too large"));
         assertThat(cache.tooLargeRejections(), equalTo(1L));
-        assertThat(cache.fullRejections(), equalTo(0L));
+        assertThat(cache.evictions(), equalTo(0L));
         assertThat(cache.bytes(), equalTo(0L));
 
         cache.insert("fits", (Accountable) () -> 100);
@@ -311,25 +313,61 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         assertThat(cache.tooLargeRejections(), equalTo(1L));
     }
 
-    public void testFullCacheKeepsEntriesAndRejectsNewOnes() {
+    public void testLeastRecentlyUsedEntriesAreEvicted() {
+        // an entry weighs 128 + 2 * key length + its size: 1,130 bytes here, so 8 entries fit in 10,000
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(10_000, 10_000);
+        for (int i = 0; i < 8; i++) {
+            cache.insert("k" + i, (Accountable) () -> 1_000 - 2);
+        }
+        assertThat(cache.size(), equalTo(8));
+        assertThat(cache.evictions(), equalTo(0L));
+
+        assertNotNull(cache.lookup("k0")); // k0 is now the most recently used, k1 the least
+        cache.insert("k8", (Accountable) () -> 1_000 - 2);
+
+        assertNull("the least recently used entry is evicted", cache.lookup("k1"));
+        assertNotNull(cache.lookup("k0"));
+        assertNotNull(cache.lookup("k8"));
+        assertThat(cache.evictions(), equalTo(1L));
+        assertThat(cache.bytes(), lessThanOrEqualTo(10_000L));
+    }
+
+    public void testEntriesExpireAfterTheyWereLastUsed() {
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20, TimeValue.timeValueMillis(20));
+        cache.insert("k", (Accountable) () -> 100);
+        safeSleep(200);
+        assertNull("an entry that was not used within the timeout is not served", cache.lookup("k"));
+        // the expired entry is removed by the next insert
+        cache.insert("other", (Accountable) () -> 100);
+        assertThat(cache.size(), equalTo(1));
+        assertThat(cache.evictions(), equalTo(1L));
+        assertNotNull(cache.lookup("other"));
+    }
+
+    public void testEntriesDoNotExpireByDefault() {
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        cache.insert("k", (Accountable) () -> 100);
+        safeSleep(50);
+        assertNotNull(cache.lookup("k"));
+    }
+
+    public void testExpiryIsConfiguredByTheNodeSettings() {
+        Settings.Builder settings = Settings.builder().put("wildcard.automaton_cache.max_bytes", "1mb");
+        assertNotNull(WildcardAutomatonCache.create(settings.build()));
+        settings.put("wildcard.automaton_cache.expire_after_access", "1d");
+        assertThat(WildcardAutomatonCache.EXPIRE_AFTER_ACCESS.get(settings.build()), equalTo(TimeValue.timeValueDays(1)));
+        assertNotNull(WildcardAutomatonCache.create(settings.build()));
+    }
+
+    public void testBytesStayWithinTheBudgetWhileEvicting() {
         long maxBytes = between(10_000, 50_000);
-        long maxEntryBytes = between(500, 5_000);
-        WildcardAutomatonCache cache = new WildcardAutomatonCache(maxBytes, maxEntryBytes);
-        Set<String> cached = new HashSet<>();
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(maxBytes, between(500, 5_000));
         for (int i = 0; i < 1000; i++) {
             long size = between(0, 6_000);
-            String key = "key" + i;
-            cache.insert(key, (Accountable) () -> size);
-            if (cache.lookup(key) != null) {
-                cached.add(key);
-            }
+            cache.insert("key" + i, (Accountable) () -> size);
             assertThat(cache.bytes(), lessThanOrEqualTo(maxBytes));
         }
-        for (String key : cached) {
-            assertNotNull("entry [" + key + "] was evicted", cache.lookup(key));
-        }
-        assertThat(cache.size(), equalTo(cached.size()));
-        assertThat(cache.fullRejections(), greaterThan(0L));
+        assertThat(cache.evictions(), greaterThan(0L));
     }
 
     /**

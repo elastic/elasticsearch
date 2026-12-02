@@ -353,38 +353,17 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
         flush(preFlushEngine, beforeInitialFlush).<TimeValue>andThen((l, preFlushResult) -> {
             prewarmBestEffort(parentClient, request, indexShard, beforeInitialFlush, l);
-
         }).addListener(listener.delegateFailureAndWrap((listener0, initialFlushDuration) -> {
-            final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
-            if (indexShard.getEngineOrNull() == null) {
-                listener0.onFailure(new AlreadyClosedException("shard " + indexShard.shardId() + " closed during relocation"));
-                return;
-            }
-            // Completed with the pinned upload bound by markRelocating, failed below if the handoff never gets that far.
-            // See StatelessCommitService#installUploadBoundListener
-            final var uploadBoundListener = new SubscribableListener<Long>();
-            indexShard.relocated(request.targetNode().getId(), request.targetAllocationId(), (primaryContext, handoffResultListener) -> {
-                try {
-                    handoffPrimaryContext(
-                        primaryContext,
-                        handoffResultListener,
-                        request,
-                        indexShard,
-                        parentClient,
-                        uploadBoundListener,
-                        threadDumpListener,
-                        relocationSourceMetricsBuilder,
-                        beforeRelocation,
-                        beforeAcquiringPermits,
-                        initialFlushDuration
-                    );
-                } catch (Exception e) {
-                    // Unwind before IndexShard#relocated releases the operation permits, such that a retry stays blocked
-                    // until state is clean. No-op if markRelocating already completed the listener.
-                    uploadBoundListener.onFailure(e);
-                    throw e;
-                }
-            }, listener0.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
+            acquirePermitsAndHandoff(
+                parentClient,
+                request,
+                indexShard,
+                listener0,
+                initialFlushDuration,
+                threadDumpListener,
+                relocationSourceMetricsBuilder,
+                beforeRelocation
+            );
         }), recoveryExecutor, threadContext);
     }
 
@@ -444,6 +423,48 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     e instanceof ElasticsearchTimeoutException ? PrewarmWaitOutcome.TIMED_OUT : PrewarmWaitOutcome.FAILED
                 );
         }), () -> l.onResponse(initialFlushDuration)));
+    }
+
+    private void acquirePermitsAndHandoff(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        ActionListener<StartRelocationResponse> listener0,
+        TimeValue initialFlushDuration,
+        ActionListener<Void> threadDumpListener,
+        RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
+        long beforeRelocation
+    ) {
+        final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
+        if (indexShard.getEngineOrNull() == null) {
+            listener0.onFailure(new AlreadyClosedException("shard " + indexShard.shardId() + " closed during relocation"));
+            return;
+        }
+        // Completed with the pinned upload bound by markRelocating, failed below if the handoff never gets that far.
+        // See StatelessCommitService#installUploadBoundListener
+        final var uploadBoundListener = new SubscribableListener<Long>();
+        indexShard.relocated(request.targetNode().getId(), request.targetAllocationId(), (primaryContext, handoffResultListener) -> {
+            try {
+                handoffPrimaryContext(
+                    primaryContext,
+                    handoffResultListener,
+                    request,
+                    indexShard,
+                    parentClient,
+                    uploadBoundListener,
+                    threadDumpListener,
+                    relocationSourceMetricsBuilder,
+                    beforeRelocation,
+                    beforeAcquiringPermits,
+                    initialFlushDuration
+                );
+            } catch (Exception e) {
+                // Unwind before IndexShard#relocated releases the operation permits, such that a retry stays blocked
+                // until state is clean. No-op if markRelocating already completed the listener.
+                uploadBoundListener.onFailure(e);
+                throw e;
+            }
+        }, listener0.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
     }
 
     private void handoffPrimaryContext(

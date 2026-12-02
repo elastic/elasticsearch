@@ -810,3 +810,8 @@ tests:
   - :server:internalClusterTest
   method: testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch
   issue: https://github.com/elastic/elasticsearch/issues/168361
+- class: org.elasticsearch.action.admin.cluster.node.tasks.ListTasksBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testReplyTooLargeForInFlightBreakerFailsOnlyThatNode
+  issue: https://github.com/elastic/elasticsearch/issues/168363

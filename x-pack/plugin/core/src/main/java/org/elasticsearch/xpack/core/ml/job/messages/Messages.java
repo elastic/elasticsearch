@@ -140,7 +140,8 @@ public final class Messages {
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_AGGREGATED = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
         + "To avoid this in later windows, recreate the datafeed with a query that returns fewer rows for each time interval. "
         + "Add a WHERE filter, reduce the BY keys if the query has any, "
-        + "or use a time bucket larger than [{3}] if [{3}] is smaller than the job bucket_span.";
+        + "or use a time bucket larger than [{3}]. The new bucket must divide the job bucket_span and the datafeed frequency. "
+        + "If it does not, change bucket_span or frequency.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
             + "depend on it, so do not set chunking_config.mode to off.";

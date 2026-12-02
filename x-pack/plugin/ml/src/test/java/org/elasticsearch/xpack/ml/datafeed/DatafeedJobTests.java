@@ -890,7 +890,8 @@ public class DatafeedJobTests extends ESTestCase {
             + "The rows beyond the limit are not retried. "
             + "To avoid this in later windows, recreate the datafeed with a query that returns fewer rows for each time interval. "
             + "Add a WHERE filter, reduce the BY keys if the query has any, "
-            + "or use a time bucket larger than [1h] if [1h] is smaller than the job bucket_span.";
+            + "or use a time bucket larger than [1h]. The new bucket must divide the job bucket_span and the datafeed frequency. "
+            + "If it does not, change bucket_span or frequency.";
         verify(auditor).warning(jobId, expectedMessage);
     }
 
@@ -902,7 +903,7 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
         datafeedJob.runLookBack(0L, 1000L);
 
-        verify(auditor).warning(eq(jobId), contains("larger than [75s] if [75s] is smaller"));
+        verify(auditor).warning(eq(jobId), contains("larger than [75s]. The new bucket must divide"));
     }
 
     public void testEsqlTruncatedChunkShouldAuditWarningAndAdvancePastInterval() throws Exception {

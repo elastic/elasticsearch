@@ -253,28 +253,44 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
         Files.writeString(dir.resolve("data.csv"), createCsv(5));
         String datasetName = registerDataset("querylog_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
 
+        lastMetrics = null;
+        Map<String, String> logged = queryLogOf("FROM " + datasetName + " | LIMIT 10");
+        assertThat(lastMetrics, notNullValue());
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.PLANNING_CPU_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.CPU_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_CPU_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.DRIVER_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_NANOS);
+        assertLoggedMatchesBilled(logged, QueryMetricsListener.BYTES_READ);
+    }
+
+    /** The query log names the datasets a query read and their data sources, next to the indices. */
+    public void testQueryLogNamesDatasetsAndDataSources() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), createCsv(5));
+        String datasetName = registerDataset("named_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+
+        Map<String, String> logged = queryLogOf("FROM " + datasetName + " | LIMIT 10");
+        assertThat(logged.get(EsqlLogProducer.DATASETS_FIELD), equalTo(datasetName));
+        assertThat(logged.get(EsqlLogProducer.DATA_SOURCES_FIELD), equalTo("test_ds"));
+    }
+
+    /** Runs a query and returns the query log entry it wrote. */
+    private Map<String, String> queryLogOf(String query) {
         Logger queryLog = LogManager.getLogger(QueryLogging.QUERY_LOGGER_NAME);
         Level originalLevel = queryLog.getLevel();
-        AccumulatingMockAppender appender = new AccumulatingMockAppender("metered_values_appender");
+        AccumulatingMockAppender appender = new AccumulatingMockAppender("query_log_appender");
         appender.start();
         Loggers.addAppender(queryLog, appender);
         Loggers.setLevel(queryLog, Level.TRACE);
         ActivityLoggingUtils.enableLoggers();
         try {
-            lastMetrics = null;
-            try (var ignored = run(syncEsqlQueryRequest("FROM " + datasetName + " | LIMIT 10"), TIMEOUT)) {
-                // run the query — result discarded, only the metering and logging side-effects matter
+            try (var ignored = run(syncEsqlQueryRequest(query), TIMEOUT)) {
+                // run the query — result discarded, only the logging side-effect matters
             }
-            assertThat(lastMetrics, notNullValue());
-            Map<String, String> logged = getMessageData(appender.getLastEventAndReset());
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.PLANNING_CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.DRIVER_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.BYTES_READ);
+            return getMessageData(appender.getLastEventAndReset());
         } finally {
             ActivityLoggingUtils.disableLoggers();
             Loggers.removeAppender(queryLog, appender);

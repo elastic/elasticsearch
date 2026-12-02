@@ -1,6 +1,10 @@
 apply plugin: 'elasticsearch.internal-yaml-rest-test' // for basic/trial license YAML tests
 apply plugin: 'elasticsearch.internal-java-rest-test' // for restricted-trust Java tests
 
+// The YAML suites run their files in order (YamlFileOrder): the fulfilling_cluster tests create the users, roles and data that
+// the querying_cluster tests rely on, so a test that passed must still run when the others are retried.
+smartRetry.pruneIndividualTests.set(false)
+
 tasks.named("yamlRestTest").configure {
   usesDefaultDistribution("Multi-cluster search security tests require the default distribution")
 }

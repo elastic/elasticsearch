@@ -795,10 +795,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDirectCancellationOfSnapshotRecoveryBeforeRestore
   issue: https://github.com/elastic/elasticsearch/issues/168402
-- class: org.elasticsearch.xpack.security.BasicLicenseIT
-  tasks:
-  - :x-pack:qa:multi-cluster-search-security:yamlRestTest
-  issue: https://github.com/elastic/elasticsearch/issues/168418
 - class: org.elasticsearch.discovery.ec2.DiscoveryEc2SpecialNetworkAddressesIT
   tasks:
   - :plugins:discovery-ec2:internalClusterTest

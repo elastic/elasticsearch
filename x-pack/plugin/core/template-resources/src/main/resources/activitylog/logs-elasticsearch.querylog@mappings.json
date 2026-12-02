@@ -40,8 +40,7 @@
             "file": {
               "properties": {
                 "path": {
-                  "type": "keyword",
-                  "ignore_above": 1024
+                  "type": "keyword"
                 }
               }
             }
@@ -52,8 +51,7 @@
             "thread": {
               "properties": {
                 "name": {
-                  "type": "keyword",
-                  "ignore_above": 1024
+                  "type": "keyword"
                 }
               }
             }
@@ -62,8 +60,7 @@
         "service": {
           "properties": {
             "name": {
-              "type": "keyword",
-              "ignore_above": 1024
+              "type": "keyword"
             }
           }
         },

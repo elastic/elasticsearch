@@ -178,7 +178,7 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
         assertNotNull("missing field [" + String.join(".", path) + "]", field);
         Map<String, Object> fieldMapping = castMap(field);
         assertEquals("keyword", fieldMapping.get("type"));
-        assertEquals(1024, ((Number) fieldMapping.get("ignore_above")).intValue());
+        assertNull("field [" + String.join(".", path) + "] must not set ignore_above", fieldMapping.get("ignore_above"));
         assertNull("field [" + String.join(".", path) + "] must not define sub-fields", fieldMapping.get("fields"));
     }
 

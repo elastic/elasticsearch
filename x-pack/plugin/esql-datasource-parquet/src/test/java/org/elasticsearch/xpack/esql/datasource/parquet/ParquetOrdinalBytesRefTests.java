@@ -586,6 +586,75 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         assertEquals("closing the result must release the source and its dictionary", 0, breaker.used());
     }
 
+    /**
+     * Survivors holding one value become a constant block even when they are too few to be dense
+     * over the dictionary: a constant holds no dictionary, so it never copies the value per row.
+     */
+    public void testFilterOfSparseSurvivorsToOneValueIsConstant() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
+        int[] values = new int[20];
+        for (int p = 0; p < values.length; p++) {
+            values[p] = p % 2 == 0 ? 2 : 3;
+        }
+        // Nine values over four entries is not dense.
+        int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16 };
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(counting, values, new BitSet()), positions, positions.length, counting);
+        try {
+            BytesRefVector vector = ((BytesRefBlock) filtered).asVector();
+            assertNotNull("survivors without nulls must be a vector", vector);
+            assertTrue("one surviving value must be constant", vector.isConstant());
+            assertEquals(positions.length, vector.getPositionCount());
+            assertEquals(new BytesRef(TERMS[2]), vector.getBytesRef(0, new BytesRef()));
+        } finally {
+            filtered.close();
+        }
+        assertEquals("closing the result must release the source and its dictionary", 0, breaker.used());
+    }
+
+    /**
+     * Density is counted in chunks of survivors; values that only reach the threshold in a later
+     * chunk, after a long run of null survivors, still keep the dictionary.
+     */
+    public void testFilterReachesDensityAfterFirstChunks() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
+        int rows = 1200;
+        int[] values = new int[rows];
+        BitSet nulls = new BitSet();
+        // Every other row survives; only the last twelve survivors, past several chunks, hold values.
+        int[] positions = new int[rows / 2];
+        for (int i = 0; i < positions.length; i++) {
+            positions[i] = 2 * i;
+        }
+        int firstValue = positions[positions.length - 12];
+        for (int p = 0; p < rows; p++) {
+            if (p >= firstValue) {
+                values[p] = p % 4;
+            } else {
+                nulls.set(p);
+            }
+        }
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(counting, values, nulls), positions, positions.length, counting);
+        try {
+            BytesRefBlock block = (BytesRefBlock) filtered;
+            assertNotNull("twelve values over four entries are dense, so the ordinals are kept", block.asOrdinals());
+            assertEquals(positions.length, block.getPositionCount());
+            BytesRef scratch = new BytesRef();
+            for (int i = 0; i < positions.length; i++) {
+                int source = positions[i];
+                if (source >= firstValue) {
+                    assertEquals(new BytesRef(TERMS[source % 4]), block.getBytesRef(block.getFirstValueIndex(i), scratch));
+                } else {
+                    assertTrue(block.isNull(i));
+                }
+            }
+        } finally {
+            filtered.close();
+        }
+        assertEquals("closing the result must release the source and its dictionary", 0, breaker.used());
+    }
+
     /** One null among survivors that otherwise share a value is not constant: the null must survive. */
     public void testFilterWithOneNullSurvivorIsNotConstant() {
         CountingBreaker breaker = new CountingBreaker();

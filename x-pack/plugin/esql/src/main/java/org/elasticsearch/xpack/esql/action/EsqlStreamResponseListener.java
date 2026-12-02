@@ -444,7 +444,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 this::onStoreFailure
             );
             streamId = writer.createStarted(
-                resultStream.taskId(),
+                resultStream.streamId(),
                 Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
                 zoneId,
                 List.copyOf(columns),

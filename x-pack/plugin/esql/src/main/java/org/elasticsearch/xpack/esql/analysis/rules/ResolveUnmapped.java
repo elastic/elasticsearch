@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
@@ -237,6 +238,16 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             allUnresolved.addAll(uas);
         }
 
+        if (load == false && mapChildren(context) && plan instanceof UnaryPlan unary) {
+            // A name that no index has as the child of a map-like field, but that is under a map-like column of the input, is read
+            // from that column's value (see ResolveMapValueReads) and is not nullified: the map is there, and so is the value.
+            List<Attribute> scope = unary.child().output();
+            unresolved.removeIf(ua -> isChild(plan, ua.name(), context) == false && ResolveMapValueReads.valueRead(ua, scope) != null);
+            if (unresolved.isEmpty()) {
+                return plan;
+            }
+            allUnresolved.removeIf(ua -> unresolved.stream().noneMatch(kept -> kept.name().equals(ua.name())));
+        }
         var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill), context) : nullify(plan, unresolved, context);
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
@@ -520,6 +531,24 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return withAdditionalAttributesUnlessLookup(relation, children, true);
         }
         return relation;
+    }
+
+    /**
+     * Whether {@code name} is the child of a map-like field of an index that {@code plan} reads outside of views, and that can get
+     * a column for it.
+     */
+    public static boolean isChild(LogicalPlan plan, String name, AnalyzerContext context) {
+        if (mapChildren(context) == false) {
+            return false;
+        }
+        Set<String> names = Set.of(name);
+        Holder<Boolean> found = new Holder<>(false);
+        ViewUtils.forEachOutsideViews(plan, p -> {
+            if (p instanceof EsRelation esr && withChildren(esr, names, context) != esr) {
+                found.set(true);
+            }
+        });
+        return found.get();
     }
 
     /**

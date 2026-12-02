@@ -32,9 +32,10 @@ import java.util.Map;
  * {@code LOOKUP JOIN} or an {@code ENRICH} brought in, a name after a {@code STATS}, and a name above a view.
  * <p>
  * This rule wraps {@link ResolveUnmapped} and only acts on a plan that it left unchanged. That gives the order of the steps:
- * under {@code unmapped_fields} of {@code nullify}, {@code load} or {@code load_all} a name that {@code FROM} can be asked for is
- * answered there, as it was before children existed, and only a name it cannot answer is read from a value. Such a name is an unknown
- * column today, so no query that works changes.
+ * under {@code unmapped_fields} of {@code load} or {@code load_all} a name that {@code FROM} can be asked for is loaded there, as
+ * it was before children existed, and only a name it cannot answer is read from a value. Under {@code nullify},
+ * {@link ResolveUnmapped} leaves a name under a map-like column to this rule when no index has it as a child, so it is the value
+ * and not a {@code null}. That changes a released result of {@code nullify}.
  * <p>
  * Naming a child makes it a column, as naming an unmapped field does under {@code unmapped_fields="load"}: this rule puts an
  * {@code EVAL} with the read under the command that names it, so after {@code WHERE a.host == "x"} the output has {@code a.host}.

@@ -192,3 +192,20 @@ id:keyword | a.host:keyword
 f1         | null
 f2         | null
 ;
+
+// Under nullify a name that no index answers is null, but not when it is under a map in scope: the value is there, and is read
+nullifyReadsTheChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| WHERE a.host == "a"
+| KEEP id, a.host, a.nope, nope
+;
+
+id:keyword | a.host:keyword | a.nope:keyword | nope:null
+f1         | a              | null           | null
+;

@@ -725,10 +725,7 @@ public final class IndexSettings {
     );
 
     /**
-     * Per-index opt-in for batch indexing. When set to {@code true} on a TSDB backing index,
-     * the OTLP metrics ingest path may write documents as an {@link org.elasticsearch.escf.EscfBatch}
-     * rather than individual XContent blobs, provided the cluster-level {@code indices.batch_indexing}
-     * setting and its feature flag are also active.
+     * Former per-index opt-in for batch indexing of time series indices.
      *
      * @deprecated use {@link #BATCH_INDEXING}. This setting is only kept registered as a fallback for {@link #BATCH_INDEXING}'s default
      * of time series indices, and only read when the {@code tsdb_batch_indexing} feature flag is enabled.
@@ -773,11 +770,11 @@ public final class IndexSettings {
     }
 
     /**
-     * Returns {@code true} if this index opted in to batch indexing. Always {@code false} when the
-     * {@code batch_indexing} feature flag is off.
+     * Returns {@code true} if a batch of documents can be indexed into this index through the batch path, see
+     * {@link #isBatchIndexingSupported(Settings)}. Always {@code false} when the {@code batch_indexing} feature flag is off.
      */
-    public boolean isBatchIndexingEnabled() {
-        return batchIndexingEnabled;
+    public boolean isBatchIndexingSupported() {
+        return batchIndexingSupported;
     }
 
     public static final Setting<Boolean> LOGSDB_ROUTE_ON_SORT_FIELDS = Setting.boolSetting(
@@ -1132,7 +1129,10 @@ public final class IndexSettings {
     );
 
     /**
-     * Per-index switch for batch indexing. Defaults to {@code true} for strictly columnar index modes. Time series indices default
+     * Per-index switch for converting the XContent (e.g. JSON) items of a {@code _bulk} request into a batch on the coordinator.
+     * It does not affect bulk requests that already carry pre-built batches, such as those of the OTLP endpoint:
+     * those take the batch path on any index that {@link #isBatchIndexingSupported(Settings) supports} it.
+     * Defaults to {@code true} for strictly columnar index modes. Time series indices default
      * to {@code true} when the {@code tsdb_batch_indexing} feature flag is enabled ({@link BatchIndexingEnabled#TSDB_FEATURE_FLAG}),
      * unless the deprecated {@link #TIME_SERIES_BATCH_INDEXING} is explicitly set, in which case they take its value. Time series
      * indices that route on {@link IndexMetadata#INDEX_ROUTING_PATH} rather than {@link IndexMetadata#INDEX_DIMENSIONS} default to
@@ -1149,7 +1149,7 @@ public final class IndexSettings {
      * {@code true} off, so that it doesn't fail index creation.
      */
     public static final Setting<Boolean> BATCH_INDEXING = Setting.boolSetting("index.batch_indexing", settings -> {
-        if (BatchIndexingEnabled.FEATURE_FLAG.isEnabled() == false) {
+        if (isBatchIndexingSupported(settings) == false) {
             return Boolean.FALSE.toString();
         }
         IndexMode mode = IndexSettings.MODE.get(settings);
@@ -1171,10 +1171,12 @@ public final class IndexSettings {
 
         @Override
         public void validate(Boolean value, Map<Setting<?>, Object> settings, boolean isPresent) {
-            // batch indexing reorders the keys of _source, so it can't keep the promise of stored source
+            // the feature flag is checked by validate(value), which runs first
             if (value
-                && settings.get(MODE) == IndexMode.TIME_SERIES
-                && settings.get(INDEX_MAPPER_SOURCE_MODE_SETTING) == SourceFieldMapper.Mode.STORED) {
+                && isBatchIndexingSupported(
+                    (IndexMode) settings.get(MODE),
+                    (SourceFieldMapper.Mode) settings.get(INDEX_MAPPER_SOURCE_MODE_SETTING)
+                ) == false) {
                 throw new IllegalArgumentException(
                     String.format(
                         Locale.ROOT,
@@ -1201,10 +1203,6 @@ public final class IndexSettings {
         if (BatchIndexingEnabled.TSDB_FEATURE_FLAG.isEnabled() == false) {
             return false;
         }
-        // checked before the deprecated setting, because the validator rejects true for stored source
-        if (INDEX_MAPPER_SOURCE_MODE_SETTING.get(settings) == SourceFieldMapper.Mode.STORED) {
-            return false;
-        }
         if (TIME_SERIES_BATCH_INDEXING.exists(settings)) {
             return TIME_SERIES_BATCH_INDEXING.get(settings);
         }
@@ -1217,13 +1215,33 @@ public final class IndexSettings {
     }
 
     /**
-     * Whether an index with the given settings is eligible for batch indexing: the feature flag is on and {@link #BATCH_INDEXING}
-     * resolves to {@code true}. Coordinators use this to decide whether to build a batch, so that their decision matches
-     * {@link #isBatchIndexingEnabled()} on the shard. The cluster-level kill switch is not included because it is node-local and
-     * dynamic; callers check it via {@link BatchIndexingEnabled}.
+     * Whether the XContent items of a {@code _bulk} request targeting an index with the given settings are converted into a batch:
+     * the index {@link #isBatchIndexingSupported(Settings) supports} batch indexing and {@link #BATCH_INDEXING} resolves to
+     * {@code true}. The cluster-level kill switch is not included because it is node-local and dynamic; callers check it via
+     * {@link BatchIndexingEnabled}.
      */
     public static boolean isBatchIndexingEnabled(Settings indexSettings) {
-        return BatchIndexingEnabled.FEATURE_FLAG.isEnabled() && BATCH_INDEXING.get(indexSettings);
+        return isBatchIndexingSupported(indexSettings) && BATCH_INDEXING.get(indexSettings);
+    }
+
+    /**
+     * Whether a batch of documents, built on the coordinator or by the producer of the bulk request, can be indexed into an index
+     * with the given settings through the batch path, regardless of {@link #BATCH_INDEXING}. {@link #BATCH_INDEXING} defaults to
+     * {@code false} and can't be enabled for an index that doesn't support it. The cluster-level kill switch is not included, see
+     * {@link #isBatchIndexingEnabled(Settings)}.
+     */
+    public static boolean isBatchIndexingSupported(Settings indexSettings) {
+        return isBatchIndexingSupported(MODE.get(indexSettings), INDEX_MAPPER_SOURCE_MODE_SETTING.get(indexSettings));
+    }
+
+    /**
+     * The batch indexing feature flag must be on, and time series indices with {@link SourceFieldMapper.Mode#STORED stored} source
+     * are excluded: the batch path rebuilds {@code _source} from the batch schema, which reorders its keys, while stored source
+     * promises to return the original document.
+     */
+    private static boolean isBatchIndexingSupported(IndexMode mode, SourceFieldMapper.Mode sourceMode) {
+        return BatchIndexingEnabled.FEATURE_FLAG.isEnabled()
+            && (mode != IndexMode.TIME_SERIES || sourceMode != SourceFieldMapper.Mode.STORED);
     }
 
     public static final Setting<Boolean> INDEX_DISABLED_BY_DEFAULT = Setting.boolSetting(
@@ -1650,7 +1668,7 @@ public final class IndexSettings {
     private final boolean softDeleteEnabled;
     private volatile long softDeleteRetentionOperations;
     private final boolean es87TSDBCodecEnabled;
-    private final boolean batchIndexingEnabled;
+    private final boolean batchIndexingSupported;
     private final boolean logsdbRouteOnSortFields;
     private final boolean logsdbSortOnHostName;
     private final boolean logsdbAddHostNameField;
@@ -1929,7 +1947,7 @@ public final class IndexSettings {
         indexRouting = IndexRouting.fromIndexMetadata(indexMetadata);
         sourceKeepMode = scopedSettings.get(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING);
         es87TSDBCodecEnabled = scopedSettings.get(TIME_SERIES_ES87TSDB_CODEC_ENABLED_SETTING);
-        batchIndexingEnabled = BatchIndexingEnabled.FEATURE_FLAG.isEnabled() && scopedSettings.get(BATCH_INDEXING);
+        batchIndexingSupported = isBatchIndexingSupported(indexMetadata.getSettings());
         requestCacheEnabled = scopedSettings.get(IndicesRequestCache.INDEX_CACHE_REQUEST_ENABLED_SETTING);
         logsdbRouteOnSortFields = scopedSettings.get(LOGSDB_ROUTE_ON_SORT_FIELDS);
         logsdbSortOnHostName = scopedSettings.get(LOGSDB_SORT_ON_HOST_NAME);

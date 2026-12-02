@@ -41,10 +41,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class ColumNARDocValuesFormatTests extends ESTestCase {
@@ -163,27 +164,34 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         );
     }
 
+    /** What a field reports, by the component of the column that it belongs to, with the skipper and the metadata as components. */
     private static final class DiskUsageTotals implements DocValuesDiskUsage.Visitor {
-        long attributedBytes;
-        long skipperBytes;
-        final Map<String, Long> dataComponents = new HashMap<>();
+        final Map<String, Long> components = new HashMap<>();
 
         @Override
         public void docValuesData(String component, long bytes) {
-            dataComponents.merge(component, bytes, Long::sum);
-            attributedBytes += bytes;
+            components.merge(component, bytes, Long::sum);
         }
 
         @Override
         public void docValuesMetadata(long bytes) {
-            assertThat(bytes, greaterThan(0L));
-            attributedBytes += bytes;
+            components.merge("metadata", bytes, Long::sum);
         }
 
         @Override
         public void docValuesSkipperData(long bytes) {
-            attributedBytes += bytes;
-            skipperBytes += bytes;
+            components.merge("skipper", bytes, Long::sum);
+        }
+
+        /** The components of the column that hold any bytes. */
+        Set<String> written() {
+            final Set<String> written = new TreeSet<>();
+            components.forEach((component, bytes) -> {
+                if (bytes > 0) {
+                    written.add(component);
+                }
+            });
+            return written;
         }
     }
 
@@ -203,47 +211,74 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         }
     }
 
+    /** The file that each component of a column is written to. */
+    private static final Map<String, String> COMPONENT_FILES = Map.of(
+        "data",
+        ColumNARDocValuesFormat.DATA_EXTENSION,
+        "addressing",
+        ColumNARDocValuesFormat.ADDRESSING_EXTENSION,
+        "lengths",
+        ColumNARDocValuesFormat.LENGTHS_EXTENSION,
+        "navigation",
+        ColumNARDocValuesFormat.NAVIGATION_EXTENSION,
+        "skipper",
+        ColumNARDocValuesFormat.SKIP_EXTENSION,
+        "metadata",
+        ColumNARDocValuesFormat.META_EXTENSION
+    );
+
     /**
-     * Every byte of the files is either framing, which no column owns, or part of one column. So the sizes the metadata
-     * reports must be exactly the size of the files less their headers, their footers, and the marker that ends the
-     * metadata. Anything that is counted twice, or not at all, makes them differ.
+     * The components that each column writes, which is also what the fixture is meant to give it: the fixed-width plain column has
+     * no lengths and no slot addressing, and the multi-slot one has both. Navigation holds the tables that locate chunks and blocks,
+     * and is empty when they locate them by a fixed stride.
+     */
+    private static final Map<String, Set<String>> EXPECTED_COMPONENTS = Map.of(
+        "long_dense",
+        Set.of("data", "metadata", "skipper"),
+        "long_sparse",
+        Set.of("addressing", "data", "metadata", "skipper"),
+        "string_few_terms",
+        Set.of("data", "metadata", "skipper"),
+        PLAIN_VARIABLE_FIELD,
+        Set.of("addressing", "data", "lengths", "metadata", "navigation", "skipper"),
+        PLAIN_FIXED_FIELD,
+        Set.of("data", "metadata", "skipper")
+    );
+
+    /**
+     * Every byte of the files is either framing, which no column owns, or part of one column. So each component, summed over
+     * the columns, must be exactly its file less the header and the footer, and less the marker that ends the metadata for the
+     * metadata. A part that is counted twice or not at all makes the sum differ, and so does one filed under the wrong component,
+     * which a total over all the files would not show.
      */
     public void testVisitDiskUsageAccountsForEveryByteOfTheFiles() throws IOException {
         try (Directory dir = newDirectory()) {
             final ColumNARDocValuesFormat format = writeColumns(dir);
             withDiskUsage(dir, format, (segment, diskUsage) -> {
-                final DiskUsageTotals totals = new DiskUsageTotals();
+                final Map<String, Long> totals = new HashMap<>();
                 for (String field : COLUMN_FIELDS) {
                     final DiskUsageTotals fieldTotals = new DiskUsageTotals();
                     assertTrue(field, diskUsage.visitDiskUsage(segment.getFieldInfos().fieldInfo(field), fieldTotals));
-                    assertThat(field, fieldTotals.attributedBytes, greaterThan(0L));
-                    if (field.equals(PLAIN_VARIABLE_FIELD)) {
-                        assertThat("the plain column has a skipper", fieldTotals.skipperBytes, greaterThan(0L));
-                        assertThat("the plain column has lengths", fieldTotals.dataComponents.get("lengths"), greaterThan(0L));
-                        assertThat("the plain column has slot addressing", fieldTotals.dataComponents.get("addressing"), greaterThan(0L));
-                    }
-                    if (field.equals(PLAIN_FIXED_FIELD)) {
-                        assertThat("the fixed-width column has values", fieldTotals.dataComponents.get("data"), greaterThan(0L));
-                        assertThat("the fixed-width column has no lengths", fieldTotals.dataComponents.get("lengths"), equalTo(0L));
-                        assertThat(
-                            "the fixed-width column has no slot addressing",
-                            fieldTotals.dataComponents.get("addressing"),
-                            equalTo(0L)
-                        );
-                    }
-                    totals.attributedBytes += fieldTotals.attributedBytes;
+                    assertThat(field, fieldTotals.written(), equalTo(EXPECTED_COMPONENTS.get(field)));
+                    fieldTotals.components.forEach((component, bytes) -> totals.merge(component, bytes, Long::sum));
                 }
 
-                long ownedFileBytes = 0;
-                for (String file : segment.getSegmentInfo().files()) {
-                    final String codec = COLUMN_FILE_CODECS.get(IndexFileNames.getExtension(file));
-                    if (codec != null) {
-                        final long framing = CodecUtil.indexHeaderLength(codec, segmentSuffix(segment)) + CodecUtil.footerLength();
-                        ownedFileBytes += dir.fileLength(file) - framing;
-                    }
+                for (var component : COMPONENT_FILES.entrySet()) {
+                    final String extension = component.getValue();
+                    final String file = IndexFileNames.segmentFileName(
+                        segment.getSegmentInfo().info.name,
+                        segmentSuffix(segment),
+                        extension
+                    );
+                    final long framing = CodecUtil.indexHeaderLength(COLUMN_FILE_CODECS.get(extension), segmentSuffix(segment)) + CodecUtil
+                        .footerLength();
+                    final long endOfMetadataMarker = extension.equals(ColumNARDocValuesFormat.META_EXTENSION) ? Integer.BYTES : 0;
+                    assertThat(
+                        component.getKey() + " against " + file,
+                        totals.get(component.getKey()),
+                        equalTo(dir.fileLength(file) - framing - endOfMetadataMarker)
+                    );
                 }
-                final long endOfMetadataMarker = Integer.BYTES;
-                assertEquals(ownedFileBytes - endOfMetadataMarker, totals.attributedBytes);
             });
         }
     }

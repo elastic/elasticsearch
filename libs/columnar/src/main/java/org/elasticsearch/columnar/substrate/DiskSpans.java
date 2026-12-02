@@ -13,7 +13,9 @@ import org.elasticsearch.columnar.FormatVersion;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The byte ranges of the segment files that a column's metadata locates, gathered to say how much disk the column uses.
@@ -33,14 +35,34 @@ public final class DiskSpans {
         SKIP
     }
 
-    private final List<List<long[]>> ranges = new ArrayList<>(File.values().length);
-    private boolean complete = true;
+    /** The bytes from {@code start} up to, but not including, {@code end}. */
+    private record Range(long start, long end) {}
 
-    public DiskSpans() {
-        for (int i = 0; i < File.values().length; i++) {
-            ranges.add(new ArrayList<>());
+    /** The ranges of one file, which count the bytes that they hold between them once. */
+    private static final class FileRanges {
+        private final List<Range> ranges = new ArrayList<>();
+
+        void add(long offset, long length) {
+            ranges.add(new Range(offset, offset + length));
+        }
+
+        long coveredBytes() {
+            ranges.sort(Comparator.comparingLong(Range::start));
+            long total = 0;
+            long coveredUpTo = Long.MIN_VALUE;
+            for (Range range : ranges) {
+                final long start = Math.max(range.start(), coveredUpTo);
+                if (range.end() > start) {
+                    total += range.end() - start;
+                    coveredUpTo = range.end();
+                }
+            }
+            return total;
         }
     }
+
+    private final Map<File, FileRanges> files = new EnumMap<>(File.class);
+    private boolean complete = true;
 
     /**
      * Adds the range {@code [offset, offset + length)} of {@code file}. A {@code length} that is
@@ -51,7 +73,7 @@ public final class DiskSpans {
         if (length < 0) {
             complete = false;
         } else if (length > 0) {
-            ranges.get(file.ordinal()).add(new long[] { offset, offset + length });
+            files.computeIfAbsent(file, f -> new FileRanges()).add(offset, length);
         }
     }
 
@@ -67,17 +89,7 @@ public final class DiskSpans {
 
     /** The bytes of {@code file} that the ranges added hold, each counted once. */
     public long bytes(File file) {
-        final List<long[]> fileRanges = ranges.get(file.ordinal());
-        fileRanges.sort(Comparator.comparingLong(range -> range[0]));
-        long total = 0;
-        long coveredUpTo = Long.MIN_VALUE;
-        for (long[] range : fileRanges) {
-            final long start = Math.max(range[0], coveredUpTo);
-            if (range[1] > start) {
-                total += range[1] - start;
-                coveredUpTo = range[1];
-            }
-        }
-        return total;
+        final FileRanges ranges = files.get(file);
+        return ranges == null ? 0 : ranges.coveredBytes();
     }
 }

@@ -10,6 +10,7 @@
 package org.elasticsearch.action.admin.indices.diskusage;
 
 import org.apache.lucene.codecs.Codec;
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.PostingsFormat;
@@ -62,12 +63,15 @@ import org.apache.lucene.search.suggest.document.Completion104PostingsFormat;
 import org.apache.lucene.search.suggest.document.SuggestField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.tests.geo.GeoTestUtil;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.FormatVersion;
@@ -572,7 +576,7 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
         long[] luceneValues
     ) throws Exception {
         final StringColumnOptions.Sizes defaultSizes = StringColumnOptions.DEFAULT.sizes();
-        // Small chunks, so that the skip index over the sorted values has far more bytes than the tolerance of the check below.
+        // Small chunks, so that the skip index over the sorted values holds many entries.
         final StringColumnOptions.Sizes smallChunks = new StringColumnOptions.Sizes(
             defaultSizes.valuesPerBlock(),
             ChunkBounds.ofBytes(1024),
@@ -635,18 +639,23 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             long columnarBytes = 0;
             for (var field : stats.getFields().entrySet()) {
                 if (field.getKey().startsWith("columnar_")) {
-                    assertThat(field.getKey(), field.getValue().getDocValuesBytes(), greaterThan(0L));
                     assertThat(field.getKey(), field.getValue().getDocValuesSkipperBytes(), equalTo(0L));
                     columnarBytes += field.getValue().getDocValuesBytes();
                 }
             }
+            final String[] columnarExtensions = { "cnd", "cnm", "cns", "cna", "cnl", "cnn" };
+            final long columnarFileBytes = formatFileBytes(dir, columnarFormat, columnarExtensions);
+            // What no column owns is the header and the footer of each file, and the marker that ends the metadata.
+            final long endOfMetadataMarker = Integer.BYTES;
             assertThat(
-                "the skip index is far larger than the tolerance, so it cannot go unreported",
-                formatFileBytes(dir, columnarFormat, "cns"),
-                greaterThan(2048L)
+                columnarBytes,
+                equalTo(columnarFileBytes - framingBytes(dir, columnarFormat, columnarExtensions) - endOfMetadataMarker)
             );
-            final long columnarFileBytes = formatFileBytes(dir, columnarFormat, "cnd", "cnm", "cns", "cna", "cnl", "cnn");
-            assertUnattributedBytes(columnarFileBytes, columnarBytes, 1024);
+            assertThat(
+                "the skip index is written",
+                formatFileBytes(dir, columnarFormat, "cns"),
+                greaterThan(framingBytes(dir, columnarFormat, "cns"))
+            );
             return new ColumnarUsage(columnarFileBytes, columnarBytes);
         }
     }
@@ -659,6 +668,29 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             }
         }
         return bytes;
+    }
+
+    /** The bytes of those files of {@code format} that no field owns, which are their headers and their footers. */
+    private static long framingBytes(Directory dir, DocValuesFormat format, String... extensions) throws IOException {
+        long bytes = 0;
+        for (String file : dir.listAll()) {
+            if (file.contains("_" + format.getName() + "_") && List.of(extensions).contains(IndexFileNames.getExtension(file))) {
+                bytes += indexHeaderLength(dir, file) + CodecUtil.footerLength();
+            }
+        }
+        return bytes;
+    }
+
+    /** The length of the index header at the start of {@code file}, which is read from the file as its codec name and suffix vary. */
+    private static long indexHeaderLength(Directory dir, String file) throws IOException {
+        try (IndexInput in = dir.openInput(file, IOContext.READONCE)) {
+            CodecUtil.readBEInt(in);
+            in.readString();
+            CodecUtil.readBEInt(in);
+            in.skipBytes(StringHelper.ID_LENGTH);
+            in.skipBytes(Byte.toUnsignedInt(in.readByte()));
+            return in.getFilePointer();
+        }
     }
 
     /** Headers, footers and end markers belong to no field, so the files hold slightly more than the fields report. */

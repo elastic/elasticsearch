@@ -204,6 +204,11 @@ public class ExternalFieldExtractOperatorTests extends AsyncOperatorTestCase {
             .entry("extract_cpu_nanos", nonNegativeIntOrLong());
     }
 
+    public void testStatusAcceptsNanosAboveIntRange() {
+        long nanos = Integer.MAX_VALUE + randomLongBetween(1, Integer.MAX_VALUE);
+        assertOperatorStatus(new ExternalFieldExtractOperator.Status(0, 0, nanos, 0, nanos, nanos), List.of(), List.of());
+    }
+
     public void testReshapeAndExtract() {
         try (SourceExtractors registry = new SourceExtractors()) {
             int idA = registry.register(new IntListExtractor(new int[] { 100, 101, 102, 103 }));

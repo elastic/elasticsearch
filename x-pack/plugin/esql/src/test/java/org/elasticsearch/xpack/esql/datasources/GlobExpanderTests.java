@@ -2829,6 +2829,19 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals("a stray file means month is not a partition column", 5, result.fileCount());
     }
 
+    /** Plain folders bind no Hive columns, so a partition hint cannot narrow a bare-star listing. */
+    public void testBareStarGlobOverPlainLayoutIgnoresPartitionHint() throws IOException {
+        List<StorageEntry> tree = List.of(
+            entry("s3://bucket/data/2020/06/a.parquet", 100),
+            entry("s3://bucket/data/2025/07/b.parquet", 100)
+        );
+        var hints = List.of(hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2025));
+
+        FileList result = GlobExpander.expand(BARE_STAR_GLOB, new TreeStubProvider(tree), hints, HIVE_ON, MAX, MAX);
+
+        assertEquals(List.of("s3://bucket/data/2020/06/a.parquet", "s3://bucket/data/2025/07/b.parquet"), paths(result));
+    }
+
     /**
      * Integer {@code month == 6} leaves {@code month=*}. Both {@code month=6} and {@code month=06} typed-match.
      */

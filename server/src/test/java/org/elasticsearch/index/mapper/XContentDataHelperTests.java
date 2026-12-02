@@ -349,6 +349,29 @@ public class XContentDataHelperTests extends ESTestCase {
         assertThat(made[0], equalTo(1));
     }
 
+    /**
+     * Whether a part is parsed depends on how it was stored, not on what it holds: a single scalar that a mapper stored as XContent, as
+     * {@link XContentDataHelper#encodeXContentBuilder} does for a value that it keeps whole, is parsed, so the configuration is made for it.
+     */
+    public void testWriteMergedMakesTheParserConfigurationForAScalarStoredAsXContent() throws IOException {
+        String scalar = randomAlphaOfLength(5);
+        XContentType xContentType = randomFrom(XContentType.values());
+        XContentBuilder stored = XContentFactory.contentBuilder(xContentType);
+        stored.value(scalar);
+        int[] made = new int[1];
+
+        XContentBuilder destination = XContentFactory.contentBuilder(xContentType);
+        destination.startObject();
+        XContentDataHelper.writeMerged(() -> {
+            made[0]++;
+            return XContentParserConfiguration.EMPTY;
+        }, destination, "foo", List.of(XContentDataHelper.encodeXContentBuilder(stored)));
+        destination.endObject();
+
+        assertEquals(scalar, XContentHelper.convertToMap(BytesReference.bytes(destination), false, xContentType).v2().get("foo"));
+        assertThat(made[0], equalTo(1));
+    }
+
     private Map<String, Object> writeMergedWithSupplier(Supplier<XContentParserConfiguration> parserConfig, Object first, Object second)
         throws IOException {
         var xContentType = randomFrom(XContentType.values());

@@ -209,12 +209,13 @@ public final class XContentDataHelper {
 
     /**
      * Like {@link #writeMerged(XContentParserConfiguration, XContentBuilder, String, List)}, but takes the configuration from a supplier
-     * that is only called for a part that is itself encoded as an object or an array, which is parsed, so that a filter applies and an
-     * array is flattened into the result. A part that is a single scalar is written as it is, without it. Several scalar parts are
-     * merged into an array that is written without the configuration too, as the array is assembled here and not parsed. Only a part that
-     * holds an array or an object as a whole is parsed, so a field whose value is stored as one array still needs it. A configuration that
-     * filters can be costly to make, so the caller can avoid making it when there is nothing to parse. The supplier should return the
-     * same configuration every time, as it is called once for each part that is parsed.
+     * that is only called for a part that is stored as XContent, which is parsed, so that a filter applies and an array is flattened into
+     * the result. Whether a part is parsed depends on how it was stored, not on what it holds: a part stored in one of the dedicated
+     * scalar encodings of {@link #encodeToken} is written as it is, without the configuration, and several of them are merged into an
+     * array that is assembled here, not parsed. A part stored as XContent, as {@link #encodeXContentBuilder} does for a value that a mapper
+     * keeps whole, is parsed whatever it holds, even a single scalar. A configuration that filters can be costly to make, so the caller
+     * can avoid making it when there is nothing to parse. The supplier should return the same configuration every time, as it is called
+     * once for each part that is parsed.
      */
     static void writeMerged(
         Supplier<XContentParserConfiguration> parserConfig,

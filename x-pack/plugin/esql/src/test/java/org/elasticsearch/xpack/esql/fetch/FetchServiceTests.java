@@ -363,6 +363,30 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     /**
+     * A response sends the peak memory of the query in a response header too, which an error goes back with when the response
+     * fails to serialize.
+     */
+    public void testAResponseSendsThePeakMemoryInAHeaderToo() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        long bytes = chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, newTask(), computeExecutor(), PlannerSettings.DEFAULTS, future.map(fetched -> {
+            usage.set(FailedComputeUsageHeader.take(threadContext));
+            return fetched;
+        }));
+        try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
+            assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+            assertThat(usage.get().peakMemoryBytes(), equalTo(fetched.info().peakMemoryBytes()));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
      * Charges the returned number of bytes through each search context that opens from now on.
      */
     private long chargeEachSearchContext() {

@@ -120,6 +120,8 @@ public final class QueryFetchClient {
             @Override
             public void onResponse(FetchResponse response) {
                 try {
+                    // the response carries the peak memory too, the node sends the header in case the response fails to send
+                    FailedComputeUsageHeader.take(threadContext);
                     drivers.onResponse(response.completionInfo());
                 } finally {
                     scope.fetchContexts().freedByTheirNode(freedByTheNode(shards));

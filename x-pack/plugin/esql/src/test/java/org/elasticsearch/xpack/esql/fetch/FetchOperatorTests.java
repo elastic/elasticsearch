@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.fetch;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
@@ -20,6 +21,10 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreaker.Durability;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -86,6 +91,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * The coordinator's fetch over transport. The operator sends its requests through {@link QueryFetchClient} and
@@ -260,6 +266,54 @@ public class FetchOperatorTests extends ComputeTestCase {
         expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(10)));
         assertThat(drivers.completed, hasSize(1));
         assertThat(drivers.completed.getFirst().peakMemoryBytes(), equalTo(node.failedPeakMemoryBytes));
+        assertThat(left.get(), equalTo(DriverCompletionInfo.EMPTY));
+        assertBusy(() -> assertThat(queryScheduler.queries(), equalTo(0)));
+    }
+
+    /**
+     * A response that trips the breaker of its node while it is serialized goes back as an error, with the peak memory in its
+     * header.
+     */
+    public void testAResponseThatFailsToSendReportsItsPeakMemory() throws Exception {
+        DataNode node = dataNodes.get(1);
+        node.peakMemoryBytes = between(1, 1000);
+        node.responseBreaker = new NoopCircuitBreaker("tripping") {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                throw new CircuitBreakingException("tripped by [" + label + "]", bytes, 0, Durability.TRANSIENT);
+            }
+        };
+        ThreadContext threadContext = threadPool.getThreadContext();
+        AtomicReference<DriverCompletionInfo> left = new AtomicReference<>();
+        PlainActionFuture<FetchResponse> future = new PlainActionFuture<>();
+        fetchOneShard(node, origins.get(2), future.delegateResponse((l, e) -> {
+            left.set(FailedComputeUsageHeader.take(threadContext));
+            l.onFailure(e);
+        }));
+        Exception e = expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(10)));
+        assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+        assertThat(drivers.completed, hasSize(1));
+        assertThat(drivers.completed.getFirst().peakMemoryBytes(), equalTo(node.peakMemoryBytes));
+        assertThat(left.get(), equalTo(DriverCompletionInfo.EMPTY));
+        assertBusy(() -> assertThat(queryScheduler.queries(), equalTo(0)));
+    }
+
+    /**
+     * The peak memory a response also sends in its header doesn't stay in the response headers, which would reach the client.
+     */
+    public void testAResponseLeavesNoPeakMemoryHeader() throws Exception {
+        DataNode node = dataNodes.get(1);
+        node.peakMemoryBytes = between(1, 1000);
+        ThreadContext threadContext = threadPool.getThreadContext();
+        AtomicReference<DriverCompletionInfo> left = new AtomicReference<>();
+        PlainActionFuture<List<Page>> future = new PlainActionFuture<>();
+        fetchOneShard(node, origins.get(2), future.map(response -> {
+            left.set(FailedComputeUsageHeader.take(threadContext));
+            return response.takePages();
+        }));
+        future.actionGet(TimeValue.timeValueSeconds(10)).forEach(Page::releaseBlocks);
+        assertThat(drivers.completed, hasSize(1));
+        assertThat(drivers.completed.getFirst().peakMemoryBytes(), equalTo(node.peakMemoryBytes));
         assertThat(left.get(), equalTo(DriverCompletionInfo.EMPTY));
         assertBusy(() -> assertThat(queryScheduler.queries(), equalTo(0)));
     }
@@ -648,6 +702,10 @@ public class FetchOperatorTests extends ComputeTestCase {
         private volatile boolean rejects;
         /** The peak memory its rejections report. */
         private volatile long failedPeakMemoryBytes;
+        /** The peak memory its responses report, in the response and in its header, like {@link FetchService}. */
+        private volatile long peakMemoryBytes;
+        /** Charged for its serialized responses, if set. */
+        private volatile CircuitBreaker responseBreaker;
 
         DataNode(String name) {
             this.name = name;
@@ -698,7 +756,13 @@ public class FetchOperatorTests extends ComputeTestCase {
             }
             FetchResponse response = respond(request);
             try {
-                channel.sendResponse(response);
+                if (peakMemoryBytes > 0) {
+                    FailedComputeUsageHeader.write(
+                        threadPool.getThreadContext(),
+                        DriverCompletionInfo.EMPTY.withPeakMemory(peakMemoryBytes)
+                    );
+                }
+                channel.sendResponse(response, responseBreaker);
             } finally {
                 response.decRef();
             }
@@ -723,7 +787,7 @@ public class FetchOperatorTests extends ComputeTestCase {
             }
             DriverCompletionInfo completionInfo = DriverCompletionInfo.EMPTY.withAdditionalWarnings(
                 List.of(EVERY_NODE_WARNING, warningOf(name))
-            );
+            ).withPeakMemory(peakMemoryBytes);
             return new FetchResponse(pages, completionInfo, TOOK_NANOS, SETUP_NANOS);
         }
     }

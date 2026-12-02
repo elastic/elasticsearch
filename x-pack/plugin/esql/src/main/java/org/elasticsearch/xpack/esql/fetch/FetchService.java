@@ -546,6 +546,8 @@ public final class FetchService {
                 TimeValue.timeValueNanos(response.tookNanos())
             );
             try {
+                // a response that trips the breaker while it is serialized goes back as an error, which carries the header
+                writePeakMemory();
                 ActionListener.respondAndRelease(listener, response);
             } finally {
                 release();
@@ -581,10 +583,7 @@ public final class FetchService {
          */
         private void fail(Exception e) {
             try {
-                FailedComputeUsageHeader.write(
-                    transportService.getThreadPool().getThreadContext(),
-                    DriverCompletionInfo.EMPTY.withPeakMemory(part.peakMemoryBytes())
-                );
+                writePeakMemory();
             } finally {
                 try {
                     listener.onFailure(e);
@@ -592,6 +591,13 @@ public final class FetchService {
                     release();
                 }
             }
+        }
+
+        private void writePeakMemory() {
+            FailedComputeUsageHeader.write(
+                transportService.getThreadPool().getThreadContext(),
+                DriverCompletionInfo.EMPTY.withPeakMemory(part.peakMemoryBytes())
+            );
         }
 
         /**

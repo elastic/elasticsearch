@@ -109,8 +109,9 @@ public class KMeansFloatVectorValuesTests extends ESTestCase {
 
     public void testOnHeapPollsEveryInterval() throws IOException {
         int dims = randomIntBetween(1, 32);
-        List<float[]> vectors = new ArrayList<>();
-        for (int i = 0; i < randomIntBetween(1, 3_000); i++) {
+        int numVectors = randomIntBetween(ABORT_CHECK_INTERVAL + 1, 3 * ABORT_CHECK_INTERVAL);
+        List<float[]> vectors = new ArrayList<>(numVectors);
+        for (int i = 0; i < numVectors; i++) {
             vectors.add(VectorTestUtils.randomFloatVector(dims));
         }
         AtomicInteger polls = new AtomicInteger();

@@ -11,16 +11,19 @@ package org.elasticsearch.index.codec.vectors.diskbbq;
 
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.OneMergeWrappingMergePolicy;
 import org.apache.lucene.index.SerialMergeScheduler;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.TopDocs;
@@ -55,14 +58,10 @@ import static org.hamcrest.Matchers.not;
  * Verifies that a running DiskBBQ merge reacts to {@code OneMerge#isAborted()} the way an IndexWriter close or a
  * stateless primary relocation needs it to: an abort raised at any of the polls made from the IVF merge code stops the
  * merge without leaving temp files, partial segments or a broken index behind, and the index can be merged again
- * afterwards.
+ * afterward.
  * <p>
- * The format under test is ESNext DiskBBQ or ESNext ASH over float vectors, with the parameters randomized the same
- * way the format tests do it. The other DiskBBQ writers share the merge path of {@link IVFVectorsWriter} and differ
- * only in their postings pass.
- * <p>
- * Merges are wrapped the same way {@code IndexEngine} wraps them in stateless, with an {@code isAborted()} override,
- * so the polls counted here are exactly the ones through which a relocation-triggered abort takes effect.
+ * The format under test is ESNext DiskBBQ with float or byte vectors, or ESNext ASH with float vectors, with the
+ * parameters randomized the same way the format tests do it.
  */
 public class DiskBBQMergeAbortTests extends ESTestCase {
 
@@ -83,13 +82,11 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
      * index is left in a clean state.
      */
     public void testMergeAbort() throws IOException {
+        VectorEncoding encoding = randomFrom(VectorEncoding.values());
         int dims = randomIntBetween(16, 32);
-        KnnVectorsFormat format = randomFormat();
-        logger.info("merge abort test with {} dims and format {}", dims, format);
-        float[][] vectors = new float[NUM_DOCS][];
-        for (int i = 0; i < NUM_DOCS; i++) {
-            vectors[i] = VectorTestUtils.randomFloatVector(dims);
-        }
+        KnnVectorsFormat format = randomFormat(encoding);
+        logger.info("merge abort test with {} vectors of {} dims and format {}", encoding, dims, format);
+        TestVectors vectors = TestVectors.random(encoding, NUM_DOCS, dims);
 
         AbortingMergePolicy dryRun = new AbortingMergePolicy(Long.MAX_VALUE);
         try (Directory dir = newDirectory(); IndexWriter writer = newIndexWriter(dir, format, vectors)) {
@@ -138,12 +135,12 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
 
     /**
      * Builds the format with the small cluster sizes the format tests use, so the merged segment has several clusters
-     * and usually a second level.
+     * and usually a second level. ASH only merges float vectors natively, so byte vectors always get the DiskBBQ format.
      */
-    private static KnnVectorsFormat randomFormat() {
-        int vectorsPerCluster = randomIntBetween(MIN_VECTORS_PER_CLUSTER, 2 * MIN_VECTORS_PER_CLUSTER - 1);
+    private static KnnVectorsFormat randomFormat(VectorEncoding encoding) {
+        int vectorsPerCluster = randomIntBetween(MIN_VECTORS_PER_CLUSTER, 2 * MIN_VECTORS_PER_CLUSTER);
         int centroidsPerParentCluster = randomIntBetween(MIN_CENTROIDS_PER_PARENT_CLUSTER, 7);
-        if (randomBoolean()) {
+        if (encoding == VectorEncoding.FLOAT32 && randomBoolean()) {
             return new ESNextDiskASHVectorsFormat(vectorsPerCluster, centroidsPerParentCluster, null);
         }
         boolean precondition = randomBoolean();
@@ -154,7 +151,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
             randomFrom(QuantEncoding.values()),
             vectorsPerCluster,
             centroidsPerParentCluster,
-            DenseVectorFieldMapper.ElementType.FLOAT,
+            encoding == VectorEncoding.BYTE ? DenseVectorFieldMapper.ElementType.BYTE : DenseVectorFieldMapper.ElementType.FLOAT,
             false,
             null,
             1,
@@ -167,17 +164,17 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     /**
      * Indexes {@code vectors} into {@link #NUM_SEGMENTS} segments.
      */
-    private static IndexWriter newIndexWriter(Directory dir, KnnVectorsFormat format, float[][] vectors) throws IOException {
+    private static IndexWriter newIndexWriter(Directory dir, KnnVectorsFormat format, TestVectors vectors) throws IOException {
         IndexWriterConfig config = indexWriterConfig(format);
         config.setMergePolicy(NoMergePolicy.INSTANCE);
         // only the explicit flushes below create segments
-        config.setMaxBufferedDocs(vectors.length + 1);
+        config.setMaxBufferedDocs(vectors.size() + 1);
         config.setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         IndexWriter writer = new IndexWriter(dir, config);
-        int docsPerSegment = vectors.length / NUM_SEGMENTS;
-        for (int i = 0; i < vectors.length; i++) {
+        int docsPerSegment = vectors.size() / NUM_SEGMENTS;
+        for (int i = 0; i < vectors.size(); i++) {
             Document document = new Document();
-            document.add(new KnnFloatVectorField(VECTOR_FIELD, vectors[i], VectorSimilarityFunction.EUCLIDEAN));
+            document.add(vectors.field(i));
             writer.addDocument(document);
             if ((i + 1) % docsPerSegment == 0) {
                 writer.flush();
@@ -198,20 +195,86 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
         return config;
     }
 
-    private static void assertMergedAndSearchable(IndexWriter writer, float[][] vectors) throws IOException {
+    private static void assertMergedAndSearchable(IndexWriter writer, TestVectors vectors) throws IOException {
         try (DirectoryReader reader = DirectoryReader.open(writer)) {
             assertEquals(1, reader.leaves().size());
-            LeafReader leaf = reader.leaves().get(0).reader();
-            assertEquals(vectors.length, leaf.getFloatVectorValues(VECTOR_FIELD).size());
-            TopDocs topDocs = leaf.searchNearestVectors(
-                VECTOR_FIELD,
-                vectors[0],
-                10,
-                AcceptDocs.fromLiveDocs(leaf.getLiveDocs(), leaf.maxDoc()),
-                Integer.MAX_VALUE
-            );
+            vectors.assertSearchable(reader.leaves().get(0).reader());
+        }
+    }
+
+    /**
+     * The vectors of one run in the encoding under test. The encoding is decided once, in {@link #random}; everything
+     * else reads the vectors through this interface.
+     */
+    private sealed interface TestVectors permits FloatVectors, ByteVectors {
+
+        int size();
+
+        IndexableField field(int ord);
+
+        /** The segment holds every vector and a search for the first one returns hits. */
+        void assertSearchable(LeafReader leaf) throws IOException;
+
+        static TestVectors random(VectorEncoding encoding, int numDocs, int dims) {
+            return switch (encoding) {
+                case FLOAT32 -> {
+                    float[][] vectors = new float[numDocs][];
+                    for (int i = 0; i < numDocs; i++) {
+                        vectors[i] = VectorTestUtils.randomFloatVector(dims);
+                    }
+                    yield new FloatVectors(vectors);
+                }
+                case BYTE -> {
+                    byte[][] vectors = new byte[numDocs][];
+                    for (int i = 0; i < numDocs; i++) {
+                        vectors[i] = VectorTestUtils.randomByteVector(dims);
+                    }
+                    yield new ByteVectors(vectors);
+                }
+            };
+        }
+    }
+
+    private record FloatVectors(float[][] vectors) implements TestVectors {
+        @Override
+        public int size() {
+            return vectors.length;
+        }
+
+        @Override
+        public IndexableField field(int ord) {
+            return new KnnFloatVectorField(VECTOR_FIELD, vectors[ord], VectorSimilarityFunction.EUCLIDEAN);
+        }
+
+        @Override
+        public void assertSearchable(LeafReader leaf) throws IOException {
+            assertEquals(size(), leaf.getFloatVectorValues(VECTOR_FIELD).size());
+            TopDocs topDocs = leaf.searchNearestVectors(VECTOR_FIELD, vectors[0], 10, acceptAll(leaf), Integer.MAX_VALUE);
             assertThat(topDocs.scoreDocs.length, greaterThan(0));
         }
+    }
+
+    private record ByteVectors(byte[][] vectors) implements TestVectors {
+        @Override
+        public int size() {
+            return vectors.length;
+        }
+
+        @Override
+        public IndexableField field(int ord) {
+            return new KnnByteVectorField(VECTOR_FIELD, vectors[ord], VectorSimilarityFunction.EUCLIDEAN);
+        }
+
+        @Override
+        public void assertSearchable(LeafReader leaf) throws IOException {
+            assertEquals(size(), leaf.getByteVectorValues(VECTOR_FIELD).size());
+            TopDocs topDocs = leaf.searchNearestVectors(VECTOR_FIELD, vectors[0], 10, acceptAll(leaf), Integer.MAX_VALUE);
+            assertThat(topDocs.scoreDocs.length, greaterThan(0));
+        }
+    }
+
+    private static AcceptDocs acceptAll(LeafReader leaf) {
+        return AcceptDocs.fromLiveDocs(leaf.getLiveDocs(), leaf.maxDoc());
     }
 
     /**

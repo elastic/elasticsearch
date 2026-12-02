@@ -565,7 +565,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         }
         materializeRawElements();
         PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
-        Arrays.fill(elemVar, 0, elemCount, null);
+        elemLevel.finish(elemCount);
 
         arrayDepth--;
 
@@ -591,7 +591,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         for (int i = 0; i < elemCount; i++) {
             elements[i] = (Utf8Value) elemVar[i];
         }
-        Arrays.fill(elemVar, 0, elemCount, null);
+        elemLevel.finish(elemCount);
         arrayDepth--;
         floatElements = false;
         int colIdx = row.utf8StringArrayField(arrayFieldName, elements);
@@ -627,7 +627,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private void writeKvEndArray() {
         materializeRawElements();
         PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
-        Arrays.fill(elemVar, 0, elemCount, null);
+        elemLevel.finish(elemCount);
 
         arrayDepth--;
         popArrayState();

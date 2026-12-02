@@ -13,7 +13,7 @@ import org.elasticsearch.test.ESTestCase;
 
 public class EscfArrayAccumulatorsTests extends ESTestCase {
 
-    public void testEachDepthKeepsItsLevel() {
+    public void testEachDepthHasItsOwnReusedBuffers() {
         EscfArrayAccumulators accumulators = new EscfArrayAccumulators();
         EscfArrayAccumulators.Level top = accumulators.level(0);
         EscfArrayAccumulators.Level deep = accumulators.level(9);
@@ -23,7 +23,7 @@ public class EscfArrayAccumulatorsTests extends ESTestCase {
         assertSame(deep, accumulators.level(9));
     }
 
-    public void testGrowKeepsElements() {
+    public void testGrowDoublesAndKeepsElements() {
         EscfArrayAccumulators.Level level = new EscfArrayAccumulators().level(0);
         int capacity = level.types.length;
         Object element = new Object();
@@ -37,6 +37,31 @@ public class EscfArrayAccumulatorsTests extends ESTestCase {
         assertEquals(7, level.types[capacity - 1]);
         assertEquals(42, level.numerics[capacity - 1]);
         assertSame(element, level.vars[capacity - 1]);
+    }
+
+    public void testFinishClearsElementsAndKeepsBuffersUpToTheCap() {
+        EscfArrayAccumulators.Level level = new EscfArrayAccumulators().level(0);
+        while (level.types.length < EscfArrayAccumulators.MAX_RETAINED_CAPACITY) {
+            level.grow();
+        }
+        byte[] types = level.types;
+        level.vars[0] = new Object();
+        level.vars[level.vars.length - 1] = new Object();
+        level.finish(level.vars.length);
+        assertSame(types, level.types);
+        assertNull(level.vars[0]);
+        assertNull(level.vars[level.vars.length - 1]);
+    }
+
+    public void testFinishReplacesBuffersPastTheCap() {
+        EscfArrayAccumulators.Level level = new EscfArrayAccumulators().level(0);
+        while (level.types.length <= EscfArrayAccumulators.MAX_RETAINED_CAPACITY) {
+            level.grow();
+        }
+        level.finish(level.vars.length);
+        assertEquals(EscfArrayAccumulators.INITIAL_CAPACITY, level.types.length);
+        assertEquals(EscfArrayAccumulators.INITIAL_CAPACITY, level.numerics.length);
+        assertEquals(EscfArrayAccumulators.INITIAL_CAPACITY, level.vars.length);
     }
 
     public void testClearDropsElementsAtEveryDepth() {

@@ -18,7 +18,9 @@ import java.util.Arrays;
  */
 final class EscfArrayAccumulators {
 
-    private static final int INITIAL_CAPACITY = 16;
+    static final int INITIAL_CAPACITY = 16;
+    /** Larger buffers are dropped when their array finishes, which bounds what is retained between arrays. */
+    static final int MAX_RETAINED_CAPACITY = 1024;
 
     static final class Level {
         byte[] types = new byte[INITIAL_CAPACITY];
@@ -30,6 +32,16 @@ final class EscfArrayAccumulators {
             types = Arrays.copyOf(types, newCap);
             numerics = Arrays.copyOf(numerics, newCap);
             vars = Arrays.copyOf(vars, newCap);
+        }
+
+        void finish(int count) {
+            if (types.length > MAX_RETAINED_CAPACITY) {
+                types = new byte[INITIAL_CAPACITY];
+                numerics = new long[INITIAL_CAPACITY];
+                vars = new Object[INITIAL_CAPACITY];
+            } else {
+                Arrays.fill(vars, 0, count, null);
+            }
         }
     }
 

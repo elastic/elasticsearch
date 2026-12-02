@@ -700,16 +700,33 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             {"data":[[1,"two"],[true,null]]}""");
     }
 
-    public void testArraysReuseElementBuffersOfLongerArraysOfOtherTypes() throws IOException {
+    public void testReusedBuffersDoNotLeakIntoShorterArraysOfOtherTypes() throws IOException {
         String longArray = IntStream.range(0, 40).mapToObj(Integer::toString).collect(Collectors.joining(",", "[", "]"));
         assertSameOutputAllSourceShapes("{\"a\":" + longArray + ",\"m\":[[1,2,3],[\"x\",{\"k\":[4,5]}]],\"b\":[\"p\",\"q\"]}", """
             {"a":["s","t"],"m":[[true]],"b":[1.5]}""", """
             {"a":[2.5],"m":[],"b":["r"]}""");
     }
 
-    public void testArraysAfterAWalkThatFailedInAnArray() throws IOException {
-        assertSameOutputAllSourceShapes("{\"a\":[1,2,3,[\"x\"," + nestedObjectJson(65, 1) + "]]}", """
-            {"a":[4],"m":[["y"]]}""");
+    public void testReplacingBuffersPastTheCapDoesNotAffectLaterArrays() throws IOException {
+        String longArray = IntStream.range(0, EscfArrayAccumulators.MAX_RETAINED_CAPACITY + 1)
+            .mapToObj(Integer::toString)
+            .collect(Collectors.joining(",", "[", "]"));
+        assertSameOutputAllSourceShapes("{\"a\":" + longArray + ",\"m\":[[\"x\"]," + longArray + "]}", """
+            {"a":["s",1],"m":[[true],["t"]]}""");
+    }
+
+    public void testFailedWalkMidArrayDoesNotLeakIntoLaterArrays() throws IOException {
+        assumeTrue("arrays are accumulated by the direct walk only on the simdjson path", EscfEncoder.isSimdEnabled());
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            expectThrows(Exception.class, () -> encoder.parseToScratch(new BytesArray("""
+                {"a":["x",["y","bad\\qescape"]]}"""), XContentType.JSON, LeafSink.NO_OP));
+            String json = """
+                {"a":["z"],"m":[["w"]]}""";
+            encoder.addDocument(new BytesArray(json), XContentType.JSON, 0);
+            try (EscfBatch batch = encoder.buildPartition(0)) {
+                assertEquals(asMap(json), reconstruct(batch, 0));
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

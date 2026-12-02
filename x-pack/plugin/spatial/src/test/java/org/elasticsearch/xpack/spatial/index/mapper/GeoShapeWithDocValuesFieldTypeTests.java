@@ -16,12 +16,17 @@ import org.elasticsearch.common.geo.GeoFormatterFactory;
 import org.elasticsearch.common.geo.GeometryNormalizer;
 import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.geo.SimpleVectorTileFormatter;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.Line;
 import org.elasticsearch.geometry.LinearRing;
+import org.elasticsearch.geometry.MultiLine;
+import org.elasticsearch.geometry.MultiPoint;
+import org.elasticsearch.geometry.MultiPolygon;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.Polygon;
+import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.geometry.utils.StandardValidator;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.geometry.utils.WellKnownText;
@@ -31,13 +36,16 @@ import org.elasticsearch.index.mapper.FieldTypeTestCase;
 import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
+import org.elasticsearch.index.mapper.NestedLookup;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
 import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
 import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
+import org.elasticsearch.search.aggregations.bucket.geogrid.GeoTileUtils;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
+import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xpack.vectortile.SpatialGeometryFormatterExtension;
 import org.elasticsearch.xpack.vectortile.feature.FeatureFactory;
@@ -47,10 +55,12 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
 
@@ -338,19 +348,21 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
     }
 
     public void testFetchVectorTileFromDocValues() throws IOException {
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomPoint());
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomMultiPoint(false));
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomRectangle());
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomLine(false));
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomMultiLine(false));
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomPolygon(false));
-        fetchVectorTileFromDocValues(GeometryTestUtils.randomMultiPolygon(false));
+        fetchVectorTileFromDocValues(randomMercatorPoint(), true);
+        fetchVectorTileFromDocValues(new MultiPoint(randomList(1, 10, GeoShapeWithDocValuesFieldTypeTests::randomMercatorPoint)), true);
+        fetchVectorTileFromDocValues(GeometryTestUtils.randomRectangle(), false);
+        fetchVectorTileFromDocValues(GeometryTestUtils.randomLine(false), false);
+        fetchVectorTileFromDocValues(GeometryTestUtils.randomMultiLine(false), false);
+        fetchVectorTileFromDocValues(GeometryTestUtils.randomPolygon(false), false);
+        fetchVectorTileFromDocValues(GeometryTestUtils.randomMultiPolygon(false), false);
     }
 
-    private void fetchVectorTileFromDocValues(Geometry geometry) throws IOException {
+    private void fetchVectorTileFromDocValues(Geometry geometry, boolean expectFeatures) throws IOException {
+        // Render the tile holding a vertex, so the geometry contributes to it
+        final Point vertex = anyVertex(geometry);
         final int z = randomIntBetween(1, 10);
-        final int x = randomIntBetween(0, (1 << z) - 1);
-        final int y = randomIntBetween(0, (1 << z) - 1);
+        final int x = GeoTileUtils.getXTile(vertex.getX(), 1 << z);
+        final int y = GeoTileUtils.getYTile(vertex.getY(), 1 << z);
         final int extent = randomIntBetween(1 << 8, 1 << 14);
         final String format = "mvt(" + z + "/" + x + "/" + y + "@" + extent + ")";
         final FeatureFactory featureFactory = new FeatureFactory(z, x, y, extent, SimpleVectorTileFormatter.DEFAULT_BUFFER_PIXELS);
@@ -360,9 +372,12 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
         reader.reset(docValue);
         List<byte[]> expected;
         try {
-            expected = featureFactory.getFeatures(normalize(reader.getGeometry(CoordinateEncoder.GEO)));
+            expected = featureFactory.getFeatures(reader.getGeometry(CoordinateEncoder.GEO));
         } catch (IllegalArgumentException iae) {
             expected = List.of();
+        }
+        if (expectFeatures) {
+            assertThat(expected.isEmpty(), equalTo(false));
         }
         final List<?> features = fetchDocValues(docValuesVectorTileFieldType(), docValue, format);
         assertThat(features.size(), equalTo(expected.size()));
@@ -371,13 +386,58 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
         }
     }
 
+    private static Point randomMercatorPoint() {
+        return new Point(GeometryTestUtils.randomLon(), randomDoubleBetween(-85, 85, true));
+    }
+
+    private static Point anyVertex(Geometry geometry) {
+        return switch (geometry) {
+            case Point point -> point;
+            case MultiPoint multiPoint -> multiPoint.get(0);
+            case Line line -> new Point(line.getX(0), line.getY(0));
+            case MultiLine multiLine -> anyVertex(multiLine.get(0));
+            case Polygon polygon -> anyVertex(polygon.getPolygon());
+            case MultiPolygon multiPolygon -> anyVertex(multiPolygon.get(0));
+            case Rectangle rectangle -> new Point(rectangle.getMinX(), rectangle.getMaxY());
+            default -> throw new IllegalArgumentException("Unexpected geometry " + geometry);
+        };
+    }
+
+    public void testFetchVectorTileFromSourceWhenDocValuesAreTooCoarse() {
+        final MappedFieldType fieldType = docValuesVectorTileFieldType();
+        final SearchExecutionContext context = searchExecutionContext(NestedLookup.EMPTY);
+        // At extent 4096 a doc-values step spans more than a pixel from zoom 21
+        assertThat(fieldType.valueFetcher(context, "mvt(20/0/0@4096)").storedFieldsSpec(), equalTo(StoredFieldsSpec.NO_REQUIREMENTS));
+        assertThat(fieldType.valueFetcher(context, "mvt(21/0/0@4096)").storedFieldsSpec().requiresSource(), equalTo(true));
+        assertThat(fieldType.valueFetcher(context, "mvt(20/0/0@8192)").storedFieldsSpec().requiresSource(), equalTo(true));
+    }
+
+    public void testFetchVectorTileFromSourceWhenNested() {
+        final NestedLookup nestedLookup = mock(NestedLookup.class);
+        when(nestedLookup.getNestedParent("field")).thenReturn("parent");
+        final MappedFieldType fieldType = docValuesVectorTileFieldType();
+        assertThat(
+            fieldType.valueFetcher(searchExecutionContext(nestedLookup), "mvt(0/0/0)").storedFieldsSpec().requiresSource(),
+            equalTo(true)
+        );
+    }
+
+    private static SearchExecutionContext searchExecutionContext(NestedLookup nestedLookup) {
+        final SearchExecutionContext context = mock(SearchExecutionContext.class);
+        when(context.nestedLookup()).thenReturn(nestedLookup);
+        when(context.getIndexSettings()).thenReturn(IndexSettingsModule.newIndexSettings("test", Settings.EMPTY));
+        when(context.isSourceEnabled()).thenReturn(true);
+        when(context.sourcePath("field")).thenReturn(Set.of("field"));
+        return context;
+    }
+
     public void testFetchVectorTileFromDocValuesDateLine() throws Exception {
         final Geometry geometry = WellKnownText.fromWKT(
             StandardValidator.instance(false),
             false,
             "POLYGON((170 -10, 190 -10, 190 10, 170 10, 170 -10))"
         );
-        // Doc values hold quantized coordinates with longitudes wrapped to [-180, 180]: the source must match to get the same pixels
+        // Doc values hold the polygon split at the dateline with quantized coordinates: the source must match to get the same pixels
         final double west = quantizeX(170);
         final double east = quantizeX(-170);
         final double south = quantizeY(-10);
@@ -410,7 +470,8 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
     private static BytesRef encodeDocValue(Geometry geometry) {
         final GeoShapeIndexer indexer = new GeoShapeIndexer(Orientation.CCW, "field");
         final BinaryShapeDocValuesField field = new BinaryShapeDocValuesField("field", CoordinateEncoder.GEO, GeometryDocValueFormat.V2);
-        field.add(indexer.getIndexableFields(indexer.normalize(geometry)), geometry);
+        final Geometry normalized = indexer.normalize(geometry);
+        field.add(indexer.getIndexableFields(normalized), geometry, normalized);
         return field.binaryValue();
     }
 
@@ -418,7 +479,7 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
         try (Directory directory = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
             iw.addDocument(List.of(new BinaryDocValuesField(fieldType.name(), docValue)));
             try (DirectoryReader reader = iw.getReader()) {
-                final ValueFetcher fetcher = fieldType.valueFetcher(mock(SearchExecutionContext.class), format);
+                final ValueFetcher fetcher = fieldType.valueFetcher(searchExecutionContext(NestedLookup.EMPTY), format);
                 assertThat(fetcher.storedFieldsSpec(), equalTo(StoredFieldsSpec.NO_REQUIREMENTS));
                 fetcher.setNextReader(reader.leaves().get(0));
                 return fetcher.fetchValues(null, 0, new ArrayList<>());

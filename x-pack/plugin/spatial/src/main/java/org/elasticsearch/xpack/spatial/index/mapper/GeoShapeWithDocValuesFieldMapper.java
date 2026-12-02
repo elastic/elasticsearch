@@ -371,11 +371,28 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             if (format != null
                 && hasDocValues()
                 && supportsGeometryDocValueReconstruction()
-                && format.startsWith(SimpleVectorTileFormatter.MVT)) {
+                && format.startsWith(SimpleVectorTileFormatter.MVT)
+                // Nested values are fetched with the doc id of the root document, which holds no doc values for the field
+                && context.nestedLookup().getNestedParent(name()) == null
+                && docValuesHavePixelPrecision(format)) {
                 // Vector tiles are rendered at pixel precision, so the quantized geometries in the doc values are good enough
                 return docValuesValueFetcher(getFormatter(format));
             }
             return super.valueFetcher(context, format);
+        }
+
+        /**
+         * Doc values quantize longitudes to steps of 360 / 2^32 degrees, which are finer than a pixel as long as
+         * {@code 2^zoom * extent <= 2^32}. Latitude steps are half as wide, which absorbs the Mercator stretching up to 60 degrees.
+         */
+        private static boolean docValuesHavePixelPrecision(String format) {
+            final int start = format.indexOf('(');
+            if (start == -1 || format.endsWith(")") == false) {
+                // Let the source path report the invalid format
+                return false;
+            }
+            final int[] params = SimpleVectorTileFormatter.parse(format.substring(start + 1, format.length() - 1));
+            return ((long) params[3] << params[0]) <= (1L << 32);
         }
 
         private ValueFetcher docValuesValueFetcher(Function<List<Geometry>, List<Object>> formatter) {

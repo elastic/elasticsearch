@@ -20,7 +20,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
@@ -52,9 +51,7 @@ public class RuleUtilsFoldableRefsTests extends ESTestCase {
             List.of(probeKey),
             List.of(buildKey),
             added,
-            false,
-            JoinTypes.INNER,
-            false
+            HashJoin.Kind.ESQL_INNER_JOIN
         );
         assertThat(foldable(inner).get(constant.toAttribute()), notNullValue());
 
@@ -65,9 +62,7 @@ public class RuleUtilsFoldableRefsTests extends ESTestCase {
             List.of(probeKey),
             List.of(buildKey),
             added,
-            false,
-            JoinTypes.LEFT,
-            false
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
         );
         assertThat(foldable(left).get(constant.toAttribute()), nullValue());
     }

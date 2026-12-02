@@ -9,6 +9,7 @@
 
 package org.elasticsearch.columnar.predicatecache;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
@@ -32,10 +33,18 @@ public final class BlockStates {
     public static final byte ALL = 2;
     public static final byte MIXED = 3;
 
+    /** The blocks that have to be decided, at the least, before an entry can be found not worth reading. */
+    private static final int MIN_BLOCKS_FOR_VERDICT = 64;
+    /** An entry is worth reading if at least one decided block in this many is none or all. */
+    private static final int MIN_USEFUL_ONE_IN = 20;
+
     private final AtomicLongArray words;
     private final int blockCount;
     private final int shift;
     private final int maxDoc;
+    /** How many blocks were decided as none or all, which a scan skips or emits, and as mixed, which it reads. */
+    private final AtomicInteger usefulBlocks = new AtomicInteger();
+    private final AtomicInteger mixedBlocks = new AtomicInteger();
     /** Whether any block was ever set to {@link #ALL}, so a scan with none need not look for one. Racy, and only a hint. */
     private boolean anyAll;
 
@@ -74,13 +83,33 @@ public final class BlockStates {
             final long before = words.get(word);
             final long current = (before >>> at) & 3;
             assert current == UNKNOWN || current == state : "block " + block + " was " + current + ", now " + state;
-            if (current == state || words.compareAndSet(word, before, (before & ~(3L << at)) | ((long) state << at))) {
+            if (current == state) {
+                // Another search decided it first, and counted it.
+                break;
+            }
+            if (words.compareAndSet(word, before, (before & ~(3L << at)) | ((long) state << at))) {
+                (state == MIXED ? mixedBlocks : usefulBlocks).incrementAndGet();
                 break;
             }
         }
         if (state == ALL) {
             anyAll = true;
         }
+    }
+
+    /**
+     * Whether reading through this entry is worth what it costs. Not once a good part of the segment has been decided and
+     * almost none of it can be skipped or emitted: the entry then only adds the cost of recording to a scan of every
+     * block, as for a filter that matches a few documents in every block. A segment does not change, so the verdict
+     * stands, and a scan that finds more of the segment undecided than that gets no verdict.
+     */
+    public boolean worthReading() {
+        final int useful = usefulBlocks.get();
+        final int decided = useful + mixedBlocks.get();
+        if (decided < Math.max(MIN_BLOCKS_FOR_VERDICT, blockCount / 4)) {
+            return true;
+        }
+        return useful * (long) MIN_USEFUL_ONE_IN >= decided;
     }
 
     /** The first document of {@code block}. */

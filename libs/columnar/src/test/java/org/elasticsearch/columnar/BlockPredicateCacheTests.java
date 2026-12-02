@@ -35,6 +35,7 @@ import org.elasticsearch.test.ESTestCase;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.found;
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.indexOneSegment;
@@ -303,6 +304,44 @@ public class BlockPredicateCacheTests extends ESTestCase {
                     }
                     assertEquals("round " + round + " step " + step + " from " + from, want, found);
                     assertStatesAreTrue(cache.states(HOT), hot);
+                }
+            }
+        }
+    }
+
+    /**
+     * Where every block holds both a match and a miss the cache can skip nothing and emit nothing, so once enough has
+     * been seen the wrapped iterator is returned as it is. Where blocks can be skipped it is wrapped as before.
+     */
+    public void testNothingToGainIsLeftUnwrapped() throws IOException {
+        final int maxDoc = 20_000;
+        final Random random = new Random(randomLong());
+        final List<String> everywhere = new ArrayList<>();
+        final List<String> clustered = new ArrayList<>();
+        for (int d = 0; d < maxDoc; d++) {
+            everywhere.add(random.nextBoolean() ? HOT : "cold-" + d);
+            clustered.add(d / 2000 % 2 == 0 ? HOT : "cold-" + d);
+        }
+        for (boolean spread : new boolean[] { true, false }) {
+            final List<String> values = spread ? everywhere : clustered;
+            try (Directory dir = newDirectory()) {
+                indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, oneSlotEach(values));
+                try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                    final LeafReader leaf = reader.leaves().get(0).reader();
+                    final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
+                    final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), 7, 8);
+                    final boolean[] expected = expected(values, HOT);
+                    // The first scan sees the whole segment, so it decides every block.
+                    driveNextDoc(BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT))), expected);
+                    assertEquals("every block is decided", 0, cache.states(HOT).histogram()[BlockStates.UNKNOWN]);
+                    final DocIdSetIterator again = column.matchTerm(new BytesRef(HOT));
+                    final DocIdSetIterator served = BlockCachingTwoPhase.wrap(cache, HOT, again);
+                    if (spread) {
+                        assertSame("nothing to skip or emit, so it is not wrapped", again, served);
+                    } else {
+                        assertNotSame("blocks to skip, so it is wrapped", again, served);
+                    }
+                    driveNextDoc(served, expected);
                 }
             }
         }

@@ -868,31 +868,32 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
         assertThat(candidate.learned(), is(true));
 
-        boolean shifted = random().nextBoolean();
-        float[] after = shifted ? VectorTestUtils.plantedSubspace(random(), dim, rank) : before;
-        float[][] merged = new float[400][];
-        System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, before), 0, merged, 0, 200);
-        System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
-        var result = quantizer.reuseIfFits(
-            ord -> merged[ord],
-            merged.length,
-            dim,
-            ord -> centroid,
-            candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE
-        );
-        if (shifted == false) {
-            assertThat("reused unchanged", result.matrix(), sameInstance(candidate.matrix()));
-            return;
+        for (boolean shifted : new boolean[] { false, true }) {
+            float[] after = shifted ? VectorTestUtils.plantedSubspace(random(), dim, rank) : before;
+            float[][] merged = new float[400][];
+            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, before), 0, merged, 0, 200);
+            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
+            var result = quantizer.reuseIfFits(
+                ord -> merged[ord],
+                merged.length,
+                dim,
+                ord -> centroid,
+                candidate.matrix(),
+                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE
+            );
+            if (shifted == false) {
+                assertThat("reused unchanged", result.matrix(), sameInstance(candidate.matrix()));
+            } else {
+                var trained = quantizer.train(ord -> merged[ord], merged.length, dim, ord -> centroid);
+                assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));
+                assertThat(result.wT(), equalTo(trained.wT()));
+                assertThat(
+                    capturedEnergy(after, rank, result.wT(), nDims, dim),
+                    greaterThan(capturedEnergy(after, rank, candidate.wT(), nDims, dim))
+                );
+            }
         }
-        var trained = quantizer.train(ord -> merged[ord], merged.length, dim, ord -> centroid);
-        assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));
-        assertThat(result.wT(), equalTo(trained.wT()));
-        assertThat(
-            capturedEnergy(after, rank, result.wT(), nDims, dim),
-            greaterThan(capturedEnergy(after, rank, candidate.wT(), nDims, dim))
-        );
     }
 
     /** Projects to half the dimensions, learning W without Procrustes iterations from samples of 10 x dims vectors. */

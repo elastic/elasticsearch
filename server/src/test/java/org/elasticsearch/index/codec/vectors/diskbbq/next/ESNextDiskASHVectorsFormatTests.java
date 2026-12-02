@@ -495,33 +495,35 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
 
     /** A merge reuses as-is the full-sample W of the input with the most live vectors, whichever input comes first. */
     public void testMergeReusesFullSampleProjectionOfMostLiveVectors() throws IOException {
-        int smaller = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
-        int larger = smaller + randomIntBetween(1, FULL_SAMPLE);
-        boolean largerFirst = random().nextBoolean();
-        boolean deleteMostOfLarger = random().nextBoolean();
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            int[] docs = largerFirst ? new int[] { larger, smaller } : new int[] { smaller, larger };
-            int[] firstIds = writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
-            List<AshProjectionMatrix> inputs = projectionMatrices(w);
-            assertThat(inputs, hasSize(2));
-            inputs.forEach(input -> assertLearned(input, true));
-            assertThat(inputs.get(0).id(), not(equalTo(inputs.get(1).id())));
-            int largerIndex = largerFirst ? 0 : 1;
-            if (deleteMostOfLarger) {
-                // leaving it fewer live vectors than the smaller input
-                for (int i = 0; i < larger - smaller / 2; i++) {
-                    w.deleteDocuments(new Term("id", Integer.toString(firstIds[largerIndex] + i)));
+        // without deletes, then deleting most of the larger input, which leaves the smaller one the most live vectors
+        for (boolean deleteMostOfLarger : new boolean[] { false, true }) {
+            int smaller = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+            int larger = smaller + randomIntBetween(1, FULL_SAMPLE);
+            boolean largerFirst = random().nextBoolean();
+            try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+                int[] docs = largerFirst ? new int[] { larger, smaller } : new int[] { smaller, larger };
+                int[] firstIds = writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+                List<AshProjectionMatrix> inputs = projectionMatrices(w);
+                assertThat(inputs, hasSize(2));
+                inputs.forEach(input -> assertLearned(input, true));
+                assertThat(inputs.get(0).id(), not(equalTo(inputs.get(1).id())));
+                int largerIndex = largerFirst ? 0 : 1;
+                if (deleteMostOfLarger) {
+                    // leaving it fewer live vectors than the smaller input
+                    for (int i = 0; i < larger - smaller / 2; i++) {
+                        w.deleteDocuments(new Term("id", Integer.toString(firstIds[largerIndex] + i)));
+                    }
+                    w.commit();
                 }
-                w.commit();
-            }
-            AshProjectionMatrix expected = inputs.get(deleteMostOfLarger ? 1 - largerIndex : largerIndex);
+                AshProjectionMatrix expected = inputs.get(deleteMostOfLarger ? 1 - largerIndex : largerIndex);
 
-            w.forceMerge(1);
-            List<AshProjectionMatrix> merged = projectionMatrices(w);
-            assertThat(merged, hasSize(1));
-            assertThat(merged.get(0).id(), equalTo(expected.id()));
-            assertThat(merged.get(0).trainingSampleSize(), equalTo(expected.trainingSampleSize()));
-            assertThat(merged.get(0).wT(), equalTo(expected.wT()));
+                w.forceMerge(1);
+                List<AshProjectionMatrix> merged = projectionMatrices(w);
+                assertThat(merged, hasSize(1));
+                assertThat(merged.get(0).id(), equalTo(expected.id()));
+                assertThat(merged.get(0).trainingSampleSize(), equalTo(expected.trainingSampleSize()));
+                assertThat(merged.get(0).wT(), equalTo(expected.wT()));
+            }
         }
     }
 
@@ -643,31 +645,36 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
         int newNDims = newConfig.projectedDims(MERGE_DIMS);
         assertThat(oldConfig.projectedDims(MERGE_DIMS), not(equalTo(newNDims)));
-        boolean fullSamples = random().nextBoolean();
-        int newShapeDocs = fullSamples ? randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) : randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 2);
-        int oldShapeDocs = fullSamples
-            ? newShapeDocs + randomIntBetween(1, FULL_SAMPLE)
-            : randomIntBetween(newShapeDocs + 1, FULL_SAMPLE - 1);
-        float[] planted = plantedSubspace(MERGE_DIMS);
-        try (Directory dir = newDirectory()) {
-            try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
-                writeSegments(w, MERGE_DIMS, planted, new int[] { oldShapeDocs });
-            }
-            try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(newConfig))))) {
-                writeSegments(w, MERGE_DIMS, planted, new int[] { newShapeDocs });
-                List<AshProjectionMatrix> inputs = projectionMatrices(w);
-                assertThat(inputs, hasSize(2));
-                inputs.forEach(input -> assertLearned(input, fullSamples));
-                assertThat(inputs.get(1).nDims(), equalTo(newNDims));
+        for (boolean fullSamples : new boolean[] { true, false }) {
+            int newShapeDocs = fullSamples
+                ? randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE)
+                : randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 2);
+            int oldShapeDocs = fullSamples
+                ? newShapeDocs + randomIntBetween(1, FULL_SAMPLE)
+                : randomIntBetween(newShapeDocs + 1, FULL_SAMPLE - 1);
+            float[] planted = plantedSubspace(MERGE_DIMS);
+            try (Directory dir = newDirectory()) {
+                try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
+                    writeSegments(w, MERGE_DIMS, planted, new int[] { oldShapeDocs });
+                }
+                try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(newConfig))))) {
+                    writeSegments(w, MERGE_DIMS, planted, new int[] { newShapeDocs });
+                    List<AshProjectionMatrix> inputs = projectionMatrices(w);
+                    assertThat(inputs, hasSize(2));
+                    inputs.forEach(input -> assertLearned(input, fullSamples));
+                    assertThat(inputs.get(1).nDims(), equalTo(newNDims));
 
-                w.forceMerge(1);
-                AshProjectionMatrix merged = projectionMatrices(w).get(0);
-                assertThat(merged.nDims(), equalTo(newNDims));
-                if (fullSamples) {
-                    assertThat(merged.id(), equalTo(inputs.get(1).id()));
-                    assertThat(merged.wT(), equalTo(inputs.get(1).wT()));
-                } else {
-                    assertThat(merged.id(), not(in(ids(inputs))));
+                    w.forceMerge(1);
+                    AshProjectionMatrix merged = projectionMatrices(w).get(0);
+                    assertThat(merged.nDims(), equalTo(newNDims));
+                    if (fullSamples) {
+                        assertThat(merged.id(), equalTo(inputs.get(1).id()));
+                        assertThat(merged.wT(), equalTo(inputs.get(1).wT()));
+                    } else {
+                        // learned, not the seeded projection, which would also have the configured shape and a new id
+                        assertThat(merged.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                        assertThat(merged.id(), not(in(ids(inputs))));
+                    }
                 }
             }
         }

@@ -989,6 +989,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(harness.response.hasReferences(), is(false));
     }
 
+    private static final String PROBE_SETTINGS = "SET unmapped_fields=\"default\";\n";
     private static final String UNKNOWN_TIME_COLUMN_ERROR = "Found 1 problem\nline 1:20: Unknown column [%s]";
 
     private static EsqlClusterInfo localLogs() {
@@ -1005,7 +1006,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(failure, instanceOf(ElasticsearchStatusException.class));
         assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
         assertThat(failure.getMessage(), containsString("time column [step] is computed and is not a field of the source"));
-        assertThat(harness.capturedProbeQuery, equalTo("FROM logs-*\n| KEEP ??timeField\n| LIMIT 0"));
+        assertThat(harness.capturedProbeQuery, equalTo(PROBE_SETTINGS + "FROM logs-*\n| KEEP ??timeField\n| LIMIT 0"));
         assertThat(harness.capturedProbeParams.get(0).value(), equalTo("step"));
     }
 
@@ -1023,7 +1024,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         ValidatorHarness harness = harness(row("@timestamp", "date", "1 hour")).withClusters(localLogs());
 
         assertValidationSucceeds(harness, validation());
-        assertThat(harness.capturedProbeQuery, equalTo("FROM logs-*\n| KEEP ??timeField\n| LIMIT 0"));
+        assertThat(harness.capturedProbeQuery, equalTo(PROBE_SETTINGS + "FROM logs-*\n| KEEP ??timeField\n| LIMIT 0"));
     }
 
     public void testMappedTimeColumnShouldRunNoSourceProbe() {
@@ -1043,7 +1044,10 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
 
         assertValidationSucceeds(harness, validation().projectRouting("_alias:*"));
 
-        assertThat(harness.capturedProbeQuery, equalTo("FROM logs-*,east:metrics-*,logs-*\n| KEEP ??timeField\n| LIMIT 0"));
+        assertThat(
+            harness.capturedProbeQuery,
+            equalTo(PROBE_SETTINGS + "FROM logs-*,east:metrics-*,east:logs-*\n| KEEP ??timeField\n| LIMIT 0")
+        );
         assertThat(harness.capturedProbeRouting, equalTo("_alias:*"));
     }
 
@@ -1057,6 +1061,39 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             assertValidationSucceeds(harness, validation().timeField("step"));
             assertThat(harness.capturedProbeQuery, nullValue());
         }
+    }
+
+    public void testSourceProbeShouldQuoteIndexPatternsThatNeedQuotes() {
+        ValidatorHarness harness = harness(row("@timestamp", "date")).withClusters(
+            new EsqlClusterInfo("", "logs(2024),plain-*", EsqlClusterInfo.Status.SUCCESSFUL),
+            new EsqlClusterInfo("east", "a(b)", EsqlClusterInfo.Status.SUCCESSFUL)
+        );
+
+        assertValidationSucceeds(harness, validation());
+
+        assertThat(
+            harness.capturedProbeQuery,
+            equalTo(PROBE_SETTINGS + "FROM \"logs(2024)\",plain-*,\"east:a(b)\"\n| KEEP ??timeField\n| LIMIT 0")
+        );
+    }
+
+    public void testSourceProbeWithExclusionShouldBeSkipped() {
+        ValidatorHarness harness = harness(row("step", "date")).withClusters(
+            new EsqlClusterInfo("", "logs-*,-logs-old", EsqlClusterInfo.Status.SUCCESSFUL)
+        ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+        assertValidationSucceeds(harness, validation().timeField("step"));
+        assertThat(harness.capturedProbeQuery, nullValue());
+    }
+
+    public void testSourceProbeWithUninspectedClusterShouldBeSkipped() {
+        ValidatorHarness harness = harness(row("step", "date")).withClusters(
+            localLogs(),
+            new EsqlClusterInfo("east", "logs-*", EsqlClusterInfo.Status.SKIPPED)
+        ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+        assertValidationSucceeds(harness, validation().timeField("step"));
+        assertThat(harness.capturedProbeQuery, nullValue());
     }
 
     public void testSourceProbeFailingOtherwiseShouldAcceptTheDatafeed() {

@@ -51,7 +51,7 @@ public final class Messages {
     public static final String DATAFEED_ESQL_TIME_COLUMN_NOT_SOURCE_FIELD =
         "{0} time column [{1}] is computed and is not a field of the source. The datafeed filters the source on the job time_field, "
             + "so the filter would match no documents. Keep the source time field as the time column, for example with "
-            + "EVAL @timestamp = {1}, and set data_description.time_field to @timestamp.";
+            + "EVAL @timestamp = `{1}`, and set data_description.time_field to @timestamp.";
     public static final String DATAFEED_ESQL_TIME_BUCKET_CALENDAR_INTERVAL =
         "{0} time column [{1}] is bucketed by the calendar interval [{2}]. A calendar interval has no fixed length. "
             + "Use a fixed interval such as [1 hour] or [1 day].";

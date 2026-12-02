@@ -58,7 +58,10 @@ public class EsqlDatafeedQueryValidator {
 
     /** The {@code DESCRIBE} origin of a column that no source field backs, such as a {@code BUCKET} alias or a PROMQL step. */
     private static final String COMPUTED_ORIGIN = "computed";
+    /** Makes an unmapped time column fail the probe, whatever the cluster default for {@code unmapped_fields} is. */
+    private static final String SOURCE_PROBE_SETTINGS = "SET unmapped_fields=\"default\";\n";
     private static final String SOURCE_PROBE_PIPE = "\n| KEEP ??timeField\n| LIMIT 0";
+    private static final java.util.regex.Pattern PLAIN_INDEX_PATTERN = java.util.regex.Pattern.compile("[A-Za-z0-9_.*:-]+");
 
     private final EsqlQueryRunner queryRunner;
 
@@ -277,16 +280,31 @@ public class EsqlDatafeedQueryValidator {
                 logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. No index expression for cluster [" + cluster + "].");
                 return null;
             }
-            if (cluster.status() == EsqlClusterInfo.Status.SUCCESSFUL || cluster.status() == EsqlClusterInfo.Status.PARTIAL) {
-                String alias = cluster.clusterAlias();
-                sources.add(
-                    alias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
-                        ? expression
-                        : alias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + expression
-                );
+            if (cluster.status() != EsqlClusterInfo.Status.SUCCESSFUL && cluster.status() != EsqlClusterInfo.Status.PARTIAL) {
+                // An unknown column is only definitive when every source was inspected. Start validates the sources again.
+                logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. Cluster [" + cluster + "] was not inspected.");
+                return null;
+            }
+            String alias = cluster.clusterAlias();
+            for (String pattern : expression.split(",")) {
+                String trimmed = pattern.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("-")) {
+                    // An exclusion may belong to another FROM source, so the merged expression cannot be probed safely.
+                    logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. Unsupported pattern in [" + expression + "].");
+                    return null;
+                }
+                sources.add(probeSource(alias, trimmed));
             }
         }
-        return sources.isEmpty() ? null : "FROM " + String.join(",", sources) + SOURCE_PROBE_PIPE;
+        return sources.isEmpty() ? null : SOURCE_PROBE_SETTINGS + "FROM " + String.join(",", sources) + SOURCE_PROBE_PIPE;
+    }
+
+    /** One index pattern as a {@code FROM} source, with the cluster alias as a prefix and quotes when the pattern needs them. */
+    private static String probeSource(String clusterAlias, String pattern) {
+        String source = clusterAlias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
+            ? pattern
+            : clusterAlias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + pattern;
+        return PLAIN_INDEX_PATTERN.matcher(source).matches() ? source : "\"" + source.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
     /**

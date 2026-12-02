@@ -355,39 +355,42 @@ public class EsqlQueryLogTests extends ESTestCase {
     /** Planning CPU is always logged, and each split discovery field only when it is not zero, as the profile writes them. */
     public void testProducerLogsPlanningAndSplitDiscovery() {
         long planningCpu = randomLongBetween(1, 1_000_000);
-        long splitDiscovery = randomBoolean() ? 0 : randomLongBetween(1, 1_000_000);
-        long splitDiscoveryCpu = randomBoolean() ? 0 : randomLongBetween(1, 1_000_000);
+        long splitDiscovery = randomLongBetween(1, 1_000_000);
+        long splitDiscoveryCpu = randomLongBetween(1, 1_000_000);
 
         ESLogMessage msg = logPlanningAndSplitDiscovery(planningCpu, splitDiscovery, splitDiscoveryCpu);
 
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo(Long.toString(planningCpu)));
-        assertThat(
-            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY),
-            splitDiscovery == 0 ? nullValue() : equalTo(Long.toString(splitDiscovery))
-        );
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), equalTo(Long.toString(splitDiscovery)));
         assertThat(
             msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU),
-            splitDiscoveryCpu == 0 ? nullValue() : equalTo(Long.toString(splitDiscoveryCpu))
+            equalTo(Long.toString(splitDiscoveryCpu))
         );
     }
 
-    /** Planning CPU is logged even when it is zero, as where thread CPU time is unsupported. */
-    public void testProducerLogsZeroPlanningCpu() {
+    /** Planning CPU is logged even when it is zero, as where thread CPU time is unsupported; split discovery is absent when zero. */
+    public void testProducerLogsZeroPlanningCpuAndNoSplitDiscovery() {
         ESLogMessage msg = logPlanningAndSplitDiscovery(0, 0, 0);
 
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo("0"));
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), nullValue());
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
     }
 
     private static ESLogMessage logPlanningAndSplitDiscovery(long planningCpu, long splitDiscovery, long splitDiscoveryCpu) {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        executionInfo.markEndQuery();
         executionInfo.queryProfile().planningCpuNanos(planningCpu);
         executionInfo.queryProfile().addSplitDiscoveryNanos(splitDiscovery);
         executionInfo.queryProfile().addSplitDiscoveryCpuNanos(splitDiscoveryCpu);
+        return produce(executionInfo, syncEsqlQueryRequest("FROM test"));
+    }
+
+    private static ESLogMessage produce(EsqlExecutionInfo executionInfo, EsqlQueryRequest request) {
+        executionInfo.markEndQuery();
         Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, executionInfo, null);
         EsqlCaptureContext context = new EsqlStreamCaptureContextBuilder(
             new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
-            syncEsqlQueryRequest("FROM test"),
+            request,
             executionInfo,
             new PageStreamPublisher(),
             () -> result
@@ -396,29 +399,16 @@ public class EsqlQueryLogTests extends ESTestCase {
             .orElseThrow();
     }
 
-    /** The datasets, data sources and views a query read are logged sorted, each once. */
+    /** The datasets, data sources and views a query resolved are logged sorted, each once. */
     public void testProducerLogsDatasetsDataSourcesAndViews() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        executionInfo.markEndQuery();
         executionInfo.addDataset("sales", "s3_main");
         executionInfo.addDataset("clicks", "gcs_web");
         executionInfo.addDataset("returns", "s3_main");
-        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, executionInfo, null);
         EsqlQueryRequest request = syncEsqlQueryRequest("FROM sales_view, clicks, returns");
         request.setViewSettings(Map.of("sales_view", ViewQuerySettings.DEFAULTS, "inner_view", ViewQuerySettings.DEFAULTS));
-        EsqlCaptureContext context = new EsqlStreamCaptureContextBuilder(
-            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
-            request,
-            executionInfo,
-            new PageStreamPublisher(),
-            () -> result
-        ).build(ActionResponse.Empty.INSTANCE);
 
-        ESLogMessage msg = new EsqlLogProducer().produce(
-            context,
-            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
-            ToXContent.EMPTY_PARAMS
-        ).orElseThrow();
+        ESLogMessage msg = produce(executionInfo, request);
 
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));

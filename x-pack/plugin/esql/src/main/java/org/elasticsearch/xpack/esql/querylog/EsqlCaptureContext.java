@@ -38,9 +38,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "esql";
     private final EsqlQueryRequest request;
     private final @Nullable EsqlQueryResponse response;
-    // The execution info of a query that failed
+    // null if the request was refused before it had one
     private final @Nullable EsqlExecutionInfo failedExecutionInfo;
-    // What the drivers of a query that failed did before it failed
     private final DriverCompletionInfo workBeforeFailure;
     // Cached index names
     private String[] indexNames = null;
@@ -132,8 +131,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
-    /** The execution info of the query, which a query that failed has too unless it was refused before it had one. */
-    private Optional<EsqlExecutionInfo> executionInfo() {
+    /** The execution info of the query; empty without one. */
+    Optional<EsqlExecutionInfo> executionInfo() {
         return response != null ? Optional.of(response.getExecutionInfo()) : Optional.ofNullable(failedExecutionInfo);
     }
 
@@ -141,19 +140,19 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return executionInfo().map(EsqlExecutionInfo::queryProfile);
     }
 
-    /** The datasets the query named, sorted; null without an execution info. */
+    /** The datasets the query resolved, sorted; null without an execution info. */
     String[] getDatasets() {
         return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
     }
 
-    /** The data sources of the datasets the query named, sorted; null without an execution info. */
+    /** The data sources of the datasets the query resolved, sorted; null without an execution info. */
     String[] getDataSources() {
         return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
 
-    /** The views the query named, at any depth, sorted; null without an execution info. */
+    /** The views the query resolved, at any depth, sorted. */
     String[] getViews() {
-        return executionInfo().map(info -> sorted(getViewSettings().keySet())).orElse(null);
+        return sorted(getViewSettings().keySet());
     }
 
     static String[] sorted(Set<String> names) {

@@ -1077,7 +1077,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * Appends the private nested schema of the source's collections of structures, as an indexed relation holds it for
          * {@code NESTED_ANY}. The attributes are synthetic and {@link HideNestedScopeFields} removes them again.
          */
-        private static List<Attribute> withNestedScope(Source source, List<Attribute> schema, Map<String, Map<String, DataType>> collections) {
+        private static List<Attribute> withNestedScope(
+            Source source,
+            List<Attribute> schema,
+            Map<String, Map<String, DataType>> collections
+        ) {
             if (collections.isEmpty()) {
                 return schema;
             }
@@ -1092,10 +1096,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         new NestedScopeField(leaf.getKey(), leaf.getValue(), Map.of(), path, NestedScopeField.Kind.VALUE, null, read)
                     );
                 }
-                roots.put(
-                    path,
-                    new NestedScopeField(path, DataType.SOURCE, children, path, NestedScopeField.Kind.COLLECTION, null, null)
-                );
+                roots.put(path, new NestedScopeField(path, DataType.SOURCE, children, path, NestedScopeField.Kind.COLLECTION, null, null));
             }
             EsField namespace = new EsField(NestedScopeField.NAMESPACE, DataType.OBJECT, roots, false, EsField.TimeSeriesFieldType.NONE);
             List<Attribute> output = new ArrayList<>(schema);

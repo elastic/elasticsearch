@@ -84,9 +84,12 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -195,6 +198,10 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         this.anyParamValue = context.anyParamValue();
     }
 
+    private AnyParam anyParam(Source source, boolean field) {
+        return new AnyParam(source, source.text(), anyParamValue(), field);
+    }
+
     /** The value of {@code param_any_value} that applies to the statement being built, or {@code null} if none is recognized. */
     @Nullable
     String anyParamValue() {
@@ -265,7 +272,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                     || ctx.getParent() instanceof EsqlBaseParser.IdentifierOrParameterContext;
                 throw anyParamError(anyParamValue, source, source.text(), name ? "as an identifier or pattern" : "in this position");
             }
-            return new AnyParam(source, source.text(), anyParamValue(), param.classification() == IDENTIFIER);
+            return anyParam(source, param.classification() == IDENTIFIER);
         }
         return visitParam(source, param);
     }
@@ -1581,17 +1588,42 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     /**
      * Similar to {@link #visitFields(EsqlBaseParser.FieldsContext)} however avoids wrapping the expression
      * into an Alias.
+     * <p>
+     * An unnamed key that is a parameter with the reserved value that stands for a field ({@code BY ??g}) is dropped, as
+     * "any group" is no group at all, as long as something else stays: an aggregate or another key. It would leave a
+     * {@code STATS} that does nothing otherwise, so the key stays and is reported. A named key stays too, as it is a column
+     * that the rest of the query can use. The {@code ?g} that stands for a value is not dropped either.
+     * <p>
+     * Dropping the key changes the shape of the result when the input has no rows: a {@code STATS} with a key gives no rows, and
+     * without any key it gives the one row of a global aggregation ({@code c = 0} for a {@code COUNT}). That is what "any group"
+     * means, as a {@code STATS} that has no group key at all.
+     * <p>
+     * The column of a dropped key isn't there for the commands after the {@code STATS}. A later use of the same parameter as a
+     * field ({@code | SORT ??g}) is not told apart from any other use of an "Any" parameter where it can't be used, and is reported
+     * as such. Telling them apart would need to know which keys each branch of a {@code FORK} or a subquery dropped.
+     *
+     * @param aggregateCount the number of aggregates of the command, which also stay as it is
      */
-    public List<NamedExpression> visitGrouping(EsqlBaseParser.FieldsContext ctx) {
+    public List<NamedExpression> visitGrouping(EsqlBaseParser.FieldsContext ctx, int aggregateCount) {
         List<NamedExpression> list;
         if (ctx != null) {
             var fields = ctx.field();
             list = new ArrayList<>(fields.size());
+            // by identity, as equal keys are different entries, and so a wide BY is read in one pass
+            Set<NamedExpression> droppable = Collections.newSetFromMap(new IdentityHashMap<>());
             for (EsqlBaseParser.FieldContext field : fields) {
                 NamedExpression ne = null;
                 UnresolvedAttribute id = visitQualifiedName(field.qualifiedName());
                 Expression value = expression(field.booleanExpression());
                 String name = null;
+                boolean anyField = id == null && value instanceof AnyParam any && any.field();
+                if (value instanceof AnyParam any && anyField == false) {
+                    value = any.withReason(
+                        id != null
+                            ? "in a named BY key, as only an unnamed key can be dropped"
+                            : "as a BY key that is a value, as only a key that is a field can be dropped"
+                    );
+                }
                 if (id == null) {
                     // when no alias has been specified, see if the underling one can be reused
                     if (value instanceof Attribute a) {
@@ -1611,6 +1643,25 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                     ne = new Alias(source(field), name, value);
                 }
                 list.add(ne);
+                if (anyField) {
+                    droppable.add(ne);
+                }
+            }
+            if (aggregateCount > 0 || droppable.size() < list.size()) {
+                list.removeIf(droppable::contains);
+            } else {
+                list.replaceAll(k -> {
+                    if (droppable.contains(k) == false) {
+                        return k;
+                    }
+                    Alias key = (Alias) k;
+                    AnyParam any = (AnyParam) key.child();
+                    return new Alias(
+                        key.source(),
+                        key.name(),
+                        any.withReason("in a STATS that would have no aggregate and no other key without it")
+                    );
+                });
             }
         } else {
             list = new ArrayList<>();
@@ -1758,7 +1809,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         if (context.params().isAny(param, anyParamValue)) {
             // Where it is not an expression, the code that reads the name of the identifier rejects it
             Source source = source(ctx);
-            return new AnyParam(source, source.text(), anyParamValue(), true);
+            return anyParam(source, true);
         }
         if (param.classification() == PATTERN) {
             context.params.addParsingError(

@@ -205,6 +205,34 @@ class ForeignApiPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
         assertOutputContains(result.output, "Use MemorySegmentAdapter.getString() instead")
     }
 
+    def "forbiddenApisMain rejects direct use of the binding framework's helpers"() {
+        // Every real call to these helpers in the codebase is suppressed, so this is the only check that
+        // es-foreign-signatures is still applied, including after replaceSignatureFiles.
+        given:
+        setupForbiddenApiBuild()
+        // A stand-in for the real helper, so that forbidden-apis can resolve the signature.
+        file("src/main/java/org/elasticsearch/foreign/LoaderHelper.java") << """
+            package org.elasticsearch.foreign;
+            public class LoaderHelper {
+                public static void loadLibrary(String name) {}
+            }
+        """.stripIndent()
+        file("src/main/java/org/acme/BadLoader.java") << """
+            package org.acme;
+            import org.elasticsearch.foreign.LoaderHelper;
+            public class BadLoader {
+                public void bad() { LoaderHelper.loadLibrary("foo"); }
+            }
+        """.stripIndent()
+
+        when:
+        def result = gradleRunner('forbiddenApisMain').buildAndFail()
+
+        then:
+        result.task(":forbiddenApisMain").outcome == TaskOutcome.FAILED
+        assertOutputContains(result.output, "Declare the library with @LibrarySpecification instead")
+    }
+
      // --- CheckForbiddenApisTask tests ---
 
     /**

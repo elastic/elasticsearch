@@ -144,3 +144,5 @@ java.lang.foreign.SymbolLookup#libraryLookup(java.lang.String, java.lang.foreign
 java.lang.foreign.SymbolLookup#libraryLookup(java.nio.file.Path, java.lang.foreign.Arena)
 java.lang.System#load(java.lang.String)
 java.lang.System#loadLibrary(java.lang.String)
+java.lang.Runtime#load(java.lang.String)
+java.lang.Runtime#loadLibrary(java.lang.String)

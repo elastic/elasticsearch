@@ -14,6 +14,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.UnicodeUtil;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.simdvec.internal.vectorization.ESVectorUtilSupport;
@@ -911,20 +912,32 @@ public class ESVectorUtil {
     }
 
     /**
-     * Finds the first occurrence of {@code term} within {@code value}.
-     *
-     * @return the index into {@code value} of the first occurrence, or -1 if there is none
+     * Sets bit {@code firstBit + (i - fromIdx)} of {@code matches} for every value {@code i} in {@code [fromIdx, toIdx)} that
+     * contains {@code term}, value {@code i} being {@code block[starts[i], starts[i + 1])} with non-decreasing {@code starts}.
      */
-    public static int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
-        Objects.checkFromIndexSize(valueOffset, valueLength, value.length);
+    public static void containsPerValue(
+        byte[] block,
+        int[] starts,
+        int fromIdx,
+        int toIdx,
+        byte[] term,
+        int termOffset,
+        int termLength,
+        FixedBitSet matches,
+        int firstBit
+    ) {
+        Objects.checkFromToIndex(fromIdx, toIdx, starts.length - 1);
+        Objects.checkFromToIndex(starts[fromIdx], starts[toIdx], block.length);
         Objects.checkFromIndexSize(termOffset, termLength, term.length);
+        Objects.checkFromIndexSize(firstBit, toIdx - fromIdx, matches.length());
+        if (fromIdx == toIdx) {
+            return;
+        }
         if (termLength == 0) {
-            return valueOffset;
+            matches.set(firstBit, firstBit + toIdx - fromIdx);
+            return;
         }
-        if (termLength > valueLength) {
-            return -1;
-        }
-        return IMPL.indexOf(value, valueOffset, valueLength, term, termOffset, termLength);
+        IMPL.containsPerValue(block, starts, fromIdx, toIdx, term, termOffset, termLength, matches, firstBit);
     }
 
     /**

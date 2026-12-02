@@ -11,6 +11,7 @@ package org.elasticsearch.simdvec.internal.vectorization;
 
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.simdvec.MultiBFloat16VectorsSource;
 import org.elasticsearch.simdvec.MultiByteVectorsSource;
 import org.elasticsearch.simdvec.MultiFloatVectorsSource;
@@ -169,8 +170,18 @@ public interface ESVectorUtilSupport {
 
     boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength);
 
-    /** See {@link org.elasticsearch.simdvec.ESVectorUtil#indexOf}. */
-    int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength);
+    /** See {@link org.elasticsearch.simdvec.ESVectorUtil#containsPerValue}. */
+    void containsPerValue(
+        byte[] block,
+        int[] starts,
+        int fromIdx,
+        int toIdx,
+        byte[] term,
+        int termOffset,
+        int termLength,
+        FixedBitSet matches,
+        int firstBit
+    );
 
     /** See {@link org.elasticsearch.simdvec.ESVectorUtil#mayContainIgnoringAsciiCase}. */
     boolean mayContainIgnoringAsciiCase(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength);

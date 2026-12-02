@@ -948,42 +948,17 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                         super.matchesInBlock(fromIdx, toIdx, bitSet, firstBit);
                         return;
                     }
-                    final int termLength = containsTerm.length;
-                    if (termLength == 0) {
-                        bitSet.set(firstBit, firstBit + toIdx - fromIdx);
-                        return;
-                    }
-                    final int[] starts = uncompressedDocStarts;
-                    final int end = starts[toIdx];
-                    int idx = fromIdx;
-                    while (true) {
-                        // a match can't start in a value shorter than the term
-                        while (idx < toIdx && starts[idx + 1] - starts[idx] < termLength) {
-                            idx++;
-                        }
-                        if (idx == toIdx) {
-                            return;
-                        }
-                        final int from = starts[idx];
-                        final int pos = ESVectorUtil.indexOf(
-                            uncompressedBlock,
-                            from,
-                            end - from,
-                            containsTerm.bytes,
-                            containsTerm.offset,
-                            termLength
-                        );
-                        if (pos < 0) {
-                            return;
-                        }
-                        while (starts[idx + 1] <= pos) {
-                            idx++;
-                        }
-                        if (pos + termLength <= starts[idx + 1]) {
-                            bitSet.set(firstBit + idx - fromIdx);
-                        }
-                        idx++;
-                    }
+                    ESVectorUtil.containsPerValue(
+                        uncompressedBlock,
+                        uncompressedDocStarts,
+                        fromIdx,
+                        toIdx,
+                        containsTerm.bytes,
+                        containsTerm.offset,
+                        containsTerm.length,
+                        bitSet,
+                        firstBit
+                    );
                 }
 
                 @Override

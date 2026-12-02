@@ -9,6 +9,8 @@
 
 package org.elasticsearch.simdvec.internal.vectorization;
 
+import org.apache.lucene.util.FixedBitSet;
+
 import static org.apache.lucene.util.BitUtil.VH_LE_LONG;
 import static org.apache.lucene.util.BitUtil.VH_NATIVE_LONG;
 
@@ -153,6 +155,26 @@ final class ByteArrayUtils {
             }
         }
         return -1;
+    }
+
+    /** {@link #indexOf} on each value that is long enough to hold the term. */
+    static void containsPerValue(
+        byte[] block,
+        int[] starts,
+        int fromIdx,
+        int toIdx,
+        byte[] term,
+        int termOffset,
+        int termLength,
+        FixedBitSet matches,
+        int firstBit
+    ) {
+        for (int i = fromIdx; i < toIdx; i++) {
+            int length = starts[i + 1] - starts[i];
+            if (length >= termLength && indexOf(block, starts[i], length, term, termOffset, termLength) >= 0) {
+                matches.set(firstBit + i - fromIdx);
+            }
+        }
     }
 
     /** The walk of {@link #indexOf} with both sides folded onto one case as they are compared. */

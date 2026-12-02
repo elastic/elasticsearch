@@ -1528,11 +1528,11 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             // A range wider than a day is narrowed to its most recent day
             assertInfo(index, timestampRange(now - TimeValue.timeValueDays(3).millis(), now + 60_000), "old_metric", "new_metric");
             // A range within a day is kept, however far back it is
-            assertInfo(
-                index,
-                timestampRange(now - TimeValue.timeValueHours(60).millis(), now - TimeValue.timeValueHours(40).millis()),
-                "stale_metric"
-            );
+            long sixtyHoursAgo = now - TimeValue.timeValueHours(60).millis();
+            long fortyHoursAgo = now - TimeValue.timeValueHours(40).millis();
+            assertInfo(index, timestampRange(sixtyHoursAgo, fortyHoursAgo), "stale_metric");
+            // and so is one that a WHERE on @timestamp asks for
+            assertInfoWhere(index, timestampWhere(sixtyHoursAgo, fortyHoursAgo), null, "stale_metric");
 
             try {
                 // Without a cap, everything is read
@@ -1552,6 +1552,22 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 assertInfo(index, QueryBuilders.rangeQuery("@timestamp").gte("now-1d"), "new_metric");
                 assertInfo(index, QueryBuilders.rangeQuery("@timestamp").gte("now-1d").lte("now"), "new_metric");
                 assertInfo(index, timestampRange(now - TimeValue.timeValueMinutes(30).millis(), now + 60_000), "new_metric");
+
+                // A WHERE on @timestamp asks for a time range the same way that the request filter does
+                long fiveHoursAgo = now - TimeValue.timeValueHours(5).millis();
+                long twoAndAHalfHoursAgo = now - TimeValue.timeValueMinutes(150).millis();
+                assertInfoWhere(index, timestampWhere(fiveHoursAgo, twoAndAHalfHoursAgo), null, "old_metric");
+                assertInfoWhere(index, timestampWhere(now - TimeValue.timeValueHours(4).millis(), now + 60_000), null, "new_metric");
+                // Without an end the range ends now, and without a start it goes back further than the cap
+                assertInfoWhere(index, "@timestamp >= NOW() - 4 hours", null, "new_metric");
+                assertInfoWhere(index, "@timestamp <= \"" + Instant.ofEpochMilli(twoAndAHalfHoursAgo) + "\"", null, "old_metric");
+                // With a request filter too, the range is the one that both allow
+                assertInfoWhere(
+                    index,
+                    timestampWhere(fiveHoursAgo, twoAndAHalfHoursAgo),
+                    timestampRange(now - TimeValue.timeValueHours(6).millis(), now + 60_000),
+                    "old_metric"
+                );
 
                 EsqlQueryRequest request = new EsqlQueryRequest();
                 request.query("TS " + index + " | METRICS_INFO");
@@ -1580,10 +1596,18 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             .lte(Instant.ofEpochMilli(toMillis).toString());
     }
 
+    private static String timestampWhere(long fromMillis, long toMillis) {
+        return "@timestamp >= \"" + Instant.ofEpochMilli(fromMillis) + "\" AND @timestamp <= \"" + Instant.ofEpochMilli(toMillis) + "\"";
+    }
+
     private void assertInfo(String index, QueryBuilder filter, String... metrics) {
+        assertInfoWhere(index, null, filter, metrics);
+    }
+
+    private void assertInfoWhere(String index, String where, QueryBuilder filter, String... metrics) {
         for (String command : List.of("METRICS_INFO", "TS_INFO")) {
             EsqlQueryRequest request = new EsqlQueryRequest();
-            request.query("TS " + index + " | " + command);
+            request.query("TS " + index + (where == null ? "" : " | WHERE " + where) + " | " + command);
             if (filter != null) {
                 request.filter(filter);
             }

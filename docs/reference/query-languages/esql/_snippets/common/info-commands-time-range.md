@@ -4,17 +4,19 @@ serverless: ga
 ```
 
 `METRICS_INFO` and `TS_INFO` read every time series in their time range, so they get slower as the time range gets
-wider. By default, they read at most the most recent day of data:
+wider. By default, they read at most the most recent day of the time range that the request asks for. The time range
+comes from:
 
-- If the request has a [Query DSL filter](/reference/query-languages/esql/esql-rest.md#esql-rest-filtering) with a
-  range on `@timestamp` that has a lower and an upper bound, they read the most recent day of that range. A range of
-  one day or less is read in full.
-- Otherwise, they read the day that ends when the query runs.
+- A [`WHERE`](/reference/query-languages/esql/commands/where.md) on `@timestamp` ahead of the command.
+- A range on `@timestamp` in the [Query DSL filter](/reference/query-languages/esql/esql-rest.md#esql-rest-filtering)
+  of the request, for example the time picker in {{kib}}.
 
-Only the `filter` of the request sets the time range, for example the time picker in {{kib}}. A
-[`WHERE`](/reference/query-languages/esql/commands/where.md) on `@timestamp` in the query filters the data that is
-read, but doesn't move the time range. A query that selects a time range more than a day old with `WHERE` alone
-returns no rows.
+If the request has both, the time range is what both allow. A time range of one day or less is read in full. From a
+wider one, the commands read the most recent day:
+
+- If the time range ends in the past, the day before its end.
+- If the time range has no end or ends in the future, or if the request has no time range, the day before the query
+  runs.
 
 When the time range is narrowed, the response includes this warning:
 
@@ -22,23 +24,13 @@ When the time range is narrowed, the response includes this warning:
 METRICS_INFO and TS_INFO are limited to the most recent [1d]
 ```
 
-To read older data, send the time range in the `filter` of the request:
+To read older data, select a time range of up to a day:
 
-```console
-POST /_query
-{
-  "query": "TS k8s | METRICS_INFO",
-  "filter": {
-    "range": {
-      "@timestamp": {
-        "gte": "2024-05-10T00:00:00Z",
-        "lte": "2024-05-10T12:00:00Z"
-      }
-    }
-  }
-}
+```esql
+TS k8s
+| WHERE @timestamp >= "2024-05-10T00:00:00Z" AND @timestamp <= "2024-05-10T12:00:00Z"
+| METRICS_INFO
 ```
-% TEST[skip:no index]
 
 The limit also applies to the [metadata and discovery endpoints](/reference/query-languages/promql/promql-http-api.md#promql-http-api-metadata)
 of the {{prom}}-compatible HTTP API, which are built on these commands. There, the time range is the one between the

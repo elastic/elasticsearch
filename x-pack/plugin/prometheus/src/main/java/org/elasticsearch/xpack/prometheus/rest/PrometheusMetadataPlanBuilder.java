@@ -63,10 +63,12 @@ final class PrometheusMetadataPlanBuilder {
     private PrometheusMetadataPlanBuilder() {}
 
     /**
-     * The start of the 24-hour lookback that ends at {@code end}.
+     * Builds the logical plan using a 24-hour lookback from now.
      */
-    static Instant lookbackStart(Instant end) {
-        return end.minus(LOOKBACK_HOURS, HOURS);
+    static LogicalPlan buildPlan(String index, String metric, int limit, int limitPerMetric) {
+        Instant end = Instant.now();
+        Instant start = end.minus(LOOKBACK_HOURS, HOURS);
+        return buildPlan(index, metric, limit, limitPerMetric, start, end);
     }
 
     /**

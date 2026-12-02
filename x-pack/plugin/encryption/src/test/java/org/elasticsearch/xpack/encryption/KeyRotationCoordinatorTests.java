@@ -310,7 +310,10 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         assertEquals(Set.of("local"), coordinator.nodesThatCannotPersist());
     }
 
-    /** A master with an active password id but no password waits for itself like for any other node, so health reports it. */
+    /**
+     * A master with an active password id but no password waits for itself like for any other node, so health reports it, until a
+     * reload removes the active password id.
+     */
     public void testInstallWaitsWhenMasterHasActivePasswordIdButNoPassword() {
         MockSecureSettings secure = new MockSecureSettings();
         secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, PASSWORD_ID);
@@ -330,6 +333,11 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
 
         verify(taskQueue, never()).submitTask(anyString(), any(), any());
         assertEquals(Set.of("local"), coordinator.nodesThatCannotPersist());
+
+        settingsRef.set(Settings.EMPTY);
+        coordinator.reload();
+
+        assertEquals(Set.of(), coordinator.nodesThatCannotPersist());
     }
 
     /** A node that persists cluster state restarting, here with a password, ends the wait for the retry. */

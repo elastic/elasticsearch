@@ -322,6 +322,8 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             if (activePasswordId != null
                 && featureService.clusterHasFeature(state, ProjectEncryptionKeyService.PROJECT_ENCRYPTION_KEY_FEATURE)) {
                 installWhenEveryNodeCanPersist(activePasswordId, state);
+            } else {
+                clearWaitingWarnings();
             }
             return;
         }

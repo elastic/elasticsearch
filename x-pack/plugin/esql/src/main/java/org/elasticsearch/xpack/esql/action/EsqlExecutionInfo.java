@@ -316,7 +316,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     /**
      * Adds what a compute that failed did before it failed. A failure carries no {@link DriverCompletionInfo}, so this is where the
      * work of a query that failed or was cancelled is kept, to be reported with it. Each compute that fails adds its own work
-     * once. Only the counters are kept. Not serialized.
+     * once, and so does a compute that completed for a query cancelled after it. Only the counters are kept. Not serialized.
      */
     public void addFailedWork(DriverCompletionInfo work) {
         DriverCompletionInfo counters = new DriverCompletionInfo(

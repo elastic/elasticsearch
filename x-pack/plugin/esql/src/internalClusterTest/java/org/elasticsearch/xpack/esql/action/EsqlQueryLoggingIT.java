@@ -433,7 +433,11 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, expectedException, expectedMessage);
         assertSettingsLogged(message, query);
-        // what the query did before it failed
+        assertWorkBeforeFailureLogged(message);
+    }
+
+    /** What a query that failed did before it failed. */
+    private static void assertWorkBeforeFailureLogged(Map<String, String> message) {
         assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
         assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + "cpu_nanos"));
         assertThat(message, hasKey(EsqlLogProducer.DATASETS_FIELD));
@@ -573,6 +577,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(event);
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, VerificationException.class, "count(*)");
         assertSettingsLogged(message, query);
+        assertWorkBeforeFailureLogged(message);
     }
 
     private void assertStreamQuery(String query, long expectedHits) throws Exception {

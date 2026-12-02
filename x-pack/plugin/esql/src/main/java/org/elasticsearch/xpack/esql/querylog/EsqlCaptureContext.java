@@ -38,7 +38,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "esql";
     private final EsqlQueryRequest request;
     private final @Nullable EsqlQueryResponse response;
-    // The execution info of a query that failed, or null if it failed before it was created
+    // The execution info of a query that failed
     private final @Nullable EsqlExecutionInfo failedExecutionInfo;
     // What the drivers of a query that failed did before it failed
     private final DriverCompletionInfo workBeforeFailure;
@@ -58,7 +58,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         EsqlQueryRequest request,
         long tookInNanos,
         Exception error,
-        @Nullable EsqlExecutionInfo executionInfo,
+        EsqlExecutionInfo executionInfo,
         DriverCompletionInfo workBeforeFailure
     ) {
         super(task, queryType(request), tookInNanos, error);
@@ -132,7 +132,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
-    /** The execution info of the query, which a query that failed has too unless it failed before it was created. */
+    /** The execution info of the query, which a query that failed has too. */
     private Optional<EsqlExecutionInfo> executionInfo() {
         return response != null ? Optional.of(response.getExecutionInfo()) : Optional.ofNullable(failedExecutionInfo);
     }

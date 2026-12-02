@@ -14,6 +14,7 @@ import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.session.Result;
 
 import java.util.function.Supplier;
@@ -58,9 +59,7 @@ public class EsqlStreamCaptureContextBuilder extends QueryCaptureContextBuilder<
 
     @Override
     public EsqlCaptureContext build(Exception e) {
-        // what metering is given for the failure, see TransportEsqlStreamQueryAction.workDoneBeforeFailure
-        Result result = resultSupplier.get();
-        DriverCompletionInfo work = result != null ? result.completionInfo() : executionInfo.failedWork();
+        DriverCompletionInfo work = TransportEsqlStreamQueryAction.workDoneBeforeFailure(executionInfo, resultSupplier.get());
         return new EsqlCaptureContext(task, request, elapsed(), e, executionInfo, work);
     }
 }

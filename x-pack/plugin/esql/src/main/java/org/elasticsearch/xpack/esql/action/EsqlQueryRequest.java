@@ -83,8 +83,6 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
      * Runtime-only state of the node that runs the query: it is not serialized.
      */
     private transient Map<String, ViewQuerySettings> viewSettings = Map.of();
-    /** Runtime-only state of the node that runs the query: it is not serialized. */
-    private transient EsqlExecutionInfo executionInfo;
     /**
      * The {@code @timestamp} range the query asks for, once the query has got far enough to extract it.
      * Runtime-only state of the node that runs the query: it is not serialized, and kept when the query fails.
@@ -462,17 +460,6 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     @Nullable
     public ResolvedSettings resolvedSettings() {
         return resolvedSettings;
-    }
-
-    /** Records the execution info of the query, so that the query log of a query that fails can read it. Not serialized. */
-    public void setExecutionInfo(EsqlExecutionInfo executionInfo) {
-        this.executionInfo = executionInfo;
-    }
-
-    /** The execution info of the query, or {@code null} if it has not been created (yet), which happens before parsing */
-    @Nullable
-    public EsqlExecutionInfo executionInfo() {
-        return executionInfo;
     }
 
     /** Records the settings each resolved view's definition applies to its own body. Not serialized. */

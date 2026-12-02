@@ -18,6 +18,7 @@ import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ActivityLoggingUtils;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -116,6 +117,21 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
                 ).actionGet(TIMEOUT)
             );
         }
+    }
+
+    /** A dataset query that fails in planning still logs the dataset it named. */
+    public void testFailedDatasetQuery() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), "emp_no:integer\n1\n2\n");
+        registerDataset("failed_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+
+        expectThrows(
+            VerificationException.class,
+            () -> run(syncEsqlQueryRequest("FROM failed_ds | STATS c = COUNT(no_such_field)"), TIMEOUT)
+        );
+        LogEvent event = appender.getLastEventAndReset();
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining("failed_ds"));
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("test_ds"));
     }
 
     public void testIndexQuery() {

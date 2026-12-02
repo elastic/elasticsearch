@@ -75,11 +75,11 @@ The `_id` field accepts the following mapping parameters:
 
     If the parameter is not set, the default depends on the index:
 
-    - Indices that are not part of a data stream: enabled.
-    - Backing indices of time series data streams: enabled. The `_id` field is not configurable in the `time_series` index mode, so these indices reject this parameter.
-    - Backing indices of other data streams: disabled in {{stack}}, enabled in {{serverless-short}}.
+    - Indices in the `time_series` index mode: enabled. The `_id` field is not configurable in this index mode, so these indices reject this parameter.
+    - Other indices that enable the `_data_stream_timestamp` field in their mapping, which includes the backing indices of data streams: disabled in {{stack}}, enabled in {{serverless-short}}.
+    - All other indices: enabled.
 
-    You can't change this parameter on an existing index. To change it for an existing data stream, update the index template and then roll over the data stream. Only the new backing indices use the new value.
+    The value is fixed when the index has a mapping. After that, you can't set, change, or remove this parameter. To change it for an existing data stream, update the index template and then roll over the data stream. Only the new backing indices use the new value.
 
     ```console
     PUT _index_template/my-template

@@ -3398,7 +3398,8 @@ result:double | _timeseries:keyword
 472.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
 ;
 
-// A result column may take any name, one like a label container's too: the partition is a key of its own, not found by name.
+// A result column named like a label container, a reserved name ES|QL warns on, is still a value: the partition is a key
+// of its own, not found by name.
 topk_without_value_named_like_a_label_container
 required_capability: promql_command_v0
 required_capability: promql_topk
@@ -3408,6 +3409,7 @@ PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z
 | WHERE step == "2024-05-10T00:10:00.000Z"
 | KEEP `_timeseries$cluster$pod`, _timeseries
 | SORT _timeseries;
+warningRegex:Column name \[_timeseries\$cluster\$pod\] starts with \[_\], which is reserved for internal columns
 
 _timeseries$cluster$pod:double | _timeseries:keyword
 409.0                          | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"

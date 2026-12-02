@@ -1,0 +1,104 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.action;
+
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.core.LogEvent;
+import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.common.logging.AccumulatingMockAppender;
+import org.elasticsearch.common.logging.Loggers;
+import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.ActivityLoggingUtils;
+import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
+import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.Before;
+import org.junit.BeforeClass;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+import static org.elasticsearch.test.ActivityLoggingUtils.getMessageField;
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.emptyArray;
+import static org.hamcrest.Matchers.notNullValue;
+
+/**
+ * The query log of queries over datasets: which datasets and data sources they read, and their split discovery.
+ */
+public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
+    static AccumulatingMockAppender appender;
+    static Logger queryLog = LogManager.getLogger(QueryLogging.QUERY_LOGGER_NAME);
+    static Level origQueryLogLevel = queryLog.getLevel();
+
+    @BeforeClass
+    public static void init() throws IllegalAccessException {
+        appender = new AccumulatingMockAppender("trace_appender");
+        appender.start();
+        Loggers.addAppender(queryLog, appender);
+
+        Loggers.setLevel(queryLog, Level.TRACE);
+    }
+
+    @AfterClass
+    public static void cleanup() {
+        Loggers.removeAppender(queryLog, appender);
+        appender.stop();
+        Loggers.setLevel(queryLog, origQueryLogLevel);
+    }
+
+    @Before
+    public void enableLog() {
+        ActivityLoggingUtils.enableLoggers();
+        appender.reset();
+    }
+
+    @After
+    public void disableLog() {
+        ActivityLoggingUtils.disableLoggers();
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> formatPlugins() {
+        return List.of(CsvDataSourcePlugin.class);
+    }
+
+    public void testDatasetQuery() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), "emp_no:integer\n1\n2\n");
+        String dataset = registerDataset("logged_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+
+        LogEvent event = run(dataset);
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining(dataset));
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("test_ds"));
+        assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), notNullValue());
+        assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), notNullValue());
+    }
+
+    public void testIndexQuery() {
+        client().prepareIndex("logged_index").setSource("emp_no", 1).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+
+        LogEvent event = run("logged_index");
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), emptyArray());
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), emptyArray());
+    }
+
+    private LogEvent run(String source) {
+        try (var ignored = run(syncEsqlQueryRequest("FROM " + source + " | LIMIT 10"), TIMEOUT)) {
+            return appender.getLastEventAndReset();
+        }
+    }
+}

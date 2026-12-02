@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.LogicalPlanPostOptimizerRule;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.SplitTimeSeriesByTsid;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 import java.util.List;
@@ -18,7 +19,7 @@ import java.util.List;
  * Runs optimization rules that may do asynchronous work, such as fetching statistics for cost-based decisions.
  */
 public class LogicalPlanPostOptimizer {
-    public static final LogicalPlanPostOptimizer INSTANCE = new LogicalPlanPostOptimizer(List.of());
+    public static final LogicalPlanPostOptimizer INSTANCE = new LogicalPlanPostOptimizer(List.of(new SplitTimeSeriesByTsid()));
 
     private final List<LogicalPlanPostOptimizerRule> rules;
 

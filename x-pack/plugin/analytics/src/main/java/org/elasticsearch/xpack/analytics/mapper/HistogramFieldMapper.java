@@ -49,6 +49,7 @@ import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryBlockLoader;
@@ -427,12 +428,12 @@ public class HistogramFieldMapper extends FieldMapper {
 
     /**
      * No mapping option changes what {@link #parse} writes. A batch whose histogram objects carry any key but
-     * {@code values} and {@code counts} falls back here; other unsupported shapes are refused per batch in
-     * {@link #mapColumnGroupBatch}.
+     * {@code values} and {@code counts} falls back here, including a nested or dotted one, which the row path rejects;
+     * other unsupported shapes are refused per batch in {@link #mapColumnGroupBatch}.
      */
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
-        return relativeKeys.isEmpty() || HistogramParser.ROOT_FIELD_NAMES.equals(relativeKeys);
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return relativePaths.isEmpty() || HistogramParser.COLUMN_PATHS.equals(relativePaths);
     }
 
     /**
@@ -445,13 +446,13 @@ public class HistogramFieldMapper extends FieldMapper {
      * {@code ignore_malformed} is off.
      */
     @Override
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
         try (
             EscfColumnBuilder docValues = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
             BytesStreamOutput encoded = new BytesStreamOutput()
         ) {
             docValues.lockScalar(EscfColumnKind.BINARY);
-            HistogramParser.parseColumns(columns, relativeKeys, this::unsupported, (centroids, row) -> {
+            HistogramParser.parseColumns(columns, relativePaths, this::unsupported, (centroids, row) -> {
                 encoded.reset();
                 try {
                     EncodedTDigest.encodeCentroidsFromIterator(centroids, encoded);

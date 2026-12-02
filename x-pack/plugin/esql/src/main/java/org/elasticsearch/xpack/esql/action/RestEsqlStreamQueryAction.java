@@ -11,7 +11,11 @@ import org.elasticsearch.Build;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.BaseRestHandler;
@@ -24,8 +28,10 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
@@ -71,6 +77,62 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
      */
     public static final boolean ENABLED = Build.current().isSnapshot();
 
+    /**
+     * How long the stored results of a stream are kept when the request has no {@code keep_alive}.
+     * It must not exceed {@link #STREAM_MAX_KEEP_ALIVE_SETTING}.
+     */
+    public static final Setting<TimeValue> STREAM_DEFAULT_KEEP_ALIVE_SETTING = Setting.timeSetting(
+        "esql.stream.default_keep_alive",
+        TimeValue.timeValueHours(1),
+        TimeValue.timeValueMinutes(1),
+        TimeValue.MAX_VALUE,
+        new StreamKeepAliveValidator(),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * The longest {@code keep_alive} a stream request may ask for. A request above it is rejected.
+     * A negative value, the default, means no limit.
+     */
+    public static final Setting<TimeValue> STREAM_MAX_KEEP_ALIVE_SETTING = Setting.timeSetting(
+        "esql.stream.max_keep_alive",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
+        TimeValue.MAX_VALUE,
+        new StreamKeepAliveValidator(),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    private static class StreamKeepAliveValidator implements Setting.Validator<TimeValue> {
+        @Override
+        public void validate(TimeValue value) {}
+
+        @Override
+        public void validate(TimeValue value, Map<Setting<?>, Object> settings) {
+            TimeValue defaultKeepAlive = (TimeValue) settings.get(STREAM_DEFAULT_KEEP_ALIVE_SETTING);
+            TimeValue maxKeepAlive = (TimeValue) settings.get(STREAM_MAX_KEEP_ALIVE_SETTING);
+            if (maxKeepAlive.millis() >= 0 && defaultKeepAlive.millis() > maxKeepAlive.millis()) {
+                throw new IllegalArgumentException(
+                    STREAM_DEFAULT_KEEP_ALIVE_SETTING.getKey()
+                        + " ["
+                        + defaultKeepAlive
+                        + "] must not exceed "
+                        + STREAM_MAX_KEEP_ALIVE_SETTING.getKey()
+                        + " ["
+                        + maxKeepAlive
+                        + "]"
+                );
+            }
+        }
+
+        @Override
+        public Iterator<Setting<?>> settings() {
+            return List.<Setting<?>>of(STREAM_DEFAULT_KEEP_ALIVE_SETTING, STREAM_MAX_KEEP_ALIVE_SETTING).iterator();
+        }
+    }
+
     private final EsqlCapabilities capabilities;
 
     private final BooleanSupplier batchIndexingSupported;
@@ -81,6 +143,9 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
 
     private final ProjectResolver projectResolver;
 
+    private volatile TimeValue defaultKeepAlive;
+    private volatile TimeValue maxKeepAlive;
+
     private final StreamMetrics streamMetrics;
 
     public RestEsqlStreamQueryAction(
@@ -89,6 +154,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
         ProjectResolver projectResolver,
+        ClusterService clusterService,
         StreamMetrics streamMetrics
     ) {
         this.capabilities = capabilities;
@@ -97,6 +163,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         this.breaker = breaker;
         this.projectResolver = projectResolver;
         this.streamMetrics = streamMetrics;
+        clusterService.getClusterSettings().initializeAndWatch(STREAM_DEFAULT_KEEP_ALIVE_SETTING, v -> defaultKeepAlive = v);
+        clusterService.getClusterSettings().initializeAndWatch(STREAM_MAX_KEEP_ALIVE_SETTING, v -> maxKeepAlive = v);
     }
 
     @Override
@@ -124,9 +192,14 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         if (store != StreamOptions.Store.NONE && batchIndexingSupported.getAsBoolean() == false) {
             throw new IllegalArgumentException("[store] set to [" + store + "] requires batch indexing");
         }
+        if (store == StreamOptions.Store.NONE && parsed.request().keepAlive() != null) {
+            throw new IllegalArgumentException("[keep_alive] requires [store] to be [overflow] or [all]");
+        }
+        TimeValue keepAlive = resolveKeepAlive(parsed.request().keepAlive());
         return streamingChannelConsumer(
             parsed.request(),
             parsed.options(),
+            keepAlive,
             request,
             client,
             escfBulkService,
@@ -136,9 +209,20 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         );
     }
 
+    private TimeValue resolveKeepAlive(@Nullable TimeValue requested) {
+        TimeValue resolved = requested != null ? requested : defaultKeepAlive;
+        if (maxKeepAlive.millis() >= 0 && resolved.millis() > maxKeepAlive.millis()) {
+            throw new IllegalArgumentException(
+                "Keep alive for request (" + resolved + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
+            );
+        }
+        return resolved;
+    }
+
     static RestChannelConsumer streamingChannelConsumer(
         EsqlQueryRequest esqlRequest,
         StreamOptions options,
+        TimeValue keepAlive,
         RestRequest request,
         NodeClient client,
         EscfBulkService escfBulkService,
@@ -169,6 +253,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 escfBulkService,
                 breaker,
                 options,
+                keepAlive,
                 streamMetrics
             );
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(

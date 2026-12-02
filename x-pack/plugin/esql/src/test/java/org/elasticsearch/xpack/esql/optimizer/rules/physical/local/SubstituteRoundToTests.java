@@ -237,7 +237,15 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                         .boost(0),
                     List.of(dateTimeToLong("2023-10-21"))
                 ),
-                new EsQueryExec.QueryBuilderAndTags(termQuery("date", "2023-10-22T00:00:00.000Z"), List.of(dateTimeToLong("2023-10-22")))
+                // The range of the last bucket is not replaced by a term query, which would lose its format and time zone
+                new EsQueryExec.QueryBuilderAndTags(
+                    rangeQuery("date").from("2023-10-22T00:00:00.000Z")
+                        .to("2023-10-22T00:00:00.000Z")
+                        .timeZone("Z")
+                        .format("strict_date_optional_time")
+                        .boost(0),
+                    List.of(dateTimeToLong("2023-10-22"))
+                )
             );
             verifySingleValueQueryAndTags(expectedQueryBuilderAndTags, queryBuilderAndTags);
         }
@@ -321,7 +329,10 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                     List.of(dateTimeToLong("2023-10-21"))
                 ),
                 new EsQueryExec.QueryBuilderAndTags(
-                    termQuery("date", "2023-10-22T00:00:00.000Z").boost(1),
+                    rangeQuery("date").from("2023-10-22T00:00:00.000Z")
+                        .to("2023-10-22T00:00:00.000Z")
+                        .format("strict_date_optional_time")
+                        .boost(1),
                     List.of(dateTimeToLong("2023-10-22"))
                 )
             );

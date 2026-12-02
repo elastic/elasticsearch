@@ -197,6 +197,7 @@ import org.elasticsearch.xpack.esql.inference.completion.CompletionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
+import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
@@ -1076,7 +1077,7 @@ public class LocalExecutionPlanner {
             case WRITE -> {
                 boolean discard = configuration.explainOnly();
                 if (discard == false) {
-                    IntoPageWriter.Factory.requireBatchDestination(batchIndexingSupported.getAsBoolean(), projectMetadata, target);
+                    IntoPageWriter.Factory.requireBatchDestinationUnchanged(batchIndexingSupported.getAsBoolean(), projectMetadata, target);
                 }
                 IntoPageWriter.Factory sink = IntoPageWriter.Factory.createFactory(
                     escfBulkService,
@@ -1085,7 +1086,8 @@ public class LocalExecutionPlanner {
                     target,
                     into.sourceAttributes(),
                     indexing,
-                    into.options()
+                    into.options(),
+                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target)
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),

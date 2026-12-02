@@ -112,7 +112,7 @@ The request and byte counts can differ from what AWS bills:
 
 - `request_count` doesn't include retries made inside the AWS SDK, so the actual request count can be higher.
 - `planning_requests` counts `LIST`, `HEAD`, and `GET` requests together, although AWS bills `LIST` requests at the higher `PUT` rate.
-- `bytes_read` includes bytes read from indices when the query also reads indices.
+- `bytes_read` includes bytes read from indices when the query also reads indices. {applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where `indices.store.metrics.enabled` is `true`.
 
 ## Check bytes read for a query in {{kib}} [s3-kibana-bytes-read]
 

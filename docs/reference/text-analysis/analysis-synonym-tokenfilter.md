@@ -61,6 +61,8 @@ s(100000002,3,'approach',v,1,0).""";
 
 ## Configure synonym sets [analysis-synonym-configure-sets]
 
+You can configure synonyms with a managed synonym set or inline rules. In {{stack}}, you can also load synonym rules from a file.
+
 ### Managed synonym sets
 
 You can create managed synonym sets from the **Synonyms** page in {{kib}} or by using the synonyms API. For instructions, refer to [Configure synonyms in {{es}}](docs-content://solutions/search/full-text/search-with-synonyms.md#synonyms-store-synonyms).

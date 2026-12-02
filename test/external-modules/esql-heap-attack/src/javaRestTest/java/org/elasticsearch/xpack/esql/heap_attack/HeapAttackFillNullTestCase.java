@@ -96,9 +96,15 @@ public abstract class HeapAttackFillNullTestCase extends HeapAttackTestCase {
     /**
      * Creates {@code indices} indices named {@code <prefix>-0 .. <prefix>-(indices - 1)}, each with a {@code sort_key} plus
      * {@code fieldsPerIndex} {@code long} columns whose names are disjoint across the indices, so {@code FROM <prefix>-*} unions them
-     * into a merged mapping of {@code indices * fieldsPerIndex} columns, and loads {@code docsPerIndex} all-null documents into each.
+     * into a merged mapping of {@code indices * fieldsPerIndex} columns, and loads {@code docsPerIndex} documents into each.
      * This lets a {@code FILLNULL ... ON *} over the pattern exercise a mapping wider than any single index, as an index pattern that
      * spans many indices produces, and wider than the default {@code index.mapping.total_fields.limit}.
+     * <p>
+     * Each document gets a globally unique {@code sort_key} ({@link #patternDocId}) and populates exactly one field -
+     * {@link #patternOwnedField}, the first of its own index - with that same nonzero id. Every other column is null,
+     * including the fields that belong to the <em>other</em> indices and so are missing on this one. A correct
+     * {@code FILLNULL 0 ON *} must therefore preserve the owned value on its owning rows and fill {@code 0} everywhere
+     * else - so the check distinguishes a genuine fill from a column that was simply never populated.
      */
     protected void initWidePattern(String prefix, int indices, int fieldsPerIndex, int docsPerIndex) throws IOException {
         for (int i = 0; i < indices; i++) {
@@ -119,10 +125,27 @@ public abstract class HeapAttackFillNullTestCase extends HeapAttackTestCase {
 
             StringBuilder bulk = new StringBuilder();
             for (int d = 0; d < docsPerIndex; d++) {
-                bulk.append("{\"create\":{}}\n{\"sort_key\":").append(d).append("}\n");
+                long id = patternDocId(i, d, docsPerIndex);
+                bulk.append("{\"create\":{}}\n{\"sort_key\":")
+                    .append(id)
+                    .append(",\"")
+                    .append(fieldName(patternOwnedField(i, fieldsPerIndex)))
+                    .append("\":")
+                    .append(id)
+                    .append("}\n");
             }
             initIndex(index, bulk.toString());
         }
+    }
+
+    /** The globally unique, nonzero id of document {@code d} in index {@code i} of a {@link #initWidePattern} layout. */
+    protected static long patternDocId(int i, int d, int docsPerIndex) {
+        return (long) i * docsPerIndex + d + 1;
+    }
+
+    /** The single field index {@code i} populates - the first of its own disjoint block - in a {@link #initWidePattern} layout. */
+    protected static int patternOwnedField(int i, int fieldsPerIndex) {
+        return i * fieldsPerIndex;
     }
 
     /**

@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -214,10 +215,12 @@ public class HeapAttackFillNullIT extends HeapAttackFillNullTestCase {
     /**
      * Index: four indices of 300 disjoint {@code long} columns each, so {@code FROM fillnull_pattern-*} unions a
      * 1,200-column mapping - wider than the default {@code index.mapping.total_fields.limit} - across an index pattern
-     * that covers many indices.
+     * that covers many indices. Each index populates one of its own fields with a nonzero id; every other column, including
+     * the fields that belong to the other indices, is null.
      * Query: {@code FILLNULL 0 ON *} over the pattern.
-     * Expected: at the default cap the query is rejected counting the merged column total; once the cap is raised past
-     * it, {@code ON *} fills the whole union across the indices.
+     * Expected: at the default cap the query is rejected counting the merged column total; once the cap is raised past it,
+     * {@code ON *} fills the whole union - preserving each index's populated value on its own rows and writing {@code 0}
+     * for the columns that were genuinely null (the other indices' fields on those rows, and this index's field on theirs).
      */
     @SuppressWarnings("unchecked")
     public void testFillNullAcrossWideIndexPattern() throws IOException {
@@ -244,11 +247,50 @@ public class HeapAttackFillNullIT extends HeapAttackFillNullTestCase {
         // Raising the cap over the merged total lets ON * fill the whole union across the four indices.
         allowFillNullOnAll(merged);
         Map<String, Object> response = responseAsMap(query(patternFillNullQuery("fillnull_pattern-*"), "columns,values"));
-        assertFilledResponse(response, merged, indices * docsPerIndex, Shape.ALL_NULL);
+        assertPatternFilled(response, indices, fieldsPerIndex, docsPerIndex);
     }
 
     private static String patternFillNullQuery(String pattern) {
         return startQuery().append("FROM ").append(pattern).append("\n| FILLNULL 0 ON *\n| LIMIT 10000").append('"').append('}').toString();
+    }
+
+    /**
+     * Asserts a {@code FILLNULL 0 ON *} response over a {@link #initWidePattern} union: {@code indices * fieldsPerIndex + 1}
+     * long columns, {@code indices * docsPerIndex} rows, and in each row the owning index's populated field still carries
+     * its nonzero id (preserved, not overwritten) while every other column - the other indices' fields, missing on this
+     * row - is {@code 0} (filled). This separates a genuine fill from a column that was simply never populated.
+     */
+    @SuppressWarnings("unchecked")
+    private static void assertPatternFilled(Map<String, Object> response, int indices, int fieldsPerIndex, int docsPerIndex) {
+        List<Map<String, Object>> columns = (List<Map<String, Object>>) response.get("columns");
+        assertThat(columns, hasSize(indices * fieldsPerIndex + 1));
+        int sortKey = -1;
+        Map<Integer, Integer> fieldToColumn = new HashMap<>();
+        for (int c = 0; c < columns.size(); c++) {
+            assertThat(columns.get(c).get("type"), equalTo("long"));
+            String name = (String) columns.get(c).get("name");
+            if ("sort_key".equals(name)) {
+                sortKey = c;
+            } else {
+                fieldToColumn.put(Integer.parseInt(name.substring(1)), c);
+            }
+        }
+        assertThat("no sort_key column", sortKey, greaterThanOrEqualTo(0));
+
+        List<List<Object>> values = (List<List<Object>>) response.get("values");
+        assertThat(values, hasSize(indices * docsPerIndex));
+        for (List<Object> row : values) {
+            long id = ((Number) row.get(sortKey)).longValue();
+            int owningIndex = (int) ((id - 1) / docsPerIndex);
+            int ownedField = patternOwnedField(owningIndex, fieldsPerIndex);
+            for (Map.Entry<Integer, Integer> entry : fieldToColumn.entrySet()) {
+                int field = entry.getKey();
+                long expected = field == ownedField ? id : 0;
+                String description = "row " + id + " column " + fieldName(field);
+                assertThat(description, row.get(entry.getValue()), instanceOf(Number.class));
+                assertThat(description, ((Number) row.get(entry.getValue())).longValue(), equalTo(expected));
+            }
+        }
     }
 
     private void assertFilled(int fields, int docs, Shape shape) throws IOException {

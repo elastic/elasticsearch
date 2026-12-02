@@ -47,7 +47,7 @@ import java.util.Set;
 final class PageToEscfBatch {
     private PageToEscfBatch() { /* static class */ }
 
-    private static final int NO_SKIPPED_COLUMN = -1;
+    static final int NO_SKIPPED_COLUMN = -1;
 
     /** Appends the page to partition 0 of {@code batch}, one row at a time. */
     static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types) {
@@ -74,19 +74,14 @@ final class PageToEscfBatch {
         int skippedColumn,
         @Nullable int[] rows
     ) {
-        append(batch, page, names, types, Set.of(), skippedColumn, rows);
-    }
-
-    /** As {@link #append(EscfBatchBuilder, Page, List, List)}, for a destination that maps {@code unsignedLongTextColumns} explicitly. */
-    static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types, Set<String> unsignedLongTextColumns) {
-        append(batch, page, names, types, unsignedLongTextColumns, NO_SKIPPED_COLUMN, null);
+        appendWithUnsignedLongText(batch, page, names, types, Set.of(), skippedColumn, rows);
     }
 
     /**
-     * As {@link #append(EscfBatchBuilder, Page, List, List, int, int[])}, for a destination that maps {@code unsignedLongTextColumns}
-     * explicitly, which is what lets a value above {@link Long#MAX_VALUE} of such a column be written as a string.
+     * As {@link #append(EscfBatchBuilder, Page, List, List, int, int[])}, but writes the values above {@link Long#MAX_VALUE} of the
+     * {@code unsigned_long} columns {@code unsignedLongTextColumns} as text, and fails on those of any other.
      */
-    static void append(
+    static void appendWithUnsignedLongText(
         EscfBatchBuilder batch,
         Page page,
         List<String> names,
@@ -237,7 +232,6 @@ final class PageToEscfBatch {
                         vars[i] = unsignedLongText(encoded);
                     }
                 }
-                // a fixed array when every value fits in a long, otherwise a union of longs and strings
                 var packed = SourceBatchEncodeHelper.packAccumulatedElements(types, numeric, vars, count, false);
                 row.arrayField(name, packed.arrayType(), packed.packed());
                 yield null;
@@ -323,12 +317,15 @@ final class PageToEscfBatch {
         }
     }
 
-    /** Whether an encoded {@code unsigned_long} is at most {@link Long#MAX_VALUE}, so that it can be written as a long. */
+    /**
+     * Whether an {@code unsigned_long} is at most {@link Long#MAX_VALUE}, so that it fits in a long. ES|QL keeps it as a long with its
+     * sign bit flipped (see {@link NumericUtils#TWOS_COMPLEMENT_BITMASK}), so the values that fit are the negative ones.
+     */
     private static boolean fitsInLong(long encodedUnsignedLong) {
         return encodedUnsignedLong < 0;
     }
 
-    /** A JSON long cannot hold an {@code unsigned_long} above {@link Long#MAX_VALUE}, but its decimal text parses as one. */
+    /** The decimal text of an {@code unsigned_long} above {@link Long#MAX_VALUE}, which an {@code unsigned_long} field parses exactly. */
     private static XContentString.UTF8Bytes unsignedLongText(long encodedUnsignedLong) {
         String text = NumericUtils.unsignedLongAsBigInteger(encodedUnsignedLong).toString();
         return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));

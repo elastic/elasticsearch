@@ -29,6 +29,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.constantkeyword.ConstantKeywordMapperPlugin;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
+import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
 import org.junit.Before;
 
@@ -46,8 +47,10 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.matchesPattern;
 
 // A planning-time check cannot see the values of the rows, so the destination's mapper refuses some of them at runtime.
@@ -57,7 +60,9 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
     private static final String SOURCE = "src-into-runtime";
     private static final String RUNTIME_DESTINATION = "dest-into-runtime";
     private static final int LARGE_WRITE_ROWS = 2000;
-    /** How long the server waits for an async result; the client waits a little longer so the server answers first. */
+    private static final BigInteger UNSIGNED_LONG_MAX = NumericUtils.UNSIGNED_LONG_MAX;
+    private static final BigInteger BELOW_UNSIGNED_LONG_MAX = UNSIGNED_LONG_MAX.subtract(BigInteger.ONE);
+    private static final String TO_UNSIGNED_LONG_MAX = Strings.format("TO_UNSIGNED_LONG(\"%s\")", UNSIGNED_LONG_MAX);
     private static final long ASYNC_RESULT_TIMEOUT_SECONDS = 60;
 
     /** A column value that the destination field accepts, and one that it refuses. */
@@ -71,7 +76,7 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         new Refusal("negative-long-into-unsigned-long", """
             { "type": "unsigned_long" }""", "1::long", "TO_LONG(-1)"),
         new Refusal("unsigned-long-max-into-long", """
-            { "type": "long" }""", "TO_UNSIGNED_LONG(1)", "TO_UNSIGNED_LONG(\"18446744073709551615\")"),
+            { "type": "long" }""", "TO_UNSIGNED_LONG(1)", TO_UNSIGNED_LONG_MAX),
         new Refusal("keyword-that-is-not-a-number-into-long", """
             { "type": "long" }""", "\"12\"", "\"abc\""),
         // Without coercion no string parses as a long, so the good row leaves the field out.
@@ -138,7 +143,7 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testRuntimeNullTimestampIntoDataStream() throws IOException {
+    public void testRuntimeNullTimestampIntoDataStreamIsRefused() throws IOException {
         assertAcked(
             client().execute(
                 TransportPutComposableIndexTemplateAction.TYPE,
@@ -181,7 +186,6 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         assertRefusedAtRuntime(RUNTIME_DESTINATION, "f", "\"2026-01-01\"", "\"abc\"", "[f]");
     }
 
-    // With ignore_malformed the destination keeps the row and drops the value, so nothing fails
     public void testRuntimeIgnoreMalformedKeepsTheRow() {
         createRuntimeDestination(RUNTIME_DESTINATION, """
             { "type": "integer", "ignore_malformed": true }""");
@@ -192,48 +196,46 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    // Above Long.MAX_VALUE it is written as a decimal string, which an unsigned_long field parses exactly
     public void testRuntimeUnsignedLongMaxRoundTrips() {
         createRuntimeDestination(RUNTIME_DESTINATION, """
             { "type": "unsigned_long" }""");
-        assertIntoTarget(
-            """
-                ROW k = ["many", "max"] | MV_EXPAND k
-                | EVAL f = CASE(k == "max", TO_UNSIGNED_LONG("18446744073709551615"), TO_UNSIGNED_LONG(["7", "18446744073709551614"]))""",
-            RUNTIME_DESTINATION,
-            2
-        );
+        String producer = Strings.format("""
+            ROW k = ["many", "max"] | MV_EXPAND k
+            | EVAL f = CASE(k == "max", %s, TO_UNSIGNED_LONG(["7", "%s"]))""", TO_UNSIGNED_LONG_MAX, BELOW_UNSIGNED_LONG_MAX);
+        assertIntoTarget(producer, RUNTIME_DESTINATION, 2);
         refresh(RUNTIME_DESTINATION);
         try (EsqlQueryResponse response = run("FROM " + RUNTIME_DESTINATION + " | KEEP k, f | SORT k")) {
             assertThat(
                 getValuesList(response),
-                equalTo(
-                    List.of(
-                        List.of("many", List.of(7L, new BigInteger("18446744073709551614"))),
-                        List.of("max", new BigInteger("18446744073709551615"))
-                    )
-                )
+                equalTo(List.of(List.of("many", List.of(7L, BELOW_UNSIGNED_LONG_MAX)), List.of("max", UNSIGNED_LONG_MAX)))
             );
         }
     }
 
-    // Dynamic mapping takes a field's type from the first value, so a string would make it a text field and later numbers would be
-    // stored as strings without a failure. The write fails instead, whatever the order of the rows.
-    public void testRuntimeUnsignedLongMaxIntoADynamicallyMappedFieldFails() {
-        for (String order : List.of("small-first", "large-first")) {
-            String destination = RUNTIME_DESTINATION + "-" + order;
-            assertAcked(indicesAdmin().prepareCreate(destination).setSettings(batchIndexingSettings().put(singleShard())).setMapping("""
-                { "properties": { "k": { "type": "keyword" } } }"""));
-            String small = "TO_UNSIGNED_LONG(1)";
-            String large = "TO_UNSIGNED_LONG(\"18446744073709551615\")";
-            String values = order.equals("small-first") ? small + ", " + large : large + ", " + small;
-            String query = Strings.format("""
-                ROW k = ["a", "b"] | MV_EXPAND k | EVAL f = CASE(k == "a", %s) | INTO %s""", values, destination);
-            ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> run(query).close());
-            assertThat(order, e.status(), equalTo(RestStatus.BAD_REQUEST));
-            assertThat(order, e.getMessage(), containsString("column [f]"));
-            assertThat(order, e.getMessage(), containsString("dynamic mapping"));
-        }
+    public void testRuntimeUnsignedLongMaxIntoADynamicallyMappedFieldFailsWhenItComesFirst() {
+        assertUnsignedLongMaxIntoADynamicallyMappedFieldFails(true);
+    }
+
+    public void testRuntimeUnsignedLongMaxIntoADynamicallyMappedFieldFailsWhenItComesLast() {
+        assertUnsignedLongMaxIntoADynamicallyMappedFieldFails(false);
+    }
+
+    private void assertUnsignedLongMaxIntoADynamicallyMappedFieldFails(boolean maxFirst) {
+        assertAcked(indicesAdmin().prepareCreate(RUNTIME_DESTINATION).setSettings(batchIndexingSettings().put(singleShard())).setMapping("""
+            { "properties": { "k": { "type": "keyword" } } }"""));
+        String small = "TO_UNSIGNED_LONG(1)";
+        String values = maxFirst ? TO_UNSIGNED_LONG_MAX + ", " + small : small + ", " + TO_UNSIGNED_LONG_MAX;
+        String query = Strings.format("""
+            ROW k = ["a", "b"] | MV_EXPAND k | EVAL f = CASE(k == "a", %s) | INTO %s""", values, RUNTIME_DESTINATION);
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            equalTo(
+                "INTO cannot write column [f]: it holds an unsigned_long above Long.MAX_VALUE, which the destination can only take when "
+                    + "it maps the field explicitly, not through dynamic mapping"
+            ),
+            () -> run(query).close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
     }
 
     public void testKeepGoingCountsEveryRowOfALargeWrite() {
@@ -254,6 +256,7 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
             { "type": "integer" }""");
         try (EsqlQueryResponse response = runner.apply(largeWriteQuery(" WITH {\"keep_going\": true}"))) {
             List<Object> summary = getValuesList(response).getFirst();
+            assertThat(summary, hasSize(6));
             assertThat(summary.subList(0, 5), equalTo(List.of(total, created, 0L, 0L, failures)));
             String detail = (String) summary.get(5);
             assertThat(detail, matchesPattern("(?s)\\[400] .*\\[f].*"));
@@ -285,13 +288,9 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /**
-     * Runs the query through the async API. The shard bulks are held until the submission has returned, so the query is certain to
-     * still be running then, and its result is always fetched afterwards. They are held at the primary action: a bulk that reaches a
-     * remote primary through its reroute step is received as the shard action, but one whose primary is on the node that sends it
-     * goes straight to the primary action, so only that one is common to every bulk.
-     */
     private EsqlQueryResponse runAsync(String query) {
+        // The shard bulks are held until the submission has returned, so the query is certain to still be running then. They are held at
+        // the primary action because it is the only one that every bulk goes through, whether or not its primary is on the sending node.
         CountDownLatch submitted = new CountDownLatch(1);
         for (String node : internalCluster().getNodeNames()) {
             MockTransportService.getInstance(node)
@@ -329,19 +328,24 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
     private void assertRefusedAtRuntime(String base, String field, String good, String bad, String reason) {
         String query = goodThenBad(field, good, bad);
         String abort = runtimeDestinations(base).getFirst();
-        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> run(query + " | INTO " + abort).close());
+        ElasticsearchStatusException e = expectThrows(
+            base,
+            ElasticsearchStatusException.class,
+            containsString(reason),
+            () -> run(query + " | INTO " + abort).close()
+        );
         assertThat(base, e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(base, e.getMessage(), containsString(reason));
-        assertThat(base, writtenKeys(abort), equalTo(List.of("good")));
+        assertThat(base, writtenKey(abort), equalTo("good"));
 
         String keepGoing = runtimeDestinations(base).getLast();
         try (EsqlQueryResponse response = run(query + " | INTO " + keepGoing + " WITH {\"keep_going\": true}")) {
             List<Object> summary = getValuesList(response).getFirst();
+            assertThat(base, summary, hasSize(6));
             assertThat(base, summary.subList(0, 5), equalTo(List.of(2L, 1L, 0L, 0L, 1L)));
             String detail = (String) summary.get(5);
             assertThat(base, detail, matchesPattern("(?s)\\[400] .*" + Pattern.quote(reason) + ".*"));
         }
-        assertThat(base, writtenKeys(keepGoing), equalTo(List.of("good")));
+        assertThat(base, writtenKey(keepGoing), equalTo("good"));
     }
 
     /** One page of two rows, the good one first, so the bad one is the last row of the only bulk. */
@@ -365,10 +369,10 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         return Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1).build();
     }
 
-    private List<String> writtenKeys(String index) {
+    private String writtenKey(String index) {
         refresh(index);
-        try (EsqlQueryResponse response = run("FROM " + index + " | KEEP k | SORT k")) {
-            return getValuesList(response).stream().map(row -> (String) row.getFirst()).toList();
+        try (EsqlQueryResponse response = run("FROM " + index + " | KEEP k")) {
+            return (String) singleValue(getValuesList(response)).getFirst();
         }
     }
 

@@ -361,6 +361,7 @@ public final class IntoPageWriter {
             if (unsignedLongColumns.isEmpty()) {
                 return unsignedLongColumns;
             }
+            // Created once for all the columns, since it parses the mapping of the destination, and a wide query has many of them
             IntoDestinationFields fields = IntoDestinationFields.of(project, target);
             return unsignedLongColumns.stream().filter(fields::isMappedExplicitly).collect(Collectors.toUnmodifiableSet());
         }
@@ -706,7 +707,7 @@ public final class IntoPageWriter {
 
         @Override
         public void append(EscfBatchBuilder batch) {
-            PageToEscfBatch.append(batch, page, columns, types, unsignedLongTextColumns, idColumnPosition, rows);
+            PageToEscfBatch.appendWithUnsignedLongText(batch, page, columns, types, unsignedLongTextColumns, idColumnPosition, rows);
         }
 
         @Override

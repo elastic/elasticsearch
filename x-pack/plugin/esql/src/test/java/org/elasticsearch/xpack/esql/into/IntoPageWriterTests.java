@@ -863,17 +863,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
             new ReferenceAttribute(Source.EMPTY, IdFieldMapper.NAME, DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, "host", DataType.KEYWORD)
         );
-        sink = IntoPageWriter.Factory.createFactory(
-            bulks(),
-            client,
-            factory.breaker(),
-            DEST,
-            columns,
-            INDEX,
-            options,
-            writesToDataStream,
-            Set.of()
-        );
+        sink = newSink(factory.breaker(), columns, options, Set.of(), writesToDataStream);
         return sink.create(driverContext);
     }
 
@@ -918,6 +908,16 @@ public class IntoPageWriterTests extends ComputeTestCase {
         IntoOptions options,
         Set<String> unsignedLongTextColumns
     ) {
+        return newSink(breaker, columns, options, unsignedLongTextColumns, false);
+    }
+
+    private IntoPageWriter.Factory newSink(
+        CircuitBreaker breaker,
+        List<Attribute> columns,
+        IntoOptions options,
+        Set<String> unsignedLongTextColumns,
+        boolean writesToDataStream
+    ) {
         return IntoPageWriter.Factory.createFactory(
             bulks(),
             client,
@@ -926,7 +926,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
             columns,
             INDEX,
             options,
-            false,
+            writesToDataStream,
             unsignedLongTextColumns
         );
     }

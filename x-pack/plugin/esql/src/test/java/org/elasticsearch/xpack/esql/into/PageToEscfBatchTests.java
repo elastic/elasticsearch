@@ -201,43 +201,53 @@ public class PageToEscfBatchTests extends ComputeTestCase {
             b.appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX));
             assertThat(
                 rows(Set.of("c0"), List.of(DataType.UNSIGNED_LONG), b.build()),
-                equalTo(List.of(Map.of("c0", "9223372036854775809"), Map.of("c0", "18446744073709551615")))
+                equalTo(List.of(Map.of("c0", oversizedInteger().toString()), Map.of("c0", UNSIGNED_LONG_MAX.toString())))
             );
         }
     }
 
     public void testUnsignedLongArrayAboveLongMaxMixesNumbersAndDecimalStrings() throws IOException {
+        int small = 7;
         try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
             b.beginPositionEntry()
-                .appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(7)))
+                .appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(small)))
                 .appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX))
                 .endPositionEntry();
             assertThat(
                 rows(Set.of("c0"), List.of(DataType.UNSIGNED_LONG), b.build()),
-                equalTo(List.of(Map.of("c0", List.of(7, "18446744073709551615"))))
+                equalTo(List.of(Map.of("c0", List.of(small, UNSIGNED_LONG_MAX.toString()))))
             );
         }
     }
 
-    // A field that dynamic mapping adds would take its type from the first value, so a string would make it a text field
     public void testUnsignedLongAboveLongMaxFailsWhenTheDestinationDoesNotMapTheColumn() {
-        for (boolean array : new boolean[] { false, true }) {
-            try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
-                long max = NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX);
-                if (array) {
-                    b.beginPositionEntry().appendLong(NumericUtils.asLongUnsigned(BigInteger.ONE)).appendLong(max).endPositionEntry();
-                } else {
-                    b.appendLong(max);
-                }
-                ElasticsearchStatusException e = expectThrows(
-                    ElasticsearchStatusException.class,
-                    () -> rows(Set.of(), List.of(DataType.UNSIGNED_LONG), b.build())
-                );
-                assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-                assertThat(e.getMessage(), containsString("column [c0]"));
-                assertThat(e.getMessage(), containsString("dynamic mapping"));
-            }
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
+            b.appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX));
+            assertUnmappedUnsignedLongFails(b.build());
         }
+    }
+
+    public void testUnsignedLongArrayAboveLongMaxFailsWhenTheDestinationDoesNotMapTheColumn() {
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
+            b.beginPositionEntry()
+                .appendLong(NumericUtils.asLongUnsigned(BigInteger.ONE))
+                .appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX))
+                .endPositionEntry();
+            assertUnmappedUnsignedLongFails(b.build());
+        }
+    }
+
+    // A field that dynamic mapping adds would take its type from the first value, so a string would make it a text field
+    private void assertUnmappedUnsignedLongFails(LongBlock block) {
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            equalTo(
+                "INTO cannot write column [c0]: it holds an unsigned_long above Long.MAX_VALUE, which the destination can only take when "
+                    + "it maps the field explicitly, not through dynamic mapping"
+            ),
+            () -> rows(Set.of(), List.of(DataType.UNSIGNED_LONG), block)
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
     }
 
     public void testUnsignedLongBelowLongMaxNeedsNoMapping() throws IOException {
@@ -370,7 +380,15 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         Page page = new Page(blocks);
         List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
-            PageToEscfBatch.append(builder, page, names, types, unsignedLongTextColumns);
+            PageToEscfBatch.appendWithUnsignedLongText(
+                builder,
+                page,
+                names,
+                types,
+                unsignedLongTextColumns,
+                PageToEscfBatch.NO_SKIPPED_COLUMN,
+                null
+            );
             return page.getPositionCount() == 0 ? List.of() : toMaps(builder);
         } finally {
             page.releaseBlocks();

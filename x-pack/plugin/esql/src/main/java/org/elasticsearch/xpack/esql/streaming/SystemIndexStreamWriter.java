@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -61,6 +62,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_WARNINGS;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
 
 /**
  * A {@link StoredStreamWriter} that keeps the stream in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
@@ -113,13 +115,14 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
     public String createStarted(
         TaskId taskId,
         Instant expiration,
+        ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings
     ) {
         var streamId = StreamId.newStreamId(taskId).encoded();
         synchronized (this) {
-            started = StreamMetadata.started(streamId, taskId, expiration, columns, headers, warnings);
+            started = StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings);
             producer.add(new MetadataRow(started), true);
         }
         return streamId;
@@ -229,6 +232,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
             stringField(row, STREAM_ID_FIELD, streamId);
             row.longField(PAGE_SEQ_FIELD, -1);
             stringField(row, STREAM_TASK, metadata.taskId().toString());
+            stringField(row, STREAM_ZONE_ID, metadata.zoneId().getId());
             if (metadata.expiration() != null) {
                 row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
             }

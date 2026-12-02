@@ -15,8 +15,11 @@ jobs:
   trigger-lucene-snapshot-pr-fix:
     name: Trigger Buildkite lucene snapshot PR fix
     # elasticsearch-ci is only a context name. The Buildkite GitHub app publishes
-    # the real umbrella status, and branches lists branch tips for this SHA, so
-    # an unrelated red build never starts a runner.
+    # the real umbrella status. The branch check is a prefilter: it skips a red
+    # build whose tip is not on a lucene_snapshot* branch. A failure on
+    # lucene_snapshot_11 itself, or on a manual PR from such a branch, still
+    # starts a runner. The next step looks up the PR and keeps only an
+    # elasticsearchmachine work-branch PR.
     if: |
       github.repository == 'elastic/elasticsearch' &&
       github.event.context == 'elasticsearch-ci' &&

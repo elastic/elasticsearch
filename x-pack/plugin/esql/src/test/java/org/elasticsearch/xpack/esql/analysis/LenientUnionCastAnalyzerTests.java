@@ -187,15 +187,15 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
 
     public void testEveryTypeTheCastDoesNotAccept() {
         TestAnalyzer analyzer = analyzerWithUnion("ip", "boolean");
-        String query = "FROM foo, bar | EVAL x = TO_RADIANS(value) | KEEP x | LIMIT 1";
+        String query = "FROM foo, bar | EVAL x = TO_DATETIME(value) | KEEP x | LIMIT 1";
         if (lenient() == false) {
             analyzer.error(query, ambiguous());
             return;
         }
         LogicalPlan plan = analyzer.query(query);
         assertTrue(plan.resolved());
-        assertThat(plan.output().getLast().dataType(), equalTo(DataType.DOUBLE));
-        assertWarnings(warning("ip", "foo", "DOUBLE"), warning("boolean", "bar", "DOUBLE"));
+        assertThat(plan.output().getLast().dataType(), equalTo(DataType.DATETIME));
+        assertWarnings(warning("ip", "foo", "DATETIME"), warning("boolean", "bar", "DATETIME"));
     }
 
     public void testSurrogateConversionOfTypeItDoesNotAccept() {

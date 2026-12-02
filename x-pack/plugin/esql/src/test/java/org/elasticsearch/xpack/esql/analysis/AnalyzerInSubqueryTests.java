@@ -24,12 +24,14 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 import org.hamcrest.Matcher;
@@ -42,6 +44,7 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -563,6 +566,33 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
             | SORT emp_no
             | LIMIT 10 BY emp_no NOT IN (FROM employees | KEEP emp_no)
             """, containsString("IN subquery is not supported in [LIMIT 10 BY emp_no NOT IN (FROM employees | KEEP emp_no)]"));
+    }
+
+    /**
+     * The subquery runs as a query of its own, so its remote index doesn't send the rows of the main query to a remote cluster.
+     */
+    public void testRemoteIndexInSubqueryDoesNotMakeLookupJoinRemote() {
+        LogicalPlan plan = analyzer().addEmployees().addEmployees("remote:employees").addLanguagesLookup().query("""
+            FROM employees
+            | WHERE emp_no IN (FROM remote:employees | KEEP emp_no)
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            """);
+        LookupJoin join = as(singleValue(plan.collect(LookupJoin.class::isInstance)), LookupJoin.class);
+        assertThat(join.executesOn(), equalTo(ExecuteLocation.ANY));
+    }
+
+    /**
+     * A filter is never pushed into the subquery, so a {@code UnionAll} there doesn't put off the check until after optimization.
+     */
+    public void testFullTextFunctionAfterLimitWithUnionAllInSubquery() {
+        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        errorInSubquery("""
+            FROM employees
+            | LIMIT 5
+            | WHERE emp_no IN (FROM employees, (FROM employees) | KEEP emp_no)
+            | WHERE MATCH(first_name, "x")
+            """, containsString("[MATCH] function cannot be used after LIMIT"));
     }
 
     @Override

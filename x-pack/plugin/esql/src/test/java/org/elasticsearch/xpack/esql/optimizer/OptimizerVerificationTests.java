@@ -31,12 +31,14 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
@@ -488,6 +490,20 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     private TestAnalyzer coordinatorEnrichAnalyzer() {
         return analyzer().addIndex("test", "mapping-full_text_search.json")
             .addEnrichPolicy(Enrich.Mode.COORDINATOR, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
+    }
+
+    /**
+     * The subquery runs on its own, so its {@code LOOKUP JOIN _coordinator:} doesn't take the rows of the main query to the
+     * coordinator, and a full-text filter that stays above the IN subquery can still be pushed to the shards.
+     */
+    public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
+        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
+        String lookup = "FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code";
+        optimize(fullTextAnalyzer().addLanguagesLookup().query("""
+            FROM test
+            | WHERE id IN (%s | KEEP id)
+            | WHERE match(title, "Meditation")
+            """.formatted(lookup)));
     }
 
     public void testFullTextInStatsFilterAfterFork() {
@@ -1394,18 +1410,20 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assertThat(err, containsString("5:3: ENRICH with remote policy can't be executed after [STATS c = COUNT(*) BY languages]@2:3"));
     }
 
-    public void testLookupJoinAfterEqlIsRemoteWhenWhereInSubqueryReadsRemoteIndices() {
+    /**
+     * The IN subquery runs on its own, so a remote index it reads doesn't make the LOOKUP JOIN on the EQL events remote. The join
+     * stays on the coordinating cluster, next to the events, and no remote cluster receives them.
+     */
+    public void testLookupJoinAfterEqlStaysLocalWhenOnlyWhereInSubqueryReadsRemoteIndices() {
         assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-        String err = error(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
+        LogicalPlan plan = optimize(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
             EQL eql_test "process where true"
             | EVAL language_code = TO_INT(pid / 100)
             | WHERE language_code IN (FROM test,remote:test | KEEP languages)
             | LOOKUP JOIN languages_lookup ON language_code
             """));
-        assertThat(
-            err,
-            containsString("4:3: LOOKUP JOIN with remote indices can't be executed after [EQL eql_test \"process where true\"]@1:1")
-        );
+        Join join = as(singleValue(plan.collect(p -> p.getClass() == Join.class)), Join.class);
+        assertThat(join.executesOn(), equalTo(ExecuteLocation.ANY));
     }
 
     private TestAnalyzer eqlAnalyzer() {

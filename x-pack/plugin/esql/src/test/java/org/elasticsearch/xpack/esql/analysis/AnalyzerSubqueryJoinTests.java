@@ -212,6 +212,20 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             """, containsString("[MATCH] function cannot be used after LIMIT"));
     }
 
+    /**
+     * A filter is never pushed into the subquery, so a {@code UnionAll} there doesn't put off the check until after optimization.
+     */
+    public void testFullTextFunctionAfterLimitWithUnionAllInSubquery() {
+        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        analyzer().error("""
+            FROM test
+            | LIMIT 5
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
+            | WHERE MATCH(first_name, "x")
+            """, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
     public void testRemoteIndicesAreRejected() {
         TestAnalyzer analyzer = analyzer().addIndex("remote:languages", remoteLanguages());
         analyzer.error("""

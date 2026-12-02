@@ -233,11 +233,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
   method: testConnectionResetRecoveryDuringDistributedQuery
   issue: https://github.com/elastic/elasticsearch/issues/161792
-- class: org.elasticsearch.index.codec.tsdb.ES87TSDBDocValuesFormatTests
-  tasks:
-  - :server:test
-  method: testManyDocsWithManyValues
-  issue: https://github.com/elastic/elasticsearch/issues/161955
 - class: org.elasticsearch.xpack.ml.integration.RevertModelSnapshotIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
@@ -277,11 +272,6 @@ tests:
   - :qa:mixed-cluster:v8.19.24#mixedClusterTest
   method: test {yaml=aggregations/terms/Unmapped dates}
   issue: https://github.com/elastic/elasticsearch/issues/164021
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeMetricsIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/163488
 - class: org.elasticsearch.xpack.inference.integration.AuthorizationTaskExecutorIT
   tasks:
   - :x-pack:plugin:inference:internalClusterTest

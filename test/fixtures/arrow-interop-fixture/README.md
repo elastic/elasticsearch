@@ -157,6 +157,9 @@ The two libraries represent some things differently. To print the same JSON, the
 | Binary | `{ "base64": "..." }`, with standard base64 and padding. |
 | Decimals | Only the type name is normalized (`decimal128(p, s)`). Values are not, and ES|QL doesn't produce them. |
 
+Some limits of the libraries are not hidden by the normalization: `apache-arrow` decodes strings with a `TextDecoder`, which
+drops a byte order mark (U+FEFF) at the start of a string, so the Node.js client can't return it, while the stream has it.
+
 The normalization is implemented twice, in `fetch_arrow.py` and `fetch_arrow.mjs`, with the same list of rules
 in the header of each. **When changing one, change the other**, and check that they still print the same thing.
 

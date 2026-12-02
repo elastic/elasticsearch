@@ -43,12 +43,14 @@ import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static java.util.stream.Collectors.joining;
@@ -72,7 +74,8 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * with other values;</li>
  * <li>{@code mv_mapping.json} and {@code mv_bulk.ndjson} define the {@code arrow-interop-mv} index of the multivalued fields: a
  * document with several values, one with none, and one with a single value;</li>
- * <li>{@code expected/<scenario>.json} is the array of columns that clients must decode for a scenario.</li>
+ * <li>{@code expected/<scenario>.json} is the array of columns that clients must decode for a scenario;</li>
+ * <li>{@link ArrowRandomData} has the fields of the random documents that {@link #testRandomDataAgainstJson} compares with JSON.</li>
  * </ul>
  */
 @ThreadLeakFilters(
@@ -656,6 +659,125 @@ public class ArrowInteropIT extends ESRestTestCase {
             Map<String, Object> full = fetch(client, LARGE_QUERY);
             assertEquals("Rows read by " + language, LARGE_ROWS, ((List<?>) full.get("batches")).stream().mapToInt(b -> (Integer) b).sum());
         }
+    }
+
+    /**
+     * Compares what the clients decode with what ES|QL returns as JSON for the same query, on random data. Instead of a table of
+     * expectations that says what Arrow should look like, the JSON response, which is much older and well tested, tells what the values
+     * are. It checks the same things as the other tests, but over combinations that nobody thought of: random values for every type that
+     * has a simple generator (see {@link ArrowRandomData}) in a random number of documents, that miss a field with a probability that
+     * depends on the field, a random choice of the columns, in a random order, and a random number of rows per batch.
+     * <p>
+     * It is reproduced with the seed of the test, and the failures tell the parameters that were chosen.
+     */
+    public void testRandomDataAgainstJson() throws IOException {
+        List<ArrowRandomData.Field> fields = new ArrayList<>(
+            randomSubsetOf(randomIntBetween(1, ArrowRandomData.fields().size()), ArrowRandomData.fields())
+        );
+        Collections.shuffle(fields, random());
+        int docCount = randomIntBetween(1, 1000);
+        Map<String, Object> extraBody = randomBoolean() ? Map.of() : pageSize(randomIntBetween(1, docCount));
+        indexRandomDocuments("arrow-interop-random", ArrowRandomData.fields(), docCount);
+        String parameters = "fields "
+            + fields.stream().map(ArrowRandomData.Field::name).toList()
+            + ", "
+            + docCount
+            + " documents, "
+            + extraBody;
+
+        String query = "FROM arrow-interop-random | SORT id | KEEP "
+            + fields.stream().map(ArrowRandomData.Field::name).collect(joining(", "))
+            + " | LIMIT "
+            + docCount;
+        Request request = new Request("POST", "/_query?format=json");
+        request.setJsonEntity(Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject()));
+        Map<String, Object> json = entityAsMap(client().performRequest(request));
+        List<?> jsonColumns = (List<?>) json.get("columns");
+        List<?> rows = (List<?>) json.get("values");
+        assertEquals("Rows of the JSON response, with " + parameters, docCount, rows.size());
+
+        // The values that are more exact than the ones of the columns, are in details that the clients only give if the test asks
+        List<Map<String, Object>> wanted = fields.stream()
+            .map(f -> f.arrowDetail().equals("values") ? Map.<String, Object>of() : Map.<String, Object>of(f.arrowDetail(), List.of()))
+            .toList();
+        for (ArrowInteropContainer client : clients()) {
+            Map<String, Object> result = fetch(client, query, extraBody);
+            String description = " decoded by " + client.language() + ", with " + parameters;
+            assertEquals("Rows" + description, docCount, ((List<?>) result.get("batches")).stream().mapToInt(b -> (Integer) b).sum());
+            List<?> columns = decodedColumns(result, wanted, Set.of(), client);
+            assertEquals("Columns" + description, fields.size(), columns.size());
+
+            for (int i = 0; i < fields.size(); i++) {
+                ArrowRandomData.Field field = fields.get(i);
+                Map<?, ?> column = (Map<?, ?>) columns.get(i);
+                String columnDescription = "Column [" + field.name() + "]" + description;
+                assertEquals("Name of " + columnDescription, field.name(), column.get("name"));
+                assertEquals(
+                    "Type in the JSON response, " + columnDescription,
+                    field.elasticType(),
+                    ((Map<?, ?>) jsonColumns.get(i)).get("type")
+                );
+                assertEquals(
+                    "ES|QL type of " + columnDescription,
+                    field.elasticType(),
+                    ((Map<?, ?>) column.get("metadata")).get("elastic:type")
+                );
+
+                // A column that is a list in Arrow has a list for every row, while JSON has a scalar for a single value
+                boolean list = ((String) column.get("type")).startsWith("list<");
+                int jsonColumn = i;
+                List<Object> expected = rows.stream()
+                    .map(row -> comparable(((List<?>) row).get(jsonColumn), list, field.fromJson()))
+                    .toList();
+                List<Object> actual = ((List<?>) column.get(field.arrowDetail())).stream()
+                    .map(value -> comparable(value, false, field.fromArrow()))
+                    .toList();
+                assertSameValues(columnDescription, expected, actual);
+            }
+        }
+    }
+
+    /** A null, a scalar or a list of values as a comparable value: the list of the values if it is one, or if it must be one. */
+    private static Object comparable(Object value, boolean mustBeList, Function<Object, Object> convert) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof List<?> values) {
+            return values.stream().map(convert).toList();
+        }
+        return mustBeList ? List.of(convert.apply(value)) : convert.apply(value);
+    }
+
+    /**
+     * Creates an index of documents {@code 0..count-1} that have an {@code id}, and random values for the fields, each missing from a
+     * proportion of the documents that is chosen for the field.
+     */
+    private void indexRandomDocuments(String index, List<ArrowRandomData.Field> fields, int count) throws IOException {
+        StringBuilder mapping = new StringBuilder("{ \"mappings\": { \"properties\": { \"id\": { \"type\": \"integer\" }");
+        Map<String, Double> missing = new LinkedHashMap<>();
+        for (ArrowRandomData.Field field : fields) {
+            mapping.append(", \"").append(field.name()).append("\": ").append(field.mapping());
+            missing.put(field.name(), randomFrom(0.0, 0.1, 0.5, 0.9, 1.0));
+        }
+        Request request = new Request("PUT", "/" + index);
+        request.setJsonEntity(mapping.append(" } } }").toString());
+        assertOK(client().performRequest(request));
+
+        StringBuilder bulk = new StringBuilder();
+        for (int n = 0; n < count; n++) {
+            Map<String, Object> document = new LinkedHashMap<>();
+            document.put("id", n);
+            for (ArrowRandomData.Field field : fields) {
+                Object value = field.generate().get();
+                if (value != null && randomDouble() >= missing.get(field.name())) {
+                    document.put(field.name(), value);
+                }
+            }
+            bulk.append("{\"index\": {}}\n").append(Strings.toString(JsonXContent.contentBuilder().map(document))).append('\n');
+        }
+        request = new Request("POST", "/_bulk?index=" + index + "&refresh=true");
+        request.setJsonEntity(bulk.toString());
+        assertBulkSuccess(client().performRequest(request));
     }
 
     /** A bulk request that has failing items still returns HTTP 200, which would silently drop test documents. */

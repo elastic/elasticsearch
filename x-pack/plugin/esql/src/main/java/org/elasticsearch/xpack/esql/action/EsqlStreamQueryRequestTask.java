@@ -40,7 +40,10 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
      * @param parentTaskId the task that started this one, or {@link TaskId#EMPTY_TASK_ID}
      * @param headers      the request headers that are kept on a task, such as the opaque id. They do not hold the
      *                     authentication: the owner is in {@link #originHeaders()}
-     * @param status       what the tasks API shows for this task
+     * @param status       what the tasks API shows for this task. It holds an {@code AsyncExecutionId}, as the status of every ES|QL
+     *                     query does, also of one that is not async: it is the query id that {@code GET /_query/queries} returns and
+     *                     that {@code GET /_query/queries/{id}} takes. It names no document and it is not the stream id, which is
+     *                     a second id of the same task
      * @param streamId     the id of the stream this query runs, whose task id names this task
      */
     public EsqlStreamQueryRequestTask(

@@ -5199,12 +5199,23 @@ public class EsqlCapabilities {
         UNION_TYPES_CONVERSION_WITH_BASE,
 
         /**
+         * The usage information for ESQL has a {@code rest_origins} section that splits {@code queries.rest} by the Elastic
+         * product in the {@code X-elastic-product-origin} header.
+         */
+        USAGE_REST_ORIGINS,
+
+        /**
          * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
          * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
          * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
          * running against nodes that don't emit it.
          */
         WARN_UNDERSCORE_COLUMN_NAMES,
+
+        /**
+         * The usage information for ESQL has a {@code source_commands} section.
+         */
+        USAGE_SOURCE_COMMANDS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

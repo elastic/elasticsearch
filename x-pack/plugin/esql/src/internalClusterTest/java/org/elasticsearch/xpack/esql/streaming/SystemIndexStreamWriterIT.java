@@ -166,7 +166,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
         writer.createStarted(
             StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
-            null,
+            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             randomZone(),
             List.of(),
             Map.of(),
@@ -196,7 +196,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         var writer = newWriter(failingClient, TransportVersion.current(), failure::onResponse);
         writer.createStarted(
             StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
-            null,
+            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             randomZone(),
             List.of(),
             Map.of(),

@@ -26,7 +26,7 @@ import java.util.stream.Collectors;
 public class SearchCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "dsl";
     private final SearchRequest request;
-    private final @Nullable SearchSourceBuilder rewrittenSource;
+    private final @Nullable SearchSourceBuilder source;
     private final @Nullable SearchResponse response;
     private final NamedWriteableRegistry namedWriteableRegistry;
     // Cached index names
@@ -36,14 +36,14 @@ public class SearchCaptureContext extends QueryCaptureContext {
         Task task,
         NamedWriteableRegistry namedWriteableRegistry,
         SearchRequest request,
-        @Nullable SearchSourceBuilder rewrittenSource,
+        @Nullable SearchSourceBuilder source,
         @Nullable SearchResponse response,
         long tookInNanos,
         Exception error
     ) {
         super(task, TYPE, tookInNanos, error);
         this.request = request;
-        this.rewrittenSource = rewrittenSource;
+        this.source = source;
         this.response = response;
         this.namedWriteableRegistry = namedWriteableRegistry;
     }
@@ -55,7 +55,7 @@ public class SearchCaptureContext extends QueryCaptureContext {
         long tookInNanos,
         SearchResponse response
     ) {
-        this(task, namedWriteableRegistry, request, null, response, tookInNanos, null);
+        this(task, namedWriteableRegistry, request, request.source(), response, tookInNanos, null);
     }
 
     SearchCaptureContext(
@@ -65,23 +65,23 @@ public class SearchCaptureContext extends QueryCaptureContext {
         long tookInNanos,
         Exception error
     ) {
-        this(task, namedWriteableRegistry, request, null, null, tookInNanos, error);
+        this(task, namedWriteableRegistry, request, request.source(), null, tookInNanos, error);
     }
 
     /**
-     * The source after coordinator rewrite, including inference results held by semantic query builders.
-     * This is absent when rewriting has not completed, leaves the request unchanged, or the request has no source. Consumers must treat
-     * the source and its query builders as read-only; inference results need not appear in their JSON output.
+     * The search source being captured: the source after coordinator rewrite, including inference results held by semantic query
+     * builders, or the request's own source when the search failed before rewriting or rewriting left it unchanged. This is absent
+     * when the request has no source. Consumers must treat the source and its query builders as read-only; inference results need not
+     * appear in their JSON output.
      */
     @Nullable
-    public SearchSourceBuilder getRewrittenSource() {
-        return rewrittenSource;
+    public SearchSourceBuilder getSource() {
+        return source;
     }
 
     /** The query rendered with {@code params}, which select how float vectors are written. */
     @Override
     public String getQuery(ToXContent.Params params) {
-        var source = request.source();
         if (source == null) {
             return "{}";
         } else {

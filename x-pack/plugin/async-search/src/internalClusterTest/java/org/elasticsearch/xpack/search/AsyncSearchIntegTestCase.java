@@ -118,11 +118,34 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         }
     }
 
+    /**
+     * Stops the maintenance service and waits for its in-flight cleanup, whose scroll phases hold search contexts that would
+     * otherwise outlive the test and be reported as leaks.
+     */
     @After
-    public void pauseMaintenanceService() {
+    public void pauseMaintenanceServiceAndAwaitCleanup() throws Exception {
+        pauseMaintenanceService();
+        awaitMaintenanceDeleteByQuery();
+    }
+
+    protected void pauseMaintenanceService() {
         for (AsyncTaskMaintenanceService service : internalCluster().getDataNodeInstances(AsyncTaskMaintenanceService.class)) {
             service.pause();
         }
+    }
+
+    /**
+     * {@link AsyncTaskMaintenanceService#pause()} only cancels the next scheduled run. Waits for a delete-by-query already in
+     * flight: that task is removed only after its scroll is cleared.
+     */
+    private void awaitMaintenanceDeleteByQuery() throws Exception {
+        assertBusy(() -> {
+            for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+                for (CancellableTask task : transportService.getTaskManager().getCancellableTasks().values()) {
+                    assertNotEquals("delete-by-query still running", DeleteByQueryAction.NAME, task.getAction());
+                }
+            }
+        });
     }
 
     @After
@@ -163,16 +186,8 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         final ClusterStateResponse clusterState = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).clear().setNodes(true).get();
         DiscoveryNode node = clusterState.getState().nodes().get(searchId.getTaskId().getNodeId());
 
-        // pause() only cancels the next scheduled run. Wait for a delete-by-query already in
-        // flight: that task is removed only after its scroll is cleared.
         pauseMaintenanceService();
-        assertBusy(() -> {
-            for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
-                for (CancellableTask task : transportService.getTaskManager().getCancellableTasks().values()) {
-                    assertNotEquals("delete-by-query still running", DeleteByQueryAction.NAME, task.getAction());
-                }
-            }
-        });
+        awaitMaintenanceDeleteByQuery();
         ensureAllSearchContextsReleased();
 
         // Wait for the replica of the just-created async results index to finish peer recovery. Restarting its node mid-recovery

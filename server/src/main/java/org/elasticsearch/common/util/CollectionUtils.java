@@ -393,7 +393,7 @@ public class CollectionUtils {
         final int size = collection.size() + 1;
         final E[] array = collection.toArray((E[]) new Object[size]);
         array[size - 1] = element;
-        return Collections.unmodifiableList(Arrays.asList(array));
+        return Collections.unmodifiableList(Arrays.asList(array)); // note: IntelliJ is wrong about List.of(...), this list can have nulls
     }
 
     /**

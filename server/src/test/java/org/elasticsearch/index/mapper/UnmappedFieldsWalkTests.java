@@ -204,6 +204,20 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
             {"ptx":"y"}"""));
     }
 
+    public void testMappedFieldWithALeadingDotIsLeftOut() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> {
+            b.field("dynamic", false).field("subobjects", false);
+            b.startObject("properties").startObject(".p.loc").field("type", "geo_point").endObject().endObject();
+        }));
+        unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
+        // The mapped field takes nothing at or below it, and an object with the name that precedes the dots of its key is a field of its
+        // own.
+        String json = """
+            { ".p.loc": "41.12,-71.34", ".p": { "x": 1 }, "u": 2 }""";
+        assertThat(walk(json), equalTo("""
+            {".p.x":1,"u":2}"""));
+    }
+
     public void testObjects() throws IOException {
         assertThat(walk("""
             { "obj": { "kw": "m", "other": 1, "deeper": { "kw": 2 } }, "obj.kw": "m2", "obj.x": 3 }"""), equalTo("""

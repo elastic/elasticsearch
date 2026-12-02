@@ -795,3 +795,8 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testAddSecureSettingsConfigRuntime
   issue: https://github.com/elastic/elasticsearch/issues/168282
+- class: org.elasticsearch.action.admin.cluster.node.tasks.TransportTasksActionTests
+  tasks:
+  - :server:test
+  method: testCancellingAListingReleasesBothPassesWhileASecondPassReplyIsHeld
+  issue: https://github.com/elastic/elasticsearch/issues/168345

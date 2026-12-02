@@ -45,6 +45,7 @@ import java.util.function.Supplier;
 
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.METADATA_SEQ;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
@@ -230,7 +231,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
             String streamId = metadata.streamId();
             EscfRowBuffer row = builder.beginRow();
             stringField(row, STREAM_ID_FIELD, streamId);
-            row.longField(PAGE_SEQ_FIELD, -1);
+            row.longField(PAGE_SEQ_FIELD, METADATA_SEQ);
             stringField(row, STREAM_TASK, metadata.taskId().toString());
             row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
             stringField(row, STREAM_ZONE_ID, metadata.zoneId().getId());

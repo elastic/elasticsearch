@@ -28,6 +28,8 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
+import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
+import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction.PageDocument;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -40,17 +42,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SIZE_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_TRANSPORT_VERSION_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
-public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCase {
+public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
     @BeforeClass
     public static void requireBatchIndexing() {
@@ -68,8 +66,8 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
     }
 
     public void testStartAppendPagesAndComplete() throws Exception {
-        TransportVersion transportVersion = TransportVersion.current();
-        var writer = newWriter(transportVersion);
+        TransportVersion version = TransportVersion.current();
+        var writer = newWriter(version);
         TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
         Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
         List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
@@ -82,11 +80,11 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         writer.onCapacity(capacity::countDown);
         safeAwait(capacity);
 
-        PageSpec[] pages = new PageSpec[randomIntBetween(16, 32)];
+        TestPage[] pages = new TestPage[randomIntBetween(16, 32)];
         long rows = 0;
         for (int i = 0; i < pages.length; i++) {
             int positions = randomIntBetween(1, 5);
-            pages[i] = new PageSpec(i + 1, rows, positions);
+            pages[i] = new TestPage(i + 1, rows, positions);
             rows += positions;
         }
         var complete = new CountDownLatch(1);
@@ -97,9 +95,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
             streamId,
             StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, pages.length, rows)
         );
-        for (PageSpec page : pages) {
-            assertPage(streamId, page, transportVersion);
-        }
+        assertPages(streamId, pages, version);
     }
 
     public void testFinalStatusIsNotOverwritten() throws Exception {
@@ -250,12 +246,12 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         safeAwait(capacity);
     }
 
-    private record PageSpec(int seq, long offset, int positions) {}
+    private record TestPage(int seq, long offset, int size) {}
 
-    private static void appendPages(SystemIndexStreamWriter writer, PageSpec[] pages, int index, long rows, CountDownLatch complete) {
+    private static void appendPages(SystemIndexStreamWriter writer, TestPage[] pages, int index, long rows, CountDownLatch complete) {
         writer.onCapacity(() -> {
             var p = pages[index];
-            try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(p.seq(), p.positions()))) {
+            try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(p.seq(), p.size()))) {
                 writer.appendPage(p.seq(), p.offset(), page);
             }
             if (index + 1 < pages.length) {
@@ -267,14 +263,30 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         });
     }
 
-    private void assertPage(String streamId, PageSpec spec, TransportVersion transportVersion) {
-        var response = client().prepareGet(INDEX, streamId + "_" + spec.seq()).setRouting(streamId).get();
-        assertTrue(response.isExists());
-        Map<String, Object> source = response.getSourceAsMap();
-        assertThat(((Number) source.get(PAGE_SEQ_FIELD)).intValue(), equalTo(spec.seq()));
-        assertThat(((Number) source.get(PAGE_OFFSET_FIELD)).longValue(), equalTo(spec.offset()));
-        assertThat(((Number) source.get(PAGE_SIZE_FIELD)).intValue(), equalTo(spec.positions()));
-        assertThat(((Number) source.get(PAGE_TRANSPORT_VERSION_FIELD)).intValue(), equalTo(transportVersion.id()));
-        assertNotNull(source.get(PAGE_FIELD));
+    private void assertPages(String streamId, TestPage[] specs, TransportVersion version) {
+        Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
+        systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
+        PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
+        new SystemIndexMetadataReader(systemIndexClient).readPages(
+            new TransportReadStreamPagesAction.Request(streamId, specs[0].seq(), -1),
+            future.delegateFailure((l, response) -> {
+                response.incRef();
+                l.onResponse(response);
+            })
+        );
+        var response = future.actionGet();
+        try {
+            assertThat(response.pages().size(), equalTo(specs.length));
+            for (int i = 0; i < specs.length; i++) {
+                PageDocument page = response.pages().get(i);
+                assertThat(page.seq(), equalTo(specs[i].seq()));
+                assertThat(page.offset(), equalTo(specs[i].offset()));
+                assertThat(page.size(), equalTo(specs[i].size()));
+                assertThat(page.version(), equalTo(version));
+                assertThat(page.bytes().length(), greaterThan(0));
+            }
+        } finally {
+            response.decRef();
+        }
     }
 }

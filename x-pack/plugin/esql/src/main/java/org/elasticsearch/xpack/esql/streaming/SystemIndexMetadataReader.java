@@ -12,6 +12,7 @@ import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 
@@ -39,5 +40,12 @@ public class SystemIndexMetadataReader {
                 listener.onFailure(e);
             }
         }));
+    }
+
+    public void readPages(
+        TransportReadStreamPagesAction.Request request,
+        ActionListener<TransportReadStreamPagesAction.Response> listener
+    ) {
+        client.execute(TransportReadStreamPagesAction.TYPE, request, listener);
     }
 }

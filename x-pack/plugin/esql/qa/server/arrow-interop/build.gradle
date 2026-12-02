@@ -1,3 +1,5 @@
+import java.util.concurrent.TimeUnit
+
 apply plugin: 'java'
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
@@ -38,11 +40,16 @@ tasks.named('javaRestTest') {
   // task input, so that a run skipped for lack of Docker is not reused (up-to-date or from the build cache) once Docker is available.
   inputs.property('dockerAvailable', providers.provider {
     try {
-      new ProcessBuilder('docker', 'info')
+      Process probe = new ProcessBuilder('docker', 'info')
         .redirectOutput(ProcessBuilder.Redirect.DISCARD)
         .redirectError(ProcessBuilder.Redirect.DISCARD)
         .start()
-        .waitFor() == 0
+      // A daemon that accepts connections but doesn't answer must not hang the evaluation of the task inputs
+      if (probe.waitFor(30, TimeUnit.SECONDS) == false) {
+        probe.destroyForcibly()
+        return false
+      }
+      return probe.exitValue() == 0
     } catch (IOException e) {
       false // no docker command
     }

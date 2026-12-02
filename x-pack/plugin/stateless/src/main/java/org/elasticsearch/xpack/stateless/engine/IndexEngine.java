@@ -106,6 +106,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
 
 /**
@@ -290,14 +291,17 @@ public class IndexEngine extends InternalEngine {
      * {@code indexCommit#getSegmentsFileName} commit file.
      * Note that soft deletes, which are persisted in generational files, are not considered (unless all docs in a particular
      * segment are deleted, which un-references the segment internally).
-     * The value range is {@code null} when {@param timestampFieldMappedType} is {@code null}, but the merged segments are still reported.
+     * The value range is {@code null} when {@param timestampFieldMappedType} is {@code null}.
+     * The files of the merged segments are only collected when the {@code merge_blobs} feature flag is enabled; otherwise no merged
+     * segment files are reported. When there is neither a timestamp field to read nor merged segments to collect (i.e. no timestamp
+     * field and the feature flag disabled), no file IO is performed.
      */
     public static SegmentsExtraInfos readSegmentsExtraInfos(
         IndexCommit indexCommit,
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType
     ) throws IOException {
-        if (subsetSegmentNames.isEmpty()) {
+        if (subsetSegmentNames.isEmpty() || (timestampFieldMappedType == null && MERGE_BLOBS_ENABLED == false)) {
             return SegmentsExtraInfos.EMPTY;
         }
 
@@ -332,10 +336,12 @@ public class IndexEngine extends InternalEngine {
             if (subsetSegmentNames.contains(segmentCommitInfo.info.name) == false) {
                 continue;
             }
-            var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
-            if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
-                mergedSegmentFilesSizeInBytes += segmentCommitInfo.sizeInBytes();
-                mergedSegmentFiles.addAll(segmentCommitInfo.files());
+            if (MERGE_BLOBS_ENABLED) {
+                var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
+                if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
+                    mergedSegmentFilesSizeInBytes += segmentCommitInfo.sizeInBytes();
+                    mergedSegmentFiles.addAll(segmentCommitInfo.files());
+                }
             }
             if (timestampFieldMappedType == null) {
                 continue;

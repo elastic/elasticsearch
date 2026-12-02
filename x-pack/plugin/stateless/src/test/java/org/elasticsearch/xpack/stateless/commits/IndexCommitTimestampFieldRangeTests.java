@@ -69,6 +69,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitTests.deserializeBatchedCompoundCommit;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -433,6 +434,7 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
     }
 
     public void testFilesOfMergedSegmentsAreReported() throws Exception {
+        assumeTrue("merged segments are only collected when the merge-blobs feature is enabled", MERGE_BLOBS_ENABLED);
         IndexMode indexMode = randomFrom(IndexMode.availableModes());
         DocumentMapper mapper = getDocumentMapper(indexMode);
         var timestampFieldType = mapper.mappers().getTimestampFieldType();

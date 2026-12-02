@@ -875,6 +875,10 @@ redirects:
       - to: 'reference/query-languages/promql/prometheus-compatibility.md'
         anchors:
           'promql-http-api-differences': 'prometheus-compatibility-http-api'
+          'prometheus-compatibility-format-overview': 'prometheus-compatibility-format-overview'
+          'prometheus-compatibility-expression-queries': 'prometheus-compatibility-expression-queries'
+          'prometheus-compatibility-querying-metric-metadata': 'prometheus-compatibility-querying-metric-metadata'
+          'prometheus-compatibility-querying-exemplars': 'prometheus-compatibility-querying-exemplars'
 
   # The PromQL limitations page is now the Prometheus compatibility page.
   'reference/query-languages/promql/promql-limitations.md':

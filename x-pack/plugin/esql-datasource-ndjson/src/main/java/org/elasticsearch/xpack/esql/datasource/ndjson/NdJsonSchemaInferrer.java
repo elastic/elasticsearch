@@ -191,10 +191,18 @@ public class NdJsonSchemaInferrer {
         FieldInfo root = new FieldInfo(null, null);
         NdJsonUtils.LineTerminatorTrackingStream tracking = new NdJsonUtils.LineTerminatorTrackingStream(inputStream);
         JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(tracking);
+        // The token read ahead after a record to see whether anything else shares its line; it opens the next record.
+        boolean havePending = false;
+        JsonToken pending = null;
         try {
             while (lineCount < maxLines) {
                 try {
-                    if (parser.nextToken() == null) {
+                    if (havePending) {
+                        havePending = false;
+                        if (pending == null) {
+                            break; // End of stream
+                        }
+                    } else if (parser.nextToken() == null) {
                         break; // End of stream
                     }
                 } catch (JsonParseException | StreamConstraintsException e) {
@@ -217,9 +225,44 @@ public class NdJsonSchemaInferrer {
                 }
 
                 int lineStart = fields.size();
+                int startLine = parser.getTokenLocation().getLineNr();
                 try {
                     inferObjectSchema(parser, root);
-                    lineCount++;
+                    int endLine = parser.getCurrentLocation().getLineNr();
+                    boolean spansLines = endLine != startLine;
+                    boolean sharesItsLine;
+                    boolean junkOnNextLine = false;
+                    try {
+                        pending = parser.nextToken();
+                        havePending = true;
+                        sharesItsLine = pending != null && parser.getTokenLocation().getLineNr() == endLine;
+                    } catch (JsonParseException | StreamConstraintsException e) {
+                        // Malformed content right after the record. On its line it is trailing content; on a later
+                        // line it is the next record's own failure, which the next loop pass would have skipped.
+                        sharesItsLine = e.getLocation() == null || e.getLocation().getLineNr() == endLine;
+                        junkOnNextLine = sharesItsLine == false;
+                    }
+                    if (sharesItsLine) {
+                        // Another value follows on the record's line. The slice read drops the whole line, so the
+                        // sample must not keep the columns of its first record either.
+                        logger.debug("Mis-framed NDJSON at line {}: more than one value on a line", lineCount);
+                        discardFieldsFrom(lineStart);
+                        havePending = false;
+                        inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
+                        parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                    } else {
+                        if (spansLines) {
+                            logger.debug("Mis-framed NDJSON at line {}: record continues past its line terminator", lineCount);
+                            discardFieldsFrom(lineStart);
+                        } else {
+                            lineCount++;
+                        }
+                        if (junkOnNextLine) {
+                            logger.debug("Malformed NDJSON after line {}", lineCount);
+                            inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
+                            parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                        }
+                    }
                 } catch (JsonParseException | StreamConstraintsException e) {
                     // See comment above: deferred to the slice read for policy-driven handling.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);

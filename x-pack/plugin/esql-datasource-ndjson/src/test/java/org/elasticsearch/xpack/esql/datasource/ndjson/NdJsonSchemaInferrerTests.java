@@ -264,6 +264,27 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     }
 
     /**
+     * Two objects on one line are one mis-framed line, which the slice read drops whole. The sample must not keep the
+     * columns of either, and the record on the next line still shapes the schema.
+     */
+    public void testTwoObjectsOnOneLineContributeNoColumns() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"only_first\":1}{\"only_second\":2}\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER, true));
+    }
+
+    /** A record followed by anything else on its line is dropped whole, as it is by the slice read. */
+    public void testTrailingContentContributesNoColumns() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"only_on_bad_line\":1} x\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER, true));
+    }
+
+    /** A pretty-printed object is not one record per line, so it adds no columns; the record after it does. */
+    public void testPrettyPrintedObjectContributesNoColumns() throws IOException {
+        String ndjson = "{\"a\":1}\n{\n  \"only_pretty\": 1\n}\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER, true));
+    }
+
+    /**
      * A bare JSON number on its own line must not cause the following record to be dropped from the
      * inference sample. The record after the bare number is the only
      * one that carries {@code email}, so if it is silently skipped the inferred schema omits it.

@@ -260,7 +260,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
                 "salary_change.int":[1],
                 "salary_change.long":[1],
                 "salary_change.keyword":["1.19"]
-            }""";
+            }""".replaceAll("\\s*\\n\\s*", "");
         var object = new BytesStorageObject("memory://employees-qa.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
         try (var iterator = reader.read(object, List.of("emp_no", "first_name", "languages.long", "avg_worked_seconds"), 10)) {

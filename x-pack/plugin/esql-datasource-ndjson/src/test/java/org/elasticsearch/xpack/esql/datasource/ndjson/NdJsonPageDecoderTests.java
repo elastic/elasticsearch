@@ -2496,6 +2496,201 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    private NdJsonPageDecoder framingDecoder(
+        String ndjson,
+        boolean byteArray,
+        ErrorPolicy policy,
+        NdJsonReaderCounters counters,
+        List<String> warnings,
+        int chunkSize
+    ) throws IOException {
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        if (byteArray) {
+            return new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10_000,
+                blockFactory,
+                policy,
+                "test://framing-bytes",
+                counters,
+                warnings::add
+            );
+        }
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            new ByteArrayInputStream(bytes),
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10_000,
+            blockFactory,
+            policy,
+            "test://framing-stream",
+            counters,
+            warnings::add
+        );
+        if (chunkSize > 0) {
+            decoder.setChunkSizeForTesting(chunkSize);
+        }
+        return decoder;
+    }
+
+    private void assertFramingDrops(String ndjson, List<Long> expected, boolean byteArray) throws IOException {
+        for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
+            NdJsonReaderCounters counters = new NdJsonReaderCounters();
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(ndjson, byteArray, policy, counters, warnings, 0);
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(policy.modeName() + ": page must not be null", page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals(policy.modeName(), expected, actual);
+            }
+            assertEquals(policy.modeName() + ": the line is charged exactly once", 1L, counters.snapshot().parseErrors());
+            assertThat(warnings.get(warnings.size() - 1), Matchers.containsString("row [2]: "));
+        }
+    }
+
+    private static final String VALUE_SPANS_LINES = "{\"v\":1}\n{\"a\":\n{\"v\":3}\n";
+    private static final String TRAILING_CONTENT = "{\"v\":1}\n{\"v\":2}/**/\n{\"v\":3}\n";
+    private static final String TWO_VALUES_ON_A_LINE = "{\"v\":1}\n{\"v\":8}{\"v\":9}\n{\"v\":3}\n";
+
+    /** A value that runs onto the next line drops its own line, and the record on that next line is read. */
+    public void testValueSpanningALineTerminatorDropsSelf() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), false);
+    }
+
+    public void testValueSpanningALineTerminatorDropsSelfByteArray() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), true);
+    }
+
+    /** Content after a complete record is that line's fault, not the next row's. */
+    public void testTrailingContentDropsItsLine() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), false);
+    }
+
+    public void testTrailingContentDropsItsLineByteArray() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), true);
+    }
+
+    /** Two records on one line are one malformed record, not two rows. */
+    public void testTwoValuesOnOneLineDropsTheLine() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), false);
+    }
+
+    public void testTwoValuesOnOneLineDropsTheLineByteArray() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), true);
+    }
+
+    public void testTrailingContentNamesItsOwnRow() throws IOException {
+        for (boolean byteArray : new boolean[] { false, true }) {
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    TRAILING_CONTENT,
+                    byteArray,
+                    ErrorPolicy.LENIENT,
+                    new NdJsonReaderCounters(),
+                    warnings,
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+            }
+            assertEquals("one summary + one detail warning", 2, warnings.size());
+            assertEquals("row [2]: mis-framed record", warnings.get(1));
+
+            ParsingException e = expectThrows(ParsingException.class, () -> {
+                try (
+                    NdJsonPageDecoder decoder = framingDecoder(
+                        TRAILING_CONTENT,
+                        byteArray,
+                        ErrorPolicy.STRICT,
+                        new NdJsonReaderCounters(),
+                        new ArrayList<>(),
+                        0
+                    );
+                    Page ignored = decoder.decodePage()
+                ) {
+                    fail("strict mode must not read past the mis-framed line");
+                }
+            });
+            assertThat(e.getMessage(), Matchers.containsString("row [2]: mis-framed record"));
+        }
+    }
+
+    /** A pretty-printed object is not one record per line, so it reads as nothing and the next real record survives. */
+    public void testPrettyPrintedObjectIsDroppedAndNextRecordSurvives() throws IOException {
+        String ndjson = "{\n  \"v\": 1\n}\n{\"v\":2}\n";
+        for (boolean byteArray : new boolean[] { false, true }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson,
+                    byteArray,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                LongBlock block = page.getBlock(0);
+                assertEquals(1, block.getPositionCount());
+                assertEquals(2L, block.getLong(0));
+            }
+        }
+    }
+
+    /** The chunk the streaming path feeds the parser must not change what is read, wherever the boundary falls. */
+    public void testChunkSizeDoesNotChangeWhatIsRead() throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        List<Long> expected = new ArrayList<>();
+        int records = between(50, 200);
+        for (int i = 0; i < records; i++) {
+            String terminator = randomFrom("\n", "\r\n", "\r");
+            if (i % 17 == 5) {
+                ndjson.append("{\"v\":").append(i).append("}{\"v\":0}").append(terminator);
+            } else if (i % 13 == 7) {
+                ndjson.append("{\"a\":").append(terminator);
+            } else {
+                ndjson.append("{\"v\":").append(i).append("}").append(randomFrom("", " ", "\t")).append(terminator);
+                expected.add((long) i);
+            }
+        }
+        for (int chunkSize : new int[] { 1, 3, 8, randomIntBetween(9, 64), randomIntBetween(65, 1024), 1 << 20 }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson.toString(),
+                    false,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    chunkSize
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull("chunkSize=" + chunkSize, page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals("chunkSize=" + chunkSize, expected, actual);
+            }
+        }
+    }
+
     /**
      * The line-number comparison in {@link NdJsonUtils#moveToNextLine} detects that Jackson already crossed a line
      * boundary while tokenizing a bare number. Jackson increments its line counter on {@code '\n'} and bare

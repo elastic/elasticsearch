@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
@@ -62,8 +63,8 @@ import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NamedSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -121,6 +122,9 @@ public class TestAnalyzer {
     private UnmappedResolution unmappedResolution = UNMAPPED_FIELDS.defaultValue();
     private boolean wildcardsMatchDatasets = QuerySettings.WILDCARDS_MATCH_DATASETS.defaultValue();
     private TimestampBounds timestampBounds;
+    /** {@code null} (the default) analyzes without project metadata, which skips the checks that need it, like the one for data streams. */
+    @Nullable
+    private ProjectMetadata projectMetadata;
     private Supplier<TransportVersion> minimumTransportVersion = TransportVersionUtils::randomCompatibleVersion;
     private ExternalSourceResolution externalSourceResolution = ExternalSourceResolution.EMPTY;
     private boolean stripErrorPrefix;
@@ -684,6 +688,11 @@ public class TestAnalyzer {
         return this;
     }
 
+    public TestAnalyzer projectMetadata(ProjectMetadata projectMetadata) {
+        this.projectMetadata = projectMetadata;
+        return this;
+    }
+
     /**
      * Set the minimum transport version used by the analyzer. Some behaviors are
      * disabled on older transport versions because the remote nodes won't
@@ -702,7 +711,8 @@ public class TestAnalyzer {
     }
 
     private LogicalPlan parseQuery(String query, QueryParams params) {
-        return EsqlTestUtils.TEST_PARSER.parseQuery(query, params);
+        // Analyzer tests are not about the warning for column names starting with _; they may use such names freely.
+        return EsqlTestUtils.TEST_PARSER.parseQuery(query, params, false);
     }
 
     /**
@@ -788,25 +798,25 @@ public class TestAnalyzer {
             var view = viewDefinitions.get(indexPattern);
             return view == null
                 ? (LogicalPlan) (makeUnresolvedRelation(ur, indexPattern))
-                : new NamedSubquery(view.source(), view, indexPattern);
+                : new ViewSubquery(view.source(), view, indexPattern);
         }).toList();
         boolean keepViewWrapper = MetadataAttribute.requestsRelationColumn(ur.metadataFields());
         if (resolved.size() == 1 && keepViewIdentity == false) {
             var subplan = resolved.get(0);
-            if (subplan instanceof NamedSubquery n) {
+            if (subplan instanceof ViewSubquery n) {
                 return keepViewWrapper ? n : n.child();
             }
             return subplan;
         }
         List<UnresolvedRelation> unresolvedRelations = new ArrayList<>();
-        List<NamedSubquery> namedSubqueries = new ArrayList<>();
+        List<ViewSubquery> namedSubqueries = new ArrayList<>();
         for (LogicalPlan l : resolved) {
             if (l instanceof UnresolvedRelation u) {
                 unresolvedRelations.add(u);
-            } else if (l instanceof NamedSubquery n) {
+            } else if (l instanceof ViewSubquery n) {
                 namedSubqueries.add(n);
             } else {
-                throw new IllegalArgumentException("Only support UnresolvedRelation and NamedSubquery in Views Analyzer Tests");
+                throw new IllegalArgumentException("Only support UnresolvedRelation and ViewSubquery in Views Analyzer Tests");
             }
         }
         LinkedHashMap<String, LogicalPlan> subplans = new LinkedHashMap<>();
@@ -817,7 +827,7 @@ public class TestAnalyzer {
             subplans.put(null, makeUnresolvedRelation(unresolvedRelations.get(0), indexPattern));
         }
         LinkedHashMap<String, BranchIdentity> identities = new LinkedHashMap<>();
-        for (NamedSubquery namedSubquery : namedSubqueries) {
+        for (ViewSubquery namedSubquery : namedSubqueries) {
             subplans.put(namedSubquery.name(), keepViewWrapper ? namedSubquery : namedSubquery.child());
             identities.put(namedSubquery.name(), BranchIdentity.view(namedSubquery.name()));
         }
@@ -925,7 +935,7 @@ public class TestAnalyzer {
      * applied to the analyzer context automatically.
      */
     public LogicalPlan statement(String query) {
-        var statement = TEST_PARSER.createStatement(query);
+        var statement = TEST_PARSER.createStatement(query, false);
         unmappedResolution = statement.setting(QuerySettings.UNMAPPED_FIELDS);
         wildcardsMatchDatasets = statement.setting(QuerySettings.WILDCARDS_MATCH_DATASETS);
         var analyzed = buildAnalyzer().analyze(resolveViewsAndInSubqueries(statement.plan()));
@@ -1146,7 +1156,7 @@ public class TestAnalyzer {
             functionRegistry,
             PromqlFunctionRegistry.INSTANCE,
             analysisRegistry,
-            null,
+            projectMetadata,
             indexResolutions,
             lookupResolution,
             lenientResolution,
@@ -1175,7 +1185,7 @@ public class TestAnalyzer {
             new EsIndex(
                 indexName,
                 EsqlTestUtils.loadMapping(resource),
-                Map.of(indexName, new IndexProperties(indexMode, 1, IndexVersion.current().id())),
+                Map.of(indexName, new IndexProperties(indexMode, 1, IndexVersion.current().id(), null)),
                 grouped,
                 grouped
             )

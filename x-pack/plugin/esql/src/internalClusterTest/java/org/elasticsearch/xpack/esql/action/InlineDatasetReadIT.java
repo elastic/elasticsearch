@@ -13,6 +13,8 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperator;
+import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
+import org.elasticsearch.xpack.esql.datasources.datasource.CloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
@@ -120,6 +123,27 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
             () -> run(syncEsqlQueryRequest("FROM DATASET(\"nobody_registered_this\", \"" + glob(dir) + "\")")).close()
         );
         assertThat(e.getMessage(), containsString("data source [nobody_registered_this] not found"));
+    }
+
+    /**
+     * Closing a data source stops every read through it, including one whose dataset is written in the query, and the
+     * refusal is the one a closed registered dataset gets, raised while planning, before any node is asked to read.
+     */
+    public void testAClosedDataSourceIsRefused() throws IOException {
+        Path dir = csvFixture();
+        registerDataSource(DATA_SOURCE, Map.of());
+        assertAcked(
+            client().execute(
+                CloseDataSourceAction.INSTANCE,
+                new CloseDataSourceAction.Request(TIMEOUT, TIMEOUT, new String[] { DATA_SOURCE })
+            )
+        );
+
+        Exception e = expectThrows(
+            DatasetClosedException.class,
+            () -> run(syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", \"" + glob(dir) + "\")")).close()
+        );
+        assertThat(e.getMessage(), containsString("dataset [" + DATA_SOURCE + "] is closed"));
     }
 
     /**

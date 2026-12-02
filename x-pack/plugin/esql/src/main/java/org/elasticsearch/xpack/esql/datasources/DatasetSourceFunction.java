@@ -36,11 +36,9 @@ import java.util.Map;
  * its resource may be written as that resource alone. It goes through the validator a registration goes through
  * ({@link DatasetDefinitionValidator}), so whatever a registration refuses this refuses in the same words.
  * <p>
- * It declares {@link Authorization#ENGINE} and adds no check of its own: the relation it returns is unresolved, so
- * the resource it names reaches the security filter during the dataset rewrite exactly as a written-out one does,
- * and {@code SourceFunctionResolver} holds it to that by refusing a resolved return from this function. What that
- * does <b>not</b> cover is the data source: a caller who may run the query may describe a dataset against any data
- * source registered in the project. That is why the syntax is confined to snapshot builds: the permission model for
+ * It checks no privilege of its own, and the facility checks none on its behalf. So a caller who may run the query
+ * may describe a dataset against any data source registered in the project. That is why the function is registered
+ * on snapshot builds only ({@code EsqlPlugin.snapshotSourceFunctions}): the permission model for
  * a dataset described where it is read is still being designed, and a release node refuses the definition on the
  * wire as well ({@link DatasetConfigResolver#rebind}).
  */
@@ -60,16 +58,6 @@ public final class DatasetSourceFunction implements SourceFunction {
     @Override
     public String name() {
         return NAME;
-    }
-
-    /**
-     * The engine. This function hands back a relation the engine still has to complete, so the resource it names is
-     * authorized by the passes that complete it rather than by anything here -- and the resolver checks that claim
-     * against what was returned rather than taking it.
-     */
-    @Override
-    public Authorization authorization() {
-        return Authorization.ENGINE;
     }
 
     @Override
@@ -113,6 +101,11 @@ public final class DatasetSourceFunction implements SourceFunction {
         DatasetReference.Inline inline
     ) {
         DatasetDefinitionValidator.BoundDataset bound = definitionValidator.validateInline(projectMetadata, inline);
+        // A closed data source reads nothing, whether the dataset over it was registered or written here. Refused at
+        // planning as a registered one is, so the query never reaches a node; a data node refuses it again when binding.
+        if (bound.dataSource().enabled() == false) {
+            throw new DatasetClosedException(inline.describe());
+        }
         return new UnresolvedExternalRelation(
             call.source(),
             Literal.keyword(call.source(), bound.dataset().resource()),

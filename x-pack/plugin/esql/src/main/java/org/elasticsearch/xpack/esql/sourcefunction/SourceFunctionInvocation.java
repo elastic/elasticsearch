@@ -40,19 +40,19 @@ public record SourceFunctionInvocation(Source source, String name, List<SourceFu
         arguments = List.copyOf(arguments);
     }
 
-    /** The {@code i}th argument as a string. Safe once {@link SourceFunction#signature()} has checked the call. */
+    /**
+     * The {@code i}th argument as a string, or {@code null} when the call had no argument there. Safe once
+     * {@link SourceFunction#signature()} has checked the call, which is what makes the cast sound.
+     */
     public String string(int i) {
-        return (String) ((SourceFunctionArgument.Value) arguments.get(i)).value();
+        return i < arguments.size() ? (String) ((SourceFunctionArgument.Value) arguments.get(i)).value() : null;
     }
 
     /**
-     * The {@code i}th argument as named values, or {@code null} when the call had no argument there.
-     * <p>
-     * Deliberately unlike {@link #string(int)}, which throws for a position nobody wrote. A string argument is
-     * required by every signature that reads one, so its absence is a signature bug; a named-values argument is the one a
-     * signature may declare optional ({@code SourceFunctionSignature.optional}), so absence there is an answer about
-     * the call rather than a fault. Both still throw a {@link ClassCastException} for a position holding the other
-     * kind, which the signature has already refused.
+     * The {@code i}th argument as named values, or {@code null} when the call had no argument there, as
+     * {@link #string(int)} answers. Either kind of position can be declared optional, so an omitted trailing
+     * argument is an answer about the call rather than a fault. Both still throw a {@link ClassCastException} for
+     * a position holding the other kind, which the signature has already refused.
      */
     public Map<String, Object> namedValues(int i) {
         return i < arguments.size() ? ((SourceFunctionArgument.NamedValues) arguments.get(i)).values() : null;

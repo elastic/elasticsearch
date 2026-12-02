@@ -374,7 +374,11 @@ public class LoggingAuditTrail implements AuditTrail, ClusterStateListener {
         EsqlDatasetActionNames.ESQL_PUT_DATASET_ACTION_NAME,
         EsqlDatasetActionNames.ESQL_DELETE_DATASET_ACTION_NAME,
         EsqlDataSourceActionNames.ESQL_PUT_DATA_SOURCE_ACTION_NAME,
-        EsqlDataSourceActionNames.ESQL_DELETE_DATA_SOURCE_ACTION_NAME
+        EsqlDataSourceActionNames.ESQL_DELETE_DATA_SOURCE_ACTION_NAME,
+        EsqlDatasetActionNames.ESQL_OPEN_DATASET_ACTION_NAME,
+        EsqlDatasetActionNames.ESQL_CLOSE_DATASET_ACTION_NAME,
+        EsqlDataSourceActionNames.ESQL_OPEN_DATA_SOURCE_ACTION_NAME,
+        EsqlDataSourceActionNames.ESQL_CLOSE_DATA_SOURCE_ACTION_NAME
     );
     private static final String FILTER_POLICY_PREFIX = setting("audit.logfile.events.ignore_filters.");
     // because of the default wildcard value (*) for the field filter, a policy with
@@ -926,6 +930,28 @@ public class LoggingAuditTrail implements AuditTrail, ClusterStateListener {
                             authentication,
                             ctx
                         ).withSecurityConfigChange("delete_dataset", DELETE_CONFIG_FIELD_NAME, "dataset", change.auditFields()).build();
+                        case EsqlDataSourceActionNames.ESQL_OPEN_DATA_SOURCE_ACTION_NAME -> securityChangeLogEntryBuilder(
+                            requestId,
+                            authentication,
+                            ctx
+                        ).withSecurityConfigChange("open_data_source", CHANGE_CONFIG_FIELD_NAME, "data_source", change.auditFields())
+                            .build();
+                        case EsqlDataSourceActionNames.ESQL_CLOSE_DATA_SOURCE_ACTION_NAME -> securityChangeLogEntryBuilder(
+                            requestId,
+                            authentication,
+                            ctx
+                        ).withSecurityConfigChange("close_data_source", CHANGE_CONFIG_FIELD_NAME, "data_source", change.auditFields())
+                            .build();
+                        case EsqlDatasetActionNames.ESQL_OPEN_DATASET_ACTION_NAME -> securityChangeLogEntryBuilder(
+                            requestId,
+                            authentication,
+                            ctx
+                        ).withSecurityConfigChange("open_dataset", CHANGE_CONFIG_FIELD_NAME, "dataset", change.auditFields()).build();
+                        case EsqlDatasetActionNames.ESQL_CLOSE_DATASET_ACTION_NAME -> securityChangeLogEntryBuilder(
+                            requestId,
+                            authentication,
+                            ctx
+                        ).withSecurityConfigChange("close_dataset", CHANGE_CONFIG_FIELD_NAME, "dataset", change.auditFields()).build();
                         default -> throw new IllegalStateException(
                             "Unknown action type ["
                                 + msg.getClass().getSimpleName()
@@ -1838,18 +1864,18 @@ public class LoggingAuditTrail implements AuditTrail, ClusterStateListener {
         }
 
         LogEntryBuilder withRestUriAndMethod(HttpPreRequest request) {
-            final int queryStringIndex = request.uri().indexOf('?');
-            int queryStringLength = request.uri().indexOf('#');
-            if (queryStringLength < 0) {
-                queryStringLength = request.uri().length();
+            final String uri = request.uri();
+            int fragmentIndex = uri.indexOf('#');
+            if (fragmentIndex < 0) {
+                fragmentIndex = uri.length();
             }
-            if (queryStringIndex < 0) {
-                logEntry.with(URL_PATH_FIELD_NAME, request.uri().substring(0, queryStringLength));
+            final int queryStringIndex = uri.indexOf('?');
+            // a '?' after the '#' is part of the fragment, not the start of a query string
+            if (queryStringIndex < 0 || queryStringIndex > fragmentIndex) {
+                logEntry.with(URL_PATH_FIELD_NAME, uri.substring(0, fragmentIndex));
             } else {
-                logEntry.with(URL_PATH_FIELD_NAME, request.uri().substring(0, queryStringIndex));
-            }
-            if (queryStringIndex > -1) {
-                logEntry.with(URL_QUERY_FIELD_NAME, request.uri().substring(queryStringIndex + 1, queryStringLength));
+                logEntry.with(URL_PATH_FIELD_NAME, uri.substring(0, queryStringIndex));
+                logEntry.with(URL_QUERY_FIELD_NAME, uri.substring(queryStringIndex + 1, fragmentIndex));
             }
             logEntry.with(REQUEST_METHOD_FIELD_NAME, request.method().toString());
             return this;

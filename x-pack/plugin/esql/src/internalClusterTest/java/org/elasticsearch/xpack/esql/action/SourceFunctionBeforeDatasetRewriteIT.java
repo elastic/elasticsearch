@@ -44,11 +44,10 @@ import static org.hamcrest.Matchers.hasSize;
  * Where source-function resolution sits relative to the dataset rewrite, asserted through a query rather than
  * read off the code.
  * <p>
- * Resolution runs before the rewrite, so a name a function hands back is a name the rewrite still sees: it can be
- * a dataset, and it reaches the security filter the rewrite consults exactly as a written-out name does. Run the
- * two the other way round -- which is how this branch had them until the move -- and the rewrite has finished by
- * the time the function is asked, so the same name comes back as an unknown index and a function could never
- * return a dataset at all. Nothing else in the tree notices the difference: every other test of this facility
+ * Resolution runs before the rewrite, so a name a function hands back is a name the rewrite still sees, and can
+ * therefore be a dataset. Run the two the other way round -- which is how this branch had them until the move --
+ * and the rewrite has finished by the time the function is asked, so the same name comes back as an unknown index
+ * and a function could never return a dataset at all. Nothing else in the tree notices the difference: every other test of this facility
  * returns rows or an index, and the whole dataset suite names its datasets in the query.
  * <p>
  * Single-node, as every dataset IT is: the subject is the resolution order, not cluster-state propagation.
@@ -64,12 +63,6 @@ public class SourceFunctionBeforeDatasetRewriteIT extends AbstractExternalDataSo
      * has nothing to do to them.
      */
     private static final class Named implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            // The engine completes this relation, and because it completes it, it is also what authorizes it.
-            return SourceFunction.Authorization.ENGINE;
-        }
 
         @Override
         public String name() {

@@ -33,7 +33,6 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
-import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.ImmediateLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
@@ -61,17 +60,11 @@ import static org.hamcrest.Matchers.instanceOf;
  * A test that reached for a real function would prove the opposite.
  */
 public class SourceFunctionResolverTests extends ESTestCase {
-
     /**
      * A function whose rows are a literal. Four methods, and none of them about a wire format, a data node or a
      * privilege — a function of this shape has none of those, and the facility gives it no seam to acquire one.
      */
     private static class Numbers implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
 
         private final AtomicInteger bindings = new AtomicInteger();
 
@@ -377,11 +370,6 @@ public class SourceFunctionResolverTests extends ESTestCase {
     /** Answers its listener only when told to, so a test can hold two binds open at once. */
     private static class Deferred implements SourceFunction {
 
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
-
         private final String name;
         private final SetOnce<Source> source = new SetOnce<>();
         private final CountDownLatch asked = new CountDownLatch(1);
@@ -426,11 +414,6 @@ public class SourceFunctionResolverTests extends ESTestCase {
     private static class Nulling implements SourceFunction {
 
         @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
-
-        @Override
         public String name() {
             return "nulling";
         }
@@ -453,11 +436,6 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /** Hands back another call rather than a relation, which the rewrite would otherwise leave in the plan. */
     private static class Recursing implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.ENGINE;
-        }
 
         @Override
         public String name() {
@@ -498,86 +476,6 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("[recursing] returned another source function call"));
     }
 
-    /**
-     * A function whose declaration and whose return disagree is the function author's mistake, and it is caught
-     * rather than described: the two checkable values of {@link SourceFunction.Authorization} are claims about
-     * what came back. Both directions, because a check that only fires one way leaves the other declaration
-     * free to be wrong.
-     */
-    public void testDeclaringNothingToAuthorizeWhileReturningSomethingTheEngineMustCompleteIsRefused() {
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
-            () -> resolve(new MisdeclaringNone(), named("misdeclaring_none"))
-        );
-        assertThat(e.getMessage(), containsString("[misdeclaring_none] declares there is nothing to authorize"));
-    }
-
-    public void testDeclaringTheEngineAuthorizesItWhileReturningAResolvedRelationIsRefused() {
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
-            () -> resolve(new MisdeclaringEngine(), named("misdeclaring_engine"))
-        );
-        assertThat(e.getMessage(), containsString("[misdeclaring_engine] declares the engine authorizes it"));
-    }
-
-    /** Declares nothing to authorize and hands back a relation the engine would have had to complete. */
-    private static class MisdeclaringNone implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
-
-        @Override
-        public String name() {
-            return "misdeclaring_none";
-        }
-
-        @Override
-        public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.string("of"));
-        }
-
-        @Override
-        public void toRelation(
-            SourceFunctionInvocation call,
-            List<NamedExpression> metadataFields,
-            ProjectMetadata projectMetadata,
-            ActionListener<LeafPlan> listener
-        ) {
-            listener.onResponse(new UnresolvedSourceFunctionRelation(call.source(), call, metadataFields));
-        }
-    }
-
-    /** Declares the engine authorizes it and hands back rows it built itself. */
-    private static class MisdeclaringEngine implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.ENGINE;
-        }
-
-        @Override
-        public String name() {
-            return "misdeclaring_engine";
-        }
-
-        @Override
-        public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.string("of"));
-        }
-
-        @Override
-        public void toRelation(
-            SourceFunctionInvocation call,
-            List<NamedExpression> metadataFields,
-            ProjectMetadata projectMetadata,
-            ActionListener<LeafPlan> listener
-        ) {
-            listener.onResponse(counting(call.source(), 0));
-        }
-    }
-
     private static UnresolvedSourceFunctionRelation named(String function) {
         Source source = Source.EMPTY;
         return new UnresolvedSourceFunctionRelation(
@@ -589,11 +487,6 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /** Records the named values it was handed, so a test can assert the function saw them rather than the record. */
     private static class MapReading implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
 
         private Map<String, Object> seen;
 
@@ -624,11 +517,6 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /** Throws where a function may well throw: working out its own columns, before the listener goes anywhere. */
     private static class Throwing implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
 
         @Override
         public String name() {
@@ -675,6 +563,43 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("cannot say what my columns are"));
     }
 
+    /** Completes its listener and then throws, which is the shape the resolver's notifyOnce wrapper is there for. */
+    private static class CompletesThenThrows implements SourceFunction {
+
+        @Override
+        public String name() {
+            return "completes_then_throws";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(counting(call.source(), 2));
+            throw new IllegalStateException("answered, and then fell over");
+        }
+    }
+
+    /**
+     * A function that answers and then throws is answered, not failed. {@code ActionListener.run} catches what
+     * {@code toRelation} threw and routes it to the listener the function has already completed, so the second
+     * notification is the one the wrapper swallows. Without it the reference count is released twice: an
+     * {@code AssertionError} here, and in production, where assertions are off, a count reaching zero early and
+     * the plan substituted while a bind is still outstanding. Delete the {@code notifyOnce} call in
+     * {@code resolveSourceFunctions} and this is what reds.
+     */
+    public void testAFunctionCompletingAndThenThrowingIsAnswered() {
+        assertThat(resolve(new CompletesThenThrows(), named("completes_then_throws")), instanceOf(LocalRelation.class));
+    }
+
     /**
      * Two leaves can compare equal - {@link UnresolvedSourceFunctionRelation}'s equality excludes its own source -
      * so each must still bind and receive its own relation. Keyed by equality instead, both would collapse onto
@@ -696,13 +621,13 @@ public class SourceFunctionResolverTests extends ESTestCase {
     }
 
     /**
-     * And the mirror of it: one leaf the plan reaches from several parents is one call, asked once. {@code FORK}
-     * builds exactly this shape — {@code LogicalPlanBuilder#visitForkCommand} applies every branch's factory to
-     * the one plan above it — so {@code FROM f(x) | FORK (..) (..)} arrives here with the same leaf object under
-     * each branch. Asked per arrival, a function doing I/O pays a round trip per branch for a call written once,
-     * and every relation but the last is built and discarded.
+     * And the mirror of it: one leaf the plan reaches from several parents is asked once per parent. {@code FORK}
+     * builds that shape — {@code LogicalPlanBuilder#visitForkCommand} applies every branch's factory to the one
+     * plan above it — so {@code FROM f(x) | FORK (..) (..)} arrives here with the same leaf object under each
+     * branch, and each place gets its own relation. A function doing I/O therefore pays a round trip per place,
+     * which is what the rest of the pipeline already costs for a fork.
      */
-    public void testALeafReachedFromSeveralParentsIsAskedOnce() {
+    public void testALeafReachedFromSeveralParentsIsAskedPerParent() {
         Numbers function = new Numbers();
         UnresolvedSourceFunctionRelation shared = call("2");
         LogicalPlan plan = new UnionAll(
@@ -713,47 +638,233 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         LogicalPlan resolved = resolve(function, plan);
 
-        assertThat(function.bindings.get(), equalTo(1));
+        assertThat(function.bindings.get(), equalTo(2));
         LogicalPlan left = resolved.children().get(0).children().get(0);
         LogicalPlan right = resolved.children().get(1).children().get(0);
         assertThat(left, instanceOf(LocalRelation.class));
-        // The one relation stands under both. Not what an index pattern does, though it reads like it: an
-        // UnresolvedRelation under two branches is visited once per branch by Analyzer.ResolveTable, which
-        // returns a new EsRelation each time, so a pattern yields two. One shared instance is this facility's
-        // own shape, and what makes it safe to read twice is the supplier the next test pins.
-        assertSame(left, right);
+        assertThat(right, instanceOf(LocalRelation.class));
+        // Two places, two relations, which is what an index pattern already does: an UnresolvedRelation under two
+        // branches is visited once per branch by Analyzer.ResolveTable and yields a new EsRelation each time.
+        // Nothing is shared, so nothing has to be made safe to share.
+        assertNotSame(left, right);
+        // And each carries its own page, so one reader releasing its block cannot reach the other's.
+        Page first = ((LocalRelation) left).supplier().get();
+        Page second = ((LocalRelation) right).supplier().get();
+        assertNotSame(first, second);
+        assertNotSame(first.getBlock(0), second.getBlock(0));
+    }
+
+    /** What a function hands back is installed as it came: the facility adds no wrapper of its own. */
+    public void testARelationIsInstalledExactlyAsItCameBack() {
+        LogicalPlan resolved = resolve(new Numbers(), call("2"));
+
+        assertThat(((LocalRelation) resolved).supplier(), instanceOf(ImmediateLocalSupplier.class));
     }
 
     /**
-     * A relation installed under several parents is read once per parent, so it is given a supplier that copies
-     * per read. Without it the first reader releases the page and the second crashes on it — reproduced end to
-     * end as {@code SourceFunctionFacilityIT.testOneCallReadByEveryForkBranch}. This pins it at the unit layer,
-     * where no seed decides it.
+     * Answers every call from one relation built once, which is the obvious thing to write for a function whose
+     * rows follow from its arguments, and what a per-argument cache produces for free.
      */
-    public void testARelationReadBySeveralParentsCopiesPerRead() {
-        UnresolvedSourceFunctionRelation shared = call("2");
+    private static class Caching implements SourceFunction {
+        private final LocalRelation cached = counting(Source.EMPTY, 2);
+
+        @Override
+        public String name() {
+            return "caching";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(cached);
+        }
+    }
+
+    /**
+     * One relation may not stand in two places, and the facility will not repair it: the first consumer releases
+     * the page and the second reads a released block, while the attributes are shared too, so one plan would
+     * carry the same ids under two parents. Refused with the function named, rather than crashing in execution
+     * with a message that names nothing the author can act on.
+     */
+    public void testAFunctionAnsweringTwoCallsWithOneRelationIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(new Caching(), new UnionAll(Source.EMPTY, List.of(named("caching"), named("caching")), List.of()))
+        );
+        assertThat(e.getMessage(), containsString("source function [caching] answered more than one place with one relation"));
+    }
+
+    /**
+     * And the arm asking per place created: ONE call, written once, standing under two parents. A function that
+     * caches per argument is correct for every query without a FORK or a repeated LET reference, and wrong the
+     * moment there is one -- the two places would hold one page and one set of attribute ids. Refused the same
+     * way, and the message has to name that shape, because the author of such a function is looking for a second
+     * call that was never written.
+     */
+    public void testOneCallUnderSeveralParentsAnsweredWithOneRelationIsRefused() {
+        UnresolvedSourceFunctionRelation shared = named("caching");
         LogicalPlan plan = new UnionAll(
             Source.EMPTY,
             List.of(new Filter(Source.EMPTY, shared, Literal.TRUE), new Filter(Source.EMPTY, shared, Literal.TRUE)),
             List.of()
         );
 
-        LogicalPlan resolved = resolve(new Numbers(), plan);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new Caching(), plan));
 
-        LocalRelation installed = (LocalRelation) resolved.children().get(0).children().get(0);
-        assertThat(installed.supplier(), instanceOf(CopyingLocalSupplier.class));
-        // Two reads, each its own page, which is the property the supplier is there for.
-        Page first = installed.supplier().get();
-        Page second = installed.supplier().get();
-        assertNotSame(first, second);
-        assertNotSame(first.getBlock(0), second.getBlock(0));
+        assertThat(e.getMessage(), containsString("source function [caching] answered more than one place"));
+        assertThat(e.getMessage(), containsString("FORK branches or LET references"));
     }
 
-    /** And a call read once is not made to pay for it: the relation the function returned is installed as it is. */
-    public void testARelationReadOnceIsNotCopied() {
-        LogicalPlan resolved = resolve(new Numbers(), call("2"));
+    /** The discriminating half: that same cached relation under a single call stands, because it is in one place. */
+    public void testACachedRelationUnderOneCallStands() {
+        assertThat(resolve(new Caching(), named("caching")), instanceOf(LocalRelation.class));
+    }
 
-        assertThat(((LocalRelation) resolved).supplier(), instanceOf(ImmediateLocalSupplier.class));
+    /**
+     * And the same refusal for a relation the engine completes, which is the case that reads as harmless. Each
+     * occurrence of an unresolved leaf does become its own relation downstream, so sharing one looks free — but
+     * what runs downstream keys a leaf by identity and pairs it with a scope that varies per place.
+     * {@code DatasetResolver} collects a scoped relation per occurrence, each carrying its own
+     * {@code wildcardsMatchDatasets}, then skips any relation already in an identity map, so one object at two
+     * places is resolved once under whichever scope reached it first and the other place inherits that answer.
+     * One rule for both kinds, because a carve-out is what a function author reads as permission.
+     */
+    public void testAFunctionAnsweringTwoPlacesWithOneUnresolvedRelationIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new CachingUnresolved(),
+                new UnionAll(Source.EMPTY, List.of(named("caching_unresolved"), named("caching_unresolved")), List.of())
+            )
+        );
+        assertThat(e.getMessage(), containsString("source function [caching_unresolved] answered more than one place"));
+    }
+
+    /**
+     * Distinct relation objects are not enough, and this is the shape that proves it: a function holding one
+     * page, wrapping it in a new {@link LocalRelation} with freshly minted columns per call. Object identity
+     * passes it, and both places would still read the one page — whichever consumer gets there first releases
+     * the blocks the other is still holding.
+     */
+    public void testTwoPlacesAnsweredWithOnePageIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new SharingOnePage(),
+                new UnionAll(Source.EMPTY, List.of(named("sharing_one_page"), named("sharing_one_page")), List.of())
+            )
+        );
+        assertThat(e.getMessage(), containsString("source function [sharing_one_page] answered more than one place"));
+        assertThat(e.getMessage(), containsString("same page"));
+    }
+
+    /**
+     * And the other half of the obligation, which no page check would catch: its own page each time, and one
+     * static column list, so the two places carry attributes with the same {@code NameId}s. Ids are what the
+     * rest of the engine resolves references by, so one plan would carry the same ids under two parents.
+     */
+    public void testTwoPlacesAnsweredWithOneColumnIdIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new SharingColumnIds(),
+                new UnionAll(Source.EMPTY, List.of(named("sharing_column_ids"), named("sharing_column_ids")), List.of())
+            )
+        );
+        assertThat(e.getMessage(), containsString("source function [sharing_column_ids] answered more than one place"));
+        assertThat(e.getMessage(), containsString("same column, by its id,"));
+    }
+
+    /** One page held across calls, with columns minted fresh each time, so only the page is shared. */
+    private static class SharingOnePage implements SourceFunction {
+        private final LocalSupplier shared = counting(Source.EMPTY, 2).supplier();
+
+        @Override
+        public String name() {
+            return "sharing_one_page";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
+            listener.onResponse(new LocalRelation(call.source(), List.of(column), shared));
+        }
+    }
+
+    /** The mirror: a page of its own each call, around one column list, so only the ids are shared. */
+    private static class SharingColumnIds implements SourceFunction {
+        private final List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+
+        @Override
+        public String name() {
+            return "sharing_column_ids";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(new LocalRelation(call.source(), columns, counting(Source.EMPTY, 2).supplier()));
+        }
+    }
+
+    /** As {@link Caching}, but handing back a leaf the engine completes rather than one it does not. */
+    private static class CachingUnresolved implements SourceFunction {
+        private final UnresolvedRelation cached = new UnresolvedRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "logs"),
+            false,
+            List.of(),
+            IndexMode.STANDARD,
+            null
+        );
+
+        @Override
+        public String name() {
+            return "caching_unresolved";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(cached);
+        }
     }
 
     /**
@@ -852,16 +963,10 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /** Hands back an index pattern of the test's choosing, which is the shape a view name would arrive in. */
     private static class Patterned implements SourceFunction {
-
         private final String pattern;
 
         Patterned(String pattern) {
             this.pattern = pattern;
-        }
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.ENGINE;
         }
 
         @Override
@@ -900,20 +1005,20 @@ public class SourceFunctionResolverTests extends ESTestCase {
      * both the function and the view.
      */
     public void testAFunctionReturningAViewNameIsRefused() {
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
+        ParsingException e = expectThrows(
+            ParsingException.class,
             () -> resolve(new Patterned("v"), named("patterned"), projectWithAView())
         );
-        assertThat(e.getMessage(), containsString("source function [patterned] returned a relation naming view [v]"));
+        assertThat(e.getMessage(), containsString("source function [patterned] cannot read view [v]"));
     }
 
     /** And a view inside a comma-separated list is found too, which is how a function returning several names returns them. */
     public void testAFunctionReturningAListWithAViewInItIsRefused() {
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
+        ParsingException e = expectThrows(
+            ParsingException.class,
             () -> resolve(new Patterned("logs, v ,other"), named("patterned"), projectWithAView())
         );
-        assertThat(e.getMessage(), containsString("naming view [v]"));
+        assertThat(e.getMessage(), containsString("cannot read view [v]"));
     }
 
     /** An ordinary index name is not refused for a view existing elsewhere in the project, so the check discriminates. */

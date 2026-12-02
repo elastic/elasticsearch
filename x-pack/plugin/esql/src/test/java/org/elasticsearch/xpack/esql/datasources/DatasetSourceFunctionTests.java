@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
-import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 
@@ -73,15 +72,6 @@ public class DatasetSourceFunctionTests extends ESTestCase {
             ParsingException e = expectThrows(ParsingException.class, () -> FUNCTION.validate(call));
             assertThat(e.getMessage(), containsString("[dataset] reads one data source, found [" + plural + "]"));
         }
-    }
-
-    /**
-     * The security decision this function makes, pinned so that changing it is a visible edit here rather than a
-     * silent one in the declaration. What enforces it is {@code SourceFunctionResolver}, which refuses a resolved
-     * return from a function declaring the engine authorizes it; this asserts only which decision was made.
-     */
-    public void testTheEngineIsWhatAuthorizesTheRead() {
-        assertThat(FUNCTION.authorization(), equalTo(SourceFunction.Authorization.ENGINE));
     }
 
     public void testAPlainDataSourceNamePasses() {

@@ -155,6 +155,54 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
     }
 
     /**
+     * The value-parameter form carrying an identifier or pattern classification is a different path, and one a
+     * request really can write: the constant rule admits {@code ?p}, so what decides is the classification the
+     * request declared, and {@code visitParam} hands back an unresolved name rather than a literal for either of
+     * the two that are not {@code VALUE}. Refused against the argument, because the alternative is an
+     * {@code IllegalStateException} the REST layer has no arm for and the user reads as a 500.
+     */
+    public void testAParameterDeclaredAsAnIdentifierIsRefused() {
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> query(
+                "FROM EXAMPLE(?p, \"res\")",
+                new QueryParams(List.of(new QueryParam("p", "my_source", DataType.KEYWORD, ParserUtils.ParamClassification.IDENTIFIER)))
+            )
+        );
+        assertThat(e.getMessage(), containsString("Query parameter [?p] [my_source] declared as an identifier, cannot be used as a value"));
+    }
+
+    /** And the pattern classification, which folds to the other unresolved shape and is named as what it is. */
+    public void testAParameterDeclaredAsAPatternIsRefused() {
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> query(
+                "FROM EXAMPLE(?p, \"res\")",
+                new QueryParams(List.of(new QueryParam("p", "my_*", DataType.KEYWORD, ParserUtils.ParamClassification.PATTERN)))
+            )
+        );
+        assertThat(e.getMessage(), containsString("Query parameter [?p] [my_*] declared as a pattern, cannot be used as a value"));
+    }
+
+    /**
+     * A call buys no extra expression depth. The name token carries its own {@code (}, so nothing emits an
+     * {@code LP} for a call while its {@code )} still emits an {@code RP}, and counted only there each call would
+     * leave the depth counter one lower for the rest of the query -- a query may make many, so an expression
+     * after them could nest that much past the bound that exists to stop the parse overflowing the stack. Both
+     * arms, because the one without a call is what says the bound itself still works.
+     */
+    public void testACallBuysNoExtraExpressionDepth() {
+        int past = ExpressionBuilder.MAX_EXPRESSION_DEPTH + 1;
+        String deep = "(".repeat(past) + "1" + ")".repeat(past);
+
+        ParsingException withoutACall = expectThrows(ParsingException.class, () -> query("FROM idx | EVAL x = " + deep));
+        assertThat(withoutACall.getMessage(), containsString("maximum expression depth"));
+
+        ParsingException withACall = expectThrows(ParsingException.class, () -> query("FROM EXAMPLE(\"1\") | EVAL x = " + deep));
+        assertThat(withACall.getMessage(), containsString("maximum expression depth"));
+    }
+
+    /**
      * An unbound parameter in a payload must not be read as a user-written null: the two are the same
      * {@code Literal} but for the MISSING_PARAMETER sentinel, and only the parser's own recorded "Unknown
      * query parameter" error names the real cause. That error is drained at the end of plan building, so

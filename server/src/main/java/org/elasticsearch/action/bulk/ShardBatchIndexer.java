@@ -63,12 +63,13 @@ public final class ShardBatchIndexer {
 
     /**
      * Checks whether the batch indexing path can be used for this request.
-     * Returns true if batch indexing is enabled, a source batch is present, synthetic source is active,
-     * the shard's index opted in via {@code index.batch_indexing}, and all operations are index/create
-     * (no deletes, no updates).
+     * Returns true if batch indexing is enabled, a source batch is present, the shard's index
+     * {@link IndexSettings#isBatchIndexingSupported() supports} batch indexing, and all operations are index/create
+     * (no deletes, no updates). The {@code index.batch_indexing} setting is not checked here: it only decides whether
+     * the coordinator converts XContent items into a batch, while pre-built batches take this path regardless.
      */
     public boolean canUseBatchIndexing(BulkShardRequest request, IndexSettings indexSettings) {
-        if (batchIndexingEnabled.isEnabled() == false || indexSettings.isBatchIndexingEnabled() == false) {
+        if (batchIndexingEnabled.isEnabled() == false || indexSettings.isBatchIndexingSupported() == false) {
             return false;
         }
         if (request.getBulkShardBatch() == null) {
@@ -154,7 +155,22 @@ public final class ShardBatchIndexer {
                     context.markBatchOperationAsExecuted(result);
                     context.markAsCompleted(context.getExecutionResult());
                 }
+                final Engine.IndexResult last = results.getLast();
+                if (last.isBatchAborted()) {
+                    failRemainingItems(primary, context, last.getFailure());
+                    return;
+                }
             }
+        }
+    }
+
+    /** Fails every item the context has not executed yet with {@code failure}, without attempting it. */
+    private static void failRemainingItems(IndexShard primary, BulkPrimaryExecutionContext context, Exception failure) {
+        while (context.hasMoreOperationsToExecute()) {
+            final DocWriteRequest<?> current = context.getCurrent();
+            context.setRequestToExecute(current);
+            context.markBatchOperationAsExecuted(Engine.IndexResult.batchAborted(failure, primary.getOperationPrimaryTerm(), current.id()));
+            context.markAsCompleted(context.getExecutionResult());
         }
     }
 

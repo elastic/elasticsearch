@@ -6,14 +6,18 @@
  */
 package org.elasticsearch.xpack.esql.sourcefunction;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.SortedSet;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 /**
@@ -29,6 +33,7 @@ import java.util.regex.Pattern;
 public final class SourceFunctionRegistry {
 
     private final Map<String, SourceFunction> byName;
+    private final SortedSet<String> snapshotOnlyNames;
 
     /**
      * The shape a registered name may take. Narrower than the shape a call can be <i>written</i> in, and
@@ -43,26 +48,78 @@ public final class SourceFunctionRegistry {
      */
     private static final Pattern LEXABLE_NAME = Pattern.compile("[a-z][a-z0-9_]*");
 
-    public SourceFunctionRegistry(List<SourceFunction> functions) {
+    /**
+     * Everything a release build may call, and everything a snapshot build may call as well.
+     * <p>
+     * Two lists rather than a flag on the function, which is how {@code EsqlFunctionRegistry} splits the scalar
+     * and aggregate functions: which build ships a thing is a property of the deployment, and a {@code
+     * snapshotOnly()} marker on a pure function from invocation to relation would fuse that into the function
+     * itself. A snapshot-only function is simply <b>absent</b> on a release build rather than present and
+     * refused, so a query naming one is answered exactly as a query naming anything else that does not exist --
+     * again the scalar registry's behaviour, and the reason there is no second error message here.
+     */
+    public SourceFunctionRegistry(List<SourceFunction> released, List<SourceFunction> snapshotOnly) {
+        this(released, snapshotOnly, Build.current().isSnapshot());
+    }
+
+    /** Only the released functions, which is every caller that has no snapshot-only set to offer. */
+    public SourceFunctionRegistry(List<SourceFunction> released) {
+        this(released, List.of());
+    }
+
+    /**
+     * The same, with the build's own answer passed in, so that what a release build does is reachable from a test
+     * rather than only from a release build. That arm is the one nothing would otherwise exercise.
+     */
+    SourceFunctionRegistry(List<SourceFunction> released, List<SourceFunction> snapshotOnly, boolean snapshotBuild) {
+        // Every name is checked on every build, registered or not: a function declared in the snapshot list with
+        // a name a release build would reject is a mistake whichever build notices it, and leaving the check to
+        // the build that happens to register it is how one survives to a release.
+        Map<String, SourceFunction> declared = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (SourceFunction function : released) {
+            declare(declared, function);
+        }
+        SortedSet<String> snapshotNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (SourceFunction function : snapshotOnly) {
+            declare(declared, function);
+            snapshotNames.add(function.name());
+        }
+
         // TreeMap with a case-insensitive comparator: a user may write a name in any case, as they may for every
         // other name in the language, and the sorted key order is what an unknown-name error lists.
         Map<String, SourceFunction> map = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        for (SourceFunction function : functions) {
-            String name = function.name();
-            if (name.equals(name.toLowerCase(Locale.ROOT)) == false) {
-                throw new IllegalStateException("source function name [" + name + "] must be lowercase");
-            }
-            if (LEXABLE_NAME.matcher(name).matches() == false) {
-                throw new IllegalStateException(
-                    "source function name [" + name + "] must start with a letter and hold only letters, digits and underscores"
-                );
-            }
-            SourceFunction previous = map.put(name, function);
-            if (previous != null) {
-                throw new IllegalStateException("duplicate source function [" + name + "]");
+        for (Map.Entry<String, SourceFunction> entry : declared.entrySet()) {
+            if (snapshotBuild || snapshotNames.contains(entry.getKey()) == false) {
+                map.put(entry.getKey(), entry.getValue());
             }
         }
         this.byName = map;
+        this.snapshotOnlyNames = Collections.unmodifiableSortedSet(snapshotNames);
+    }
+
+    private static void declare(Map<String, SourceFunction> declared, SourceFunction function) {
+        String name = function.name();
+        if (name.equals(name.toLowerCase(Locale.ROOT)) == false) {
+            throw new IllegalStateException("source function name [" + name + "] must be lowercase");
+        }
+        if (LEXABLE_NAME.matcher(name).matches() == false) {
+            throw new IllegalStateException(
+                "source function name [" + name + "] must start with a letter and hold only letters, digits and underscores"
+            );
+        }
+        SourceFunction previous = declared.put(name, function);
+        if (previous != null) {
+            throw new IllegalStateException("duplicate source function [" + name + "]");
+        }
+    }
+
+    /**
+     * Whether this name is one only a snapshot build registers. Answers about the declaration rather than about
+     * this registry's contents, so it is the same answer on either build -- which is what a caller reporting why
+     * a name is unavailable needs.
+     */
+    public boolean isSnapshotOnly(String name) {
+        return snapshotOnlyNames.contains(name);
     }
 
     /**

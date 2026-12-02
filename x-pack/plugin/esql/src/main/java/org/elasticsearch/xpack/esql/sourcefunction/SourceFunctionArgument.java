@@ -50,6 +50,16 @@ public sealed interface SourceFunctionArgument {
             Objects.requireNonNull(source, "source");
             Objects.requireNonNull(type, "type");
         }
+
+        /**
+         * The type and nothing else, for the reason {@link NamedValues#toString} renders only its keys: a
+         * positional argument is as able to carry a credential as one inside a payload -- a signature declares
+         * what a position means, and "a data source or a resource" is one declaration away from a token.
+         */
+        @Override
+        public String toString() {
+            return "Value[" + type.typeName() + "]";
+        }
     }
 
     /**

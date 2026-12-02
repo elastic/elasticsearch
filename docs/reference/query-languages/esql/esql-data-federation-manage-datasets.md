@@ -3,15 +3,12 @@ navigation_title: "Create and manage"
 description: "Create, inspect, update, and delete ES|QL Data Federation datasets in Kibana or with the Elasticsearch API."
 applies_to:
   stack: preview 9.6+, experimental =9.5
-  serverless: unavailable
+  serverless: preview
 products:
   - id: elasticsearch
 ---
 
 # Create and manage datasets for {{esql}} Data Federation
-
-:::{include} _snippets/data-federation/experimental-warning.md
-:::
 
 Create and manage {{esql}} Data Federation datasets in {{kib}} or with the {{es}} API. Before
 creating a dataset, [connect a data source](esql-data-federation-sources.md) and review how to
@@ -31,3 +28,6 @@ With [audit logging enabled](docs-content://deploy-manage/security/logging-confi
 creating, updating, and deleting datasets generates `security_config_change` events. Refer to
 [put_dataset](../../elasticsearch/elasticsearch-audit-events.md#event-put-dataset) and
 [delete_dataset](../../elasticsearch/elasticsearch-audit-events.md#event-delete-dataset).
+{applies_to}`stack: preview 9.7+` Closing and opening a dataset generates events too. Refer to
+[open_dataset](../../elasticsearch/elasticsearch-audit-events.md#event-open-dataset) and
+[close_dataset](../../elasticsearch/elasticsearch-audit-events.md#event-close-dataset).

@@ -68,7 +68,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     private final VectorMatch match;
     private final boolean dropMetricName;
     private final BinaryOp binaryOp;
-    private List<Attribute> output;
+    private volatile List<Attribute> output;
 
     /** One side of the join: its plan with the key columns defined, and the fields the join matches on. */
     private record Input(LogicalPlan plan, List<Attribute> fields) {}
@@ -479,7 +479,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             probeInput.fields(),
             buildInput.fields(),
             added,
-            match.grouping() == Joining.NONE
+            match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE
         );
     }
 

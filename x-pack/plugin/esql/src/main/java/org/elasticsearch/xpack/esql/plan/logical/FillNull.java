@@ -85,9 +85,9 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     // The aliases cannot be derived without the Configuration: converterFor reads the time zone from it for datetime/date_nanos.
     private final @Nullable Configuration configuration;
 
-    private List<Attribute> lazyOutput;
+    private volatile List<Attribute> lazyOutput;
 
-    private Set<String> lazyFilledNames;
+    private volatile Set<String> lazyFilledNames;
 
     public FillNull(Source source, LogicalPlan child, @Nullable Expression fillValue, List<NamedExpression> targetFields) {
         this(source, child, fillValue, targetFields, false);
@@ -257,10 +257,11 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
         List<Attribute> childOutput = child().output();
         List<Alias> aliases = new ArrayList<>(childOutput.size());
         for (Attribute field : childOutput) {
-            // `*` sweeps up every user column, not the internals: metadata (_index, _score) and synthetic attributes such
-            // as the `$$<field>$converted_to$<type>` union-type columns. Naming one explicitly still fills it, even
-            // alongside a `*` - what a column does must not depend on whether a `*` happens to be in the same list.
-            if (field.isInternal() && namedTargets.contains(field.name()) == false) {
+            // `*` sweeps up every user column, not the internals: columns whose name starts with an underscore (metadata
+            // such as _index and _score) and synthetic attributes such as the `$$<field>$converted_to$<type>` union-type
+            // columns. Naming one explicitly still fills it, even alongside a `*` - what a column does must not depend on
+            // whether a `*` happens to be in the same list.
+            if (leftAloneByAllFields(field) && namedTargets.contains(field.name()) == false) {
                 continue;
             }
             if (fillNames == null || fillNames.contains(field.name())) {
@@ -271,6 +272,16 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             }
         }
         return aliases;
+    }
+
+    /**
+     * Whether a {@code *} leaves the column alone: the internal columns, and every column whose name starts with an underscore.
+     * By convention those are metadata columns such as {@code _index} and {@code _score}, and a union or a {@code FORK} turns a
+     * metadata column into a plain reference column, so the attribute alone cannot tell it from a column that the query made.
+     * A column that is named is still filled, see {@link #fillAliases}.
+     */
+    private static boolean leftAloneByAllFields(Attribute attribute) {
+        return attribute.isInternal() || attribute.name().startsWith("_");
     }
 
     public boolean fills(Attribute attribute) {
@@ -532,7 +543,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             for (Attribute attr : child().output()) {
                 // `*` never sweeps up the internals, so they were never in scope and are not "left unchanged". Naming
                 // one explicitly does put it in scope, so it is reported like any other target. Mirrors fillAliases.
-                if (attr.isInternal() && namedTargets.contains(attr.name()) == false) {
+                if (leftAloneByAllFields(attr) && namedTargets.contains(attr.name()) == false) {
                     continue;
                 }
                 if (attr.resolved() && filled.contains(attr.name()) == false) {

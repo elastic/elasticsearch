@@ -46,31 +46,6 @@ public interface SourceFunction {
     String name();
 
     /**
-     * What authorizes the data this function reads. Stated per function and with no default, so a function
-     * cannot be written without someone deciding, and the decision is read where a reviewer is already looking.
-     */
-    enum Authorization {
-        /**
-         * The engine checks it. The function hands back a relation the engine still has to complete, and the
-         * passes that complete it authorize it exactly as they authorize a pattern the user wrote.
-         */
-        ENGINE,
-        /**
-         * The function checked it, having reached its data through a path that authorizes — dispatching the
-         * action a REST equivalent dispatches rather than reading what it wants directly.
-         */
-        FUNCTION,
-        /** Nothing to check: the function reads its arguments and nothing else. */
-        NONE
-    }
-
-    /**
-     * Which of {@link Authorization} this function asserts. Two of the three are a claim about what
-     * {@link #toRelation} hands back, and {@code SourceFunctionResolver} holds a function to them.
-     */
-    Authorization authorization();
-
-    /**
      * The arity and argument kinds this function accepts, checked before {@link #validate} with wording shared by
      * every source function. Because it is known to hold by the time a function reads its arguments, the accessors
      * on {@link SourceFunctionInvocation} may cast without testing.
@@ -91,14 +66,42 @@ public interface SourceFunction {
      * after the shape has been checked and {@link #validate} has passed for every call in the query, not just
      * this one.
      * <p>
-     * Asked once for each call the user wrote, including where the plan reaches that call from several parents —
-     * one per {@code FORK} branch. The relation then stands in every one of those places, so it is read once per
-     * place; a function does not have to know that, because the facility makes a returned {@code LocalRelation}
-     * safe to read repeatedly before installing it. A function may hand over a page without counting consumers.
+     * Asked once for every place a call appears, which is not the same as once per call the user wrote: a plan
+     * can reach one leaf from several parents, and each of those places is asked on its own. {@code FORK} is the
+     * common way to get there — every branch is handed the one plan above it — but not the only one:
+     * {@code LetResolver} splices a bound plan in <i>by reference</i>, so a {@code LET} naming a call and
+     * referenced twice reaches this the same way.
+     * <p>
+     * Asking per place is what the rest of the pipeline already does with a fork, where every branch is planned
+     * into its own fragment and an index above one is scanned per branch. So a function that does I/O pays a
+     * round trip per place, and what comes back is installed as it came rather than shared between places.
+     * <p>
+     * Which makes the first line of this javadoc a requirement and not a description: a function <i>of</i> an
+     * invocation. Two branches over one written call are answered separately, so a function reading something
+     * that changes underneath it may hand them different rows — no more and no less than two branches over an
+     * index may see different documents. A function whose answer has to be stable across one query owns making
+     * it so.
+     * <p>
+     * And every place has to come back with its own relation. A function whose rows follow from its arguments is
+     * the one tempted to answer twice from a cached instance, and a relation the engine does not complete cannot
+     * stand in two places: one page is released by whichever consumer reads it first, and one set of attribute
+     * ids would sit under two parents. Both are checked rather than taken on trust, and a new wrapper around a held
+     * page or a held column list is refused exactly as returning the same relation twice is. That is refused,
+     * naming the function, and it is refused for a relation the
+     * engine completes as well: what runs downstream keys a leaf by identity and pairs it with a scope that
+     * varies per place, so one object at two places is resolved once and the other place inherits that answer.
+     * <p>
+     * One requirement comes back onto a function that materializes its rows, and it is not a promise: build the
+     * page on {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, as the facility's own test functions do. The page
+     * is built while the query is still being planned rather than by the operator that will read it, so an
+     * accounted one can outlive anything that would release its circuit-breaker reservation. Bounding a materialized
+     * relation properly is a follow-up; until it lands, this is a constraint a function has to meet.
      *
      * @param metadataFields the names from the user's {@code METADATA} clause, threaded to every leaf in the source
      *                       list. A leaf that binds its own metadata consumes them; one that does not may ignore
      *                       them, because the analyzer binds any name absent from a leaf's output to NULL.
+     * @param projectMetadata the cluster state a function may need to look something up in, or {@code null} where
+     *                       the caller has none to offer, which is every test that drives the facility on its own
      */
     void toRelation(
         SourceFunctionInvocation call,

@@ -54,6 +54,13 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         /** A {@code {...}} of named values. */
         NAMED_VALUES("a {...}");
 
+        // Adding a kind here is not only a constant and a switch arm. A payload's values are whitelisted by type
+        // in LogicalPlanBuilder.SOURCE_FUNCTION_VALUE_TYPES for reasons that apply just as much to a positional
+        // constant -- UNSIGNED_LONG's stored long is a biased representation, and a time duration folds to a
+        // java.time.Period -- and nothing filters a positional one, because no kind here admits a number today.
+        // Whoever adds one inherits that, and should read that whitelist before deciding what the new kind lets
+        // through.
+
         private final String describedAs;
 
         Kind(String describedAs) {
@@ -85,7 +92,12 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         return new Argument(name, Set.of(kinds), true);
     }
 
-    /** The same argument, allowed to be left out. Every argument after an optional one must also be optional. */
+    /**
+     * The same argument, allowed to be left out -- but only as part of the trailing run of them, because
+     * {@link #check} reads a call positionally. Every argument after an optional one must also be optional, so
+     * with {@code [string(a), optional(string(b)), optional(namedValues(c))]} a call writing only {@code a} and
+     * {@code c} is refused against {@code b}: there is no way to skip a middle argument and no plan to add one.
+     */
     public static Argument optional(Argument argument) {
         return new Argument(argument.name(), argument.kinds(), false);
     }

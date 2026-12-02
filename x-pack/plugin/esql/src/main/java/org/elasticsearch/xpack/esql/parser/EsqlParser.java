@@ -23,6 +23,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
@@ -34,6 +35,7 @@ import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.BitSet;
 import java.util.EmptyStackException;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -108,6 +110,34 @@ public class EsqlParser {
         return parseQuery(query, new QueryParams());
     }
 
+    /**
+     * Like {@link #parseQuery(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set. Meant for tests that parse a query just to rewrite it: the warnings are recorded in the
+     * thread contexts of the running nodes, which outlive the test, so they would show up in the responses of later queries.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, boolean warnReservedColumnNames) {
+        return parseQuery(query, new QueryParams(), warnReservedColumnNames);
+    }
+
+    /**
+     * Like {@link #parseQuery(String, boolean)}, with the parameters of the query.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, QueryParams params, boolean warnReservedColumnNames) {
+        return invokeParser(
+            query,
+            params,
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            warnReservedColumnNames,
+            EsqlBaseParser::singleStatement,
+            AstBuilder::plan
+        );
+    }
+
     // testing utility
     public LogicalPlan parseQuery(String query, QueryParams params) {
         return parseQuery(query, params, new InferenceSettings(Settings.EMPTY));
@@ -125,6 +155,7 @@ public class EsqlParser {
             null,
             QueryPragmas.EMPTY,
             EsqlFlags.DEFAULTS,
+            true,
             EsqlBaseParser::singleStatement,
             AstBuilder::plan
         );
@@ -135,9 +166,28 @@ public class EsqlParser {
         return createStatement(query, new QueryParams());
     }
 
+    /**
+     * Like {@link #createStatement(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set, for tests that use such names without being about them.
+     */
+    // testing utility
+    public EsqlStatement createStatement(String query, boolean warnReservedColumnNames) {
+        var parsed = createStatement(
+            query,
+            new QueryParams(),
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            warnReservedColumnNames
+        );
+        QuerySettings.validate(parsed, new SettingsValidationContext(false, config.isDevVersion())); // TODO: wire CPS in
+        return parsed;
+    }
+
     // testing utility
     public EsqlStatement unvalidatedStatement(String query, QueryParams params) {
-        return createStatement(query, params, new InferenceSettings(Settings.EMPTY), null, QueryPragmas.EMPTY, EsqlFlags.DEFAULTS);
+        return createStatement(query, params, new InferenceSettings(Settings.EMPTY), null, QueryPragmas.EMPTY, EsqlFlags.DEFAULTS, true);
     }
 
     // testing utility
@@ -168,11 +218,12 @@ public class EsqlParser {
         QueryPragmas pragmas,
         EsqlFlags flags
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags);
+        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags, true);
         if (log.isDebugEnabled()) {
             log.debug("Parsed logical plan:\n{}", parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
         }
+        PlanJsonLog.debug(PlanJsonLog.Stage.PARSED, parsed.plan());
         return parsed;
     }
 
@@ -193,14 +244,32 @@ public class EsqlParser {
         QueryPragmas pragmas,
         EsqlFlags flags
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags);
+        return parseView(query, params, inferenceSettings, viewName, pragmas, flags, false);
+    }
+
+    /**
+     * Like {@link #parseView(String, QueryParams, InferenceSettings, String, QueryPragmas, EsqlFlags)}, but also warns about
+     * column names in the definition that start with {@code _} if {@code warnReservedColumnNames} is set. That is meant for when
+     * a view is created or updated, so its author learns about such names once. When a query reads from a view, the definition
+     * is parsed again; warning then would repeat on every query, pointing into a definition the user may not be able to change.
+     */
+    public EsqlStatement parseView(
+        String query,
+        QueryParams params,
+        InferenceSettings inferenceSettings,
+        String viewName,
+        QueryPragmas pragmas,
+        EsqlFlags flags,
+        boolean warnReservedColumnNames
+    ) {
+        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags, warnReservedColumnNames);
         if (log.isDebugEnabled()) {
             log.debug("Parsed view '{}' logical plan:\n{}", viewName, parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
         }
-        if (parsed.plan() instanceof Into into) {
-            throw new ParsingException(into.source(), "INTO is not allowed in a view definition");
-        }
+        parsed.plan()
+            .forEachDown(Into.class, into -> { throw new ParsingException(into.source(), "INTO is not allowed in a view definition"); });
+        PlanJsonLog.debug(PlanJsonLog.Stage.PARSED, viewName, parsed.plan());
         ViewQuerySettings.validate(parsed.settings(), parsed);
         return parsed;
     }
@@ -211,12 +280,23 @@ public class EsqlParser {
         InferenceSettings inferenceSettings,
         String viewName,
         QueryPragmas pragmas,
-        EsqlFlags flags
+        EsqlFlags flags,
+        boolean warnReservedColumnNames
     ) {
         if (log.isDebugEnabled()) {
             log.debug("Parsing as statement: {}", query);
         }
-        return invokeParser(query, params, inferenceSettings, viewName, pragmas, flags, EsqlBaseParser::statements, AstBuilder::statement);
+        return invokeParser(
+            query,
+            params,
+            inferenceSettings,
+            viewName,
+            pragmas,
+            flags,
+            warnReservedColumnNames,
+            EsqlBaseParser::statements,
+            AstBuilder::statement
+        );
     }
 
     private record ParserPipeline(CommonTokenStream tokenStream, EsqlBaseParser parser) {}
@@ -245,6 +325,7 @@ public class EsqlParser {
         String viewName,
         QueryPragmas pragmas,
         EsqlFlags flags,
+        boolean warnReservedColumnNames,
         Function<EsqlBaseParser, ParserRuleContext> parseFunction,
         BiFunction<AstBuilder, ParserRuleContext, T> result
     ) {
@@ -254,32 +335,21 @@ public class EsqlParser {
         try {
             ParserPipeline pipeline = createParserPipeline(query, params);
 
-            // Pre-scan the token stream for expression depth BEFORE invoking ANTLR's
+            // Pre-scan the token stream for expression depth and complexity BEFORE invoking ANTLR's
             // recursive-descent parser.
+            boolean lexed;
             try {
                 pipeline.tokenStream().fill();
-                int depth = 0;
-                int prefixChain = 0;
-                for (Token token : pipeline.tokenStream().getTokens()) {
-                    switch (token.getType()) {
-                        case EsqlBaseLexer.LP -> depth++;
-                        case EsqlBaseLexer.RP -> depth--;
-                        case EsqlBaseLexer.NOT, EsqlBaseLexer.MINUS, EsqlBaseLexer.PLUS -> prefixChain++;
-                        default -> prefixChain = 0;
-                    }
-                    if (depth + prefixChain > ExpressionBuilder.MAX_EXPRESSION_DEPTH) {
-                        throw new ParsingException(
-                            "ES|QL statement exceeded the maximum expression depth allowed ({})",
-                            ExpressionBuilder.MAX_EXPRESSION_DEPTH
-                        );
-                    }
-                }
+                lexed = true;
             } catch (ParsingException pe) {
-                if (pe.getMessage() != null && pe.getMessage().contains("exceeded the maximum expression depth")) {
-                    throw pe;
-                }
+                lexed = false;
+            }
+            // If the lexer failed, the buffer still holds the tokens before the invalid character. Those are the only tokens the
+            // parser can work on before reporting the error, so they must respect the limits too.
+            checkTokenLimits(pipeline.tokenStream().getTokens(), flags.maxBinaryOperatorsPerExpression(), flags.maxParenthesesCount());
+            if (lexed == false) {
                 // Lexer error during fill() — rebuild the entire pipeline from scratch so the
-                // parser runs lazily and reports the same error as without this depth check.
+                // parser runs lazily and reports the same error as without this pre-scan.
                 pipeline = createParserPipeline(query, params);
             }
 
@@ -289,16 +359,84 @@ public class EsqlParser {
                 log.trace("Parse tree: {}", tree.toStringTree());
             }
 
-            return result.apply(
-                new AstBuilder(new ExpressionBuilder.ParsingContext(params, inferenceSettings, viewName, pragmas, flags)),
-                tree
-            );
+            AstBuilder builder = new AstBuilder(new ExpressionBuilder.ParsingContext(params, inferenceSettings, viewName, pragmas, flags));
+            T parsed = result.apply(builder, tree);
+            if (warnReservedColumnNames) {
+                builder.addReservedColumnNameWarning();
+            }
+            return parsed;
         } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
             throw new ParsingException("ESQL statement is too large, causing stack overflow when generating the parsing tree: [{}]", query);
             // likely thrown by an invalid popMode (such as extra closing parenthesis)
         } catch (EmptyStackException ese) {
             throw new ParsingException("Invalid query [{}]", query);
         }
+    }
+
+    private static void checkTokenLimits(List<Token> tokens, int maxBinaryOperators, int maxParenthesesCount) {
+        // the setting counts the opening and the closing parentheses, a valid query has as many of each
+        int maxLeftParentheses = maxParenthesesCount / 2;
+        int depth = 0;
+        int prefixChain = 0;
+        int binaryOperators = 0;
+        int leftParentheses = 0;
+        for (Token token : tokens) {
+            int type = token.getType();
+            switch (type) {
+                // The source-function name token carries its own '(': the lexer folds the two together because
+                // that is how it tells a call from an index pattern. So nothing emits LP for a call while the
+                // closing ')' still emits RP, and counted only there every call leaves depth one lower for the
+                // rest of the query -- after which an expression nests that much deeper than the limit allows,
+                // and a comma inside it reads as a top-level separator. Counted as the parenthesis it contains.
+                case EsqlBaseLexer.LP, EsqlBaseLexer.DEV_SOURCE_FUNCTION_NAME -> {
+                    depth++;
+                    leftParentheses++;
+                }
+                case EsqlBaseLexer.RP -> depth--;
+                case EsqlBaseLexer.NOT, EsqlBaseLexer.MINUS, EsqlBaseLexer.PLUS -> prefixChain++;
+                default -> prefixChain = 0;
+            }
+            if (depth + prefixChain > ExpressionBuilder.MAX_EXPRESSION_DEPTH) {
+                throw new ParsingException(
+                    "ES|QL statement exceeded the maximum expression depth allowed ({})",
+                    ExpressionBuilder.MAX_EXPRESSION_DEPTH
+                );
+            }
+            // depth can be negative for an invalid query with an unmatched right parenthesis, which is reported by the parser
+            boolean topLevelSeparator = depth <= 0
+                && (type == EsqlBaseLexer.COMMA || type == EsqlBaseLexer.PIPE || type == EsqlBaseLexer.SEMICOLON);
+            if (type == EsqlBaseLexer.COMMA || topLevelSeparator) {
+                binaryOperators = 0;
+            }
+            if (topLevelSeparator) {
+                leftParentheses = 0;
+            }
+            if (isBinaryOperator(type) && ++binaryOperators > maxBinaryOperators) {
+                throw new ParsingException(
+                    "ES|QL statement exceeded the maximum number of binary operators allowed between commas or pipes ({}), "
+                        + "set by the [{}] cluster setting",
+                    maxBinaryOperators,
+                    EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getKey()
+                );
+            }
+            if (leftParentheses > maxLeftParentheses) {
+                throw new ParsingException(
+                    "ES|QL statement exceeded the maximum number of left parentheses allowed in an expression ({}), "
+                        + "which is half of the [{}] cluster setting",
+                    maxLeftParentheses,
+                    EsqlFlags.ESQL_MAX_PARENTHESES_COUNT.getKey()
+                );
+            }
+        }
+    }
+
+    private static boolean isBinaryOperator(int tokenType) {
+        return switch (tokenType) {
+            case EsqlBaseLexer.PLUS, EsqlBaseLexer.MINUS, EsqlBaseLexer.ASTERISK, EsqlBaseLexer.SLASH, EsqlBaseLexer.PERCENT,
+                EsqlBaseLexer.EQ, EsqlBaseLexer.CIEQ, EsqlBaseLexer.NEQ, EsqlBaseLexer.LT, EsqlBaseLexer.LTE, EsqlBaseLexer.GT,
+                EsqlBaseLexer.GTE, EsqlBaseLexer.AND, EsqlBaseLexer.OR, EsqlBaseLexer.CAST_OP -> true;
+            default -> false;
+        };
     }
 
     private class PostProcessor extends EsqlBaseParserBaseListener {

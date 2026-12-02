@@ -76,11 +76,6 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     private static final class Letters implements SourceFunction {
 
         @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
-
-        @Override
         public String name() {
             return "letters";
         }
@@ -127,11 +122,6 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
      * on passing.
      */
     private static final class Indexed implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.ENGINE;
-        }
 
         @Override
         public String name() {
@@ -229,15 +219,16 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * One call read by several consumers. FORK hands every branch the one plan above it, so a call written once
-     * ends up under each branch, and the relation the function returned is read once per branch.
+     * One call written, one relation per branch. FORK hands every branch the one plan above it, so a call
+     * written once stands under each branch -- and each of those places is asked on its own, so each branch
+     * reads a relation built for it.
      * <p>
-     * A relation holding a page cannot survive that on its own: the page is handed downstream and released by the
-     * first reader, and the second finds it gone. The engine already meets this wherever a {@code LocalRelation}
-     * is read twice -- {@code InlineJoin} and {@code Approximation} both rewrite one to copy per read -- and this
-     * is the same situation reached by a different route.
+     * Which is what keeps a page safe here without the facility touching it. Were one relation installed under
+     * both, its page would be released by whichever branch read first and the second would find it gone. There
+     * is no shared page to lose, and that matches the rest of the pipeline: every branch is planned into its
+     * own fragment.
      */
-    public void testOneCallReadByEveryForkBranch() {
+    public void testACallUnderEveryForkBranchIsAskedPerBranch() {
         try (
             EsqlQueryResponse response = run(
                 "FROM letters(\"abc\") | FORK (WHERE letter == \"a\") (WHERE letter == \"b\") | STATS c = COUNT(*)"
@@ -309,6 +300,24 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * Which column comes first when a call and a subquery are written beside each other: whichever was written
+     * first. Their outputs are named differently here on purpose -- every other case in this class gives both
+     * sides the column {@code letter}, so none of them can see an ordering at all, and before this was pinned the
+     * subquery's columns came first in both orders.
+     */
+    public void testTheWrittenOrderOfACallAndASubqueryDecidesColumnOrder() {
+        assertAcked(client().admin().indices().prepareCreate("order_index").setMapping("indexed_letter", "type=keyword"));
+        client().prepareIndex("order_index").setSource("indexed_letter", "z").setRefreshPolicy(IMMEDIATE).get();
+
+        try (EsqlQueryResponse response = run("FROM letters(\"a\"), (FROM order_index)")) {
+            assertThat(response.columns().stream().map(c -> c.name()).toList(), contains("letter", "indexed_letter"));
+        }
+        try (EsqlQueryResponse response = run("FROM (FROM order_index), letters(\"a\")")) {
+            assertThat(response.columns().stream().map(c -> c.name()).toList(), contains("indexed_letter", "letter"));
+        }
+    }
+
+    /**
      * A call inside a subquery, and a call beside one in the same source list in both orders. The lexer leaves and
      * re-enters {@code FROM_MODE} around a subquery's closing parenthesis and a call's name, so either transition can
      * regress on its own: no other test here writes a subquery, and none writes one beside a call.
@@ -346,8 +355,8 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * FORK over a source list holding both a call and an index pattern, so one shared relation the function built
-     * and one relation the analyzer resolved per visit are read by every branch together.
+     * FORK over a source list holding both a call and an index pattern, so a relation the function built per
+     * branch and one the analyzer resolved per visit are read by every branch together.
      */
     public void testAForkOverACallBesideAnIndexPattern() {
         assertAcked(client().admin().indices().prepareCreate("fork_hetero_index").setMapping("letter", "type=keyword"));
@@ -363,8 +372,9 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * FORK over the contract's unresolved arm. The leaf is resolved per visit rather than shared, so it needs none
-     * of the copying the built-relation arm does -- and that difference is only reached by a multi-branch query.
+     * FORK over the contract's unresolved arm. Both arms are asked per place now, so this differs from the
+     * built-relation arm only in who completes the leaf -- and that difference is only reached by a
+     * multi-branch query.
      */
     public void testAForkOverAnUnresolvedLeaf() {
         assertAcked(client().admin().indices().prepareCreate("fork_unresolved_index").setMapping("letter", "type=keyword"));
@@ -403,6 +413,28 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
 
         try (EsqlQueryResponse response = run("FROM letters_view_stats | WHERE letter != \"a\" | STATS c = COUNT(*)")) {
             assertThat(getValuesList(response).get(0).get(0), equalTo(3L));
+        }
+    }
+
+    /**
+     * One view named twice in one source list, its body holding a call: the rows arrive once, not twice. A
+     * repeated source name is one source, exactly as {@code FROM idx, idx} is one index, so the second reference
+     * adds no branch and the call in the body is made once.
+     * <p>
+     * Pinned with the single-reference count beside it rather than with a literal, because the number is not the
+     * point: the point is which shape a repeated view produces. It is one leaf, not two leaves that happen to be
+     * equal -- which is the shape {@code SourceFunctionResolver} would have to keep safe, and the reason its
+     * substitution is keyed by identity.
+     */
+    public void testOneViewNamedTwiceReadsItsRowsOnce() {
+        putView("letters_view_twice", "FROM letters(\"abc\")");
+
+        long once;
+        try (EsqlQueryResponse response = run("FROM letters_view_twice | STATS c = COUNT(*)")) {
+            once = (Long) getValuesList(response).get(0).get(0);
+        }
+        try (EsqlQueryResponse response = run("FROM letters_view_twice, letters_view_twice | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo(once));
         }
     }
 

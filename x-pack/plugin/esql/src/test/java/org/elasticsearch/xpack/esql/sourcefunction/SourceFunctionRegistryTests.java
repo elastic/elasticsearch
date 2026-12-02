@@ -21,14 +21,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SourceFunctionRegistryTests extends ESTestCase {
-
     /** A function that is only a name: the registry resolves one, it never calls through to it. */
     private record NamedOnly(String name) implements SourceFunction {
-
-        @Override
-        public SourceFunction.Authorization authorization() {
-            return SourceFunction.Authorization.NONE;
-        }
 
         @Override
         public SourceFunctionSignature signature() {
@@ -130,6 +124,66 @@ public class SourceFunctionRegistryTests extends ESTestCase {
             );
             assertThat(e.getMessage(), containsString("source function name [" + name + "] must start with a letter"));
         }
+    }
+
+    /**
+     * The snapshot split, which is the scalar registry's: a snapshot-only function is registered where the build
+     * allows it and simply absent where it does not. Both arms, with the build's answer passed in, because the
+     * release arm is the one a test run on a snapshot build would otherwise never reach -- and the release arm is
+     * the whole point of having the split.
+     */
+    public void testASnapshotOnlyFunctionIsRegisteredOnlyOnASnapshotBuild() {
+        SourceFunction released = new NamedOnly("always");
+        SourceFunction snapshotOnly = new NamedOnly("someday");
+
+        SourceFunctionRegistry onSnapshot = new SourceFunctionRegistry(List.of(released), List.of(snapshotOnly), true);
+        assertSame(snapshotOnly, onSnapshot.resolve(Source.EMPTY, "someday"));
+        assertSame(released, onSnapshot.resolve(Source.EMPTY, "always"));
+
+        SourceFunctionRegistry onRelease = new SourceFunctionRegistry(List.of(released), List.of(snapshotOnly), false);
+        assertSame(released, onRelease.resolve(Source.EMPTY, "always"));
+        // Absent rather than refused, so the answer is the one any unregistered name gets. No second message.
+        ParsingException e = expectThrows(ParsingException.class, () -> onRelease.resolve(Source.EMPTY, "someday"));
+        assertThat(e.getMessage(), containsString("unknown source function [someday], expected one of [always]"));
+    }
+
+    /** And the declaration is readable either way, so a caller can say why a name is unavailable. */
+    public void testWhetherANameIsSnapshotOnlyIsTheSameAnswerOnEitherBuild() {
+        List<SourceFunction> released = List.of(new NamedOnly("always"));
+        List<SourceFunction> snapshotOnly = List.of(new NamedOnly("someday"));
+        for (boolean snapshotBuild : List.of(true, false)) {
+            SourceFunctionRegistry registry = new SourceFunctionRegistry(released, snapshotOnly, snapshotBuild);
+            assertTrue("someday on snapshotBuild=" + snapshotBuild, registry.isSnapshotOnly("someday"));
+            assertTrue("case-insensitively", registry.isSnapshotOnly("SOMEDAY"));
+            assertFalse("always on snapshotBuild=" + snapshotBuild, registry.isSnapshotOnly("always"));
+            assertFalse("an unregistered name", registry.isSnapshotOnly("never_declared"));
+        }
+    }
+
+    /**
+     * A name declared in both lists is a mistake rather than a precedence rule, and it is caught on a release
+     * build too -- where the snapshot copy is never registered, so a check done at registration would miss it.
+     */
+    public void testANameInBothListsIsRejectedOnEitherBuild() {
+        for (boolean snapshotBuild : List.of(true, false)) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> new SourceFunctionRegistry(List.of(new NamedOnly("twice")), List.of(new NamedOnly("twice")), snapshotBuild)
+            );
+            assertThat(e.getMessage(), containsString("duplicate source function [twice]"));
+        }
+    }
+
+    /**
+     * And the name checks run over the snapshot list on a release build as well, for the same reason: a function
+     * nobody registers today still has to be one a query could lex when it is released.
+     */
+    public void testASnapshotOnlyFunctionsNameIsCheckedOnAReleaseBuild() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> new SourceFunctionRegistry(List.of(), List.of(new NamedOnly("_leading_underscore")), false)
+        );
+        assertThat(e.getMessage(), containsString("must start with a letter"));
     }
 
     /** And the shapes that do lex are accepted, so the check is not refusing everything. */

@@ -225,6 +225,10 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         "The incoming YAML document exceeds the limit:", // still to investigate, but it seems to be specific to the test framework
         "Data too large", // Circuit breaker exceptions eg. https://github.com/elastic/elasticsearch/issues/130072
         "long overflow", // https://github.com/elastic/elasticsearch/issues/99575
+        // A subfield whose parent is unsupported in another index resolves as text/keyword when only the subfield is requested from
+        // field caps, but as unsupported under HIGHLIGHT ON *, which requests every field.
+        // https://github.com/elastic/elasticsearch/issues/145916
+        "HIGHLIGHT found no text or keyword fields to highlight; add an explicit ON clause",
         // "optimized incorrectly due to missing references", // https://github.com/elastic/elasticsearch/issues/138231
         // https://github.com/elastic/elasticsearch/issues/142537 for null arguments in clamp() function
         "'field' must not be null in clamp\\(\\)", // clamp/clamp_min/clamp_max reject NULL field from unmapped fields

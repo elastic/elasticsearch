@@ -576,7 +576,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ActionListener<SearchRequest> rewriteListener = listenerWithRewriteFailures.delegateFailureAndWrap((delegate, rewritten) -> {
             // Semantic query builders now hold inference results, before shard rewrites turn them into native vector queries.
             if (captureContextBuilder != null && rewritten.source() != null) {
-                captureContextBuilder.replaceSource(rewritten.source());
+                captureContextBuilder.setRewrittenSource(rewritten.source());
             }
             if (ccsCheckCompatibility) {
                 checkCCSVersionCompatibility(rewritten);

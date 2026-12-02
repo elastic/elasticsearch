@@ -26,7 +26,7 @@ import java.util.stream.Collectors;
 public class SearchCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "dsl";
     private final SearchRequest request;
-    private final @Nullable SearchSourceBuilder source;
+    private final @Nullable SearchSourceBuilder rewrittenSource;
     private final @Nullable SearchResponse response;
     private final NamedWriteableRegistry namedWriteableRegistry;
     // Cached index names
@@ -36,14 +36,14 @@ public class SearchCaptureContext extends QueryCaptureContext {
         Task task,
         NamedWriteableRegistry namedWriteableRegistry,
         SearchRequest request,
-        @Nullable SearchSourceBuilder source,
+        @Nullable SearchSourceBuilder rewrittenSource,
         @Nullable SearchResponse response,
         long tookInNanos,
         Exception error
     ) {
         super(task, TYPE, tookInNanos, error);
         this.request = request;
-        this.source = source;
+        this.rewrittenSource = rewrittenSource;
         this.response = response;
         this.namedWriteableRegistry = namedWriteableRegistry;
     }
@@ -55,7 +55,7 @@ public class SearchCaptureContext extends QueryCaptureContext {
         long tookInNanos,
         SearchResponse response
     ) {
-        this(task, namedWriteableRegistry, request, request.source(), response, tookInNanos, null);
+        this(task, namedWriteableRegistry, request, null, response, tookInNanos, null);
     }
 
     SearchCaptureContext(
@@ -65,21 +65,32 @@ public class SearchCaptureContext extends QueryCaptureContext {
         long tookInNanos,
         Exception error
     ) {
-        this(task, namedWriteableRegistry, request, request.source(), null, tookInNanos, error);
+        this(task, namedWriteableRegistry, request, null, null, tookInNanos, error);
     }
 
     /**
-     * The captured search source.
-     * Consumers must treat the source and its query builders as read-only.
+     * The source of the request as the user sent it.
+     * Unlike {@link #getRewrittenSource()} which may have been modified by the rewrite.
      */
     @Nullable
-    public SearchSourceBuilder getSource() {
-        return source;
+    public SearchSourceBuilder getRequestSource() {
+        return request.source();
     }
 
-    /** The query rendered with {@code params}, which select how float vectors are written. */
+    /**
+     * The source after coordinator rewrite, including inference results held by semantic query builders and vectors computed
+     * from query vector builders. If rewriting changed nothing it is the same object as {@link #getRequestSource()}.
+     * Consumers must treat the source as read-only.
+     */
+    @Nullable
+    public SearchSourceBuilder getRewrittenSource() {
+        return rewrittenSource;
+    }
+
+    /** The user's query (see {@link #getRequestSource()}) rendered with {@code params}, which select how float vectors are written. */
     @Override
     public String getQuery(ToXContent.Params params) {
+        var source = request.source();
         if (source == null) {
             return "{}";
         } else {

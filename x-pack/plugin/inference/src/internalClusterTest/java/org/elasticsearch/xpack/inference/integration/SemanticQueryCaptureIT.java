@@ -58,7 +58,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.not;
 
 /** Verifies that real searches deliver completed semantic inference results to a sink loaded through SPI. */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
@@ -192,16 +191,17 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
         // Enable query capture and search again
         plugin.enabled = true;
         SearchRequest request = new SearchRequest(INDEX_NAME).source(new SearchSourceBuilder().query(query));
+        String originalQuery = request.source().toString(ToXContent.EMPTY_PARAMS);
         assertResponse(client().search(request), response -> assertEquals(1, response.getHits().getHits().length));
 
         assertThat(plugin.captures, hasSize(1));
         CapturedSearch capture = plugin.captures.getFirst();
         assertTrue(capture.success());
+        // The captured query is still what the user sent, including any query vector builder text
+        assertEquals(originalQuery, capture.query());
+        assertThat(capture.query(), containsString(QUERY_TEXT));
         if (query instanceof KnnVectorQueryBuilder) {
             assertFalse(capture.hasQueryVectorBuilder());
-            // The captured query is the rewritten one, in which the query vector builder has been expanded.
-            assertThat(capture.query(), containsString("\"query_vector\":["));
-            assertThat(capture.query(), not(containsString("query_vector_builder")));
             assertArrayEquals(((MlDenseEmbeddingResults) expected).getInferenceAsFloat(), capture.queryVector(), 0.0f);
             assertTrue(capture.results().isEmpty());
         } else {
@@ -242,7 +242,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
                 @Override
                 public void accept(QueryCaptureContext context) {
                     if (context instanceof SearchCaptureContext searchContext && Arrays.asList(context.getIndices()).contains(INDEX_NAME)) {
-                        QueryBuilder rewritten = searchContext.getSource().query();
+                        QueryBuilder rewritten = searchContext.getRewrittenSource().query();
                         if (rewritten instanceof InterceptedQueryBuilderWrapper wrapper) {
                             rewritten = wrapper.query();
                         }

@@ -833,3 +833,8 @@ tests:
   method: testFold {TestCase=<integer>, <double>, <double>, <double>, <null>, <double>, <double>, <double>, <double>, <double>, <double>, <double>, <double>,
     <double>, <double>, <double>}
   issue: https://github.com/elastic/elasticsearch/issues/168347
+- class: org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundToTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testCrankyEvaluateBlockWithoutNulls {TestCase=<double, 13 ints> null in 9}
+  issue: https://github.com/elastic/elasticsearch/issues/168349

@@ -11,6 +11,7 @@ package org.elasticsearch.cluster.routing;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
@@ -22,6 +23,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -606,5 +608,37 @@ public class ColumnarTsidCalculatorTests extends ESTestCase {
             }
         }
         assertParityForBothLayouts(sources, "dim.*");
+    }
+
+    /**
+     * A walk that fails part-way leaves an orphan row, which holds the values written before the failure. The rows the documents
+     * were added as must get the tsids their sources have, whatever the orphan holds, here a value in a union dimension column.
+     */
+    public void testOrphanRowDoesNotAffectTheTsidsOfTheDocumentRows() throws IOException {
+        assumeTrue("an orphan row is left by a failed simdjson walk", EscfEncoder.isSimdEnabled());
+        var strategy = forIndexDimensions("dim.*");
+        // The text rounds to a float that its double does not, which the simdjson walk hands over as a double and so refuses once
+        // it has written the dimension before it. Jackson then parses the document again into a row of its own.
+        String midpoint = "1.0000001788139343261718749";
+        List<BytesReference> sources = List.of(
+            new BytesArray("{\"dim\":{\"a\":\"x\"}}"),
+            new BytesArray("{\"dim\":{\"a\":1}}"),
+            new BytesArray("{\"dim\":{\"a\":2},\"vec\":[" + midpoint + "]}"),
+            new BytesArray("{\"dim\":{\"a\":\"y\"}}")
+        );
+        try (EscfEncoder encoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE, true, Set.of("vec"), false)) {
+            int[] rows = new int[sources.size()];
+            for (int i = 0; i < rows.length; i++) {
+                rows[i] = encoder.addDocument(sources.get(i), XContentType.JSON);
+            }
+            try (EscfBatch batch = encoder.build()) {
+                assertThat("the third document left an orphan row", batch.docCount(), equalTo(sources.size() + 1));
+                BytesRef[] actual = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout, rows);
+                assertThat("result length", actual.length, equalTo(sources.size()));
+                for (int i = 0; i < sources.size(); i++) {
+                    assertThat("tsid mismatch at document " + i, actual[i], equalTo(strategy.buildTsid(XContentType.JSON, sources.get(i))));
+                }
+            }
+        }
     }
 }

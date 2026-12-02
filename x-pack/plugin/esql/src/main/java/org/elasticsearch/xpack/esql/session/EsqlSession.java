@@ -990,7 +990,6 @@ public class EsqlSession {
                     if (plan.anyMatch(ExternalRelation.class::isInstance)) {
                         executionInfo.markExternalSource();
                         recordExternalRelations(plan, planTelemetry);
-                        recordDatasetNames(plan, projectMetadata, executionInfo);
                     }
 
                     var logicalPlanPreOptimizer = new LogicalPlanPreOptimizer(
@@ -1503,13 +1502,16 @@ public class EsqlSession {
     }
 
     /**
-     * Records the names of the datasets the plan reads, and of their data sources, for the query log. Every external relation of
-     * an analyzed plan was resolved from a dataset in the same project metadata.
+     * Records the names of the datasets a query reads, and of their data sources, for the query log. Called once the datasets are
+     * resolved, and so before analysis, so that a query that fails later in planning still logs what it named.
      */
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
-        plan.forEachDown(ExternalRelation.class, relation -> {
+        plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
             String name = relation.datasetName();
-            executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
+            // null for a relation that was not resolved from a dataset
+            if (name != null) {
+                executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
+            }
         });
     }
 
@@ -2250,6 +2252,7 @@ public class EsqlSession {
             planningCpu.meteredCpu(
                 markExternalSourceOnClosedRefusal(logicalPlanListener, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
+                    recordDatasetNames(rewritten, projectMetadata, executionInfo);
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
                     // filter, and a ROW source needs no index privilege that would stop the caller first.

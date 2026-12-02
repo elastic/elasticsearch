@@ -2874,6 +2874,23 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return names;
         }
 
+        /**
+         * Whether {@code name} is the child of a map-like field of an index that {@code branch} reads outside of views.
+         */
+        private static boolean isChildInBranch(LogicalPlan branch, String name, AnalyzerContext context) {
+            if (ResolveUnmapped.mapChildren(context) == false) {
+                return false;
+            }
+            Set<String> names = Set.of(name);
+            Holder<Boolean> found = new Holder<>(false);
+            ViewUtils.forEachOutsideViews(branch, p -> {
+                if (p instanceof EsRelation esr && ResolveUnmapped.withChildren(esr, names, context) != esr) {
+                    found.set(true);
+                }
+            });
+            return found.get();
+        }
+
         private static Set<String> materializedUnmappedFieldNames(MergePlan mergePlan) {
             Set<String> names = new HashSet<>();
             for (LogicalPlan branch : mergePlan.children()) {
@@ -3002,6 +3019,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             UnmappedResolution unmappedResolution = context.unmappedResolution();
             LogicalPlan branch = mergePlan.children().get(branchIndex);
+            if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
+                && siblingColumnMayBeInSource(attr)
+                && isChildInBranch(branch, attr.name(), context)
+                && branchCanSurfaceLoadedField(branch, attr.name())) {
+                // A sibling has the column, and in an index of this branch the name is the child of a map-like field. The branch is
+                // asked for it in every mode, as unmapped_fields="load_all" asks a branch for a field of its _source: a union is one
+                // FROM, and a row has the value under that name whichever branch it comes from. The child keeps its own type, so a
+                // sibling with another type is a conflict, as it is between two indices of one pattern.
+                children.add(attr.name());
+                return true;
+            }
             if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
                 && unmappedResolution.loadsAllUnmappedFields()
                 && siblingColumnMayBeInSource(attr)

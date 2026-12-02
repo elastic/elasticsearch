@@ -311,10 +311,17 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
     );
 
     /**
-     * Shapes where a child does not behave as a loaded field does, with the reason. There are none: which index gets the column for
-     * a child is decided by the code that decides it for a loaded field.
+     * Shapes where a child does not behave as a loaded field does, with the reason. A union asks every branch for a child that one
+     * of its branches has as a column, which is what {@code unmapped_fields="load_all"} does for a field of {@code _source}.
+     * {@code load} does not, and should: see the pull request.
      */
-    private static final Map<String, String> KNOWN_DIFFERENCES = Map.of();
+    private static final Map<String, String> KNOWN_DIFFERENCES = Map.of(
+        "FROM (FROM $ | SORT u.msg), (FROM $ | WHERE msg == \"b\") | KEEP id, u.m* | SORT id",
+        "scope: a union asks every branch for a column that one branch has; load adds a field named inside one subquery only to that"
+            + " subquery",
+        "FROM (FROM $ | WHERE msg == \"a\" | KEEP id, u.msg), (FROM $ | WHERE msg == \"b\") | SORT id",
+        "scope: as above"
+    );
 
     public void testChildrenFollowLoad() {
         assumeTrue("requires keys of flattened fields", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());

@@ -9,9 +9,11 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
 
 import java.util.Arrays;
 import java.util.Map;
@@ -25,12 +27,14 @@ import java.util.Map;
  * The mapping is parsed once, when this is created, since a wide query asks about many columns.
  */
 final class IntoDestinationFields {
-    private static final IntoDestinationFields UNKNOWN = new IntoDestinationFields(Map.of());
+    private static final IntoDestinationFields UNKNOWN = new IntoDestinationFields(Map.of(), true);
 
     private final Map<?, ?> mapping;
+    private final boolean expandsDottedNames;
 
-    private IntoDestinationFields(Map<?, ?> mapping) {
+    private IntoDestinationFields(Map<?, ?> mapping, boolean expandsDottedNames) {
         this.mapping = mapping;
+        this.expandsDottedNames = expandsDottedNames;
     }
 
     /**
@@ -47,20 +51,24 @@ final class IntoDestinationFields {
         if (writeIndex == null || (abstraction instanceof DataStream dataStream && dataStream.rolloverOnWrite())) {
             return UNKNOWN;
         }
-        MappingMetadata mapping = project.index(writeIndex).mapping();
-        return mapping == null ? UNKNOWN : new IntoDestinationFields(mapping.sourceAsMap());
+        IndexMetadata index = project.index(writeIndex);
+        MappingMetadata mapping = index.mapping();
+        // A strict columnar index mode does not expand dotted names by default, though its mapping does not say so
+        IndexMode mode = index.getIndexMode();
+        boolean expandsDottedNames = mode == null || mode.isStrictColumnar() == false;
+        return mapping == null ? UNKNOWN : new IntoDestinationFields(mapping.sourceAsMap(), expandsDottedNames);
     }
 
     /** Whether {@code column} is mapped explicitly. A field that dynamic mapping would add, by default or by a template, is not. */
     boolean isMappedExplicitly(String column) {
         // A negative limit keeps a trailing empty segment, which is a name of its own where dotted names are not expanded
         String[] path = column.split("\\.", -1);
-        if (isMapped(mapping, path, 0, path.length, true, false)) {
+        if (isMapped(mapping, path, 0, path.length, expandsDottedNames, false)) {
             return true;
         }
         // Where dotted names are expanded, which is the default, the mapper takes a trailing dot for no dot at all: "f." is "f"
         boolean trailingDot = path.length > 1 && path[path.length - 1].isEmpty();
-        return trailingDot && isMapped(mapping, path, 0, path.length - 1, true, true);
+        return trailingDot && isMapped(mapping, path, 0, path.length - 1, expandsDottedNames, true);
     }
 
     /**
@@ -68,7 +76,8 @@ final class IntoDestinationFields {
      * what remains of the path, not necessarily one segment of it: an object with {@code subobjects} turned off keeps its fields
      * under their dotted names, such as {@code "metrics.count"}.
      *
-     * @param parentExpands whether the enclosing object expands dotted names, which an object inherits unless it says otherwise
+     * @param parentExpands whether the enclosing object expands dotted names, which an object inherits unless it says otherwise. For the
+     *                      root it is what the index mode makes of it, which the mapping does not say.
      * @param requireExpanding whether every object on the way must expand dotted names
      */
     private static boolean isMapped(Map<?, ?> object, String[] path, int from, int to, boolean parentExpands, boolean requireExpanding) {

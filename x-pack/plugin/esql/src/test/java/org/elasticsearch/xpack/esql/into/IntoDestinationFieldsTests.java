@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.into;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 
@@ -88,6 +90,18 @@ public class IntoDestinationFieldsTests extends ESTestCase {
     public void testColumnWithATrailingDotIsTheMappedField() {
         assertTrue(fields().isMappedExplicitly("n."));
         assertTrue(fields().isMappedExplicitly("o.p."));
+    }
+
+    // A strict columnar index does not expand dotted names either, though its mapping does not say subobjects: false
+    public void testColumnWithATrailingDotIsNotTheMappedFieldInAStrictColumnarIndex() {
+        IndexMetadata index = IndexMetadata.builder("dest")
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()))
+            .putMapping(MAPPING)
+            .build();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, false).build();
+        IntoDestinationFields fields = IntoDestinationFields.of(project, "dest");
+        assertTrue(fields.isMappedExplicitly("n"));
+        assertFalse(fields.isMappedExplicitly("n."));
     }
 
     // Without subobjects the name is kept as it is, so "n." is another field than "n", which dynamic mapping would add

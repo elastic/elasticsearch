@@ -468,8 +468,9 @@ public class SplitSourceService {
 
     /**
      * Throttles handoff for offline warming of the search shards, only allow {@link #RESHARD_SPLIT_MAX_CONCURRENT_HANDOFF_PERCENTAGE} of
-     * the split's target shards to be in or preparing for state HANDOFF. This is best-effort, since if multiple shards are waiting a
-     * single cluster state could allow all of them to proceed, and {@link #shardsPreparingForHandoff} is local to each node.
+     * the split's target shards to be in or preparing for state HANDOFF. This is best-effort and can be exceeded, since shards waiting on
+     * the same cluster state all proceed, a shard stops counting as preparing after its second flush before its target reaches HANDOFF,
+     * and {@link #shardsPreparingForHandoff} is local to each node.
      * Proceeds after a 1 hour timeout and fails if the task is cancelled.
      */
     void awaitHandoffSlot(CancellableTask task, ActionListener<Void> listener, ShardId targetShardId) {
@@ -546,9 +547,9 @@ public class SplitSourceService {
             if (stateMachine == null) {
                 /// `stateMachine` is `null` in two cases:
                 /// 1. Source shard is STARTED and hasn't recovered since the beginning of the split.
-                /// This is the first time a target shard contacts the source shard.
+                ///    This is the first time a target shard contacts the source shard.
                 /// 2. Source shard did some work previously but now is closed and [#cancelSplits(IndexShard)] removed
-                /// the entry already.
+                ///    the entry already.
                 /// We should specifically handle the latter case to not create a state machine for an already closed shard.
                 /// To do that we perform the state check below.
                 /// If this function runs first and observes `CLOSED`, `cancelSplits` may or may not have been called.

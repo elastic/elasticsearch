@@ -16,8 +16,10 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
@@ -99,6 +101,44 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
         }
     }
 
+    public void testFieldOnlyInDocsOfOtherShardStaysOnBatchPath() throws IOException {
+        MapperService mapperService = mapperService(SourceFieldMapper.Mode.SYNTHETIC, false);
+        int docCount = between(1, 5);
+        IndexRequest[] requests = new IndexRequest[docCount];
+        BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+        try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+            // the base64 string makes a STRING column for the other shard, which a binary field does not take
+            encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON);
+            for (int i = 0; i < docCount; i++) {
+                requests[i] = new IndexRequest("test-index").id("d" + i).source("{}", XContentType.JSON);
+                encoder.addDocument(new BytesArray("{}"), XContentType.JSON);
+            }
+            // the first document is the other shard's: scatter it away, which leaves its column behind with absent rows
+            final int[] partitionIds = new int[docCount + 1];
+            partitionIds[0] = 1;
+            try (
+                EscfBatch batch = scatterToShardZero(encoder.build(), partitionIds, recycler);
+                BatchMappingContext ctx = new BatchMappingContext(
+                    EngineTestCase.initFromRequests(requests),
+                    mapperService.mappingLookup(),
+                    mapperService.getIndexSettings(),
+                    recycler
+                )
+            ) {
+                assertEquals(FIELD, batch.schema().getLeafName(0));
+                assertFalse(batch.column(0).hasPresentDoc());
+                assertNotNull(ShardBatchMapper.resolveMappers(batch, mapperService.mappingLookup(), mapperService.getIndexSettings()));
+                fieldMapper(mapperService).mapColumnBatch(ctx, batch.column(0));
+
+                MappedColumns.RowCursor cursor = ctx.rowCursor(c -> true);
+                for (int i = 0; i < docCount; i++) {
+                    cursor.advance();
+                    assertTrue(cursor.fields().stream().noneMatch(f -> f.name().equals(FIELD)));
+                }
+            }
+        }
+    }
+
     private void assertRawBinaryMatchesRowPath(SourceFieldMapper.Mode sourceMode) throws IOException {
         MapperService mapperService = mapperService(sourceMode, false);
         assertTrue(fieldMapper(mapperService).supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
@@ -156,6 +196,15 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
                 builder.finishRow();
             }
             return builder.build();
+        }
+    }
+
+    /** Scatters {@code all} by {@code partitionIds}, which name partitions 0 and 1, and returns partition 0, closing {@code all}. */
+    private static EscfBatch scatterToShardZero(EscfBatch all, int[] partitionIds, BytesRefRecycler recycler) {
+        try (all; EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
+            EscfBatch[] partitions = scatterer.scatter(all, partitionIds, 2);
+            Releasables.close(partitions[1]);
+            return partitions[0];
         }
     }
 }

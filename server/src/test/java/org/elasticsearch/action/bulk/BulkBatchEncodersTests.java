@@ -23,6 +23,7 @@ import org.elasticsearch.common.io.stream.MockBytesRefRecycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -73,7 +74,7 @@ public class BulkBatchEncodersTests extends ESTestCase {
     /** Runs the encode pass, registering the resulting router for release after the test. */
     @Nullable
     private BatchRouterSet encode(BulkRequest request, ProjectMetadata project) {
-        BatchRouterSet router = BulkBatchEncoders.encode(request, project, RESOLVER, recycler);
+        BatchRouterSet router = BulkBatchEncoders.encode(request, project, RESOLVER, false, recycler);
         if (router != null) {
             routers.add(router);
         }
@@ -287,6 +288,37 @@ public class BulkBatchEncodersTests extends ESTestCase {
 
         assertFalse("bad item must not have sourceRow on failure", badRequest.indexSource().hasSourceRow());
         assertSame("bad item bytes must be unchanged on failure", secondSrc, badRequest.indexSource().bytes());
+    }
+
+    /**
+     * A string the simdjson walk copies into its column without having read it first can be malformed. The document is then
+     * parsed again by Jackson, which rejects it, so the whole bulk takes the row path: every item keeps its inline source, and
+     * the batches and encoders built so far are released (the recycler is checked for held pages after each test).
+     */
+    public void testMalformedStringFoundWhileEncodingFallsBackToTheRowPath() throws Exception {
+        assumeTrue("strings are copied unread only on the simdjson path", EscfEncoder.isSimdEnabled());
+        BulkRequest req = new BulkRequest();
+        IndexRequest valid = indexRequest(INDEX, doc(0));
+        IndexRequest malformed = new IndexRequest(INDEX).source(
+            "{\"s\":\"bad\\qescape\"}".getBytes(StandardCharsets.UTF_8),
+            XContentType.JSON
+        );
+        IndexRequest after = indexRequest(INDEX, doc(1));
+        req.add(valid);
+        req.add(malformed);
+        req.add(after);
+        BytesReference validSrc = valid.indexSource().bytes();
+        BytesReference malformedSrc = malformed.indexSource().bytes();
+        BytesReference afterSrc = after.indexSource().bytes();
+
+        assertThat(encode(req, singleIndexProject(INDEX)), nullValue());
+
+        for (IndexRequest request : List.of(valid, malformed, after)) {
+            assertFalse("no item may be left with a source row", request.indexSource().hasSourceRow());
+        }
+        assertSame(validSrc, valid.indexSource().bytes());
+        assertSame(malformedSrc, malformed.indexSource().bytes());
+        assertSame(afterSrc, after.indexSource().bytes());
     }
 
     public void testEncodeReturnsNullForIneligibleBulk() throws Exception {

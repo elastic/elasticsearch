@@ -12,24 +12,34 @@ package org.elasticsearch.action.bulk;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.common.cache.Cache;
+import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.mapper.Mapper;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.sourcebatch.SourceBatch;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Pre-routing {@code XContent → ESCF} encode pass. Runs once over the bulk request before
@@ -63,6 +73,27 @@ final class BulkBatchEncoders {
     private record PendingAttachment(IndexRequest indexRequest, String key, int rowIndex) {}
 
     private BulkBatchEncoders() {}
+
+    /**
+     * {@link DenseVectorFieldMapper#floatElementPaths} per mapping, keyed by the mapping's hash. Indices that share a mapping,
+     * such as the backing indices of a data stream, share an entry, and an updated mapping gets a new one. Reading the paths
+     * means decompressing and parsing the mapping, which this saves on every bulk.
+     */
+    private static final Cache<String, Set<String>> FLOAT_ELEMENT_PATHS = CacheBuilder.<String, Set<String>>builder()
+        .setMaximumWeight(1024)
+        .build();
+
+    /**
+     * The transport version from which a node reads ESCF batches whose ARRAY columns have a 4-byte
+     * {@link org.elasticsearch.escf.EscfColumnKind#FLOAT} child. Until every node in the cluster is on it, the encoders keep
+     * float vector elements in 8-byte {@code DOUBLE} children, which every node reads.
+     */
+    static final TransportVersion ESCF_FLOAT_ARRAY_COLUMN = TransportVersion.fromName("escf_float_array_column");
+
+    /** Whether every node in the cluster of {@code state} reads ESCF batches with 4-byte float array children. */
+    static boolean supportsFloatArrayColumns(ClusterState state) {
+        return state.getMinTransportVersion().supports(ESCF_FLOAT_ARRAY_COLUMN);
+    }
 
     /**
      * Returns true if every item in {@code bulkRequest} is structurally eligible to be batch-encoded:
@@ -111,6 +142,7 @@ final class BulkBatchEncoders {
         BulkRequest bulkRequest,
         ProjectMetadata project,
         IndexNameExpressionResolver resolver,
+        boolean floatArrayColumns,
         Recycler<BytesRef> recycler
     ) {
         if (isBulkBatchEligible(bulkRequest) == false) {
@@ -126,6 +158,8 @@ final class BulkBatchEncoders {
         // Per-key cache of the index.batch_indexing decision for the key's write index. The setting is Final, so it cannot
         // change during the bulk.
         Map<String, Boolean> batchEnabledByKey = new HashMap<>();
+        // Per-key paths of the dense_vector fields whose elements the encoder parses as floats, from the key's write index.
+        Map<String, Set<String>> floatElementPathsByKey = new HashMap<>();
         // Deferred list of (request, key, row) to attach after all documents encoded and batches built.
         List<PendingAttachment> pending = new ArrayList<>(bulkRequest.requests.size());
         // Built batches, tracked separately so they can be released on failure after the build loop.
@@ -149,6 +183,7 @@ final class BulkBatchEncoders {
                     keyByTargetName.put(targetName, resolved); // cache, including null
                     if (resolved != null) {
                         batchEnabledByKey.putIfAbsent(resolved, isBatchEnabledFor(ia, project));
+                        floatElementPathsByKey.putIfAbsent(resolved, floatElementPaths(writeIndexMetadata(ia, project)));
                     }
                     key = resolved;
                 }
@@ -166,7 +201,10 @@ final class BulkBatchEncoders {
                     continue;
                 }
 
-                EscfEncoder encoder = encoders.computeIfAbsent(key, k -> new EscfEncoder(recycler));
+                EscfEncoder encoder = encoders.computeIfAbsent(
+                    key,
+                    k -> new EscfEncoder(recycler, true, floatElementPathsByKey.get(k), floatArrayColumns)
+                );
                 int rowIndex = encoder.addDocument(indexRequest.indexSource().bytes(), indexRequest.getContentType());
                 // Attachment is deferred: indexSource().bytes() must remain intact for the row path fallback.
                 pending.add(new PendingAttachment(indexRequest, key, rowIndex));
@@ -219,16 +257,43 @@ final class BulkBatchEncoders {
     }
 
     /**
+     * The paths whose array elements the encoder for {@code indexMetadata} parses as floats: the {@code float} and
+     * {@code bfloat16} {@code dense_vector}s its mapping already has. A vector mapped only once the shard parses this bulk is
+     * missing here and is encoded as doubles, as are all vectors when the mapping cannot be read, which the shard then narrows.
+     * None are parsed as floats for an index whose {@code _source} may keep the text of its vectors
+     * ({@link DenseVectorFieldMapper#sourceMayKeepVectorText}), nor are vectors whose text {@code synthetic_source_keep} keeps.
+     */
+    static Set<String> floatElementPaths(@Nullable IndexMetadata indexMetadata) {
+        final MappingMetadata mapping = indexMetadata == null ? null : indexMetadata.mapping();
+        if (mapping == null || DenseVectorFieldMapper.sourceMayKeepVectorText(indexMetadata.getSettings())) {
+            return Set.of();
+        }
+        try {
+            final Mapper.SourceKeepMode indexKeepMode = Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING.get(indexMetadata.getSettings());
+            return FLOAT_ELEMENT_PATHS.computeIfAbsent(
+                mapping.getSha256() + "/" + indexKeepMode,
+                key -> Set.copyOf(DenseVectorFieldMapper.floatElementPaths(mapping.sourceAsMap(), indexKeepMode))
+            );
+        } catch (ExecutionException | RuntimeException e) {
+            logger.debug(() -> Strings.format("cannot read the dense_vector paths of the mapping of [%s]", indexMetadata.getIndex()), e);
+            return Set.of();
+        }
+    }
+
+    /**
      * Returns {@code true} when the write index of {@code ia} has {@code index.batch_indexing} enabled. An index missing
      * from the project is not batchable: its items stay on the inline-source path instead of failing the bulk.
      */
     private static boolean isBatchEnabledFor(IndexAbstraction ia, ProjectMetadata project) {
-        Index writeIndex = ia.getWriteIndex();
-        if (writeIndex == null) {
-            return false;
-        }
-        IndexMetadata indexMeta = project.index(writeIndex);
+        IndexMetadata indexMeta = writeIndexMetadata(ia, project);
         return indexMeta != null && IndexSettings.isBatchIndexingEnabled(indexMeta.getSettings());
+    }
+
+    /** The metadata of the write index of {@code ia}, or {@code null} when it has none or the project does not know it. */
+    @Nullable
+    private static IndexMetadata writeIndexMetadata(IndexAbstraction ia, ProjectMetadata project) {
+        Index writeIndex = ia.getWriteIndex();
+        return writeIndex == null ? null : project.index(writeIndex);
     }
 
     /**

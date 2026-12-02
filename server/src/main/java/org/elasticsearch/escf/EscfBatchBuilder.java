@@ -18,6 +18,8 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.simdjson.JsonParsingException;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentString;
@@ -174,6 +176,50 @@ public final class EscfBatchBuilder implements Releasable {
         stringField(name, new XContentString.UTF8Bytes(bytes, offset, length));
     }
 
+    /**
+     * Writes a string value, copied into its column now by {@link Utf8Value#copyTo}, which reads the value for the first time.
+     *
+     * <p>TODO: revisit before this goes to main. Copying at write time, rather than staging the value and copying it when the
+     * row is committed, means that a malformed string leaves an orphan row behind (see {@link #abortRow()}) where a failed commit
+     * left nothing. Every consumer of all the rows of a batch must tolerate such a row, which has not been audited.
+     *
+     * @throws JsonParsingException if the value is malformed. The column is repaired and the field is left unwritten, so that
+     *     {@link #abortRow()} completes the row with an absent value in its place.
+     */
+    public void utf8StringField(String name, Utf8Value value) {
+        int colIdx = addLeaf(name);
+        EscfColumnBuilder builder = ensureBuilder(colIdx);
+        try {
+            builder.addUtf8String(value);
+        } catch (JsonParsingException e) {
+            discardFailedWrite(builder, colIdx);
+            throw e;
+        }
+    }
+
+    /**
+     * Writes a non-empty string array, each element copied into its column now by {@link Utf8Value#copyTo}.
+     *
+     * @throws JsonParsingException if an element is malformed; the field is left unwritten as for {@link #utf8StringField}
+     */
+    public void utf8StringArrayField(String name, Utf8Value[] elements) {
+        assert elements.length > 0 : "an empty array has no string elements to write";
+        int colIdx = addLeaf(name);
+        EscfColumnBuilder builder = ensureBuilder(colIdx);
+        try {
+            builder.addUtf8StringArray(elements);
+        } catch (JsonParsingException e) {
+            discardFailedWrite(builder, colIdx);
+            throw e;
+        }
+    }
+
+    /** Repairs {@code builder} after a string write into it threw, and marks its column untouched in the current row. */
+    private void discardFailedWrite(EscfColumnBuilder builder, int colIdx) {
+        builder.discardRow(docCount);
+        touched.clear(colIdx);
+    }
+
     /** Writes a boolean value. */
     public void booleanField(String name, boolean value) {
         int colIdx = addLeaf(name);
@@ -215,6 +261,16 @@ public final class EscfBatchBuilder implements Releasable {
     public void arrayField(String name, byte arrayType, byte[] packed) {
         int colIdx = addLeaf(name);
         ensureBuilder(colIdx).addArray(arrayType, packed);
+    }
+
+    /**
+     * Writes a packed inline array whose number elements were parsed straight to float, which the column may keep in a 4-byte
+     * {@link EscfColumnKind#FLOAT} child (see {@link EscfColumnBuilder#addFloatArray}). Only for an encoder that knows every node
+     * that may read the batch supports that child kind.
+     */
+    public void floatArrayField(String name, byte arrayType, byte[] packed) {
+        int colIdx = addLeaf(name);
+        ensureBuilder(colIdx).addFloatArray(arrayType, packed);
     }
 
     /** Returns the number of completed rows (each call to {@link #finishRow()} or {@link #abortRow()}). */

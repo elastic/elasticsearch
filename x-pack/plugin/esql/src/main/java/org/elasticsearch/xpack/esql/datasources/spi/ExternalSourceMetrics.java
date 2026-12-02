@@ -15,6 +15,7 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.metric.MetricAttributes;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
+import org.elasticsearch.xpack.esql.telemetry.RestOrigin;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -151,7 +152,7 @@ public final class ExternalSourceMetrics {
     public static final String BREAKER_TRIPPED_TOTAL = "es.esql.datasources.breaker.tripped.total";
 
     /**
-     * One data-source or dataset CRUD change (create / update / delete / rejected), dimensioned by
+     * One data-source or dataset CRUD change (create / update / delete / rejected / open / close), dimensioned by
      * kind, op, type, and (on rejected) reason.
      */
     public static final String CONFIG_CHANGES_TOTAL = "es.esql.datasources.config.changes.total";
@@ -173,7 +174,7 @@ public final class ExternalSourceMetrics {
     /** CRUD object kind: {@code datasource} or {@code dataset}. */
     public static final String KIND_ATTRIBUTE = "es_datasource_kind";
 
-    /** CRUD operation: {@code created}, {@code updated}, {@code deleted}, {@code rejected}. */
+    /** CRUD operation: {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, {@code closed}. */
     public static final String OP_ATTRIBUTE = "es_datasource_op";
 
     /** Rejection reason, present only when {@link #OP_ATTRIBUTE} is {@code rejected}. */
@@ -526,7 +527,7 @@ public final class ExternalSourceMetrics {
         );
         this.configChangesTotal = meterRegistry.registerLongCounter(
             CONFIG_CHANGES_TOTAL,
-            "ES|QL data-source or dataset configuration changes (create, update, delete, rejected)",
+            "ES|QL data-source or dataset configuration changes (create, update, delete, rejected, open, close)",
             "unit"
         );
         this.queryCpuTotal = meterRegistry.registerLongCounter(
@@ -1098,12 +1099,11 @@ public final class ExternalSourceMetrics {
      * {@link #CLIENT_OTHER}. The header value itself is never returned.
      */
     public static String clientFromOrigin(@Nullable String origin) {
-        if (origin == null || origin.isBlank()) {
-            return CLIENT_NONE;
-        }
-        String normalized = origin.strip().toLowerCase(Locale.ROOT);
-        boolean kibana = normalized.equals(CLIENT_KIBANA) || normalized.startsWith(CLIENT_KIBANA + "-");
-        return kibana ? CLIENT_KIBANA : CLIENT_OTHER;
+        return switch (RestOrigin.fromHeader(origin)) {
+            case KIBANA -> CLIENT_KIBANA;
+            case NO_ORIGIN -> CLIENT_NONE;
+            case FLEET, LOGSTASH, OBSERVABILITY, CONNECTORS, ELASTIC_SYNTHETICS, CLOUD, UNKNOWN_ORIGIN -> CLIENT_OTHER;
+        };
     }
 
     /**

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.escf;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -16,18 +17,25 @@ import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.simdjson.JsonDocumentParser;
+import org.elasticsearch.simdjson.JsonParsingException;
 import org.elasticsearch.simdjson.SimdJsonParserPool;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -449,6 +457,207 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     public void testFieldNameWithUnicodeEscape() throws IOException {
         assertSameOutputAllSourceShapes("""
             {"\\u0041lpha":1,"beta":2}""");
+    }
+
+    /**
+     * Unpaired surrogate escapes in string values: the direct walker must produce the Jackson output itself, so a fallback
+     * to Jackson (which would make the outputs match trivially) fails the test.
+     */
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
+    public void testUnpairedSurrogatesHandledByDirectWalker() {
+        MockLog.assertThatLogger(() -> {
+            try {
+                assertSameOutputAllSourceShapes("""
+                    {"v":"\\uD800","w":"a\\uDC00b","x":"\\uD800\\uD83D\\uDE00","arr":["\\uDFFF","ok"]}""", """
+                    {"o":{"v":"\\uDBFF\\u0041"},"objs":[{"v":"\\uD800"}]}""");
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        },
+            EscfEncoder.class,
+            new MockLog.UnseenEventExpectation(
+                "direct walk fallback",
+                EscfEncoder.class.getCanonicalName(),
+                Level.DEBUG,
+                "Direct walk failed*"
+            )
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Strings read for the first time when they are copied into their column
+    // -----------------------------------------------------------------------
+
+    /**
+     * A malformed escape in a string value or string array element is only found when the string is copied into its column.
+     * The write throws and the column is repaired, so that completing the row as an orphan leaves the rows around it as
+     * Jackson's encoding of those rows alone has them.
+     */
+    public void testMalformedStringFoundWhileWritingIsDiscarded() throws IOException {
+        assumeTrue("strings are copied unread only on the simdjson path", EscfEncoder.isSimdEnabled());
+        String longValue = "x".repeat(12_000);
+        String before = "{\"s\":\"" + longValue + "\"," + """
+            "n":1,"b":true,"d":1.25,"t":["x","y\\n"],"u":"plain","o":{"v":"w"}}""";
+        String malformed = randomFrom(
+            // the second string column fails after the first was copied
+            """
+                {"s":"c","u":"bad\\qescape"}""",
+            // a string fails after a boolean and a spelled double (1.50 is not how the double renders) were written
+            """
+                {"b":false,"d":1.50,"u":"bad\\qescape"}""",
+            // a string array element fails after the elements before it were copied
+            """
+                {"t":["ok","bad\\u12G4"]}""",
+            // the string meets a long column, which it promotes to a union before failing
+            """
+                {"n":"bad\\qescape"}""",
+            // a column only the malformed document has
+            """
+                {"fresh":"bad\\qescape"}""",
+            // a string in an object fails after a long value that does not fit in the rest of its column's page was copied
+            "{\"s\":\"" + longValue + "\",\"o\":{\"v\":\"bad\\qescape\"}}"
+        );
+        String after = """
+            {"s":"b","n":2,"b":false,"d":2.5,"t":["z"],"u":"more","o":{"v":"x"}}""";
+
+        Recycler<BytesRef> recycler = newRecycler();
+        try (EscfBatchBuilder builder = new EscfBatchBuilder(recycler); EscfEncoder jacksonEncoder = new EscfEncoder(recycler, false)) {
+            StringBuilder doubleBuffer = new StringBuilder(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH);
+            walk(builder, doubleBuffer, before);
+            builder.finishRow();
+            expectThrows(JsonParsingException.class, () -> walk(builder, doubleBuffer, malformed));
+            builder.abortRow();
+            walk(builder, doubleBuffer, after);
+            builder.finishRow();
+
+            jacksonEncoder.addDocument(new BytesArray(before), XContentType.JSON);
+            jacksonEncoder.addDocument(new BytesArray(after), XContentType.JSON);
+            try (EscfBatch simdBatch = builder.build(); EscfBatch jacksonBatch = jacksonEncoder.build()) {
+                assertEquals(3, simdBatch.docCount());
+                assertEquals("row 0", reconstruct(jacksonBatch, 0), reconstruct(simdBatch, 0));
+                assertEquals("row 2", reconstruct(jacksonBatch, 1), reconstruct(simdBatch, 2));
+            }
+        }
+    }
+
+    /** Walks {@code json} into the current row of {@code builder} with the simdjson walk, as the encoder does. */
+    private static void walk(EscfBatchBuilder builder, StringBuilder doubleBuffer, String json) {
+        JsonDocumentParser docParser = SimdJsonParserPool.getDefault().forCurrentThread();
+        byte[] doc = json.getBytes(StandardCharsets.UTF_8);
+        builder.beginRow();
+        try {
+            docParser.parseDocument(doc, 0, doc.length, new EscfDocumentHandler(builder, doubleBuffer));
+        } finally {
+            docParser.publishFieldNames();
+        }
+    }
+
+    /**
+     * A string promotes a double column to a union, which loses the spellings of the rows before it. A malformed string is
+     * rejected before that happens, so the committed row keeps its spelling.
+     */
+    public void testMalformedStringDoesNotPromoteTheColumn() throws IOException {
+        assertMalformedDoesNotPromote("""
+            {"d":"bad\\qescape"}""");
+    }
+
+    public void testMalformedStringArrayDoesNotPromoteTheColumn() throws IOException {
+        assertMalformedDoesNotPromote("""
+            {"d":["ok","bad\\qescape"]}""");
+    }
+
+    private void assertMalformedDoesNotPromote(String malformed) throws IOException {
+        assumeTrue("strings are copied unread only on the simdjson path", EscfEncoder.isSimdEnabled());
+        try (EscfBatchBuilder builder = new EscfBatchBuilder(newRecycler())) {
+            StringBuilder doubleBuffer = new StringBuilder(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH);
+            walk(builder, doubleBuffer, "{\"d\":1.50}");
+            builder.finishRow();
+            expectThrows(JsonParsingException.class, () -> walk(builder, doubleBuffer, malformed));
+            builder.abortRow();
+            walk(builder, doubleBuffer, "{\"d\":2.25}");
+            builder.finishRow();
+            try (EscfBatch batch = builder.build()) {
+                assertEquals("1.50", spelling(batch, "d"));
+            }
+        }
+    }
+
+    /** A column that only a malformed document would have created holds absent rows, and the batch stays well-formed. */
+    public void testMalformedStringInAFreshColumnLeavesOnlyAbsentRows() throws IOException {
+        assumeTrue("strings are copied unread only on the simdjson path", EscfEncoder.isSimdEnabled());
+        try (EscfBatchBuilder builder = new EscfBatchBuilder(newRecycler())) {
+            StringBuilder doubleBuffer = new StringBuilder(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH);
+            walk(builder, doubleBuffer, "{\"s\":\"a\"}");
+            builder.finishRow();
+            expectThrows(JsonParsingException.class, () -> walk(builder, doubleBuffer, "{\"fresh\":\"bad\\qescape\"}"));
+            builder.abortRow();
+            assertEquals(2, builder.docCount());
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(2, batch.docCount());
+                assertEquals(Map.of("s", "a"), reconstruct(batch, 0));
+            }
+        }
+    }
+
+    /**
+     * Arrays that are packed, and objects in arrays that are serialized, while the document is walked copy their strings there,
+     * so a malformed one fails the walk, and the encoder falls back to Jackson, which rejects the document too.
+     */
+    public void testMalformedStringCopiedDuringTheWalkFailsTheParse() throws IOException {
+        String json = randomFrom("""
+            {"m":[1,"bad\\qescape"]}""", """
+            {"n":[["ok"],["bad\\qescape"]]}""", """
+            {"k":[{"a":["bad\\qescape"]}]}""", """
+            {"k":[{"s":"bad\\qescape"}]}""", """
+            {"k":[{"o":{"s":"bad\\qescape"}}]}""");
+        try (
+            EscfEncoder simdEncoder = new EscfEncoder(newRecycler(), true);
+            EscfEncoder jacksonEncoder = new EscfEncoder(newRecycler(), false)
+        ) {
+            expectThrows(Exception.class, () -> simdEncoder.addDocument(new BytesArray(json), XContentType.JSON));
+            expectThrows(Exception.class, () -> jacksonEncoder.addDocument(new BytesArray(json), XContentType.JSON));
+        }
+    }
+
+    /** Top-level string arrays are staged as their elements; whitespace around elements only loosens the bound on each. */
+    public void testStringArraysStagedAsElements() throws IOException {
+        assertSameOutputAllSourceShapes("""
+            {"t":[ "a" , "b\\n" ,"\\u00e9" , ""  ],"u":["x"]}""", """
+            {"t":["c"],"u":["y","z"]}""");
+    }
+
+    /** A string array column that later gets a scalar, or an array of another kind, becomes a union. */
+    public void testStringArraysInUnionColumns() throws IOException {
+        assertSameOutputAllSourceShapes("""
+            {"t":["a","b"],"u":"scalar","v":[1,2]}""", """
+            {"t":"scalar","u":["c","d\\t"],"v":["e","f"]}""", """
+            {"t":["g"],"u":["h"],"v":["i"]}""");
+    }
+
+    /** Raw string elements of arrays that are packed during the walk: mixed, nested, and in objects in arrays. */
+    public void testRawStringElementsOfPackedArrays() throws IOException {
+        assertSameOutputAllSourceShapes("""
+            {"m":["a\\n",1,"b",true,null],"n":[["c","d\\""],["e"]],"k":[{"a":["f","g\\/"],"s":"h"}]}""");
+    }
+
+    /**
+     * Enough long string array elements, some escaped, that the elements of later rows do not fit in the page they start in.
+     * Each document stays below the size above which the encoder falls back to Jackson.
+     */
+    public void testStringArrayElementsAcrossPages() throws IOException {
+        List<String> docs = new ArrayList<>();
+        int totalBytes = 0;
+        while (totalBytes < 3 * PageCacheRecycler.BYTE_PAGE_SIZE) {
+            StringBuilder doc = new StringBuilder("{\"t\":[");
+            for (int i = between(1, 4); i > 0; i--) {
+                String element = randomAlphaOfLength(between(0, 2500)) + (randomBoolean() ? "\\n" : "");
+                totalBytes += element.length();
+                doc.append('"').append(element).append('"').append(i > 1 ? "," : "");
+            }
+            docs.add(doc.append("],\"s\":\"").append(randomAlphaOfLength(between(0, 2500))).append("\\t\"}").toString());
+        }
+        assertTrue(docs.stream().allMatch(doc -> doc.length() < MAX_DOC_BYTES));
+        assertSameOutput(docs.toArray(String[]::new));
     }
 
     // -----------------------------------------------------------------------

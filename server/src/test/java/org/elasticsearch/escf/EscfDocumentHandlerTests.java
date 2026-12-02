@@ -52,7 +52,7 @@ public class EscfDocumentHandlerTests extends ESTestCase {
     private static byte[] encodeItemsArrayViaHandler(String objectJson) throws IOException {
         EscfBatchBuilder backend = newBackend();
         backend.beginRow();
-        EscfDocumentHandler handler = new EscfDocumentHandler(backend);
+        EscfDocumentHandler handler = new EscfDocumentHandler(backend, new StringBuilder());
 
         handler.startArray("items");
         handler.arrayElemStartObject();
@@ -87,7 +87,7 @@ public class EscfDocumentHandlerTests extends ESTestCase {
         byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
         EscfBatchBuilder backend = newBackend();
         backend.beginRow();
-        EscfDocumentHandler handler = new EscfDocumentHandler(backend);
+        EscfDocumentHandler handler = new EscfDocumentHandler(backend, new StringBuilder());
 
         JsonDocumentParser docParser = SimdJsonParserPool.getDefault().forCurrentThread();
         docParser.parseDocument(bytes, 0, bytes.length, handler);
@@ -218,10 +218,42 @@ public class EscfDocumentHandlerTests extends ESTestCase {
         assertArrayEquals(expectedObjectKv(inner), encodeItemsArrayViaHandler(inner));
     }
 
+    /**
+     * The simdjson walk hands the handler the bytes of every floating-point token, and the handler keeps them as the
+     * value's spelling only when they are not the canonical rendering of the value. The walk is driven directly, so
+     * no other walk can stand in for it, and with one buffer for every document, as the encoder has.
+     */
+    public void testSpellingIsKeptOnlyWhenNotCanonical() {
+        assumeTrue("simdjson ESCF encoding required", EscfEncoder.isSimdEnabled());
+        JsonDocumentParser docParser = SimdJsonParserPool.getDefault().forCurrentThread();
+        EscfBatchBuilder backend = newBackend();
+        StringBuilder doubleBuffer = new StringBuilder(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH);
+        String[] tokens = EscfEncoderTests.floatingPointTokens(between(50, 200));
+        for (String token : tokens) {
+            byte[] doc = ("{\"d\":" + token + "}").getBytes(StandardCharsets.UTF_8);
+            backend.beginRow();
+            docParser.parseDocument(doc, 0, doc.length, new EscfDocumentHandler(backend, doubleBuffer));
+            backend.finishRow();
+        }
+        docParser.publishFieldNames();
+        assertEquals(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH, doubleBuffer.capacity());
+        try (EscfBatch batch = backend.build()) {
+            EscfDoubleColumn d = (EscfDoubleColumn) batch.column(0);
+            for (int row = 0; row < tokens.length; row++) {
+                String token = tokens[row];
+                if (token.equals(Double.toString(Double.parseDouble(token)))) {
+                    assertNull(token, d.lexicalForm(row));
+                } else {
+                    assertEquals(token, new BytesRef(token), d.lexicalForm(row));
+                }
+            }
+        }
+    }
+
     public void testRootScalarsEncodedToColumns() {
         EscfBatchBuilder backend = newBackend();
         backend.beginRow();
-        EscfDocumentHandler handler = new EscfDocumentHandler(backend);
+        EscfDocumentHandler handler = new EscfDocumentHandler(backend, new StringBuilder());
 
         byte[] hello = "hello".getBytes(StandardCharsets.UTF_8);
         handler.longField("n", 42, true, new byte[] { '4', '2' }, 0, 2);

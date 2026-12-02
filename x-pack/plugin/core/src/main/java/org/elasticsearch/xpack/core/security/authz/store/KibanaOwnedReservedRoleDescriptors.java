@@ -131,7 +131,7 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("all")
                     .allowRestrictedIndices(true)
                     .build(),
-                // Context Engine system indices defined in KibanaPlugin
+                // Context Engine system indices defined in ContextEnginePlugin
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".context-engine-*", ".contextengine-*")
                     .privileges("read", "write", "manage")
@@ -802,6 +802,22 @@ class KibanaOwnedReservedRoleDescriptors {
                 // Significant events. Kibana system user manages index plumbing and document access.
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".significant_events-*")
+                    .privileges(
+                        "auto_configure",
+                        "create_index",
+                        "read",
+                        "write",
+                        RolloverAction.NAME,
+                        TransportPutMappingAction.TYPE.name(),
+                        TransportAutoPutMappingAction.TYPE.name(),
+                        TransportUpdateSettingsAction.TYPE.name(),
+                        "indices:admin/data_stream/lifecycle/put"
+                    )
+                    .build(),
+                // Nightshift detection engine. Kibana system user manages the engine's own state index and
+                // signals data stream, which hold no customer data.
+                RoleDescriptor.IndicesPrivileges.builder()
+                    .indices(".nightshift-detection_engine-*")
                     .privileges(
                         "auto_configure",
                         "create_index",

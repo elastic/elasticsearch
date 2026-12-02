@@ -36,6 +36,7 @@ import org.elasticsearch.xcontent.support.MapXContentParser;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Encodes XContentType documents into {@link EscfBatch}es (Elasticsearch Column Format), accumulating one
@@ -56,7 +57,9 @@ import java.util.Map;
  * <ol>
  *   <li>JSON, no larger than {@link JsonDocumentParser#maxDocumentBytes()}, and
  *       {@link #isSimdEnabled()}: this thread's {@link JsonDocumentParser} (native SIMD stage 1 +
- *       fused stage 2/walk). Falls back to Jackson on any failure.</li>
+ *       fused stage 2/walk). Falls back to Jackson on any failure during the walk. String values the walk
+ *       passes on without reading are checked when {@link EscfBatchBuilder} copies them into their column, which throws
+ *       if one is malformed, so that the document is parsed again by Jackson.</li>
  *   <li>Otherwise: Jackson stream parser.</li>
  * </ol>
  */
@@ -88,6 +91,30 @@ public final class EscfEncoder implements SourceBatchEncoder {
      */
     private byte[] scratch;
 
+    /**
+     * Where the canonical rendering of a floating-point value is written, to compare it with the value's token and
+     * find out whether the token has to be stored as the value's spelling. One buffer serves every value of every
+     * document, since a {@code String} per value was most of what a floating-point value allocated. Like
+     * {@link #scratch}, it is owned by this encoder and so has the one thread of the encoder as its only writer.
+     */
+    private final StringBuilder doubleBuffer = new StringBuilder(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH);
+
+    /**
+     * The full paths of the fields whose array elements are parsed straight to float (see
+     * {@link SourceBatchEncodeHelper#packArray(XContentParser, SourceBatchEncodeHelper.ArrayScratch, boolean)}); empty when the
+     * caller knows none, in which case paths are not tracked at all.
+     */
+    private final Set<String> floatElementPaths;
+
+    /**
+     * Whether the arrays at {@link #floatElementPaths} are kept in 4-byte {@link EscfColumnKind#FLOAT} children instead of
+     * 8-byte {@code DOUBLE} ones. Only when every node that may read the batch supports that child kind.
+     */
+    private final boolean floatArrayColumns;
+
+    /** Element buffers reused by every top-level array this encoder packs on the Jackson path. */
+    private final SourceBatchEncodeHelper.ArrayScratch arrayScratch = new SourceBatchEncodeHelper.ArrayScratch();
+
     public EscfEncoder() {
         this(BytesRefRecycler.NON_RECYCLING_INSTANCE, true);
     }
@@ -101,8 +128,55 @@ public final class EscfEncoder implements SourceBatchEncoder {
      *                  to obtain a baseline for differential comparison
      */
     public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd) {
+        this(recycler, allowSimd, Set.of());
+    }
+
+    /**
+     * @param floatElementPaths the full paths of the fields whose array elements the row path parses as floats, such as
+     *                          {@code float} {@code dense_vector}s. Their number elements are parsed straight to float, so that
+     *                          the batch carries the value the row path indexes instead of a double the shard would round a
+     *                          second time, and so that each element is parsed once.
+     */
+    public EscfEncoder(Recycler<BytesRef> recycler, Set<String> floatElementPaths) {
+        this(recycler, true, floatElementPaths);
+    }
+
+    /**
+     * @param allowSimd         pass {@code false} to force the Jackson path; used by tests and benchmarks
+     * @param floatElementPaths see {@link #EscfEncoder(Recycler, Set)}
+     */
+    public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd, Set<String> floatElementPaths) {
+        this(recycler, allowSimd, floatElementPaths, false);
+    }
+
+    /**
+     * @param allowSimd         pass {@code false} to force the Jackson path; used by tests and benchmarks
+     * @param floatElementPaths see {@link #EscfEncoder(Recycler, Set)}
+     * @param floatArrayColumns whether to keep the elements of the arrays at {@code floatElementPaths} in a 4-byte
+     *                          {@link EscfColumnKind#FLOAT} child instead of widening them to 8-byte doubles. Pass {@code true}
+     *                          only when every node that may read the batch (the shards' primaries and replicas, and any node
+     *                          that replays their translogs) supports that child kind.
+     */
+    public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd, Set<String> floatElementPaths, boolean floatArrayColumns) {
         this.backend = new EscfBatchBuilder(recycler);
         this.docParser = allowSimd && isSimdEnabled() ? SimdJsonParserPool.getDefault().forCurrentThread() : null;
+        this.floatElementPaths = Set.copyOf(floatElementPaths);
+        this.floatArrayColumns = floatArrayColumns;
+    }
+
+    /** The root path of {@link #flattenObject} when array paths are tracked, or {@code null} when no path needs them. */
+    @Nullable
+    private String rootPath() {
+        return floatElementPaths.isEmpty() ? null : "";
+    }
+
+    /** The full path of {@code fieldName} under {@code parentPath}, as a mapping names the field; {@code null} when not tracked. */
+    @Nullable
+    static String childPath(@Nullable String parentPath, String fieldName) {
+        if (parentPath == null) {
+            return null;
+        }
+        return parentPath.isEmpty() ? fieldName : parentPath + "." + fieldName;
     }
 
     /**
@@ -136,7 +210,7 @@ public final class EscfEncoder implements SourceBatchEncoder {
                 parser.allowDuplicateKeys(true);
             }
             parser.nextToken(); // START_OBJECT
-            flattenObject(parser, parser.nextToken());
+            flattenObject(parser, parser.nextToken(), rootPath());
             XContentParser.Token trailing = parser.nextToken();
             if (trailing != null) {
                 throw new IllegalArgumentException("Malformed content, found extra data after parsing: " + trailing);
@@ -163,7 +237,7 @@ public final class EscfEncoder implements SourceBatchEncoder {
             )
         ) {
             parser.nextToken(); // START_OBJECT
-            flattenObject(parser, parser.nextToken());
+            flattenObject(parser, parser.nextToken(), rootPath());
         }
         backend.finishRow();
     }
@@ -198,7 +272,7 @@ public final class EscfEncoder implements SourceBatchEncoder {
 
         try {
             backend.beginRow();
-            EscfDocumentHandler handler = new EscfDocumentHandler(backend);
+            EscfDocumentHandler handler = new EscfDocumentHandler(backend, floatElementPaths, floatArrayColumns, doubleBuffer);
             docParser.parseDocument(buf, offset, len, handler);
             backend.finishRow();
             return true;
@@ -237,6 +311,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
         return scratch;
     }
 
+    /**
+     * {@inheritDoc}
+     */
     @Override
     public EscfBatch build() {
         return backend.build();
@@ -253,6 +330,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
      */
     @Override
     public void close() {
+        // The buffer is sized for the longest rendering of a double, so nothing rendered into it may have grown it.
+        assert doubleBuffer.capacity() == SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH
+            : "the double buffer grew to [" + doubleBuffer.capacity() + "]";
         try {
             if (docParser != null) {
                 docParser.publishFieldNames();
@@ -272,7 +352,10 @@ public final class EscfEncoder implements SourceBatchEncoder {
         }
     }
 
-    private void flattenObject(XContentParser parser, XContentParser.Token firstToken) throws IOException {
+    /**
+     * @param path the full path of the object being flattened, {@code ""} for the root; {@code null} when no path is tracked
+     */
+    private void flattenObject(XContentParser parser, XContentParser.Token firstToken, @Nullable String path) throws IOException {
         XContentParser.Token token = firstToken;
         while (token != XContentParser.Token.END_OBJECT) {
             if (token != XContentParser.Token.FIELD_NAME) {
@@ -289,7 +372,7 @@ public final class EscfEncoder implements SourceBatchEncoder {
                     backend.emptyObject(fieldName);
                 } else {
                     backend.startObject(fieldName);
-                    flattenObject(parser, inner);
+                    flattenObject(parser, inner, childPath(path, fieldName));
                     backend.endObject();
                 }
                 token = parser.nextToken();
@@ -298,8 +381,13 @@ public final class EscfEncoder implements SourceBatchEncoder {
 
             switch (token) {
                 case START_ARRAY -> {
-                    SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(parser);
-                    backend.arrayField(fieldName, arr.arrayType(), arr.packed());
+                    final boolean floatElements = path != null && floatElementPaths.contains(childPath(path, fieldName));
+                    SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(parser, arrayScratch, floatElements);
+                    if (floatElements && floatArrayColumns) {
+                        backend.floatArrayField(fieldName, arr.arrayType(), arr.packed());
+                    } else {
+                        backend.arrayField(fieldName, arr.arrayType(), arr.packed());
+                    }
                 }
                 case VALUE_STRING -> {
                     XContentString.UTF8Bytes str = parser.optimizedText().bytes();
@@ -312,7 +400,7 @@ public final class EscfEncoder implements SourceBatchEncoder {
                         case FLOAT, DOUBLE -> {
                             String text = parser.text();
                             double val = parser.doubleValue();
-                            backend.doubleField(fieldName, val, SourceBatchEncodeHelper.lexicalForm(text, val));
+                            backend.doubleField(fieldName, val, SourceBatchEncodeHelper.lexicalForm(text, val, doubleBuffer));
                         }
                         default -> backend.stringField(fieldName, parser.optimizedText().bytes());
                     }

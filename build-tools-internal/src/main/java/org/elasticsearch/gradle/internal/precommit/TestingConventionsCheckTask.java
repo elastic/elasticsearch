@@ -349,8 +349,8 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
                 );
                 return luceneTestCase.isAssignableFrom(clazz);
             } catch (NoClassDefFoundError e) {
-                // Include the message to get more info to get more a more useful message when running Gradle without -s
-                throw new IllegalStateException("Failed to inspect class " + clazz.getName() + ". Missing class? " + e.getMessage(), e);
+                // does not have lucene test framework on classpath
+                return false;
             }
         }
 

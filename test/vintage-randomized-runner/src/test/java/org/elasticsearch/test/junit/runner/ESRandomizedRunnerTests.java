@@ -555,33 +555,6 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertThat(countOccurrences(printed, "-Dtests.seed="), equalTo(4));
     }
 
-    @ESRandomizedRunner.SuppressReproLine
-    @TestMethodProviders({ JUnit3MethodProvider.class })
-    public static class SuppressedFixture {
-        public void testFails() {
-            Assert.fail("expected");
-        }
-    }
-
-    /** The annotation is inherited, as the one of Lucene that goes with it is. */
-    public static class InheritingSuppressedFixture extends SuppressedFixture {}
-
-    /** A suite that prints its own line is annotated to turn the one of the runner off, so it would not be printed twice. */
-    public void testReproLineIsNotPrintedForSuitesThatSuppressIt() throws Exception {
-        for (Class<?> suite : List.of(SuppressedFixture.class, InheritingSuppressedFixture.class)) {
-            ESRandomizedRunner runner = runnerWithoutIterations(suite, VINTAGE_LIKE_FILTER_PREFIX);
-            RecordedEvents events = new RecordedEvents();
-            RunNotifier notifier = new RunNotifier();
-            notifier.addListener(events);
-
-            String printed = captureStandardError(() -> runner.run(notifier));
-
-            // the test did fail, and was reported as such: it is only the line that is left out
-            assertThat(suite.getName(), events.failed.size(), equalTo(1));
-            assertThat(suite.getName(), printed, not(containsString("REPRODUCE WITH:")));
-        }
-    }
-
     @SuppressForbidden(reason = "the repro line is printed to the standard error")
     private static String captureStandardError(ThrowingRunnable body) throws Exception {
         PrintStream originalErr = System.err;

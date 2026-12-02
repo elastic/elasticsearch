@@ -5217,6 +5217,12 @@ public class EsqlCapabilities {
          */
         USAGE_SOURCE_COMMANDS,
 
+        /**
+         * A scored {@code AND} or {@code OR} adds nothing for a side that has no score for a row, such as a runtime
+         * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
+         */
+        FIX_SCORE_AND_OR_NULL_SIDE,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

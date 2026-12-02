@@ -1,0 +1,43 @@
+{
+  "primary_document": {
+    "_id": "download",
+    "_index": "seq-review-rmm-file-v1",
+    "_version": 1
+  },
+  "members": [
+    {
+      "stage": 1,
+      "index": "seq-review-rmm-file-v1",
+      "id": "download"
+    },
+    {
+      "stage": 2,
+      "index": "seq-review-rmm-process-v1",
+      "id": "installer"
+    },
+    {
+      "stage": 3,
+      "index": "seq-review-rmm-file-v1",
+      "id": "file-write"
+    }
+  ],
+  "analyst_values": {
+    "@timestamp": "2026-08-06T11:16:39.513Z",
+    "file.name": "a.msi:Zone.Identifier",
+    "file.path": "C:\\Users\\demo\\Downloads\\a.msi:Zone.Identifier",
+    "Esql.artifact_path": "c:\\users\\demo\\downloads\\a.msi",
+    "Esql.origin.domain": "limewire.com",
+    "Esql.execute_time": "2026-08-06T11:17:15.491Z",
+    "Esql.execute_args": [
+      "/i",
+      "C:\\Users\\demo\\Downloads\\a.msi",
+      "C:\\WINDOWS\\System32\\msiexec.exe"
+    ],
+    "Esql.install_time": "2026-08-06T11:17:22.625Z",
+    "Esql.rmm_file_name": "ScreenConnect.WindowsBackstageShell.exe",
+    "Esql.origin_to_execute_s": 35,
+    "Esql.execute_to_install_s": 7
+  },
+  "message": "No limit defined, adding default limit of [1000]",
+  "diagnostic_primary": "other-download"
+}

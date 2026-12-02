@@ -1,0 +1,268 @@
+{
+  "sources": {
+    "file": {
+      "index": "seq-review-rmm-file-v1",
+      "alias": "seq-playground-rmm-file",
+      "mappings": {
+        "dynamic": "strict",
+        "properties": {
+          "@timestamp": {
+            "type": "date",
+            "ignore_malformed": false
+          },
+          "host": {
+            "properties": {
+              "id": {
+                "type": "keyword",
+                "ignore_above": 1024
+              },
+              "os": {
+                "properties": {
+                  "type": {
+                    "type": "keyword",
+                    "ignore_above": 1024
+                  }
+                }
+              }
+            }
+          },
+          "user": {
+            "properties": {
+              "id": {
+                "type": "keyword",
+                "ignore_above": 1024
+              }
+            }
+          },
+          "event": {
+            "properties": {
+              "action": {
+                "type": "keyword",
+                "ignore_above": 1024
+              }
+            }
+          },
+          "process": {
+            "properties": {
+              "name": {
+                "type": "keyword",
+                "ignore_above": 1024,
+                "fields": {
+                  "caseless": {
+                    "type": "keyword",
+                    "ignore_above": 1024,
+                    "normalizer": "lowercase"
+                  }
+                }
+              }
+            }
+          },
+          "file": {
+            "properties": {
+              "extension": {
+                "type": "keyword",
+                "ignore_above": 1024
+              },
+              "name": {
+                "type": "keyword",
+                "ignore_above": 1024
+              },
+              "path": {
+                "type": "keyword",
+                "ignore_above": 1024
+              },
+              "origin_url": {
+                "type": "keyword",
+                "ignore_above": 8192
+              }
+            }
+          }
+        }
+      }
+    },
+    "process": {
+      "index": "seq-review-rmm-process-v1",
+      "alias": "seq-playground-rmm-process",
+      "mappings": {
+        "dynamic": "strict",
+        "properties": {
+          "@timestamp": {
+            "type": "date",
+            "ignore_malformed": false
+          },
+          "host": {
+            "properties": {
+              "id": {
+                "type": "keyword",
+                "ignore_above": 1024
+              },
+              "os": {
+                "properties": {
+                  "type": {
+                    "type": "keyword",
+                    "ignore_above": 1024
+                  }
+                }
+              }
+            }
+          },
+          "user": {
+            "properties": {
+              "id": {
+                "type": "keyword",
+                "ignore_above": 1024
+              }
+            }
+          },
+          "event": {
+            "properties": {
+              "type": {
+                "type": "keyword",
+                "ignore_above": 1024
+              }
+            }
+          },
+          "process": {
+            "properties": {
+              "name": {
+                "type": "keyword",
+                "ignore_above": 1024,
+                "fields": {
+                  "caseless": {
+                    "type": "keyword",
+                    "ignore_above": 1024,
+                    "normalizer": "lowercase"
+                  }
+                }
+              },
+              "args": {
+                "type": "keyword",
+                "ignore_above": 1024
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "events": [
+    {
+      "kind": "file",
+      "id": "download",
+      "event": {
+        "@timestamp": "2026-08-06T11:16:39.513Z",
+        "host": {
+          "id": "demo-host",
+          "os": {
+            "type": "windows"
+          }
+        },
+        "user": {
+          "id": "demo-user"
+        },
+        "event": {
+          "action": [
+            "creation"
+          ]
+        },
+        "process": {
+          "name": "chrome.exe"
+        },
+        "file": {
+          "name": "a.msi:Zone.Identifier",
+          "extension": "msi",
+          "path": "C:\\Users\\demo\\Downloads\\a.msi:Zone.Identifier",
+          "origin_url": "https://limewire.com/example/a.msi"
+        }
+      }
+    },
+    {
+      "kind": "process",
+      "id": "installer",
+      "event": {
+        "@timestamp": "2026-08-06T11:17:15.491Z",
+        "host": {
+          "id": "demo-host",
+          "os": {
+            "type": "windows"
+          }
+        },
+        "user": {
+          "id": "demo-user"
+        },
+        "event": {
+          "type": [
+            "start"
+          ]
+        },
+        "process": {
+          "name": "msiexec.exe",
+          "args": [
+            "C:\\WINDOWS\\System32\\msiexec.exe",
+            "/i",
+            "C:\\Users\\demo\\Downloads\\a.msi"
+          ]
+        }
+      }
+    },
+    {
+      "kind": "file",
+      "id": "file-write",
+      "event": {
+        "@timestamp": "2026-08-06T11:17:22.625Z",
+        "host": {
+          "id": "demo-host",
+          "os": {
+            "type": "windows"
+          }
+        },
+        "user": {
+          "id": "S-1-5-18"
+        },
+        "event": {
+          "action": [
+            "creation"
+          ]
+        },
+        "process": {
+          "name": "msiexec.exe"
+        },
+        "file": {
+          "name": "ScreenConnect.WindowsBackstageShell.exe",
+          "extension": "exe",
+          "path": "C:\\Program Files (x86)\\ScreenConnect Client (demo)\\ScreenConnect.WindowsBackstageShell.exe"
+        }
+      }
+    }
+  ],
+  "extra_download": {
+    "kind": "file",
+    "id": "other-download",
+    "event": {
+      "@timestamp": "2026-08-06T11:17:00.000Z",
+      "host": {
+        "id": "demo-host",
+        "os": {
+          "type": "windows"
+        }
+      },
+      "user": {
+        "id": "demo-user"
+      },
+      "event": {
+        "action": [
+          "creation"
+        ]
+      },
+      "process": {
+        "name": "chrome.exe"
+      },
+      "file": {
+        "name": "b.msi:Zone.Identifier",
+        "extension": "msi",
+        "path": "C:\\Users\\demo\\Downloads\\b.msi:Zone.Identifier",
+        "origin_url": "https://limewire.com/example/b.msi"
+      }
+    }
+  }
+}

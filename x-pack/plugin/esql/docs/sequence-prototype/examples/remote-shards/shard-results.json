@@ -1,0 +1,1890 @@
+{
+  "cluster": "seq-eng-check-20261120-r1",
+  "settings": {
+    "security": false,
+    "shards_per_index": 1,
+    "replicas": 0,
+    "require._name": "seqeng-a"
+  },
+  "setup": [
+    {
+      "method": "PUT",
+      "path": "/seqeng-start",
+      "body": {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "routing.allocation.require._name": "seqeng-a"
+        },
+        "mappings": {
+          "properties": {
+            "@timestamp": {
+              "type": "date"
+            },
+            "k": {
+              "type": "keyword"
+            },
+            "tag": {
+              "type": "keyword"
+            },
+            "eid": {
+              "type": "keyword"
+            }
+          }
+        }
+      },
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": {
+          "acknowledged": true,
+          "shards_acknowledged": true,
+          "index": "seqeng-start"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-start/_doc/start-present",
+      "body": {
+        "eid": "start-present",
+        "k": "present",
+        "tag": "s",
+        "@timestamp": "2020-01-01T00:00:00Z"
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-start",
+          "_id": "start-present",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 0,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-start/_doc/start-absent",
+      "body": {
+        "eid": "start-absent",
+        "k": "absent",
+        "tag": "s",
+        "@timestamp": "2020-01-01T00:00:00Z"
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-start",
+          "_id": "start-absent",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 1,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-start/_doc/start-in",
+      "body": {
+        "eid": "start-in",
+        "k": "in",
+        "tag": "s",
+        "@timestamp": "2020-01-01T00:00:00Z"
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-start",
+          "_id": "start-in",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 2,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-start/_doc/start-out",
+      "body": {
+        "eid": "start-out",
+        "k": "out",
+        "tag": "s",
+        "@timestamp": "2020-01-01T00:00:00Z"
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-start",
+          "_id": "start-out",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 3,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-anchor",
+      "body": {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "routing.allocation.require._name": "seqeng-a"
+        },
+        "mappings": {
+          "properties": {
+            "@timestamp": {
+              "type": "date"
+            },
+            "k": {
+              "type": "keyword"
+            },
+            "tag": {
+              "type": "keyword"
+            },
+            "eid": {
+              "type": "keyword"
+            },
+            "obj": {
+              "properties": {
+                "sub": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        }
+      },
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": {
+          "acknowledged": true,
+          "shards_acknowledged": true,
+          "index": "seqeng-anchor"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-flattened",
+      "body": {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "routing.allocation.require._name": "seqeng-a"
+        },
+        "mappings": {
+          "properties": {
+            "@timestamp": {
+              "type": "date"
+            },
+            "k": {
+              "type": "keyword"
+            },
+            "tag": {
+              "type": "keyword"
+            },
+            "eid": {
+              "type": "keyword"
+            },
+            "obj": {
+              "type": "flattened"
+            }
+          }
+        }
+      },
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": {
+          "acknowledged": true,
+          "shards_acknowledged": true,
+          "index": "seqeng-flattened"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-nested",
+      "body": {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "routing.allocation.require._name": "seqeng-a"
+        },
+        "mappings": {
+          "properties": {
+            "@timestamp": {
+              "type": "date"
+            },
+            "k": {
+              "type": "keyword"
+            },
+            "tag": {
+              "type": "keyword"
+            },
+            "eid": {
+              "type": "keyword"
+            },
+            "obj": {
+              "type": "nested",
+              "include_in_root": true,
+              "properties": {
+                "sub": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        }
+      },
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": {
+          "acknowledged": true,
+          "shards_acknowledged": true,
+          "index": "seqeng-nested"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-geo",
+      "body": {
+        "settings": {
+          "number_of_shards": 1,
+          "number_of_replicas": 0,
+          "routing.allocation.require._name": "seqeng-a"
+        },
+        "mappings": {
+          "properties": {
+            "@timestamp": {
+              "type": "date"
+            },
+            "k": {
+              "type": "keyword"
+            },
+            "tag": {
+              "type": "keyword"
+            },
+            "eid": {
+              "type": "keyword"
+            },
+            "loc": {
+              "type": "geo_point"
+            }
+          }
+        }
+      },
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": {
+          "acknowledged": true,
+          "shards_acknowledged": true,
+          "index": "seqeng-geo"
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-flattened/_doc/flattened-present",
+      "body": {
+        "eid": "flattened-present",
+        "k": "present",
+        "tag": "f",
+        "@timestamp": "2020-01-01T00:00:01Z",
+        "obj": {
+          "sub": "x"
+        }
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-flattened",
+          "_id": "flattened-present",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 0,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-flattened/_doc/flattened-absent",
+      "body": {
+        "eid": "flattened-absent",
+        "k": "absent",
+        "tag": "f",
+        "@timestamp": "2020-01-01T00:00:01Z"
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-flattened",
+          "_id": "flattened-absent",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 1,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-nested/_doc/nested-present",
+      "body": {
+        "eid": "nested-present",
+        "k": "present",
+        "tag": "f",
+        "@timestamp": "2020-01-01T00:00:01Z",
+        "obj": {
+          "sub": "x"
+        }
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-nested",
+          "_id": "nested-present",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 0,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-nested/_doc/nested-absent",
+      "body": {
+        "eid": "nested-absent",
+        "k": "absent",
+        "tag": "f",
+        "@timestamp": "2020-01-01T00:00:01Z"
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-nested",
+          "_id": "nested-absent",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 1,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-geo/_doc/geo-in",
+      "body": {
+        "eid": "geo-in",
+        "k": "in",
+        "tag": "f",
+        "@timestamp": "2020-01-01T00:00:01Z",
+        "loc": [
+          10.0,
+          10.0
+        ]
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-geo",
+          "_id": "geo-in",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 0,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/seqeng-geo/_doc/geo-out",
+      "body": {
+        "eid": "geo-out",
+        "k": "out",
+        "tag": "f",
+        "@timestamp": "2020-01-01T00:00:01Z",
+        "loc": [
+          20.0,
+          20.0
+        ]
+      },
+      "result": {
+        "status": 201,
+        "warnings": [],
+        "response": {
+          "_index": "seqeng-geo",
+          "_id": "geo-out",
+          "_version": 1,
+          "result": "created",
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "failed": 0
+          },
+          "_seq_no": 1,
+          "_primary_term": 1
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/seqeng-*/_refresh",
+      "body": null,
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": {
+          "_shards": {
+            "total": 5,
+            "successful": 5,
+            "failed": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/_cat/shards/seqeng-*?format=json\u0026h=index,shard,prirep,state,node",
+      "body": null,
+      "result": {
+        "status": 200,
+        "warnings": [],
+        "response": [
+          {
+            "index": "seqeng-nested",
+            "shard": "0",
+            "prirep": "p",
+            "state": "STARTED",
+            "node": "seqeng-a"
+          },
+          {
+            "index": "seqeng-start",
+            "shard": "0",
+            "prirep": "p",
+            "state": "STARTED",
+            "node": "seqeng-a"
+          },
+          {
+            "index": "seqeng-anchor",
+            "shard": "0",
+            "prirep": "p",
+            "state": "STARTED",
+            "node": "seqeng-a"
+          },
+          {
+            "index": "seqeng-geo",
+            "shard": "0",
+            "prirep": "p",
+            "state": "STARTED",
+            "node": "seqeng-a"
+          },
+          {
+            "index": "seqeng-flattened",
+            "shard": "0",
+            "prirep": "p",
+            "state": "STARTED",
+            "node": "seqeng-a"
+          }
+        ]
+      }
+    }
+  ],
+  "queries": [
+    {
+      "case": "flattened-control",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-flattened,seqeng-anchor | WHERE tag == \u0022f\u0022 | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 638,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189057447,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 12,
+        "bytes_read": 56,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 26176180,
+        "driver_nanos": 29703827,
+        "start_time_in_millis": 1795189056809,
+        "expiration_time_in_millis": 1795621057450,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-control",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-flattened,seqeng-anchor | WHERE tag == \u0022f\u0022 ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 198,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189057671,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 41039522,
+        "driver_nanos": 42130193,
+        "start_time_in_millis": 1795189057473,
+        "expiration_time_in_millis": 1795621057651,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-control",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-flattened,seqeng-anchor | WHERE tag == \u0022f\u0022 | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 411,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058100,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 16,
+        "bytes_read": 56,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 5627896,
+        "driver_nanos": 4713774,
+        "start_time_in_millis": 1795189057689,
+        "expiration_time_in_millis": 1795621058072,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-control",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-flattened,seqeng-anchor | WHERE tag == \u0022f\u0022 ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 199,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058326,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 65369800,
+        "driver_nanos": 65728338,
+        "start_time_in_millis": 1795189058127,
+        "expiration_time_in_millis": 1795621058272,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-is-null",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 17,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058347,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 12,
+        "bytes_read": 29,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 1511231,
+        "driver_nanos": 1305931,
+        "start_time_in_millis": 1795189058330,
+        "expiration_time_in_millis": 1795621058252,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-is-null",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 37,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058389,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 9503473,
+        "driver_nanos": 9093165,
+        "start_time_in_millis": 1795189058352,
+        "expiration_time_in_millis": 1795621058252,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-is-null",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 22,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058416,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 16,
+        "bytes_read": 29,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 2295257,
+        "driver_nanos": 1886480,
+        "start_time_in_millis": 1795189058394,
+        "expiration_time_in_millis": 1795621058272,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-present"
+          ],
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent",
+        "flattened-present"
+      ]
+    },
+    {
+      "case": "flattened-is-null",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 74,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058496,
+        "documents_found": 5,
+        "values_loaded": 0,
+        "rows_emitted": 3,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 14076227,
+        "driver_nanos": 14011435,
+        "start_time_in_millis": 1795189058422,
+        "expiration_time_in_millis": 1795621058473,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "flattened-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "flattened-absent"
+      ]
+    },
+    {
+      "case": "flattened-is-not-null",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NOT NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 13,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058514,
+        "documents_found": 0,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 409789,
+        "driver_nanos": 313220,
+        "start_time_in_millis": 1795189058501,
+        "expiration_time_in_millis": 1795621058452,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "flattened-is-not-null",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NOT NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 25,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058544,
+        "documents_found": 4,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 6483774,
+        "driver_nanos": 7256853,
+        "start_time_in_millis": 1795189058519,
+        "expiration_time_in_millis": 1795621058452,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "flattened-is-not-null",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NOT NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 15,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058565,
+        "documents_found": 0,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 1099351,
+        "driver_nanos": 908600,
+        "start_time_in_millis": 1795189058550,
+        "expiration_time_in_millis": 1795621058473,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "flattened-is-not-null",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-flattened,seqeng-anchor | WHERE obj.sub IS NOT NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 56,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058627,
+        "documents_found": 5,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 9752383,
+        "driver_nanos": 9271377,
+        "start_time_in_millis": 1795189058571,
+        "expiration_time_in_millis": 1795621058473,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "nested-control",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-nested,seqeng-anchor | WHERE tag == \u0022f\u0022 | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 18,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058650,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 12,
+        "bytes_read": 100,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 2274856,
+        "driver_nanos": 2003891,
+        "start_time_in_millis": 1795189058632,
+        "expiration_time_in_millis": 1795621058452,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-control",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-nested,seqeng-anchor | WHERE tag == \u0022f\u0022 ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 33,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058689,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 7113130,
+        "driver_nanos": 6580104,
+        "start_time_in_millis": 1795189058656,
+        "expiration_time_in_millis": 1795621058653,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-control",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-nested,seqeng-anchor | WHERE tag == \u0022f\u0022 | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 20,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058714,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 16,
+        "bytes_read": 100,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 2471867,
+        "driver_nanos": 2266340,
+        "start_time_in_millis": 1795189058694,
+        "expiration_time_in_millis": 1795621058674,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-control",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-nested,seqeng-anchor | WHERE tag == \u0022f\u0022 ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 50,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058770,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 9149050,
+        "driver_nanos": 8800954,
+        "start_time_in_millis": 1795189058720,
+        "expiration_time_in_millis": 1795621058674,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-is-null",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 12,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058788,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 12,
+        "bytes_read": 48,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 1172863,
+        "driver_nanos": 1259631,
+        "start_time_in_millis": 1795189058776,
+        "expiration_time_in_millis": 1795621058653,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-is-null",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 31,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058824,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 6841621,
+        "driver_nanos": 7064473,
+        "start_time_in_millis": 1795189058793,
+        "expiration_time_in_millis": 1795621058653,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-is-null",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 18,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058846,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 16,
+        "bytes_read": 48,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 1682012,
+        "driver_nanos": 1363820,
+        "start_time_in_millis": 1795189058828,
+        "expiration_time_in_millis": 1795621058674,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-present"
+          ],
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent",
+        "nested-present"
+      ]
+    },
+    {
+      "case": "nested-is-null",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 46,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058898,
+        "documents_found": 5,
+        "values_loaded": 0,
+        "rows_emitted": 3,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 8939649,
+        "driver_nanos": 8892116,
+        "start_time_in_millis": 1795189058852,
+        "expiration_time_in_millis": 1795621058874,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "nested-absent"
+          ]
+        ]
+      },
+      "ids": [
+        "nested-absent"
+      ]
+    },
+    {
+      "case": "nested-is-not-null",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NOT NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 10,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058913,
+        "documents_found": 0,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 562096,
+        "driver_nanos": 450350,
+        "start_time_in_millis": 1795189058903,
+        "expiration_time_in_millis": 1795621058853,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "nested-is-not-null",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NOT NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 24,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058942,
+        "documents_found": 4,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 5432688,
+        "driver_nanos": 5070253,
+        "start_time_in_millis": 1795189058918,
+        "expiration_time_in_millis": 1795621058853,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "nested-is-not-null",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NOT NULL | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 14,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189058962,
+        "documents_found": 0,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 881224,
+        "driver_nanos": 625560,
+        "start_time_in_millis": 1795189058948,
+        "expiration_time_in_millis": 1795621058874,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "nested-is-not-null",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-nested,seqeng-anchor | WHERE obj.sub IS NOT NULL ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 44,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059010,
+        "documents_found": 5,
+        "values_loaded": 0,
+        "rows_emitted": 0,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 7342788,
+        "driver_nanos": 7018836,
+        "start_time_in_millis": 1795189058966,
+        "expiration_time_in_millis": 1795621058874,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": []
+      },
+      "ids": []
+    },
+    {
+      "case": "geo-control",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-geo | WHERE tag == \u0022f\u0022 | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 12,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059027,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 12,
+        "bytes_read": 42,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 1220384,
+        "driver_nanos": 993250,
+        "start_time_in_millis": 1795189059015,
+        "expiration_time_in_millis": 1795621058853,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ],
+          [
+            "geo-out"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in",
+        "geo-out"
+      ]
+    },
+    {
+      "case": "geo-control",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-geo | WHERE tag == \u0022f\u0022 ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 30,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059060,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 6648573,
+        "driver_nanos": 6307063,
+        "start_time_in_millis": 1795189059030,
+        "expiration_time_in_millis": 1795621059054,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ],
+          [
+            "geo-out"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in",
+        "geo-out"
+      ]
+    },
+    {
+      "case": "geo-control",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-geo | WHERE tag == \u0022f\u0022 | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 17,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059083,
+        "documents_found": 2,
+        "values_loaded": 2,
+        "rows_emitted": 16,
+        "bytes_read": 42,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 2225638,
+        "driver_nanos": 1957831,
+        "start_time_in_millis": 1795189059066,
+        "expiration_time_in_millis": 1795621059074,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ],
+          [
+            "geo-out"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in",
+        "geo-out"
+      ]
+    },
+    {
+      "case": "geo-control",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-geo | WHERE tag == \u0022f\u0022 ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 46,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059134,
+        "documents_found": 6,
+        "values_loaded": 0,
+        "rows_emitted": 6,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 8785610,
+        "driver_nanos": 8387623,
+        "start_time_in_millis": 1795189059088,
+        "expiration_time_in_millis": 1795621059074,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ],
+          [
+            "geo-out"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in",
+        "geo-out"
+      ]
+    },
+    {
+      "case": "geo-intersects",
+      "engine": "ordinary",
+      "coordinator": "local",
+      "query": "FROM seqeng-geo | WHERE ST_INTERSECTS(loc, TO_GEOSHAPE(\u0022POLYGON ((9 9, 11 9, 11 11, 9 11, 9 9))\u0022)) | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 84,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059225,
+        "documents_found": 1,
+        "values_loaded": 1,
+        "rows_emitted": 6,
+        "bytes_read": 55,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 9432495,
+        "driver_nanos": 9320883,
+        "start_time_in_millis": 1795189059141,
+        "expiration_time_in_millis": 1795621059054,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in"
+      ]
+    },
+    {
+      "case": "geo-intersects",
+      "engine": "sequence",
+      "coordinator": "local",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-geo | WHERE ST_INTERSECTS(loc, TO_GEOSHAPE(\u0022POLYGON ((9 9, 11 9, 11 11, 9 11, 9 9))\u0022)) ) AS fin | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 60,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059290,
+        "documents_found": 5,
+        "values_loaded": 0,
+        "rows_emitted": 3,
+        "bytes_read": 0,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 8566648,
+        "driver_nanos": 8259776,
+        "start_time_in_millis": 1795189059230,
+        "expiration_time_in_millis": 1795621059254,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in"
+      ]
+    },
+    {
+      "case": "geo-intersects",
+      "engine": "ordinary",
+      "coordinator": "remote",
+      "query": "FROM seqeng-geo | WHERE ST_INTERSECTS(loc, TO_GEOSHAPE(\u0022POLYGON ((9 9, 11 9, 11 11, 9 11, 9 9))\u0022)) | KEEP eid",
+      "status": 200,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "took": 52,
+        "is_partial": false,
+        "completion_time_in_millis": 1795189059348,
+        "documents_found": 1,
+        "values_loaded": 1,
+        "rows_emitted": 8,
+        "bytes_read": 55,
+        "read_nanos": 0,
+        "read_cpu_nanos": 0,
+        "cpu_nanos": 2040377,
+        "driver_nanos": 1776823,
+        "start_time_in_millis": 1795189059296,
+        "expiration_time_in_millis": 1795621059275,
+        "columns": [
+          {
+            "name": "eid",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "geo-in"
+          ]
+        ]
+      },
+      "ids": [
+        "geo-in"
+      ]
+    },
+    {
+      "case": "geo-intersects",
+      "engine": "sequence",
+      "coordinator": "remote",
+      "query": "SEQUENCE BY k WITHIN 1m PRIMARY fin ( FROM seqeng-start ) AS start_doc, ( FROM seqeng-geo | WHERE ST_INTERSECTS(loc, TO_GEOSHAPE(\u0022POLYGON ((9 9, 11 9, 11 11, 9 11, 9 9))\u0022)) ) AS fin | KEEP eid",
+      "status": 500,
+      "warnings": [
+        "299 Elasticsearch-9.7.0-89af354fb14c7e816822fc0026e56e10a53ad82b \u0022No limit defined, adding default limit of [1000]\u0022"
+      ],
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "unsupported_operation_exception",
+              "reason": "Unimplemented: toXContent()"
+            },
+            {
+              "type": "unsupported_operation_exception",
+              "reason": "Unimplemented: toXContent()"
+            }
+          ],
+          "type": "search_phase_execution_exception",
+          "reason": "all shards failed",
+          "phase": "query",
+          "grouped": true,
+          "failed_shards": [
+            {
+              "shard": 0,
+              "index": "seqeng-geo",
+              "node": "T2tm76jxQ0qOQ4VicRde7w",
+              "reason": {
+                "type": "unsupported_operation_exception",
+                "reason": "Unimplemented: toXContent()"
+              }
+            },
+            {
+              "shard": 0,
+              "index": "seqeng-start",
+              "node": "T2tm76jxQ0qOQ4VicRde7w",
+              "reason": {
+                "type": "unsupported_operation_exception",
+                "reason": "Unimplemented: toXContent()"
+              }
+            }
+          ],
+          "caused_by": {
+            "type": "unsupported_operation_exception",
+            "reason": "Unimplemented: toXContent()",
+            "caused_by": {
+              "type": "unsupported_operation_exception",
+              "reason": "Unimplemented: toXContent()"
+            }
+          }
+        },
+        "status": 500
+      }
+    }
+  ],
+  "when": "2026-11-20T15:37:35.245973\u002B00:00",
+  "esql_jar_sha256": "7132582362b019fcaf5bc59b1a6e8d2fe042119ec71915bd3eef52c17acc35c7",
+  "node_identities": {
+    "local": {
+      "name": "seqeng-a",
+      "cluster_name": "seq-eng-check-20261120-r1",
+      "cluster_uuid": "ov7cQhwTS_uU--59ABVN5A",
+      "version": {
+        "number": "9.7.0-SNAPSHOT",
+        "build_flavor": "default",
+        "build_type": "tar",
+        "build_hash": "89af354fb14c7e816822fc0026e56e10a53ad82b",
+        "build_date": "2026-11-20T01:17:32.615129067Z",
+        "build_snapshot": true,
+        "lucene_version": "10.5.2",
+        "minimum_wire_compatibility_version": "8.19.0",
+        "minimum_index_compatibility_version": "8.0.0"
+      },
+      "tagline": "You Know, for Search"
+    },
+    "remote": {
+      "name": "seqeng-b",
+      "cluster_name": "seq-eng-check-20261120-r1",
+      "cluster_uuid": "ov7cQhwTS_uU--59ABVN5A",
+      "version": {
+        "number": "9.7.0-SNAPSHOT",
+        "build_flavor": "default",
+        "build_type": "tar",
+        "build_hash": "89af354fb14c7e816822fc0026e56e10a53ad82b",
+        "build_date": "2026-11-20T01:17:32.615129067Z",
+        "build_snapshot": true,
+        "lucene_version": "10.5.2",
+        "minimum_wire_compatibility_version": "8.19.0",
+        "minimum_index_compatibility_version": "8.0.0"
+      },
+      "tagline": "You Know, for Search"
+    }
+  },
+  "prototype_commit": "e603a1185a50d3caaa8f801228b15b2c8729ef28"
+}

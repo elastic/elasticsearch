@@ -1,0 +1,4 @@
+rule.esql text eol=lf
+fixture.json text eol=lf
+expected.json text eol=lf
+replay.py text eol=lf

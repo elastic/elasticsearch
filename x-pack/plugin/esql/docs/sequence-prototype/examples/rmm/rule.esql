@@ -1,0 +1,142 @@
+SEQUENCE BY host.id WITHIN 15m PRIMARY download
+(
+  FROM seq-playground-rmm-file METADATA _id, _index, _version
+  | WHERE event.action == "creation" AND
+      TO_LOWER(file.extension) == "msi" AND
+      file.origin_url IS NOT NULL AND
+      user.id IS NOT NULL
+  | EVAL Esql.origin.domain = TO_LOWER(REPLACE(file.origin_url, """^[a-zA-Z][a-zA-Z0-9+.-]*://([^/?#@]*@)?([^/?#:]+).*$""", "$2"))
+  | WHERE Esql.origin.domain != TO_LOWER(file.origin_url) AND
+      (
+        Esql.origin.domain LIKE (
+          "api.bitbucket.org", "bitbucket.org", "api.github.com", "gist.githubusercontent.com",
+          "github.com", "github-releases.githubusercontent.com", "objects.githubusercontent.com",
+          "raw.githack.com", "raw.githubusercontent.com", "rawcdn.githack.com",
+          "release-assets.githubusercontent.com", "gitlab.com", "*.gitlab.com", "notabug.org",
+          "sourceforge.net", "*.sourceforge.net"
+        ) OR
+        Esql.origin.domain LIKE (
+          "s3.amazonaws.com", "*.s3.amazonaws.com", "s3.*.amazonaws.com", "*.s3.*.amazonaws.com",
+          "s3-*.amazonaws.com", "*.s3-*.amazonaws.com", "*.s3express-*.amazonaws.com"
+        ) OR
+        Esql.origin.domain LIKE (
+          "*.azurewebsites.net", "*.azurestaticapps.net", "*.azurecontainerapps.io",
+          "*.blob.core.windows.net", "*.blob.storage.azure.net", "*.web.core.windows.net",
+          "*.web.storage.azure.net", "*.file.core.windows.net", "*.azurefd.net", "*.azureedge.net",
+          "*.r2.dev", "cdn.discordapp.com", "dropbox.com", "*.dropbox.com",
+          "dropboxusercontent.com", "*.dropboxusercontent.com"
+        ) OR
+        Esql.origin.domain LIKE (
+          "*.googleusercontent.com", "content-storage.googleapis.com", "firebasestorage.googleapis.com",
+          "docs.google.com", "drive.google.com", "drive.usercontent.google.com",
+          "storage-download.googleapis.com", "storage.googleapis.com", "*.storage.googleapis.com",
+          "www.googleapis.com"
+        ) OR
+        Esql.origin.domain LIKE (
+          "api.onedrive.com", "files.1drv.com", "*.files.1drv.com", "onedrive.live.com",
+          "*.onedrive.live.com", "sharepoint.com", "*.sharepoint.com", "storage.live.com",
+          "*.storage.live.com", "onehub.com", "*.onehub.com", "onlyoffice.com", "*.onlyoffice.com",
+          "pcloud.com", "*.pcloud.com", "files.slack.com", "slack-files.com", "*.supabase.co",
+          "s3.wasabisys.com", "*.s3.wasabisys.com", "s3.*.wasabisys.com", "*.s3.*.wasabisys.com"
+        ) OR
+        Esql.origin.domain LIKE (
+          "devtunnels.ms", "*.devtunnels.ms", "localtunnel.me", "*.localtunnel.me",
+          "n8n.cloud", "*.n8n.cloud", "*.ngrok.app", "*.ngrok.dev",
+          "*.ngrok-free.app", "*.ngrok-free.dev", "*.ngrok.io", "*.ngrok.pizza", "*.ngrok.pro",
+          "pagekite.me", "*.pagekite.me", "serveo.net", "*.serveo.net",
+          "trycloudflare.com", "*.trycloudflare.com", "webhook.site"
+        ) OR
+        Esql.origin.domain LIKE (
+          "4shared.com", "*.4shared.com", "*.4sync.com", "bashupload.com", "*.bashupload.com",
+          "catbox.moe", "*.catbox.moe", "easyupload.io", "*.easyupload.io",
+          "file.io", "filebin.net", "filecloud.me", "files.fm", "*.files.fm",
+          "filetransfer.io", "*.filetransfer.io", "gofile.io", "*.gofile.io",
+          "limewire.com", "*.limewire.com", "mediafire.com", "*.mediafire.com",
+          "mega.co.nz", "*.mega.co.nz", "mega.nz", "*.mega.nz",
+          "pixeldrain.com", "*.pixeldrain.com", "send.cm", "*.send.cm", "send.now", "*.send.now",
+          "sendit.sh", "*.sendit.sh", "sendspace.com", "*.sendspace.com", "share.riseup.net",
+          "temp.sh", "tempsend.com", "transfer.sh", "ufile.io", "*.ufile.io",
+          "upload.ee", "*.upload.ee", "we.tl", "wetransfer.com", "*.wetransfer.com",
+          "*.wetransfer.net", "workupload.com"
+        ) OR
+        Esql.origin.domain LIKE (
+          "*.alwaysdata.net", "blogspot.com", "*.blogspot.com", "b-cdn.net", "*.b-cdn.net",
+          "cdnmegafiles.com", "*.cdnmegafiles.com", "infinityfreeapp.com", "*.infinityfreeapp.com",
+          "free.keep.sh", "*.netlify.app", "paste.ee", "publicvm.com", "*.publicvm.com",
+          "*.vercel.app", "*.*.workers.dev"
+        ) OR
+        Esql.origin.domain LIKE (
+          "ar.io", "*.ar.io", "arweave.net", "*.arweave.net", "ic0.app", "*.ic0.app",
+          "icp0.io", "*.icp0.io", "dweb.link", "*.dweb.link", "gateway.pinata.cloud",
+          "ipfs.io", "*.ipfs.io", "mypinata.cloud", "*.mypinata.cloud",
+          "nftstorage.link", "*.nftstorage.link", "storjshare.io", "*.storjshare.io",
+          "web3.storage", "*.web3.storage"
+        )
+      )
+  | EVAL Esql.artifact_path = REPLACE(TO_LOWER(file.path), ":zone.identifier", "")
+  | WHERE Esql.artifact_path LIKE "*.msi"
+) AS download,
+(
+  FROM seq-playground-rmm-process
+  | WHERE host.os.type == "windows" AND
+      MV_CONTAINS(event.type, "start") AND
+      process.name.caseless == "msiexec.exe"
+  | EVAL Esql.artifact_path = process.args
+  | MV_EXPAND Esql.artifact_path
+  | EVAL Esql.artifact_path = REPLACE(TO_LOWER(Esql.artifact_path), ":zone.identifier", "")
+  | WHERE Esql.artifact_path LIKE "*.msi" AND
+      user.id == MEMBER(download, user.id) AND
+      Esql.artifact_path == MEMBER(download, Esql.artifact_path)
+) AS msi_run WITHIN 10m,
+(
+  FROM seq-playground-rmm-file
+  | WHERE event.action == "creation" AND
+      process.name.caseless == "msiexec.exe"
+  | WHERE TO_LOWER(file.name) IN (
+        "acroniscyberprotectconnectagent.exe", "aeroadmin.exe", "anydesk.exe",
+        "apc_admin.exe", "apc_host.exe", "ateraagent.exe", "awesun.exe", "cagservice.exe",
+        "b4-service.exe", "basupsrvc.exe", "bomgar-scc.exe", "remote support.exe",
+        "cloudracmd.exe", "cloudrasd.exe", "cloudraservice.exe", "agentmon.exe",
+        "ltsvc.exe", "ltsvcmon.exe", "lttray.exe", "remotedesktopmanager.exe",
+        "domotz-windows-x64-10.exe", "domotzagent.exe", "dwagsvc.exe", "dwrcc.exe",
+        "dwrcs.exe", "dwrcst.exe", "getscreen.exe", "g2aservice.exe", "gotoassistservice.exe",
+        "gotohttp.exe", "gotoresolveprocesschecker.exe", "gotoresolveremotecontrol.exe",
+        "gotoresolveservice.exe", "gotoresolveterminal.exe", "gotoresolveunattended.exe",
+        "helpwire.exe", "immyagent.exe", "immybot.agent.ephemeral.exe", "immyupdater.exe",
+        "imperoclientsvc.exe", "imperoserversvc.exe", "isllight.exe", "isllightclient.exe",
+        "jumpcloud-agent.exe", "saazapsc.exe", "komari-agent.exe", "komari.exe",
+        "level.exe", "lvagent.exe", "lmi_rescue_srv.exe", "lmi_rescue.exe", "lmiignition.exe",
+        "logmein.exe", "lunixar.exe", "lunixarremote.exe", "lunixarupdater.exe",
+        "manageengine_remote_access_plus.exe", "meshagent.exe", "mikogo-service.exe",
+        "nezha-agent.exe", "ninjarmm-cli.exe", "ninjarmmagent.exe", "ninjarmmagentpatcher.exe",
+        "parsec.exe", "pdq-connect-agent.exe", "pdq-connect-updater.exe", "pservice.exe",
+        "quickassist.exe", "r_server.exe", "radmin.exe", "radmin3.exe", "rserver3.exe",
+        "romserver.exe", "romviewer.exe", "vncserver.exe", "vncviewer.exe", "winvnc.exe",
+        "remotely_agent.exe", "remotely_desktop.exe", "remotepc.exe", "remotepcdesktop.exe",
+        "remotepcservice.exe", "rfusclient.exe", "rutserv.exe", "rutview.exe",
+        "rcclient.exe", "rcservice.exe", "rpcsuite.exe", "rcengmgru.exe", "rcmgrsvc.exe",
+        "remoteview.exe", "rvagent.exe", "rvagtray.exe", "rustdesk.exe",
+        "simplegatewayservice.exe", "simplehelpcustomer.exe", "smpcview.exe", "spclink.exe",
+        "splashtop-streamer.exe", "splashtopsos.exe", "spsrv.exe", "sragent.exe",
+        "srmanager.exe", "srserver.exe", "srservice.exe", "strwinclt.exe", "rmm.agent.exe",
+        "supremo.exe", "supremoservice.exe", "syncro.app.runner.exe", "syncro.installer.exe",
+        "syncro.overmind.service.exe", "syncro.service.exe", "syncrolive.agent.exe",
+        "syncrolive.agent.runner.exe", "syncrolive.service.exe", "tacticalrmm.exe",
+        "tailscale.exe", "tailscaled.exe", "teamviewer_desktop.exe", "teamviewer_service.exe",
+        "teamviewer.exe", "tsclient.exe", "tiagent.exe", "ticlientcore.exe", "tvn.exe",
+        "tvnserver.exe", "tvnviewer.exe", "todesk_service.exe", "toolsiq.exe", "twingate.exe",
+        "velociraptor.exe", "session_win.exe", "za_access.exe", "za_connect.exe",
+        "zaservice.exe", "zmagent.exe", "zohomeeting.exe", "zohotray.exe",
+        "zohours.exe", "zohoursservice.exe"
+      ) OR
+      TO_LOWER(file.name) LIKE (
+        "aa_v*.exe", "aweray_remote*.exe", "fleetdeck_commander*.exe",
+        "connectwisecontrol*.exe", "screenconnect*.exe", "ultraviewer*.exe", "ultravnc*.exe"
+      )
+) AS rmm_drop WITHIN 5m
+| EVAL Esql.execute_time = MEMBER(msi_run, @timestamp),
+    Esql.execute_args = MEMBER(msi_run, process.args),
+    Esql.install_time = MEMBER(rmm_drop, @timestamp),
+    Esql.rmm_file_name = MEMBER(rmm_drop, file.name),
+    Esql.origin_to_execute_s = DATE_DIFF("second", @timestamp, Esql.execute_time),
+    Esql.execute_to_install_s = DATE_DIFF("second", Esql.execute_time, Esql.install_time)

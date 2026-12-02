@@ -25,6 +25,9 @@ final class BlockRecorder {
     private final int maxDoc;
 
     private int block = -1;
+    /** The documents of {@link #block}, so a document inside it can be counted without working out its block. */
+    private int windowStart;
+    private int windowEnd;
     private int blockLength;
     private boolean decided;
     private int evaluated;
@@ -36,6 +39,32 @@ final class BlockRecorder {
         this.states = states;
         this.shift = states.shift();
         this.maxDoc = states.maxDoc();
+    }
+
+    /**
+     * One document was decided. This is what a read of every candidate calls, so a document inside the block being counted
+     * takes a few comparisons and nothing else.
+     */
+    void observe(int doc, boolean matches) {
+        if (doc < windowStart || doc >= windowEnd || doc < reportedTo) {
+            evaluated(doc, doc + 1, matches ? 1 : 0);
+            return;
+        }
+        reportedTo = doc + 1;
+        if (decided) {
+            return;
+        }
+        evaluated++;
+        if (matches) {
+            matched++;
+        }
+        if (matched > 0 && evaluated > matched) {
+            states.set(block, BlockStates.MIXED);
+            decided = true;
+        } else if (evaluated == blockLength) {
+            states.set(block, matched == 0 ? BlockStates.NONE : BlockStates.ALL);
+            decided = true;
+        }
     }
 
     /**
@@ -73,7 +102,9 @@ final class BlockRecorder {
 
     private void enter(int b) {
         block = b;
-        blockLength = states.blockEnd(b) - states.blockStart(b);
+        windowStart = states.blockStart(b);
+        windowEnd = states.blockEnd(b);
+        blockLength = windowEnd - windowStart;
         evaluated = 0;
         matched = 0;
         decided = states.get(b) != BlockStates.UNKNOWN;

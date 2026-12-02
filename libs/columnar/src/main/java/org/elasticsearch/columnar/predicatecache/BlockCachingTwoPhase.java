@@ -99,13 +99,13 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
     @Override
     public boolean matches() throws IOException {
         final int doc = approximation.docID();
-        if (states.get(doc >>> shift) == BlockStates.ALL) {
+        if (approximation.stateOf(doc >>> shift) == BlockStates.ALL) {
             return true;
         }
         // Not a block it can skip over, so the wrapped iterator is on this document.
         assert innerApproximation.docID() == doc;
         final boolean matched = inner.matches();
-        recorder.evaluated(doc, doc + 1, matched ? 1 : 0);
+        recorder.observe(doc, matched);
         return matched;
     }
 
@@ -163,6 +163,13 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
         private final int shift;
         private final int maxDoc;
         private int doc = -1;
+        /**
+         * The state last read for {@link #stateBlock}. A block only moves from unknown to its answer, so a state read
+         * earlier is at worst out of date, which costs a read of a block that has since been decided and never a wrong
+         * answer. Reading it once a block, and not for every document, is what keeps a scan of unknown blocks cheap.
+         */
+        private int stateBlock = -1;
+        private byte state;
 
         Approximation(DocIdSetIterator in, BlockStates states, BlockRecorder recorder) {
             this.in = in;
@@ -175,6 +182,15 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
         @Override
         public int docID() {
             return doc;
+        }
+
+        /** What the cache knew of {@code block} when this last looked, which is read again only when the block changes. */
+        byte stateOf(int block) {
+            if (block != stateBlock) {
+                state = states.get(block);
+                stateBlock = block;
+            }
+            return state;
         }
 
         @Override
@@ -191,19 +207,22 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
                     return doc = NO_MORE_DOCS;
                 }
                 final int block = at >>> shift;
-                final byte state = states.get(block);
-                if (state == BlockStates.NONE) {
+                final byte blockState = stateOf(block);
+                if (blockState == BlockStates.NONE) {
                     at = states.blockEnd(block);
                     continue;
                 }
-                if (state == BlockStates.ALL) {
+                if (blockState == BlockStates.ALL) {
                     return doc = at;
                 }
                 int candidate = in.docID();
                 if (candidate < at) {
                     candidate = in.advance(at);
                     // Everything the wrapped iterator passed over was not one of its candidates, so was decided.
-                    recorder.evaluated(at, candidate == NO_MORE_DOCS ? maxDoc : candidate, 0);
+                    final int passedTo = candidate == NO_MORE_DOCS ? maxDoc : candidate;
+                    if (passedTo > at) {
+                        recorder.evaluated(at, passedTo, 0);
+                    }
                 }
                 // The wrapped iterator knows nothing of a block that is all matches, and may have stepped over one.
                 final int limit = candidate == NO_MORE_DOCS ? maxDoc : candidate;
@@ -215,7 +234,7 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
                     return doc = NO_MORE_DOCS;
                 }
                 final int candidateBlock = candidate >>> shift;
-                if (states.get(candidateBlock) == BlockStates.NONE) {
+                if (stateOf(candidateBlock) == BlockStates.NONE) {
                     at = states.blockEnd(candidateBlock);
                     continue;
                 }

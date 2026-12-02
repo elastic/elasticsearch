@@ -4,7 +4,13 @@
 //
 // Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body).
 //
-// Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "metadata", "values"}]}
+// Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
+//
+// Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
+// "rawValues" if it is a timestamp with a microsecond or nanosecond unit (the exact integers of that unit, which "values" truncates).
+// "nullCount" is the number of nulls that the stream declares, summed over the batches: it is the stream's claim, to be compared to
+// the nulls actually found in "values". The offsets and child lengths of each batch are also checked (apache-arrow doesn't validate
+// them), and the client fails if they aren't consistent. Unlike pyarrow, it doesn't check UTF-8.
 //
 // The output is normalized so that fetch_arrow.py produces exactly the same JSON for the same stream, which
 // lets tests keep a single table of expected values. Keep both scripts in sync. The conventions are:
@@ -67,6 +73,88 @@ function typeName(t) {
   }
 }
 
+function fieldMetadata(field) {
+  return Object.fromEntries(field.metadata ?? []);
+}
+
+function childFields(t) {
+  switch (t.typeId) {
+    case Type.List:
+    case Type.FixedSizeList:
+    case Type.Struct:
+      return t.children;
+    default:
+      return [];
+  }
+}
+
+function describeChild(field) {
+  const description = {
+    name: field.name,
+    type: typeName(field.type),
+    nullable: field.nullable,
+    metadata: fieldMetadata(field),
+  };
+  const children = childFields(field.type);
+  if (children.length > 0) {
+    description.children = children.map(describeChild);
+  }
+  return description;
+}
+
+function hasRawValues(t) {
+  return t.typeId === Type.Timestamp && (t.unit === TimeUnit.MICROSECOND || t.unit === TimeUnit.NANOSECOND);
+}
+
+/** The exact integers of a timestamp column, in its unit, as the vector getter loses the sub-millisecond part. */
+function rawTimestamps(vector) {
+  const result = [];
+  let index = 0;
+  for (const data of vector.data) {
+    // A DataView doesn't require the buffer to be aligned
+    const view = new DataView(data.values.buffer, data.values.byteOffset, data.values.byteLength);
+    for (let i = 0; i < data.length; i++, index++) {
+      result.push(vector.get(index) === null ? null : view.getBigInt64(8 * (data.offset + i), true));
+    }
+  }
+  return result;
+}
+
+/** Checks that offsets are non-decreasing and within the buffer or child they index. */
+function checkOffsets(offsets, length, limit, path) {
+  for (let i = 0; i < length; i++) {
+    if (offsets[i] > offsets[i + 1]) {
+      throw new Error(`Invalid column ${path}: offsets are decreasing at ${i}`);
+    }
+  }
+  if (offsets[0] < 0 || offsets[length] > limit) {
+    throw new Error(`Invalid column ${path}: offsets [${offsets[0]}, ${offsets[length]}] are out of range [0, ${limit}]`);
+  }
+}
+
+/** apache-arrow trusts what it reads: check that the lengths and offsets of a column, and of its children, are consistent. */
+function validate(data, path) {
+  switch (data.type.typeId) {
+    case Type.Utf8:
+    case Type.Binary:
+      checkOffsets(data.valueOffsets, data.length, data.values.length, path);
+      break;
+    case Type.List:
+      checkOffsets(data.valueOffsets, data.length, data.children[0].length, path);
+      break;
+    case Type.Struct:
+      for (const child of data.children) {
+        if (child.length !== data.length) {
+          throw new Error(`Invalid column ${path}: a child has ${child.length} values for ${data.length} rows`);
+        }
+      }
+      break;
+    default:
+      break;
+  }
+  data.children.forEach((child, i) => validate(child, `${path}.${data.type.children[i].name}`));
+}
+
 /**
  * Applies the type-dependent conventions to a (possibly nested) value. apache-arrow returns timestamps as
  * (possibly fractional) epoch milliseconds whatever their unit, and dates as epoch milliseconds.
@@ -124,22 +212,41 @@ async function main() {
   const schema = reader.schema;
   const batches = [];
   const values = schema.fields.map(() => []);
+  const rawValues = schema.fields.map(() => []);
+  const nullCounts = schema.fields.map(() => 0);
   for await (const batch of reader) {
     batches.push(batch.numRows);
     for (let i = 0; i < schema.fields.length; i++) {
-      for (const v of batch.getChildAt(i)) {
+      const vector = batch.getChildAt(i);
+      validate(vector.data[0], schema.fields[i].name);
+      for (const v of vector) {
         values[i].push(normalize(v, schema.fields[i].type));
+      }
+      nullCounts[i] += vector.nullCount;
+      if (hasRawValues(schema.fields[i].type)) {
+        rawValues[i].push(...rawTimestamps(vector));
       }
     }
   }
 
-  const columns = schema.fields.map((field, i) => ({
-    name: field.name,
-    type: typeName(field.type),
-    nullable: field.nullable,
-    metadata: Object.fromEntries(field.metadata ?? []),
-    values: values[i],
-  }));
+  const columns = schema.fields.map((field, i) => {
+    const column = {
+      name: field.name,
+      type: typeName(field.type),
+      nullable: field.nullable,
+      nullCount: nullCounts[i],
+      metadata: fieldMetadata(field),
+      values: values[i],
+    };
+    const children = childFields(field.type);
+    if (children.length > 0) {
+      column.children = children.map(describeChild);
+    }
+    if (hasRawValues(field.type)) {
+      column.rawValues = rawValues[i];
+    }
+    return column;
+  });
   process.stdout.write(JSON.stringify({ batches, columns }, toJson));
 }
 

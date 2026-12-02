@@ -5,7 +5,12 @@ if the request fails or the stream cannot be decoded.
 
 Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body).
 
-Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "metadata", "values"}]}
+Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
+
+Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
+"rawValues" if it is a timestamp with a microsecond or nanosecond unit (the exact integers of that unit, which "values" truncates).
+"nullCount" is the number of nulls that the stream declares, summed over the batches: it is the stream's claim, to be compared to
+the nulls actually found in "values". Each batch is also fully validated (offsets, UTF-8, child lengths), and the client fails if it isn't valid.
 
 The output is normalized so that fetch_arrow.mjs produces exactly the same JSON for the same stream, which
 lets tests keep a single table of expected values. Keep both scripts in sync. The conventions are:
@@ -82,6 +87,44 @@ def type_name(t):
     return "unknown:%s" % t
 
 
+def field_metadata(field):
+    """The metadata of a field, with the extension type keys whether or not the library knows the extension."""
+    metadata = {k.decode(): v.decode() for k, v in (field.metadata or {}).items()}
+    if isinstance(field.type, pa.BaseExtensionType):
+        # pyarrow consumes the extension metadata of the extension types it knows: put it back
+        metadata.setdefault("ARROW:extension:name", field.type.extension_name)
+        # Built-in canonical extension types don't expose their serialized metadata, which is empty for arrow.json
+        metadata.setdefault("ARROW:extension:metadata", "")
+    return metadata
+
+
+def child_fields(t):
+    if isinstance(t, pa.BaseExtensionType):
+        return child_fields(t.storage_type)
+    if pa.types.is_list(t) or pa.types.is_fixed_size_list(t):
+        return [t.value_field]
+    if pa.types.is_struct(t):
+        return [t.field(i) for i in range(t.num_fields)]
+    return []
+
+
+def describe_child(field):
+    description = {
+        "name": field.name,
+        "type": type_name(field.type),
+        "nullable": field.nullable,
+        "metadata": field_metadata(field),
+    }
+    children = child_fields(field.type)
+    if children:
+        description["children"] = [describe_child(c) for c in children]
+    return description
+
+
+def has_raw_values(t):
+    return pa.types.is_timestamp(t) and t.unit in ("us", "ns")
+
+
 def to_millis(value, unit):
     """Converts a timestamp in the given unit to epoch milliseconds, rounding towards negative infinity."""
     if unit == "s":
@@ -149,28 +192,33 @@ def main():
         schema = reader.schema
         batch_sizes = []
         values = [[] for _ in schema]
+        raw_values = [[] for _ in schema]
+        null_counts = [0 for _ in schema]
         for batch in reader:
+            batch.validate(full=True)
             batch_sizes.append(batch.num_rows)
             for i, column in enumerate(batch.columns):
                 values[i].extend(convert(column[row]) for row in range(len(column)))
+                null_counts[i] += column.null_count
+                if has_raw_values(schema.field(i).type):
+                    raw_values[i].extend(number(s.value) if s.is_valid else None for s in column)
 
     columns = []
     for i, field in enumerate(schema):
-        metadata = {k.decode(): v.decode() for k, v in (field.metadata or {}).items()}
-        if isinstance(field.type, pa.BaseExtensionType):
-            # pyarrow consumes the extension metadata of the extension types it knows: put it back
-            metadata.setdefault("ARROW:extension:name", field.type.extension_name)
-            # Built-in canonical extension types don't expose their serialized metadata, which is empty for arrow.json
-            metadata.setdefault("ARROW:extension:metadata", "")
-        columns.append(
-            {
-                "name": field.name,
-                "type": type_name(field.type),
-                "nullable": field.nullable,
-                "metadata": metadata,
-                "values": values[i],
-            }
-        )
+        column = {
+            "name": field.name,
+            "type": type_name(field.type),
+            "nullable": field.nullable,
+            "nullCount": null_counts[i],
+            "metadata": field_metadata(field),
+            "values": values[i],
+        }
+        children = child_fields(field.type)
+        if children:
+            column["children"] = [describe_child(c) for c in children]
+        if has_raw_values(field.type):
+            column["rawValues"] = raw_values[i]
+        columns.append(column)
     json.dump({"batches": batch_sizes, "columns": columns}, sys.stdout, allow_nan=False)
 
 

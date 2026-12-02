@@ -18,5 +18,8 @@
     "metadata": {"elastic:type": "date"},
     "values": [1700000000123, null, -1] },
   { "name": "mv", "type": "list<string>", "nullable": true, "metadata": {"elastic:type": "keyword"},
+    "children": [
+      {"name": "$data$", "type": "string", "nullable": false, "metadata": {"elastic:type": "keyword"}}
+    ],
     "values": [["a", "b"], null, ["c"]] }
 ]

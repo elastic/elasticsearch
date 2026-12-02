@@ -3,6 +3,15 @@
     "type": "struct<scale: int32, sum: double, min: double, max: double, zero: struct<count: int64, threshold: double>, positive: struct<indices: list<int64>, counts: list<int64>>, negative: struct<indices: list<int64>, counts: list<int64>>>",
     "nullable": true,
     "metadata": {"elastic:type": "exponential_histogram"},
+    "children": [
+      {"name": "scale", "type": "int32", "nullable": false, "metadata": {}},
+      {"name": "sum", "type": "double", "nullable": true, "metadata": {}},
+      {"name": "min", "type": "double", "nullable": true, "metadata": {}},
+      {"name": "max", "type": "double", "nullable": true, "metadata": {}},
+      {"name": "zero", "type": "struct<count: int64, threshold: double>", "nullable": false, "metadata": {}, "children": [{"name": "count", "type": "int64", "nullable": false, "metadata": {}}, {"name": "threshold", "type": "double", "nullable": false, "metadata": {}}]},
+      {"name": "positive", "type": "struct<indices: list<int64>, counts: list<int64>>", "nullable": false, "metadata": {}, "children": [{"name": "indices", "type": "list<int64>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "int64", "nullable": false, "metadata": {}}]}, {"name": "counts", "type": "list<int64>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "int64", "nullable": false, "metadata": {}}]}]},
+      {"name": "negative", "type": "struct<indices: list<int64>, counts: list<int64>>", "nullable": false, "metadata": {}, "children": [{"name": "indices", "type": "list<int64>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "int64", "nullable": false, "metadata": {}}]}, {"name": "counts", "type": "list<int64>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "int64", "nullable": false, "metadata": {}}]}]}
+    ],
     "values": [
       { "scale": 2, "sum": 18, "min": -1.1, "max": 2,
         "zero": { "count": 3, "threshold": 0.5 },

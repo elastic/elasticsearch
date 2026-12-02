@@ -87,6 +87,7 @@ a single table of expected values for all languages:
       "name": "i",
       "type": "int32",
       "nullable": true,
+      "nullCount": 0,
       "metadata": { "elastic:type": "integer" },
       "values": [1, 2, 3]
     },
@@ -94,6 +95,7 @@ a single table of expected values for all languages:
       "name": "ip",
       "type": "binary",
       "nullable": true,
+      "nullCount": 1,
       "metadata": { "elastic:type": "ip" },
       "values": [{ "base64": "wKgAAQ==" }, null, { "base64": "IAENuAAAAAAAAQAAAAAAAQ==" }]
     }
@@ -110,14 +112,21 @@ a single table of expected values for all languages:
 | `columns[].name`     | Name of the field. |
 | `columns[].type`     | Arrow type of the field, see [Type names](#type-names). |
 | `columns[].nullable` | Whether the field is nullable. |
+| `columns[].nullCount` | Number of nulls that the stream *declares* for the field, summed over the batches. It is what the stream claims, not what the client counted: tests compare it to the nulls found in `values`. |
 | `columns[].metadata` | Custom metadata of the field (`{}` if none), as a string to string object. Includes `elastic:type`, the exact ES|QL type, and for extension types the `ARROW:extension:name` and `ARROW:extension:metadata` keys. |
 | `columns[].values`   | The values of the field for all rows of all batches, concatenated. A null is `null`. |
+| `columns[].children` | Only for nested types (lists and structs): the child fields, each with `name`, `type`, `nullable`, `metadata`, and its own `children` if it is nested. It shows what `type` doesn't: whether the children are nullable (the element of a list is not), and their metadata. The element of a list is named `$data$`. |
+| `columns[].rawValues` | Only for timestamps of microsecond or nanosecond unit: the exact integers of that unit (as strings when outside of the safe integer range), as `values` is truncated to milliseconds. |
 
 Lists are JSON arrays, structs are JSON objects keyed by field name, and dictionary-encoded values are
 decoded.
 
 If the request or the decoding fails, nothing is printed on stdout: the client prints the error on stderr and
 exits with a non-zero code.
+
+Decoding includes a validation of every batch, as Arrow libraries trust what they read. `pyarrow` runs its full validation
+(`validate(full=True)`: offsets, UTF-8, child lengths). `apache-arrow` has none, so the JavaScript client checks that offsets
+are non-decreasing and within their buffer or child, and that struct children have as many values as their parent. It doesn't check UTF-8.
 
 ### Normalization
 

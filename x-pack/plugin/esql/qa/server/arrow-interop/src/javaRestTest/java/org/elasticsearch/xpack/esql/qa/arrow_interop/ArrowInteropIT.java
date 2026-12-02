@@ -73,6 +73,13 @@ public class ArrowInteropIT extends ESRestTestCase {
     private static final String INDEX = "arrow-interop";
 
     /**
+     * Details that a client reports for some columns only. They are compared only for the columns whose expectations have them,
+     * so that most scenarios don't need to repeat them: {@code children} are the fields of nested types, with their nullability and
+     * metadata, and {@code rawValues} are the exact integers of timestamps that are finer than milliseconds.
+     */
+    private static final List<String> OPTIONAL_DETAILS = List.of("children", "rawValues");
+
+    /**
      * The relay that Testcontainers sets up to expose the node to the containers has an unnamed thread, that is
      * running for the whole JVM and that we can't stop. It is identified by its stack.
      */
@@ -266,10 +273,10 @@ public class ArrowInteropIT extends ESRestTestCase {
             ContentType.parse(client().performRequest(request).getEntity().getContentType().getValue()).getMimeType()
         );
 
-        List<?> expected = (List<?>) parseJson("{\"columns\":" + resource("expected/ip.json") + "}").get("columns");
+        List<?> expected = expectedColumns("ip");
         for (ArrowInteropContainer client : clients()) {
             Map<String, Object> result = fetch(client, "FROM arrow-interop | SORT i | KEEP ip", Map.of(), false);
-            assertEquals("Columns decoded by " + client.language(), expected, result.get("columns"));
+            assertEquals("Columns decoded by " + client.language(), expected, decodedColumns(result, expected, Set.of(), client));
         }
     }
 
@@ -299,7 +306,7 @@ public class ArrowInteropIT extends ESRestTestCase {
             assertEquals("Rows in batches decoded by " + language, docCount, batches.stream().mapToInt(b -> (Integer) b).sum());
 
             // Rows are not sorted, check that every value is there exactly once
-            List<?> columns = (List<?>) result.get("columns");
+            List<?> columns = decodedColumns(result, List.of(), Set.of(), client);
             List<?> values = (List<?>) ((Map<?, ?>) columns.get(0)).get("values");
             assertEquals("Values decoded by " + language, IntStream.range(0, docCount).boxed().collect(toSet()), Set.copyOf(values));
             assertEquals("Values decoded by " + language, docCount, values.size());
@@ -345,14 +352,57 @@ public class ArrowInteropIT extends ESRestTestCase {
      * by {@code "not distinct"} if some values are equal.
      */
     private void assertColumns(String query, String expectedColumns, Set<String> opaque) throws IOException {
-        // Parsed the same way as the clients' output, so that numbers have the same Java types
-        List<?> expected = (List<?>) parseJson("{\"columns\":" + resource("expected/" + expectedColumns + ".json") + "}").get("columns");
-        expected = expected.stream().map(ArrowInteropIT::parseJsonValues).toList();
+        List<?> expected = expectedColumns(expectedColumns);
         for (ArrowInteropContainer client : clients()) {
-            List<?> actual = (List<?>) fetch(client, query).get("columns");
-            actual = actual.stream().map(c -> parseJsonValues(opaqueValues(c, opaque))).toList();
-            assertEquals("Columns decoded by " + client.language(), expected, actual);
+            assertEquals(
+                "Columns decoded by " + client.language(),
+                expected,
+                decodedColumns(fetch(client, query), expected, opaque, client)
+            );
         }
+    }
+
+    /** The expected columns of a scenario, parsed the same way as the clients' output, so that numbers have the same Java types. */
+    private static List<?> expectedColumns(String name) throws IOException {
+        List<?> expected = (List<?>) parseJson("{\"columns\":" + resource("expected/" + name + ".json") + "}").get("columns");
+        return expected.stream().map(ArrowInteropIT::parseJsonValues).toList();
+    }
+
+    /**
+     * The columns that a client decoded, ready to be compared to the expected ones. Before that, it checks what does not depend
+     * on the scenario:
+     * <ul>
+     * <li>every column has as many values as the batches have rows;</li>
+     * <li>the number of nulls that the stream declares for a column is the number of nulls that the client found in its values.</li>
+     * </ul>
+     *
+     * @param expected the expected columns, which tell what optional details to keep
+     * @param opaque names of the columns whose values are not compared, see {@link #assertColumns(String, String, Set)}
+     */
+    private static List<?> decodedColumns(Map<String, Object> result, List<?> expected, Set<String> opaque, ArrowInteropContainer client) {
+        int rows = ((List<?>) result.get("batches")).stream().mapToInt(b -> (Integer) b).sum();
+        List<?> actual = (List<?>) result.get("columns");
+        List<Object> columns = new ArrayList<>(actual.size());
+        for (int i = 0; i < actual.size(); i++) {
+            Map<Object, Object> column = new LinkedHashMap<>((Map<?, ?>) actual.get(i));
+            String description = "Column [" + column.get("name") + "] decoded by " + client.language();
+            List<?> values = (List<?>) column.get("values");
+            assertEquals(description + ": rows in the batches and values", rows, values.size());
+            assertEquals(
+                description + ": nulls declared by the stream and found in the values",
+                values.stream().filter(Objects::isNull).count(),
+                ((Number) column.remove("nullCount")).longValue()
+            );
+
+            Map<?, ?> expectedColumn = i < expected.size() ? (Map<?, ?>) expected.get(i) : Map.of();
+            for (String detail : OPTIONAL_DETAILS) {
+                if (expectedColumn.containsKey(detail) == false) {
+                    column.remove(detail);
+                }
+            }
+            columns.add(parseJsonValues(opaqueValues(column, opaque)));
+        }
+        return columns;
     }
 
     /** Binary values are decoded as {@code {"base64": "..."}}. */

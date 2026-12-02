@@ -492,7 +492,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             List.of(probe.step(), probeSignature.toAttribute()),
             buildFields,
             added,
-            match.grouping() == Joining.NONE
+            match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE
         );
         Expression labels = resultLabels(context, probeLabels, oneLabels);
 

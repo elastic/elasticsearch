@@ -74,6 +74,7 @@ import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.RandomObjects;
 import org.elasticsearch.test.ReachabilityChecker;
 import org.elasticsearch.test.transport.CapturingTransport;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -92,11 +93,9 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
-import java.time.Instant;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -531,7 +530,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testUpdateWithoutSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final InFlightUpdate update = startUpdate(updateRequest(), () -> updatedResult(document, contentType, reachabilityChecker));
 
@@ -547,7 +546,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testUnfilteredSourceUpdateReturnsIndexedBytesWithoutRetainingTheMap() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final UpdateRequest request = updateRequest().fetchSource(true);
         final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
@@ -556,7 +555,7 @@ public class TransportUpdateActionTests extends ESTestCase {
         reachabilityChecker.ensureUnreachable();
         update.completeWithIndex(bulk);
 
-        assertThat(update.awaitResponse().getGetResult().internalSourceRef(), equalTo(document.toBytes(contentType)));
+        assertThat(update.awaitResponse().getGetResult().internalSourceRef(), equalTo(document.bytes()));
     }
 
     /**
@@ -565,7 +564,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testFilteredUpdateReturnsPreBulkSourceWithoutRetainingTheMap() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final UpdateRequest request = filteredUpdateRequest(document);
         final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
@@ -586,7 +585,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testDeleteWithoutSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final InFlightUpdate update = startUpdate(updateRequest(), () -> deletedResult(document, contentType, reachabilityChecker));
 
@@ -602,7 +601,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testDeleteWithSourceDisabledAndIncludesDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final UpdateRequest request = filteredUpdateRequest(document).fetchSource(false);
         final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
@@ -619,7 +618,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testDeleteWithUnfilteredSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final InFlightUpdate update = startUpdate(
             updateRequest().fetchSource(true),
@@ -641,7 +640,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      */
     public void testFilteredDeleteKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
         final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument();
+        final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
         final UpdateRequest request = filteredUpdateRequest(document);
         final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
@@ -674,10 +673,9 @@ public class TransportUpdateActionTests extends ESTestCase {
         // Includes only, excludes only or both. Each is a filtered _source and none changes what the tests expect.
         final boolean withIncludes = randomBoolean();
         final boolean withExcludes = withIncludes == false || randomBoolean();
-        return updateRequest().fetchSource(
-            withIncludes ? document.randomIncludes() : Strings.EMPTY_ARRAY,
-            withExcludes ? document.randomExcludes() : Strings.EMPTY_ARRAY
-        );
+        final String[] includes = withIncludes ? document.randomIncludes() : Strings.EMPTY_ARRAY;
+        final String[] excludes = withExcludes ? document.randomExcludes(includes) : Strings.EMPTY_ARRAY;
+        return updateRequest().fetchSource(includes, excludes);
     }
 
     private static BytesReference sourceBytes(Map<String, Object> source, XContentType contentType) throws IOException {
@@ -707,13 +705,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     private UpdateHelper.Result updatedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
-        try {
-            final IndexRequest indexRequest = new IndexRequest(shardId.getIndexName()).id(docId)
-                .source(document.toBytes(contentType), contentType);
-            return new UpdateHelper.Result(indexRequest, DocWriteResponse.Result.UPDATED, checker.register(document.build()), contentType);
-        } catch (IOException e) {
-            throw new AssertionError(e);
-        }
+        final IndexRequest indexRequest = new IndexRequest(shardId.getIndexName()).id(docId).source(document.bytes(), contentType);
+        return new UpdateHelper.Result(indexRequest, DocWriteResponse.Result.UPDATED, checker.register(document.build()), contentType);
     }
 
     private UpdateHelper.Result deletedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
@@ -861,55 +854,43 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * A document with nested objects, arrays, longs, doubles, an {@link Instant} and keys that aren't in sorted order. The values are
-     * drawn once, and {@link #build()} makes a new, equal map each time so a test can keep a copy without holding the one under test.
+     * A random document with at least two top-level fields. {@link #build()} parses the bytes again to make a new, equal map each time,
+     * so a test can keep a copy without holding the one under test.
      */
     private static final class SampleDocument {
-        private static final List<String> TOP_LEVEL_FIELDS = List.of("zeta", "alpha", "nested", "arr", "mid");
+        private final XContentType contentType;
+        private final BytesReference bytes;
+        private final List<String> topLevelFields;
 
-        private final String zeta = randomAlphaOfLength(8);
-        private final long alpha = randomLong();
-        private final double mid = randomDouble();
-        private final double nestedDouble = randomDouble();
-        private final long nestedLong = randomLong();
-        private final Instant nestedInstant = Instant.ofEpochMilli(randomLongBetween(0, 4_000_000_000_000L));
-        private final List<Long> numbers = randomList(1, 5, ESTestCase::randomLong);
-        private final List<String> tags = randomList(1, 5, () -> randomAlphaOfLength(5));
-
-        Map<String, Object> build() {
-            final Map<String, Object> nestedInner = new LinkedHashMap<>();
-            nestedInner.put("when", nestedInstant);
-            nestedInner.put("count", nestedLong);
-            final Map<String, Object> nested = new LinkedHashMap<>();
-            nested.put("b", new ArrayList<>(numbers));
-            nested.put("a", nestedDouble);
-            nested.put("c", nestedInner);
-            final List<Object> arr = new ArrayList<>();
-            for (int i = 0; i < tags.size(); i++) {
-                final Map<String, Object> element = new LinkedHashMap<>();
-                element.put("tag", tags.get(i));
-                element.put("id", (long) i);
-                arr.add(element);
-            }
-            final Map<String, Object> document = new LinkedHashMap<>();
-            document.put("zeta", zeta);
-            document.put("alpha", alpha);
-            document.put("nested", nested);
-            document.put("arr", arr);
-            document.put("mid", mid);
-            return document;
+        SampleDocument(XContentType contentType) {
+            this.contentType = contentType;
+            this.bytes = RandomObjects.randomSource(random(), contentType, 2);
+            this.topLevelFields = List.copyOf(build().keySet());
         }
 
-        BytesReference toBytes(XContentType contentType) throws IOException {
-            return sourceBytes(build(), contentType);
+        Map<String, Object> build() {
+            return parse(bytes, contentType);
+        }
+
+        BytesReference bytes() {
+            return bytes;
         }
 
         String[] randomIncludes() {
-            return randomNonEmptySubsetOf(TOP_LEVEL_FIELDS).toArray(String[]::new);
+            return randomNonEmptySubsetOf(topLevelFields).toArray(String[]::new);
         }
 
-        String[] randomExcludes() {
-            return new String[] { randomFrom("nested.c", "nested.a", "arr.id") };
+        /**
+         * One field to exclude, chosen so the filter always leaves something and, where it can, so the exclude removes a field. With two or
+         * more includes it takes one of them, leaving the rest. Otherwise it takes a field that isn't included, because excluding the only
+         * include would leave nothing.
+         */
+        String[] randomExcludes(String[] includes) {
+            final List<String> included = Arrays.asList(includes);
+            final List<String> candidates = included.size() > 1
+                ? included
+                : topLevelFields.stream().filter(field -> included.contains(field) == false).toList();
+            return candidates.isEmpty() ? Strings.EMPTY_ARRAY : new String[] { randomFrom(candidates) };
         }
     }
 }

@@ -31,9 +31,9 @@ import java.util.Arrays;
  * {@link org.apache.lucene.index.memory.MemoryIndex}, and a plain {@link FuzzyQuery} rebuilds its automata on every
  * rewrite. Lucene avoids keeping automata on the query because query caches use queries as keys. That doesn't apply
  * here: {@link org.apache.lucene.index.memory.MemoryIndex#createSearcher} disables the query cache, and the query
- * lives only as long as the evaluator factory. No circuit breaker accounts for the automata. Instead,
- * {@link RuntimeSearch#prebuildFuzzyAutomata} keeps the {@link #ramBytesUsed} of all prebuilt clauses in a compiled
- * query under a fixed budget and leaves the rest as plain {@link FuzzyQuery}s.
+ * lives only as long as the evaluator factory. {@link RuntimeSearch#prebuildFuzzyAutomata} keeps the
+ * {@link #ramBytesUsed} of all prebuilt clauses in a compiled query under a fixed budget and leaves the rest as plain
+ * {@link FuzzyQuery}s, and {@link MemoryChargingEvaluatorFactory} charges the circuit breaker for the compiled query.
  * <p>
  * One instance serves the evaluators of every driver created from the same evaluator factory. That is safe because
  * the terms enum only reads the automata. {@link CompiledAutomaton#floor} writes to scratch state inside the

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.planner;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -48,6 +49,11 @@ import java.util.stream.Collectors;
  * is created with {@code lenientFields}, such names resolve to an empty set instead, so the referencing clause becomes a
  * match-none query rather than failing; implicit HIGHLIGHT queries borrowed from an upstream WHERE use this. Direct
  * {@link #getFieldType} lookups return {@code null} for unmapped names, as required by the base contract.
+ *
+ * <p>No request breaker exists where these contexts are created. A context from {@link #createRecordingQueryMemory}
+ * records the bytes that building a query charges instead: {@link #getQueryConstructionMemoryUsed} returns them, and
+ * the caller that keeps the query charges a real breaker for as long as it holds the query. The other contexts account
+ * for nothing.
  */
 public final class RuntimeSearchExecutionContext extends SearchExecutionContext {
 
@@ -72,6 +78,19 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
 
     public static RuntimeSearchExecutionContext create(List<String> fieldNames, NamedAnalyzer searchAnalyzer) {
         return create(fieldNames, searchAnalyzer, false);
+    }
+
+    /**
+     * Like {@link #create(List, NamedAnalyzer)}, and {@link #getQueryConstructionMemoryUsed} returns the bytes that
+     * building queries with the context charged. A context with a breaker builds regexp and wildcard clauses as
+     * different query classes, which is why recording is not the default.
+     */
+    public static RuntimeSearchExecutionContext createRecordingQueryMemory(List<String> fieldNames, NamedAnalyzer searchAnalyzer) {
+        Map<String, NamedAnalyzer> fieldAnalyzers = new LinkedHashMap<>();
+        for (String name : fieldNames) {
+            fieldAnalyzers.put(name, searchAnalyzer);
+        }
+        return create(fieldAnalyzers, Map.of(), false, true);
     }
 
     /**
@@ -102,6 +121,15 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         Map<String, NamedAnalyzer> extraAnalyzers,
         boolean lenientFields
     ) {
+        return create(fieldAnalyzers, extraAnalyzers, lenientFields, false);
+    }
+
+    private static RuntimeSearchExecutionContext create(
+        Map<String, NamedAnalyzer> fieldAnalyzers,
+        Map<String, NamedAnalyzer> extraAnalyzers,
+        boolean lenientFields,
+        boolean recordQueryMemory
+    ) {
         Map<String, MappedFieldType> fields = new LinkedHashMap<>();
         Map<String, NamedAnalyzer> analyzers = new LinkedHashMap<>();
         fieldAnalyzers.forEach((name, analyzer) -> {
@@ -115,7 +143,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         if (fieldAnalyzers.isEmpty() == false) {
             analyzers.putIfAbsent(DEFAULT_ANALYZER_KEY, fieldAnalyzers.values().iterator().next());
         }
-        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields);
+        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields, recordQueryMemory);
     }
 
     private static IndexSettings syntheticIndexSettings() {
@@ -130,7 +158,12 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         return new IndexSettings(meta, Settings.EMPTY);
     }
 
-    private RuntimeSearchExecutionContext(Map<String, MappedFieldType> fields, IndexAnalyzers indexAnalyzers, boolean lenientFields) {
+    private RuntimeSearchExecutionContext(
+        Map<String, MappedFieldType> fields,
+        IndexAnalyzers indexAnalyzers,
+        boolean lenientFields,
+        boolean recordQueryMemory
+    ) {
         super(
             0,                              // shardId
             0,                              // shardRequestIndex
@@ -153,7 +186,9 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
             Map.of(),                       // runtimeMappings
             null,                           // requestSize
             MapperMetrics.NOOP,
-            SHARD_SEARCH_STATS
+            SHARD_SEARCH_STATS,
+            // never trips; with a breaker present, the context records what addCircuitBreakerMemory is given
+            recordQueryMemory ? new NoopCircuitBreaker("esql_runtime_search") : null
         );
         this.fields = fields;
         this.indexAnalyzers = indexAnalyzers;

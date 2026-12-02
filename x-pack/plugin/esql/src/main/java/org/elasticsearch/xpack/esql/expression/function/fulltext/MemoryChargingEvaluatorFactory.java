@@ -1,0 +1,114 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.expression.function.fulltext;
+
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
+
+/**
+ * Accounts for memory that an evaluator factory holds for all of its evaluators, such as a compiled Lucene query, in
+ * the request circuit breaker. A factory can't be closed, so the charge follows its evaluators: the bytes are charged
+ * when the first evaluator is created and released when the last one is closed. Drivers that share the factory charge
+ * the bytes once.
+ * <p>
+ * The charge goes to the breaker of the parent block factory, which all drivers of a request share. A driver's own
+ * breaker is local to its thread, and the evaluator that releases the charge can belong to a different driver than the
+ * one that took it.
+ */
+final class MemoryChargingEvaluatorFactory implements ExpressionEvaluator.Factory {
+    static final String LABEL = "esql_runtime_search";
+
+    private final ExpressionEvaluator.Factory delegate;
+    private final long bytes;
+
+    /** The breaker holding the charge, or {@code null} while no evaluator is open. Guarded by {@code this}. */
+    private CircuitBreaker charged;
+    /** Guarded by {@code this}. */
+    private int openEvaluators;
+
+    MemoryChargingEvaluatorFactory(ExpressionEvaluator.Factory delegate, long bytes) {
+        this.delegate = delegate;
+        this.bytes = bytes;
+    }
+
+    /** The factory whose memory this one accounts for. */
+    ExpressionEvaluator.Factory delegate() {
+        return delegate;
+    }
+
+    @Override
+    public ExpressionEvaluator get(DriverContext context) {
+        Releasable charge = acquire(context.blockFactory().parent().breaker());
+        boolean success = false;
+        try {
+            ExpressionEvaluator evaluator = new ChargedEvaluator(delegate.get(context), charge);
+            success = true;
+            return evaluator;
+        } finally {
+            if (success == false) {
+                charge.close();
+            }
+        }
+    }
+
+    private synchronized Releasable acquire(CircuitBreaker breaker) {
+        if (openEvaluators == 0) {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
+            charged = breaker;
+        }
+        openEvaluators++;
+        return Releasables.releaseOnce(this::release);
+    }
+
+    private synchronized void release() {
+        if (--openEvaluators == 0) {
+            charged.addWithoutBreaking(-bytes, LABEL);
+            charged = null;
+        }
+    }
+
+    @Override
+    public boolean eagerEvalSafeInLazy() {
+        return delegate.eagerEvalSafeInLazy();
+    }
+
+    @Override
+    public String toString() {
+        return delegate.toString();
+    }
+
+    private record ChargedEvaluator(ExpressionEvaluator delegate, Releasable charge) implements ExpressionEvaluator {
+        private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(ChargedEvaluator.class);
+
+        @Override
+        public Block eval(Page page) {
+            return delegate.eval(page);
+        }
+
+        @Override
+        public long baseRamBytesUsed() {
+            return BASE_RAM_BYTES_USED + delegate.baseRamBytesUsed();
+        }
+
+        @Override
+        public void close() {
+            Releasables.closeExpectNoException(delegate, charge);
+        }
+
+        @Override
+        public String toString() {
+            return delegate.toString();
+        }
+    }
+}

@@ -293,7 +293,7 @@ public class PrebuiltFuzzyQueryTests extends ESTestCase {
         Query compiled = RuntimeSearch.compileQuery(
             new MatchQuery(Source.EMPTY, RuntimeSearch.CONTENT_FIELD, "brwon foxx", options),
             Lucene.STANDARD_ANALYZER
-        );
+        ).query();
         List<FuzzyQuery> leaves = fuzzyLeaves(compiled);
         assertEquals(2, leaves.size());
         assertThat(leaves, everyItem(instanceOf(PrebuiltFuzzyQuery.class)));

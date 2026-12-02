@@ -416,7 +416,10 @@ public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvalu
      */
     public void testTextWithOptionsUsesLuceneQueryEvaluator() {
         Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, mapOptions("operator", "AND"));
-        assertThat(match.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class));
+        assertThat(
+            asInstanceOf(MemoryChargingEvaluatorFactory.class, match.toEvaluator(toEvaluator())).delegate(),
+            instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class)
+        );
     }
 
     // ---- text with options: Lucene-query evaluator path ----

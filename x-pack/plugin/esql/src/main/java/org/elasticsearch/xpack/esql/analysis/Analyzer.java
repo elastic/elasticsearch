@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
+import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
@@ -164,6 +165,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.ResolvedInference;
+import org.elasticsearch.xpack.esql.into.IntoDestinations;
+import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TranslateTimeSeriesAggregate;
@@ -366,6 +369,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // Must be after ResolveRefs: derivation reads the resolved child output and the resolved upstream WHERE predicates.
                 new ResolveHighlight(),
                 new ImplicitCasting(),
+                // After ImplicitCasting, so the values of an IN are already cast when the condition is type checked.
+                new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
                 // Applies ResolveUnmapped, and reads from a value what neither a column nor a source answered
@@ -378,7 +383,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 "Finish Analysis",
                 Limiter.ONCE,
                 new BindNestedAny(),
+                // Once the casting rules of the resolution have had their chance, a condition with an "Any" parameter that still
+                // doesn't type check is given the type error it would have for any value of the parameter.
+                ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
+                new RejectCollisionsPolicyIntoDataStream(),
                 new ResolveDescribe(),
                 new DetermineUnmappedFieldsToKeep(),
                 new ResolveImplicitTimeSeriesIdentityGrouping(),
@@ -564,6 +573,32 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             throw new VerificationException(failures);
         }
         return plan;
+    }
+
+    /**
+     * Rejects a collisions policy other than {@code abort} on a data stream. {@code replace} cannot write there, as the bulk refuses
+     * any request but a create, and {@code keep} only sees an existing id in the index that the write goes to, which a rollover changes.
+     */
+    private static class RejectCollisionsPolicyIntoDataStream extends ParameterizedAnalyzerRule<Into, AnalyzerContext> {
+
+        public static final String MSG = "INTO collisions [{}] is not supported on data stream [{}]";
+
+        @Override
+        protected boolean skipResolved() {
+            return false;
+        }
+
+        @Override
+        protected LogicalPlan rule(Into into, AnalyzerContext context) {
+            Collisions collisions = into.options().collisions();
+            if (collisions == Collisions.ABORT || context.projectMetadata() == null) {
+                return into;
+            }
+            if (IntoDestinations.writesToDataStream(context.projectMetadata(), into.destination())) {
+                throw new VerificationException(List.of(Failure.fail(into, MSG, collisions.optionValue(), into.destination())));
+            }
+            return into;
+        }
     }
 
     /**
@@ -4340,6 +4375,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
         plan.forEachDown(p -> FeatureMetric.set(p, b));
         return b;
+    }
+
+    /**
+     * The {@code IN} with its string literals cast to the type of its value, as the implicit casting of the analysis does it, for the
+     * rules that need to know what an {@code IN} is once the analysis has cast it. A literal that can't be cast is an
+     * {@link UnresolvedAttribute} with the reason. The {@code IN} is returned as it is when there is nothing to cast.
+     */
+    public static Expression castInValues(In in, Configuration configuration) {
+        return ImplicitCasting.processIn(in, configuration);
     }
 
     /**

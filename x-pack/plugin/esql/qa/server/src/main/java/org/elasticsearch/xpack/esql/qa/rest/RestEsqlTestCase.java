@@ -171,6 +171,11 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
             return this;
         }
 
+        public RequestObjectBuilder settings(String rawSettings) throws IOException {
+            builder.rawField("settings", new BytesArray(rawSettings).streamInput(), XContentType.JSON);
+            return this;
+        }
+
         public RequestObjectBuilder timeZone(ZoneId zoneId) throws IOException {
             return timeZone(zoneId.toString());
         }
@@ -277,7 +282,7 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
 
     public void testGetAnswer() throws IOException {
         Map<String, Object> answer = runEsql(requestObjectBuilder().query("row a = 1, b = 2"));
-        assertEquals(15, answer.size());
+        assertEquals(18, answer.size());
         assertThat(((Integer) answer.get("took")).intValue(), greaterThanOrEqualTo(0));
         Map<String, String> colA = Map.of("name", "a", "type", "integer");
         Map<String, String> colB = Map.of("name", "b", "type", "integer");
@@ -293,6 +298,9 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
                 .entry("read_cpu_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("cpu_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("driver_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_load_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_cpu_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("search_waiting_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("columns", List.of(colA, colB))
                 .entry("values", List.of(List.of(1, 2)))
                 .entry("completion_time_in_millis", greaterThan(0L))
@@ -1559,8 +1567,7 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
     public static Map<String, Object> runEsqlStreaming(
         RequestObjectBuilder requestObject,
         AssertWarnings assertWarnings,
-        boolean dropNullColumns,
-        int batchSize
+        boolean dropNullColumns
     ) throws Exception {
         requestObject.build();
         HttpEntity entity;
@@ -1570,7 +1577,6 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
             entity = new NByteArrayEntity(bos.toByteArray(), ContentType.create(mediaType));
         }
         List<String> params = new ArrayList<>();
-        params.add("batch_size=" + batchSize);
         params.add("drop_null_columns=" + dropNullColumns);
         params.add("error_trace=true");
         if (requestObject.allowPartialResults != null) {
@@ -1597,7 +1603,7 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
             );
         }
 
-        Map<String, Object> header = outcome.lines().get(0);
+        Map<String, Object> header = EsqlStreamTestUtils.asObject(outcome.lines().get(0));
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> columns = (List<Map<String, Object>>) header.get("columns");
         @SuppressWarnings("unchecked")
@@ -1636,6 +1642,9 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
         Map<String, Object> result = new HashMap<>(footer);
         result.remove("status");
         result.remove("warnings");
+        // streaming-only footer fields; a sync answer doesn't have them
+        result.remove("complete");
+        result.remove("next_offset");
         result.put("columns", resultColumns);
         result.put("values", resultRows);
 

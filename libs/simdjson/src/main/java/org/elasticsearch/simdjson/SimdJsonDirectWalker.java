@@ -11,6 +11,7 @@ package org.elasticsearch.simdjson;
 
 import org.elasticsearch.simdjson.internal.fieldnames.FieldNameHash;
 import org.elasticsearch.simdjson.internal.fieldnames.FieldNameLookup;
+import org.elasticsearch.simdjson.internal.fieldnames.FieldNamePredictor;
 import org.elasticsearch.simdjson.internal.parsers.BitIndexes;
 import org.elasticsearch.simdjson.internal.parsers.DoubleParser;
 import org.elasticsearch.simdjson.internal.parsers.StringParser;
@@ -28,8 +29,8 @@ import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.isStruc
  * {@link SimdJsonParser} and emits events to a {@link JsonDocumentHandler}, without
  * building an intermediate representation.
  *
- * <p>Strings go from the source buffer directly into the name cache or as raw byte slices
- * to the handler; numbers are parsed inline.
+ * <p>Field names go from the source buffer directly into the name cache. String values go to the
+ * handler unread, as {@link Utf8Value}s bounded by the next structural index; numbers are parsed inline.
  *
  * <p>Field name resolution uses a {@link FieldNameLookup} which freezes into a
  * compact hash table after the first document. Lookups use a prefix-8 fast
@@ -60,7 +61,15 @@ public final class SimdJsonDirectWalker {
     private static final int DEFAULT_MAX_DEPTH = 64;
 
     private final FieldNameLookup nameCache;
+    private final FieldNamePredictor namePredictor = new FieldNamePredictor();
     private final StringParser stringParser = new StringParser();
+    /**
+     * Once the explicit exponent has this many or more accumulated, further digits are ignored: any exponent of
+     * this magnitude overflows or underflows binary64 whatever the mantissa is, and stopping here keeps the
+     * accumulator from wrapping {@code long}, which would turn {@code 1e18446744073709551617} into {@code 10.0}.
+     */
+    private static final long MAX_EXPONENT_ACCUMULATOR = 1_000_000_000_000_000L;
+
     private final DoubleParser doubleParser = new DoubleParser();
     private final int maxDepth;
     private byte[] stringBuf = new byte[4096];
@@ -87,6 +96,10 @@ public final class SimdJsonDirectWalker {
      * which are absolute offsets into {@code buffer}. The document does not need to start at
      * offset 0.
      *
+     * <p>String values and array elements are handed to the handler unread
+     * ({@link JsonDocumentHandler#rawStringField}, {@link JsonDocumentHandler#rawArrayElemString}): a malformed escape
+     * in one is reported by {@link Utf8Value#copyTo}, so during the walk only if the handler copies the value then.
+     *
      * @param buffer the contiguous byte buffer containing the JSON data
      * @param parser the batch parser with a prepared document window
      * @param handler receives parsed JSON events
@@ -109,7 +122,7 @@ public final class SimdJsonDirectWalker {
         try {
             walkDocumentBody(buffer, bitIndexes, handler);
         } catch (ArrayIndexOutOfBoundsException e) {
-            // Scalar scanning (numbers, literals, strings, escaped names) trusts that a well-formed
+            // Scalar scanning (numbers, literals, field names) trusts that a well-formed
             // document is terminated by a structural character, and so reads without bounds checks
             // beyond the value. A truncated document that ends exactly at the end of the buffer
             // violates that and runs off the array. Checking on every byte would cost the hot path,
@@ -119,6 +132,7 @@ public final class SimdJsonDirectWalker {
     }
 
     private void walkDocumentBody(byte[] buffer, BitIndexes bitIndexes, JsonDocumentHandler handler) {
+        namePredictor.beginDocument();
         if (bitIndexes.isEnd()) {
             throw new JsonParsingException("No structural element found.");
         }
@@ -162,6 +176,7 @@ public final class SimdJsonDirectWalker {
      */
     public void releaseNames() {
         nameCache.release();
+        namePredictor.clear();
     }
 
     private void walkObject(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
@@ -204,17 +219,7 @@ public final class SimdJsonDirectWalker {
                         walkArray(buffer, bi, handler);
                         handler.endArray();
                     }
-                    case '"' -> {
-                        int len = stringParser.scanUnescapedLength(buffer, valIdx);
-                        if (len >= 0) {
-                            handler.stringField(fieldName, buffer, valIdx + 1, len);
-                        } else {
-                            int rawLen = scalarStringLength(buffer, valIdx + 1);
-                            byte[] unescaped = new byte[rawLen + StringParser.DESTINATION_PADDING];
-                            int parsed = stringParser.parseString(buffer, valIdx, unescaped);
-                            handler.stringField(fieldName, unescaped, 0, parsed);
-                        }
-                    }
+                    case '"' -> handler.rawStringField(fieldName, rawString(buffer, valIdx, bi.peek()));
                     case 't' -> {
                         validateTrue(buffer, valIdx);
                         handler.booleanField(fieldName, true, buffer, valIdx, 4);
@@ -258,17 +263,7 @@ public final class SimdJsonDirectWalker {
             byte b = buffer[idx];
 
             switch (b) {
-                case '"' -> {
-                    int len = stringParser.scanUnescapedLength(buffer, idx);
-                    if (len >= 0) {
-                        handler.arrayElemString(buffer, idx + 1, len);
-                    } else {
-                        int rawLen = scalarStringLength(buffer, idx + 1);
-                        byte[] unescaped = new byte[rawLen + StringParser.DESTINATION_PADDING];
-                        int parsed = stringParser.parseString(buffer, idx, unescaped);
-                        handler.arrayElemString(unescaped, 0, parsed);
-                    }
-                }
+                case '"' -> handler.rawArrayElemString(rawString(buffer, idx, bi.peek()));
                 case 't' -> {
                     validateTrue(buffer, idx);
                     handler.arrayElemBoolean(true);
@@ -326,7 +321,7 @@ public final class SimdJsonDirectWalker {
             boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
             String fieldName;
             if (keyEscaped) {
-                int parsed = stringParser.parseString(buffer, keyIdx, ensureStringBuf(keyLen));
+                int parsed = stringParser.parseFieldName(buffer, keyIdx, ensureStringBuf(keyLen));
                 fieldName = new String(stringBuf, 0, parsed, StandardCharsets.UTF_8);
             } else {
                 fieldName = new String(buffer, keyStart, keyLen, StandardCharsets.UTF_8);
@@ -341,17 +336,7 @@ public final class SimdJsonDirectWalker {
             byte valByte = buffer[valIdx];
 
             switch (valByte) {
-                case '"' -> {
-                    int len = stringParser.scanUnescapedLength(buffer, valIdx);
-                    if (len >= 0) {
-                        handler.stringField(fieldName, buffer, valIdx + 1, len);
-                    } else {
-                        int rawLen = scalarStringLength(buffer, valIdx + 1);
-                        byte[] unescaped = new byte[rawLen + StringParser.DESTINATION_PADDING];
-                        int parsed = stringParser.parseString(buffer, valIdx, unescaped);
-                        handler.stringField(fieldName, unescaped, 0, parsed);
-                    }
-                }
+                case '"' -> handler.rawStringField(fieldName, rawString(buffer, valIdx, bi.peek()));
                 case 't' -> {
                     validateTrue(buffer, valIdx);
                     handler.booleanField(fieldName, true, buffer, valIdx, 4);
@@ -430,7 +415,7 @@ public final class SimdJsonDirectWalker {
         // path above adds no extra cost for them.
         long word = (long) LONG_LE.get(buffer, pos);
         long t = word - 0x3030303030303030L;
-        long mask = t & 0xF0F0F0F0F0F0F0F0L;
+        long mask = nonDigitBytes(t);
 
         if ((mask & 0xFFL) == 0) { // byte 0 (c0) is a digit, as it must be for a valid number
             if ((mask & 0xFF00L) != 0) { // byte 1 (c1) is not a digit
@@ -469,7 +454,7 @@ public final class SimdJsonDirectWalker {
             while (pos <= loopBound) {
                 long word2 = (long) LONG_LE.get(buffer, pos);
                 long t2 = word2 - 0x3030303030303030L;
-                if ((t2 & 0xF0F0F0F0F0F0F0F0L) != 0) {
+                if (nonDigitBytes(t2) != 0) {
                     break;
                 }
                 digits = digits * 100_000_000L + parse8Digits(t2);
@@ -591,7 +576,7 @@ public final class SimdJsonDirectWalker {
         while (pos <= loopBound) {
             long word = (long) LONG_LE.get(buffer, pos);
             long t = word - 0x3030303030303030L;
-            if ((t & 0xF0F0F0F0F0F0F0F0L) != 0) {
+            if (nonDigitBytes(t) != 0) {
                 // Not all 8 bytes are digits — parse the leading digits from this word scalar
                 break;
             }
@@ -653,6 +638,14 @@ public final class SimdJsonDirectWalker {
         long val = negative ? -digits : digits;
         boolean fitsInt = val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE;
         handler.longField(fieldName, val, fitsInt, buffer, idx, len);
+    }
+
+    /**
+     * Sets the high bit of each byte of {@code t} (8 input bytes minus {@code 0x30}) that is not a digit.
+     * Only the lowest set byte is reliable. Unlike {@code t & 0xF0F0...}, this rejects {@code ':'}..{@code '?'}.
+     */
+    private static long nonDigitBytes(long t) {
+        return ((t + 0x7676767676767676L) | t) & 0x8080808080808080L;
     }
 
     /**
@@ -719,7 +712,9 @@ public final class SimdJsonDirectWalker {
             long exp = 0;
             byte ch = buffer[pos];
             while (ch >= '0' && ch <= '9') {
-                exp = exp * 10 + (ch - '0');
+                if (exp < MAX_EXPONENT_ACCUMULATOR) {
+                    exp = exp * 10 + (ch - '0');
+                }
                 ch = buffer[++pos];
             }
             if (pos == expStart) {
@@ -752,7 +747,7 @@ public final class SimdJsonDirectWalker {
         // load; see the comment there.
         long word = (long) LONG_LE.get(buffer, pos);
         long t = word - 0x3030303030303030L;
-        long mask = t & 0xF0F0F0F0F0F0F0F0L;
+        long mask = nonDigitBytes(t);
 
         if ((mask & 0xFFL) == 0) { // byte 0 (c0) is a digit, as it must be for a valid number
             if ((mask & 0xFF00L) != 0) { // byte 1 (c1) is not a digit
@@ -790,7 +785,7 @@ public final class SimdJsonDirectWalker {
             while (pos <= loopBound) {
                 long word2 = (long) LONG_LE.get(buffer, pos);
                 long t2 = word2 - 0x3030303030303030L;
-                if ((t2 & 0xF0F0F0F0F0F0F0F0L) != 0) {
+                if (nonDigitBytes(t2) != 0) {
                     break;
                 }
                 digits = digits * 100_000_000L + parse8Digits(t2);
@@ -831,7 +826,7 @@ public final class SimdJsonDirectWalker {
         while (pos <= loopBound) {
             long word = (long) LONG_LE.get(buffer, pos);
             long t = word - 0x3030303030303030L;
-            if ((t & 0xF0F0F0F0F0F0F0F0L) != 0) {
+            if (nonDigitBytes(t) != 0) {
                 break;
             }
             digits = digits * 100_000_000L + parse8Digits(t);
@@ -904,7 +899,9 @@ public final class SimdJsonDirectWalker {
             long exp = 0;
             byte ch = buffer[pos];
             while (ch >= '0' && ch <= '9') {
-                exp = exp * 10 + (ch - '0');
+                if (exp < MAX_EXPONENT_ACCUMULATOR) {
+                    exp = exp * 10 + (ch - '0');
+                }
                 ch = buffer[++pos];
             }
             if (pos == expStart) {
@@ -955,7 +952,28 @@ public final class SimdJsonDirectWalker {
     private static final long HI_BITS = 0x8080808080808080L;
     private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
+    /**
+     * Resolves the object key whose opening quote is at {@code quoteIdx}, from {@link #namePredictor}
+     * if it anticipates the key, otherwise by scan, hash and table lookup.
+     */
     private String resolveFieldName(byte[] buffer, int quoteIdx) {
+        String predicted = namePredictor.predict(buffer, quoteIdx + 1);
+        if (predicted != null) {
+            return predicted;
+        }
+        return resolveFieldNameUncached(buffer, quoteIdx);
+    }
+
+    /**
+     * Hands a name just resolved from the plain bytes {@code buffer[start, start + len)} to the predictor.
+     * Names with escapes never get here, so what is remembered is always exactly the bytes in the buffer.
+     */
+    private String remember(String name, byte[] buffer, int start, int len) {
+        namePredictor.learn(name, buffer, start, len);
+        return name;
+    }
+
+    private String resolveFieldNameUncached(byte[] buffer, int quoteIdx) {
         int start = quoteIdx + 1;
         int pos = start;
         int loopBound = buffer.length - 8;
@@ -975,7 +993,7 @@ public final class SimdJsonDirectWalker {
                 int h = FieldNameHash.hashWord(word, len);
                 long pfx = FieldNameHash.maskWord(word, len);
                 String s = nameCache.lookup(buffer, start, len, h, pfx);
-                return s != null ? s : nameCache.insert(buffer, start, len, h);
+                return remember(s != null ? s : nameCache.insert(buffer, start, len, h), buffer, start, len);
             }
             pos = start + 8;
             while (pos <= loopBound) {
@@ -992,7 +1010,7 @@ public final class SimdJsonDirectWalker {
                     int len = (pos - start) + (Long.numberOfTrailingZeros(qh) >>> 3);
                     int h = FieldNameHash.hashName(buffer, start, len);
                     String s = nameCache.lookup(buffer, start, len, h);
-                    return s != null ? s : nameCache.insert(buffer, start, len, h);
+                    return remember(s != null ? s : nameCache.insert(buffer, start, len, h), buffer, start, len);
                 }
                 pos += 8;
             }
@@ -1007,7 +1025,7 @@ public final class SimdJsonDirectWalker {
             if (buffer[end] == '\\') end += 2;
             else end++;
         }
-        int parsed = stringParser.parseString(buffer, quoteIdx, ensureStringBuf(end - start));
+        int parsed = stringParser.parseFieldName(buffer, quoteIdx, ensureStringBuf(end - start));
         int h = FieldNameHash.hashName(stringBuf, 0, parsed);
         String s = nameCache.lookup(stringBuf, 0, parsed, h);
         return s != null ? s : nameCache.insert(stringBuf, 0, parsed, h);
@@ -1021,7 +1039,7 @@ public final class SimdJsonDirectWalker {
                 int len = pos - start;
                 int h = FieldNameHash.hashName(buffer, start, len);
                 String s = nameCache.lookup(buffer, start, len, h);
-                return s != null ? s : nameCache.insert(buffer, start, len, h);
+                return remember(s != null ? s : nameCache.insert(buffer, start, len, h), buffer, start, len);
             }
             if (b == '\\') {
                 return resolveEscapedFieldName(buffer, quoteIdx, start);
@@ -1033,6 +1051,22 @@ public final class SimdJsonDirectWalker {
     // ------------------------------------------------------------------
     // String helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Wraps the string value opening at {@code valIdx} without reading it. {@code nextStructural} is the index of
+     * the structural character after the string (the {@code ,}, {@code }} or {@code ]} following the closing quote), so
+     * {@code nextStructural - valIdx - 2} bounds its raw and therefore its unescaped length.
+     */
+    private static Utf8Value rawString(byte[] buffer, int valIdx, int nextStructural) {
+        int maxLength = nextStructural - valIdx - 2;
+        if (maxLength < 0) {
+            // nextStructural is the sentinel after the document's window, which points before the string: the document ends
+            // inside it, and its closing quote is in a later document of the batch stage 1 ran over.
+            // We reject it before a handler that copies the value is given a negative bound.
+            throw new JsonParsingException("Unexpected end of document");
+        }
+        return new RawJsonUtf8Value(buffer, valIdx, maxLength);
+    }
 
     private static int scalarStringLength(byte[] buffer, int start) {
         int i = start;
@@ -1054,8 +1088,8 @@ public final class SimdJsonDirectWalker {
      * A scratch buffer for unescaping values whose consumer copies the bytes out before the next call.
      */
     private byte[] ensureStringBuf(int minLen) {
-        if (stringBuf.length < minLen + StringParser.DESTINATION_PADDING) {
-            stringBuf = new byte[minLen + StringParser.DESTINATION_PADDING];
+        if (stringBuf.length < minLen + SimdJsonSupport.DESTINATION_PADDING) {
+            stringBuf = new byte[minLen + SimdJsonSupport.DESTINATION_PADDING];
         }
         return stringBuf;
     }

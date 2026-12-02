@@ -61,6 +61,7 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
@@ -75,6 +76,9 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.RandomObjects;
 import org.elasticsearch.test.client.NoOpNodeClient;
@@ -112,6 +116,7 @@ import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.greaterThan;
@@ -132,29 +137,44 @@ public class BulkOperationTests extends ESTestCase {
     private final String fsRolloverDataStreamName = "my_failure_store_to_be_rolled_over_data_stream";
     private final String fsBySettingsDataStreamName = "my_failure_store_enabled_by_setting_data_stream";
 
+    /** Backing index settings (as {@link DataStreamTestHelper} builds them) that opt in to x-content batch encoding. */
+    private static Settings.Builder batchIndexingBackingSettings() {
+        return settings(IndexVersion.current()).put("index.hidden", true).put(IndexSettings.BATCH_INDEXING.getKey(), true);
+    }
+
     private final IndexMetadata indexMetadata = IndexMetadata.builder(indexName)
         .settings(
             Settings.builder()
                 .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2)
                 .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                 .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                // x-content batch encoding is per-index; opt in so the batch-mode tests exercise it
+                .put(IndexSettings.BATCH_INDEXING.getKey(), true)
                 .build()
         )
         .build();
     private final IndexMetadata ds1BackingIndex1 = DataStreamTestHelper.createBackingIndex(dataStreamName, 1, millis)
+        .settings(batchIndexingBackingSettings())
         .numberOfShards(2)
+        .numberOfReplicas(1)
         .build();
     private final IndexMetadata ds1BackingIndex2 = DataStreamTestHelper.createBackingIndex(dataStreamName, 2, millis + 1)
+        .settings(batchIndexingBackingSettings())
         .numberOfShards(2)
+        .numberOfReplicas(1)
         .build();
     private final IndexMetadata ds2BackingIndex1 = DataStreamTestHelper.createBackingIndex(fsDataStreamName, 1, millis)
+        .settings(batchIndexingBackingSettings())
         .numberOfShards(2)
+        .numberOfReplicas(1)
         .build();
     private final IndexMetadata ds2FailureStore1 = DataStreamTestHelper.createFailureStore(fsDataStreamName, 1, millis)
         .numberOfShards(1)
         .build();
     private final IndexMetadata ds3BackingIndex1 = DataStreamTestHelper.createBackingIndex(fsRolloverDataStreamName, 1, millis)
+        .settings(batchIndexingBackingSettings())
         .numberOfShards(2)
+        .numberOfReplicas(1)
         .build();
     private final IndexMetadata ds3FailureStore1 = DataStreamTestHelper.createFailureStore(fsRolloverDataStreamName, 1, millis)
         .numberOfShards(1)
@@ -163,7 +183,9 @@ public class BulkOperationTests extends ESTestCase {
         .numberOfShards(1)
         .build();
     private final IndexMetadata ds4BackingIndex1 = DataStreamTestHelper.createBackingIndex(fsBySettingsDataStreamName, 1, millis)
+        .settings(batchIndexingBackingSettings())
         .numberOfShards(2)
+        .numberOfReplicas(1)
         .build();
     private final IndexMetadata ds4FailureStore1 = DataStreamTestHelper.createFailureStore(fsBySettingsDataStreamName, 1, millis)
         .numberOfShards(1)
@@ -260,6 +282,8 @@ public class BulkOperationTests extends ESTestCase {
     };
 
     private TestThreadPool threadPool;
+    private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+    private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics = new TimeSeriesRoutingMetrics(meterRegistry);
 
     @Before
     public void setupThreadpool() {
@@ -281,65 +305,85 @@ public class BulkOperationTests extends ESTestCase {
     /**
      * A document whose {@code @timestamp} falls outside all backing index time ranges of a TSDB data stream with a failure store enabled
      * should be redirected to the failure store during pre-routing, exercising the {@code catch (DataStream.TimestampError)} path in
-     * {@code groupRequestsByShards}.
+     * {@code groupRequestsByShards}. Out-of-bounds timestamps are counted even when the documents are redirected successfully.
      */
     public void testTsdbTimestampErrorDuringRoutingRedirectsToFailureStore() throws Exception {
-        Instant start = Instant.parse("2020-01-01T00:00:00Z");
-        Instant end = Instant.parse("2021-01-01T00:00:00Z");
+        assertTsdbTimestampRoutingMetrics(true);
+    }
+
+    public void testTsdbTimestampErrorDuringRoutingWithFailureStoreDisabled() throws Exception {
+        assertTsdbTimestampRoutingMetrics(false);
+    }
+
+    private void assertTsdbTimestampRoutingMetrics(boolean failureStoreEnabled) throws Exception {
+        Instant firstStart = Instant.parse("2020-01-01T00:00:00Z");
+        Instant firstEnd = Instant.parse("2021-01-01T00:00:00Z");
+        Instant secondStart = Instant.parse("2022-01-01T00:00:00Z");
+        Instant secondEnd = Instant.parse("2023-01-01T00:00:00Z");
         String tsdbStreamName = "my_tsdb_stream";
 
-        IndexMetadata tsdbBackingIndex = DataStreamTestHelper.createIndexMetadata(
-            DataStream.getDefaultBackingIndexName(tsdbStreamName, 1, start.toEpochMilli()),
-            true,
-            Settings.builder()
-                .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
-                .put("index.routing_path", "uid")
-                .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(start))
-                .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(end))
-                .build(),
-            0
+        ProjectMetadata project = DataStreamTestHelper.getProjectWithDataStream(
+            projectId,
+            tsdbStreamName,
+            List.of(Tuple.tuple(firstStart, firstEnd), Tuple.tuple(secondStart, secondEnd))
         );
         IndexMetadata tsdbFailureStore = DataStreamTestHelper.createFailureStore(tsdbStreamName, 1, millis).numberOfShards(1).build();
 
-        DataStream tsdbDataStream = DataStream.builder(tsdbStreamName, List.of(tsdbBackingIndex.getIndex()))
-            .setGeneration(1)
-            .setIndexMode(IndexMode.TIME_SERIES)
-            .setDataStreamOptions(DataStreamOptions.FAILURE_STORE_ENABLED)
+        DataStream tsdbDataStream = project.dataStreams()
+            .get(tsdbStreamName)
+            .copy()
+            .setDataStreamOptions(failureStoreEnabled ? DataStreamOptions.FAILURE_STORE_ENABLED : DataStreamOptions.FAILURE_STORE_DISABLED)
             .setFailureIndices(DataStream.DataStreamIndices.failureIndicesBuilder(List.of(tsdbFailureStore.getIndex())).build())
             .build();
 
         ClusterState tsdbState = ClusterState.builder(ClusterName.DEFAULT)
-            .putProjectMetadata(
-                ProjectMetadata.builder(projectId)
-                    .indices(
-                        Map.of(
-                            tsdbBackingIndex.getIndex().getName(),
-                            tsdbBackingIndex,
-                            tsdbFailureStore.getIndex().getName(),
-                            tsdbFailureStore
-                        )
-                    )
-                    .dataStreams(Map.of(tsdbStreamName, tsdbDataStream), Map.of())
-                    .build()
-            )
+            .putProjectMetadata(ProjectMetadata.builder(project).put(tsdbFailureStore, false).put(tsdbDataStream))
             .build();
 
-        // The @timestamp value is outside the backing index time range [2020, 2021), so getConcreteWriteIndex
-        // throws DataStream.TimestampError, which should be caught and redirect the document to the failure store.
-        BulkRequest bulkRequest = new BulkRequest();
-        bulkRequest.add(
-            new IndexRequest(tsdbStreamName).opType(DocWriteRequest.OpType.CREATE).source(Map.of("@timestamp", "2025-01-01T00:00:00Z"))
+        List<String> timestamps = List.of(
+            secondEnd.toString(),
+            "2100-01-01T00:00:00Z",
+            "2019-01-01T00:00:00Z",
+            firstEnd.toString(),
+            "invalid"
         );
+        BulkRequest bulkRequest = new BulkRequest();
+        for (String timestamp : timestamps) {
+            bulkRequest.add(new IndexRequest(tsdbStreamName).opType(DocWriteRequest.OpType.CREATE).source(Map.of("@timestamp", timestamp)));
+        }
 
-        NodeClient client = getNodeClient(acceptAllShardWrites());
+        NodeClient client = getNodeClient((request, listener) -> {
+            for (BulkItemRequest item : request.items()) {
+                Map<?, ?> error = (Map<?, ?>) ((IndexRequest) item.request()).sourceAsMap().get("error");
+                assertThat(error.get("type"), equalTo("timestamp_error"));
+            }
+            acceptAllShardWrites().accept(request, listener);
+        });
         BulkResponse response = safeAwait(l -> newBulkOperation(client, bulkRequest, tsdbState, mockObserver(tsdbState), l).run());
 
-        assertThat(response.hasFailures(), is(false));
-        BulkItemResponse redirectedItem = Arrays.stream(response.getItems())
-            .filter(item -> item.getIndex().equals(tsdbFailureStore.getIndex().getName()))
-            .findFirst()
-            .orElseThrow(() -> new AssertionError("Could not find item redirected to the failure store"));
-        assertThat(redirectedItem.getFailureStoreStatus(), equalTo(IndexDocFailureStoreStatus.USED));
+        assertThat(response.hasFailures(), is(failureStoreEnabled == false));
+        assertThat(response.getItems().length, equalTo(timestamps.size()));
+        String expectedIndex = failureStoreEnabled ? tsdbFailureStore.getIndex().getName() : tsdbStreamName;
+        IndexDocFailureStoreStatus expectedStatus = failureStoreEnabled
+            ? IndexDocFailureStoreStatus.USED
+            : IndexDocFailureStoreStatus.NOT_ENABLED;
+        for (BulkItemResponse item : response.getItems()) {
+            assertThat(item.getIndex(), equalTo(expectedIndex));
+            assertThat(item.getFailureStoreStatus(), equalTo(expectedStatus));
+            if (failureStoreEnabled == false) {
+                assertThat(ElasticsearchException.getExceptionName(item.getFailure().getCause()), equalTo("timestamp_error"));
+            }
+        }
+        String reason = "es_data_stream_timestamp_out_of_bounds_reason";
+        assertThat(
+            meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, TimeSeriesRoutingMetrics.TIMESTAMP_OUT_OF_BOUNDS),
+            contains(
+                new Measurement(1L, Map.of(reason, "beyond_end_time_in_past"), false),
+                new Measurement(1L, Map.of(reason, "beyond_end_time_in_future"), false),
+                new Measurement(1L, Map.of(reason, "before_earliest_range"), false),
+                new Measurement(1L, Map.of(reason, "between_ranges"), false)
+            )
+        );
     }
 
     /**
@@ -1965,6 +2009,7 @@ public class BulkOperationTests extends ESTestCase {
             observer,
             failureStoreDocumentConverter,
             FailureStoreMetrics.NOOP,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             failureStoreNodeFeatureEnabled,
             batchIndexingEnabled,

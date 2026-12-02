@@ -13,9 +13,58 @@ import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
 
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 
 public class DataSourceUsageAccumulatorTests extends ESTestCase {
+
+    /**
+     * The CPU of the queries that succeeded is what is billed and keeps its own counters, so that they keep matching the billing
+     * signal. The CPU of those that failed or were cancelled is counted apart, by outcome.
+     */
+    public void testQueryCpuIsCountedApartByOutcome() {
+        DataSourceUsageAccumulator acc = new DataSourceUsageAccumulator();
+        acc.recordQueryCpu(10L, 20L, 30L, 40L);
+        acc.recordQueryCpu(DataSourceUsageAccumulator.OUTCOME_FAILURE, 1L, 2L, 3L, 4L);
+        acc.recordQueryCpu(DataSourceUsageAccumulator.OUTCOME_FAILURE, 1L, 2L, 3L, 4L);
+        acc.recordQueryCpu(DataSourceUsageAccumulator.OUTCOME_CANCELLED, 100L, -5L, 0L, 0L);
+
+        assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.CPU_EXECUTION), equalTo(10L));
+        assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.OUTCOME_SUCCESS, DataSourceUsageAccumulator.CPU_READ), equalTo(20L));
+        assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.OUTCOME_FAILURE, DataSourceUsageAccumulator.CPU_EXECUTION), equalTo(2L));
+        assertThat(
+            acc.queryCpuNanos(DataSourceUsageAccumulator.OUTCOME_FAILURE, DataSourceUsageAccumulator.CPU_SPLIT_DISCOVERY),
+            equalTo(8L)
+        );
+        assertThat(
+            acc.queryCpuNanos(DataSourceUsageAccumulator.OUTCOME_CANCELLED, DataSourceUsageAccumulator.CPU_EXECUTION),
+            equalTo(100L)
+        );
+        // a negative value is clamped to zero
+        assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.OUTCOME_CANCELLED, DataSourceUsageAccumulator.CPU_READ), equalTo(0L));
+
+        Counters counters = new Counters();
+        DataSourceCounters.populate(acc, counters);
+        // the keys of the queries that succeeded do not include the ones that did not
+        assertThat(counters.get("datasources.queries.cpu_nanos.execution"), equalTo(10L));
+        assertThat(counters.get("datasources.queries.cpu_nanos.total"), equalTo(100L));
+        assertThat(counters.get("datasources.queries.cpu_nanos.by_outcome.failure.execution"), equalTo(2L));
+        assertThat(counters.get("datasources.queries.cpu_nanos.by_outcome.failure.split_discovery"), equalTo(8L));
+        assertThat(counters.get("datasources.queries.cpu_nanos.by_outcome.failure.total"), equalTo(20L));
+        assertThat(counters.get("datasources.queries.cpu_nanos.by_outcome.cancelled.execution"), equalTo(100L));
+        assertThat(counters.get("datasources.queries.cpu_nanos.by_outcome.cancelled.total"), equalTo(100L));
+    }
+
+    public void testQueryCpuOutcomeIndexIsChecked() {
+        DataSourceUsageAccumulator acc = new DataSourceUsageAccumulator();
+        expectThrows(IllegalArgumentException.class, () -> acc.recordQueryCpu(DataSourceUsageAccumulator.OUTCOME_COUNT, 1L, 1L, 1L, 1L));
+        expectThrows(IllegalArgumentException.class, () -> acc.queryCpuNanos(-1, DataSourceUsageAccumulator.CPU_READ));
+    }
 
     public void testRecordRequestIncrementsByScheme() {
         DataSourceUsageAccumulator acc = new DataSourceUsageAccumulator();
@@ -260,10 +309,14 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         acc.recordConfigChange("datasources", "updated");
         acc.recordConfigChange("dataset", "deleted");
         acc.recordConfigChange("datasets", "rejected");
+        acc.recordConfigChange("datasource", "opened");
+        acc.recordConfigChange("datasets", "closed");
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASOURCE, DataSourceUsageAccumulator.OP_CREATED), equalTo(1L));
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASOURCE, DataSourceUsageAccumulator.OP_UPDATED), equalTo(1L));
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASET, DataSourceUsageAccumulator.OP_DELETED), equalTo(1L));
         assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASET, DataSourceUsageAccumulator.OP_REJECTED), equalTo(1L));
+        assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASOURCE, DataSourceUsageAccumulator.OP_OPENED), equalTo(1L));
+        assertThat(acc.configChanges(DataSourceUsageAccumulator.KIND_DATASET, DataSourceUsageAccumulator.OP_CLOSED), equalTo(1L));
 
         Counters counters = new Counters();
         DataSourceCounters.populate(acc, counters);
@@ -271,6 +324,9 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         assertThat(counters.get("datasources.config.datasources.changes.by_op.updated"), equalTo(1L));
         assertThat(counters.get("datasources.config.datasets.changes.by_op.deleted"), equalTo(1L));
         assertThat(counters.get("datasources.config.datasets.changes.by_op.rejected"), equalTo(1L));
+        assertThat(counters.get("datasources.config.datasources.changes.by_op.opened"), equalTo(1L));
+        assertThat(counters.get("datasources.config.datasets.changes.by_op.closed"), equalTo(1L));
+        assertThat(counters.get("datasources.config.datasources.changes.by_op.closed"), equalTo(0L));
     }
 
     public void testRecordQueryFailureByErrorType() {
@@ -539,6 +595,9 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         Counters counters = new Counters();
         DataSourceCounters.populate(new DataSourceUsageAccumulator(), counters);
         for (String errorType : DataSourceUsageAccumulator.ERROR_TYPE_NAMES) {
+            if (DataSourceUsageAccumulator.ERROR_TYPE_CLOSED.equals(errorType)) {
+                continue; // a query is refused for a closed data source, storage never fails that way: see the test below
+            }
             assertThat(counters.get("datasources.storage.errors.by_error_type." + errorType), equalTo(0L));
         }
         for (String format : DataSourceUsageAccumulator.FORMAT_NAMES) {
@@ -547,6 +606,28 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         assertThat(counters.get("datasources.queries.by_format.mixed.by_outcome.success"), equalTo(0L));
         assertThat(counters.get("datasources.queries.by_type.mixed.by_outcome.success"), equalTo(0L));
         assertThat(counters.get("datasources.queries.by_type.s3.by_outcome.success"), equalTo(0L));
+    }
+
+    /** Only a query is refused because a data source is closed, so {@code closed} is not emitted for storage errors or discovery. */
+    public void testClosedIsOnlyAQueryFailureCategory() {
+        Counters counters = new Counters();
+        DataSourceCounters.populate(new DataSourceUsageAccumulator(), counters);
+        assertThat(counters.get("datasources.queries.failures.by_error_type.closed"), equalTo(0L));
+        Set<String> keys = new HashSet<>();
+        flatten("", counters.toNestedMap(), keys);
+        assertThat(keys, not(hasItem("datasources.storage.errors.by_error_type.closed")));
+        assertThat(keys, not(hasItem("datasources.discovery.failures.by_error_type.closed")));
+    }
+
+    private static void flatten(String prefix, Map<?, ?> map, Set<String> out) {
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            String key = prefix.isEmpty() ? entry.getKey().toString() : prefix + "." + entry.getKey();
+            if (entry.getValue() instanceof Map<?, ?> nested) {
+                flatten(key, nested, out);
+            } else {
+                out.add(key);
+            }
+        }
     }
 
     /** Every client key exists even before any query was recorded. */
@@ -564,7 +645,9 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         DataSourceCounters.populate(new DataSourceUsageAccumulator(), counters);
         for (String errorType : DataSourceUsageAccumulator.ERROR_TYPE_NAMES) {
             assertThat(counters.get("datasources.queries.failures.by_error_type." + errorType), equalTo(0L));
-            assertThat(counters.get("datasources.discovery.failures.by_error_type." + errorType), equalTo(0L));
+            if (DataSourceUsageAccumulator.ERROR_TYPE_CLOSED.equals(errorType) == false) {
+                assertThat(counters.get("datasources.discovery.failures.by_error_type." + errorType), equalTo(0L));
+            }
         }
         for (String kind : DataSourceUsageAccumulator.KIND_NAMES) {
             for (String reason : DataSourceUsageAccumulator.REJECT_REASON_NAMES) {

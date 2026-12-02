@@ -32,6 +32,7 @@ import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -56,12 +57,16 @@ import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.PrefetchResult;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherMetrics;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -178,7 +183,8 @@ public class SearchEngine extends Engine {
         SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings,
         CircuitBreaker readerHeapBreaker,
         StatelessReaderHeapMetrics readerHeapMetrics,
-        ReshardSearchFilters reshardSearchFilters
+        ReshardSearchFilters reshardSearchFilters,
+        SearchCommitPrefetcherMetrics prefetcherMetrics
     ) {
         super(config);
         assert config.isPromotableToPrimary() == false;
@@ -374,7 +380,8 @@ public class SearchEngine extends Engine {
                 config.getThreadPool(),
                 prefetchExecutor,
                 clusterSettings,
-                prefetcherDynamicSettings
+                prefetcherDynamicSettings,
+                prefetcherMetrics
             );
             warmReaderCacheAfterResharding();
             success = true;
@@ -564,6 +571,32 @@ public class SearchEngine extends Engine {
     }
 
     /**
+     * Explains where each entry of {@link #getAcquiredPrimaryTermAndGenerations()} comes from: the acquired generational files, and for
+     * every open reader (current reader, PIT / scroll / in-flight search readers) the BCCs its commit depends on. Meant for diagnostics
+     * of BCCs that are retained longer than expected.
+     */
+    public String describeAcquiredPrimaryTermAndGenerations() {
+        final var sb = new StringBuilder();
+        sb.append("generationalFiles=").append(new TreeSet<>(searchDirectory.getAcquiredGenerationalFileTermAndGenerations()));
+        synchronized (openReaders) {
+            sb.append(" openReaders=").append(openReaders.size()).append(" [");
+            int i = 0;
+            for (var entry : openReaders.entrySet()) {
+                sb.append(i++ == 0 ? "" : "; ")
+                    .append("reader refCount=")
+                    .append(entry.getKey().getRefCount())
+                    .append(" files=")
+                    .append(entry.getValue().files().size())
+                    .append(" referencedBCCs=")
+                    .append(new TreeSet<>(entry.getValue().referencedBCCs()));
+            }
+            sb.append(']');
+        }
+        sb.append(" currentCommit=").append(currentPrimaryTermGeneration);
+        return sb.toString();
+    }
+
+    /**
      * Process a new commit notification from the primary, and complete the provided {@code listener} when this commit (or a later commit)
      * is visible to searches.
      */
@@ -602,6 +635,27 @@ public class SearchEngine extends Engine {
             .addListener(listener);
     }
 
+    /// Process a merge blob notification from the primary, sent after a large merged segment is uploaded as a [MergeBlob] and complete the
+    /// provided `listener` once the merge blob has been prefetched.
+    public void onMergeBlobNotification(
+        MergeBlob mergeBlob,
+        long mergeBlobLengthBytes,
+        @Nullable TimestampFieldValueRange timestampFieldValueRange,
+        ActionListener<Void> listener
+    ) {
+        if (store.isClosing() || store.tryIncRef() == false) {
+            // If the store is closed just skip prefetching
+            listener.onResponse(null);
+            return;
+        }
+        try {
+            commitPrefetcher.prefetchMergeBlob(mergeBlob, mergeBlobLengthBytes, timestampFieldValueRange, listener);
+        } finally {
+            // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
+            store.decRef();
+        }
+    }
+
     private void maybePreFetchLatestCommit(NewCommitNotification newCommitNotification, ActionListener<Void> listener) {
         if (store.isClosing() || store.tryIncRef() == false) {
             // If the store is closed just skip prefetching
@@ -614,7 +668,7 @@ public class SearchEngine extends Engine {
         commitPrefetcher.maybePrefetchLatestCommit(
             newCommitNotification,
             timeSinceLastSearcherWasAcquiredInMillis,
-            listener.delegateResponse((l, e) -> {
+            listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
                 // We don't want to prevent the new commit notification to make progress
                 logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
                 l.onResponse(null);
@@ -675,7 +729,7 @@ public class SearchEngine extends Engine {
                                     referencedCompoundCommit.referencedInternalFiles()
                                 )
                             );
-                            var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlobFile();
+                            var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlob();
                             // Accumulate raw per-CC timestamps; resolution happens once below, before backfilling.
                             long ccTimestamp = BlobFileRanges.midpointMillisOrUnknownForCache(
                                 referencedCompoundCommit.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()

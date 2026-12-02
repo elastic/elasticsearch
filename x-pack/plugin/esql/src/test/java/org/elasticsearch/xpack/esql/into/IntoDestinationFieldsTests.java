@@ -28,12 +28,32 @@ public class IntoDestinationFieldsTests extends ESTestCase {
           }
         }""";
 
+    private static final String WITHOUT_SUBOBJECTS_MAPPING = """
+        {
+          "subobjects": false,
+          "properties": {
+            "n": { "type": "unsigned_long" },
+            "metrics.count": { "type": "unsigned_long" }
+          }
+        }""";
+
+    private static IndexMetadata index(String name, String mapping) {
+        return IndexMetadata.builder(name).settings(indexSettings(IndexVersion.current(), 1, 0)).putMapping(mapping).build();
+    }
+
     private static IndexMetadata index(String name) {
-        return IndexMetadata.builder(name).settings(indexSettings(IndexVersion.current(), 1, 0)).putMapping(MAPPING).build();
+        return index(name, MAPPING);
     }
 
     private static IntoDestinationFields fields() {
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(index("dest"), false).build();
+        return IntoDestinationFields.of(project, "dest");
+    }
+
+    private static IntoDestinationFields fieldsWithoutSubobjects() {
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put(index("dest", WITHOUT_SUBOBJECTS_MAPPING), false)
+            .build();
         return IntoDestinationFields.of(project, "dest");
     }
 
@@ -64,8 +84,19 @@ public class IntoDestinationFieldsTests extends ESTestCase {
         assertTrue(fields().isMappedExplicitly("flat.metrics.count"));
     }
 
-    public void testColumnWithATrailingDotIsNotTheMappedField() {
-        assertFalse(fields().isMappedExplicitly("n."));
+    // Where dotted names are expanded, the mapper takes a trailing dot for no dot at all
+    public void testColumnWithATrailingDotIsTheMappedField() {
+        assertTrue(fields().isMappedExplicitly("n."));
+        assertTrue(fields().isMappedExplicitly("o.p."));
+    }
+
+    // Without subobjects the name is kept as it is, so "n." is another field than "n", which dynamic mapping would add
+    public void testColumnWithATrailingDotIsNotTheMappedFieldWithoutSubobjects() {
+        IntoDestinationFields fields = fieldsWithoutSubobjects();
+        assertTrue(fields.isMappedExplicitly("n"));
+        assertFalse(fields.isMappedExplicitly("n."));
+        assertTrue(fields.isMappedExplicitly("metrics.count"));
+        assertFalse(fields.isMappedExplicitly("metrics.count."));
     }
 
     public void testFieldThatDynamicMappingWouldAddIsNotMapped() {

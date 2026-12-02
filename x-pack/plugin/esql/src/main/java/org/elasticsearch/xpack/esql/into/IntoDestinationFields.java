@@ -53,24 +53,42 @@ final class IntoDestinationFields {
 
     /** Whether {@code column} is mapped explicitly. A field that dynamic mapping would add, by default or by a template, is not. */
     boolean isMappedExplicitly(String column) {
-        // A negative limit keeps the trailing empty segment, so that "f." is not taken for "f"
-        return isMapped(mapping, column.split("\\.", -1), 0);
+        // A negative limit keeps a trailing empty segment, which is a name of its own where dotted names are not expanded
+        String[] path = column.split("\\.", -1);
+        if (isMapped(mapping, path, 0, path.length, true, false)) {
+            return true;
+        }
+        // Where dotted names are expanded, which is the default, the mapper takes a trailing dot for no dot at all: "f." is "f"
+        boolean trailingDot = path.length > 1 && path[path.length - 1].isEmpty();
+        return trailingDot && isMapped(mapping, path, 0, path.length - 1, true, true);
     }
 
     /**
-     * Whether the fields of {@code object} map {@code path} from {@code from} on. The name of a field is a prefix of what remains of
-     * the path, not necessarily one segment of it: an object with {@code subobjects} turned off keeps its fields under their dotted
-     * names, such as {@code "metrics.count"}.
+     * Whether the fields of {@code object} map {@code path} from {@code from} up to {@code to}. The name of a field is a prefix of
+     * what remains of the path, not necessarily one segment of it: an object with {@code subobjects} turned off keeps its fields
+     * under their dotted names, such as {@code "metrics.count"}.
+     *
+     * @param parentExpands whether the enclosing object expands dotted names, which an object inherits unless it says otherwise
+     * @param requireExpanding whether every object on the way must expand dotted names
      */
-    private static boolean isMapped(Map<?, ?> object, String[] path, int from) {
-        if (object.get("properties") instanceof Map<?, ?> properties) {
-            for (int end = path.length; end > from; end--) {
-                String name = String.join(".", Arrays.copyOfRange(path, from, end));
-                if (properties.get(name) instanceof Map<?, ?> field && (end == path.length || isMapped(field, path, end))) {
-                    return true;
-                }
+    private static boolean isMapped(Map<?, ?> object, String[] path, int from, int to, boolean parentExpands, boolean requireExpanding) {
+        boolean expands = object.get("subobjects") == null ? parentExpands : expands(object.get("subobjects"));
+        if ((requireExpanding && expands == false) || object.get("properties") instanceof Map<?, ?> == false) {
+            return false;
+        }
+        Map<?, ?> properties = (Map<?, ?>) object.get("properties");
+        for (int end = to; end > from; end--) {
+            String name = String.join(".", Arrays.copyOfRange(path, from, end));
+            if (properties.get(name) instanceof Map<?, ?> field
+                && (end == to || isMapped(field, path, end, to, expands, requireExpanding))) {
+                return true;
             }
         }
         return false;
+    }
+
+    /** Only {@code subobjects} set to true expands dotted names. {@code auto} and {@code false} keep them, so are not relied on. */
+    private static boolean expands(Object subobjects) {
+        return Boolean.TRUE.equals(subobjects) || "true".equals(subobjects);
     }
 }

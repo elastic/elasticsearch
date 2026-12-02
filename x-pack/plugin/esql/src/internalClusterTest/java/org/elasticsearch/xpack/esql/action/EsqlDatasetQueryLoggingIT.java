@@ -99,7 +99,7 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
         assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), notNullValue());
     }
 
-    /** A dataset resolved through a view, itself resolved through another view: the dataset is logged. */
+    /** A dataset resolved through a view, itself resolved through another view: the dataset and both views are logged. */
     public void testDatasetQueryThroughNestedViews() throws Exception {
         Path dir = createTempDir();
         Files.writeString(dir.resolve("data.csv"), "emp_no:integer\n1\n2\n");

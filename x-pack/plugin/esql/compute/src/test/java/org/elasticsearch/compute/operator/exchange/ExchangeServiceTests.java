@@ -1162,14 +1162,26 @@ public class ExchangeServiceTests extends ESTestCase {
         }
     }
 
+    /** The lookup finds the sink still registered, as before the cancel unregisters it. */
+    public void testCancelledFetchMarksRegisteredSinkBeforeCompletionListeners() throws Exception {
+        assertCancelledFetchMarksSinkBeforeCompletionListeners(false);
+    }
+
+    /** The lookup finds the sink already gone, as after an owner's completion listener unregistered it. */
+    public void testCancelledFetchMarksUnregisteredSinkBeforeCompletionListeners() throws Exception {
+        assertCancelledFetchMarksSinkBeforeCompletionListeners(true);
+    }
+
     /**
      * A compute request can look the sink up on another thread while a cancelled fetch fails and unregisters it. From the
      * moment the cancel starts, that lookup must fail as cancelled: claiming the failed sink would keep it for a compute that
      * may answer empty, and a missing exchange would replace the query's own error. A completion listener stands in for the
      * lookup, since {@code onFailure} runs it in the middle of the cancel, before or after an owner's listener unregistered
      * the sink.
+     *
+     * @param unregisteredFirst whether the listener unregisters the sink before the lookup, as an owner's listener does
      */
-    public void testCancelledFetchMarksSinkBeforeCompletionListeners() throws Exception {
+    private void assertCancelledFetchMarksSinkBeforeCompletionListeners(boolean unregisteredFirst) throws Exception {
         MockTransportService node0 = newTransportService();
         ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
         exchange0.registerTransportHandler(node0);
@@ -1192,7 +1204,6 @@ public class ExchangeServiceTests extends ESTestCase {
             opened.actionGet(10, TimeUnit.SECONDS);
             ExchangeSinkHandler sink = exchange1.getSinkHandler(exchangeId);
             PlainActionFuture<Exception> lookupFromListener = new PlainActionFuture<>();
-            boolean unregisteredFirst = randomBoolean();
             sink.addCompletionListener(ActionListener.running(() -> {
                 if (unregisteredFirst) {
                     exchange1.finishSinkHandler(exchangeId, null);
@@ -1221,6 +1232,41 @@ public class ExchangeServiceTests extends ESTestCase {
             } finally {
                 node0.getTaskManager().unregister(queryTask);
             }
+        }
+    }
+
+    /**
+     * A close sets its marker before it finishes the sink, and the sink stays registered until whichever thread completes it
+     * runs the close's removal, which can be after the close was answered. A compute request that looks the sink up in that
+     * window must see the close and complete empty rather than claim the finished sink. A completion listener added before
+     * the close stands in for the lookup, since it runs after the marker and before the close's removal.
+     */
+    public void testSourcesFinishedWinsOverStillRegisteredSink() {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        try (exchange0; exchange1; node0; node1) {
+            AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+            String exchangeId = "exchange-" + randomAlphaOfLength(8);
+            ExchangeSinkHandler sink = exchange1.createSinkHandler(exchangeId, randomExchangeBuffer());
+            AtomicBoolean registeredDuringLookup = new AtomicBoolean();
+            PlainActionFuture<ExchangeSinkHandler> lookupFromListener = new PlainActionFuture<>();
+            sink.addCompletionListener(ActionListener.running(() -> {
+                registeredDuringLookup.set(exchange1.isEmpty() == false);
+                ActionListener.completeWith(lookupFromListener, () -> exchange1.getSinkHandlerIfOpen(exchangeId));
+            }));
+
+            Task task = new Task(1, "", "", "", null, Collections.emptyMap());
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+            PlainActionFuture<Void> closed = new PlainActionFuture<>();
+            exchange0.newRemoteSink(task, exchangeId, node0, connection).close(closed);
+            closed.actionGet(10, TimeUnit.SECONDS);
+            assertTrue("the lookup must run while the sink is still registered", registeredDuringLookup.get());
+            assertNull("the lookup must see the close, not claim the sink", lookupFromListener.actionGet(10, TimeUnit.SECONDS));
+            assertTrue("the close unregisters the sink the lookup left unclaimed", exchange1.isEmpty());
         }
     }
 

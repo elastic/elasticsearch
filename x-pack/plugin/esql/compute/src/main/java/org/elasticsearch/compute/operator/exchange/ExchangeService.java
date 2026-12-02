@@ -215,7 +215,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * The open sink for {@code exchangeId}, or {@code null} when the coordinator already finished it with
      * {@code sourcesFinished}. {@code null} means the caller must complete its compute request successfully and
      * must not start a driver: the coordinator has stopped reading, and failing here with
-     * {@link ResourceNotFoundException} would replace the original query error.
+     * {@link ResourceNotFoundException} would replace the original query error. This holds while the close is still
+     * unregistering the sink too: the sink is left unclaimed, for the close to unregister.
      * <p>
      * A sink that was never opened still throws {@link ResourceNotFoundException}. The marker is left in place
      * until it expires, so a transport retry of the same compute request also completes empty.
@@ -231,19 +232,27 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     @Nullable
     public ExchangeSinkHandler getSinkHandlerIfOpen(String exchangeId) {
         // Claimed under the map's lock for the id, so a cancelled fetch cannot unregister it between the lookup and the claim.
-        ExchangeSinkHandler sinkHandler = sinks.computeIfPresent(exchangeId, (id, handler) -> {
+        final AtomicReference<ExchangeSinkHandler> claimed = new AtomicReference<>();
+        sinks.computeIfPresent(exchangeId, (id, handler) -> {
+            // The close sets its marker before it finishes the sink, and whichever thread completes the sink unregisters
+            // it, which can be after the close was answered. Leave the sink unclaimed for the close to unregister, or for
+            // the cancel when a cancelled fetch failed it first, and complete empty below.
+            if (sourcesFinishedSinks.containsKey(id)) {
+                return handler;
+            }
             // The cancel listener sets the marker before it fails the sink and unregisters it unless it is owned. Claiming
             // it in between would keep a failed sink for a compute that may then answer empty. Throwing leaves the mapping
             // as it is, for the cancel listener to remove.
             CancelledSink cancelled = cancelledSinks.get(id);
-            if (cancelled != null && sourcesFinishedSinks.containsKey(id) == false) {
+            if (cancelled != null) {
                 throw cancelledException(id, cancelled);
             }
             handler.markOwned();
+            claimed.set(handler);
             return handler;
         });
-        if (sinkHandler != null) {
-            return sinkHandler;
+        if (claimed.get() != null) {
+            return claimed.get();
         }
         if (sourcesFinishedSinks.containsKey(exchangeId)) {
             return null;

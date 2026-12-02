@@ -53,12 +53,12 @@ degrades there, and document it: `libs/simdvec` and `libs/simdjson` fall back to
 
 ## Bounds checks
 
-For every `MemorySegment` parameter where the boundaries are know (meaning: they can be derived
+For every `MemorySegment` parameter where bounds are know (meaning: they can be derived
 from other function parameters), annotate them with a bounds-check annotation.
 The generated code checks them before every call, and throws `IndexOutOfBoundsException`:
 
 - `@VectorSegment(countParam = "n", elementBits = 8)`: a linear array of `n` elements;
-- `@MatrixSegment(rowsParam, colsParam, elementBits, paddingBytesParam)`: rows X columns, with optional
+- `@MatrixSegment(rowsParam, colsParam, elementBits, paddingBytesParam)`: rows x columns, with optional
   row padding;
 - `@SlicedSegment(offsetParam, sizeParam)`: the range `[offset, offset + size)` of the segment.
 
@@ -99,8 +99,8 @@ with `GuardPageAllocator`, which cannot see memory native code allocated for its
 
 By default a binding should take only off-heap (native) segments, and should not be annotated with `@Critical`.
 `@Critical` is for functions that are critical in the JDK's sense, with a bounded worst-case duration; `@Critical` is
-only needed by ES if we need to use heap segments. Implement a variant that
-takes heap segments is a separate overload, next to an off-heap twin without `@Critical`.
+only needed by ES if we need to use heap segments. In that case, implement a separate `@Critical` overload
+which takes heap segments, next to an off-heap twin without `@Critical`.
 You can read more about this rule, its examples and the required JDK 21 fallback in the
 [`Critical` Javadoc](src/main/java/org/elasticsearch/foreign/Critical.java).
 

@@ -22,6 +22,7 @@ import org.apache.lucene.search.SortedNumericSortField;
 import org.elasticsearch.action.admin.indices.segments.IndicesSegmentResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.columnar.ColumnarFormat;
 import org.elasticsearch.columnar.numeric.NumericBinaryValues;
@@ -63,6 +64,8 @@ import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.search.aggregations.metrics.Min;
 import org.elasticsearch.search.aggregations.metrics.Sum;
 import org.elasticsearch.search.aggregations.metrics.ValueCount;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.MinAndMax;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.xcontent.ObjectPath;
@@ -205,6 +208,56 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
                 assertEquals(expectedMax, found.maxValue());
             }
         });
+    }
+
+    /** A shard's sort bounds cover every value of the column, in every segment. */
+    public void testShardSortBounds() throws IOException {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        createIndex(WITH_CODEC, settings(mode, true), "@timestamp", "type=date", FIELD, "type=long,index=false");
+        assertNull("no segment has the field", shardSortBounds(WITH_CODEC, null));
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        for (int segment = between(1, 4); segment > 0; segment--) {
+            final BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            for (int doc = between(1, 50); doc > 0; doc--) {
+                final List<Long> values = randomList(1, 3, () -> randomLongBetween(-1_000_000, 1_000_000));
+                min = Math.min(min, Collections.min(values));
+                max = Math.max(max, Collections.max(values));
+                bulk.add(
+                    prepareIndex(WITH_CODEC).setSource("{\"@timestamp\":\"2024-01-01T00:00:00Z\",\"l\":" + values + "}", XContentType.JSON)
+                );
+            }
+            assertNoFailures(bulk.get());
+        }
+        final MinAndMax<?> bounds = shardSortBounds(WITH_CODEC, null);
+        assertNotNull(bounds);
+        assertEquals(min, bounds.getMin());
+        assertEquals(max, bounds.getMax());
+        final MinAndMax<?> doubleBounds = shardSortBounds(WITH_CODEC, "double");
+        assertNotNull(doubleBounds);
+        assertEquals((double) min, doubleBounds.getMin());
+        assertEquals((double) max, doubleBounds.getMax());
+    }
+
+    private MinAndMax<?> shardSortBounds(String index, String numericType) throws IOException {
+        final IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index));
+        try (Engine.Searcher searcher = indexService.getShard(0).acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            final SearchExecutionContext context = indexService.newSearchExecutionContext(
+                0,
+                0,
+                searcher,
+                () -> 0L,
+                null,
+                Map.of(),
+                null,
+                null
+            );
+            final FieldSortBuilder sort = new FieldSortBuilder(FIELD);
+            if (numericType != null) {
+                sort.setNumericType(numericType);
+            }
+            return FieldSortBuilder.getMinMaxOrNull(context, sort);
+        }
     }
 
     /**

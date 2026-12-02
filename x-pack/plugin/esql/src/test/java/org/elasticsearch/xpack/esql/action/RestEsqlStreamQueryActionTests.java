@@ -18,6 +18,7 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -37,7 +38,8 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         () -> true,
         null,
         null,
-        null
+        null,
+        StreamMetrics.NOOP
     );
 
     public void testRoute() {
@@ -59,7 +61,16 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         esqlRequest.columnar(true);
         expectThrows(IllegalArgumentException.class, containsString("columnar"), () -> {
             RestRequest request = requestWithParams(Map.of());
-            RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, null, null, null, null);
+            RestEsqlStreamQueryAction.streamingChannelConsumer(
+                esqlRequest,
+                StreamOptions.NONE,
+                request,
+                null,
+                null,
+                null,
+                null,
+                StreamMetrics.NOOP
+            );
         });
     }
 
@@ -67,7 +78,16 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         EsqlQueryRequest esqlRequest = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         expectThrows(IllegalArgumentException.class, allOf(containsString("ndjson"), containsString("csv")), () -> {
             RestRequest request = requestWithParams(Map.of("format", "csv"));
-            RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, null, null, null, null);
+            RestEsqlStreamQueryAction.streamingChannelConsumer(
+                esqlRequest,
+                StreamOptions.NONE,
+                request,
+                null,
+                null,
+                null,
+                null,
+                StreamMetrics.NOOP
+            );
         });
     }
 
@@ -93,7 +113,16 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         EsqlQueryRequest esqlRequest = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         Map<String, String> params = Map.of("allow_partial_results", "" + allowPartial);
         RestRequest request = requestWithParams(params);
-        RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, null, null, null, null);
+        RestEsqlStreamQueryAction.streamingChannelConsumer(
+            esqlRequest,
+            StreamOptions.NONE,
+            request,
+            null,
+            null,
+            null,
+            null,
+            StreamMetrics.NOOP
+        );
         assertThat(esqlRequest.allowPartialResults(), equalTo(allowPartial));
     }
 
@@ -218,7 +247,8 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
             () -> false,
             null,
             null,
-            null
+            null,
+            StreamMetrics.NOOP
         );
         StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
         RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withContent(

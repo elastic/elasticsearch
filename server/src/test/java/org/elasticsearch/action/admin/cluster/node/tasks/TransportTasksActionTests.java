@@ -958,11 +958,11 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         });
         connectNodes(testNodes);
         inFlightBreakerServices = breakerServices;
-        awaitIdleBreakers(breakerServices);
+        awaitNoInFlightBytes(breakerServices);
         return breakerServices;
     }
 
-    private static void awaitIdleBreakers(HierarchyCircuitBreakerService[] breakerServices) throws Exception {
+    private static void awaitNoInFlightBytes(HierarchyCircuitBreakerService[] breakerServices) throws Exception {
         assertBusy(() -> {
             for (final HierarchyCircuitBreakerService breakerService : breakerServices) {
                 assertThat(breakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS).getUsed(), equalTo(0L));
@@ -1864,7 +1864,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         });
         inFlightBreakerServices = nodeBreakerServices;
         connectNodes(testNodes);
-        awaitIdleBreakers(breakerServices);
+        awaitNoInFlightBytes(breakerServices);
         final CountDownLatch blockedActionLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(blockedActionLatch);
         final TestTasksAction[] tasksActions = newTasksActions(2, bigReplyLength, 16);

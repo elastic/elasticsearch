@@ -39,4 +39,10 @@ public abstract class PartitionedBlockHash extends BlockHash implements Partitio
     }
 
     public abstract void clear();
+
+    /**
+     * Tells this hash that every key added from now on will be split into partitions and combined, which removes
+     * duplicate keys, so it may skip deduplicating keys that are almost all distinct.
+     */
+    public void allowAppendOnly() {}
 }

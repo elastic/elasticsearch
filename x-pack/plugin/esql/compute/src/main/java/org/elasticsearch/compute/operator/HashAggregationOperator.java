@@ -672,6 +672,11 @@ public class HashAggregationOperator implements Operator {
         }
     }
 
+    /** The top aggregation, if combining partitions may skip the groups it rejects; null otherwise. */
+    TopAggregation topAggregationForCombine() {
+        return aggregatorMode.isOutputPartial() == false ? topAggregation : null;
+    }
+
     void clearCurrentBatch() {
         rowsAddedInCurrentBatch = 0;
         if (blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
@@ -697,6 +702,8 @@ public class HashAggregationOperator implements Operator {
                 var partitionedBlock = PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this);
                 output = ReleasableIterator.single(new Page(partitionedBlock));
                 emittedPartitionedOutput = true;
+                // From here on every batch is split into partitions and combined downstream, which removes duplicate keys.
+                ((PartitionedBlockHash) blockHash).allowAppendOnly();
             } else {
                 int[] aggBlockCounts = aggregators.stream().mapToInt(GroupingAggregator::evaluateBlockCount).toArray();
                 prepared = new PreparedForEvaluation();

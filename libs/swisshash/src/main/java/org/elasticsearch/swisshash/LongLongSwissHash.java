@@ -96,6 +96,41 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     private BigCore bigCore;
     private long usedBytesByKeyPages = 0;
     private final int bulkThreshold;
+    /**
+     * Set by the caller when every key added to this table will later be split into partitions and combined, which
+     * removes duplicate keys. Only then may this table skip probing.
+     */
+    private boolean appendAllowed;
+    /**
+     * When the keys added so far in a generation (the keys added between two {@link #clear} calls) had almost no
+     * duplicates, probing the table is wasted work: new keys are appended with fresh ids and deduplication is left to
+     * {@link #combinePartition}. Slices split from such a generation may contain duplicate keys.
+     */
+    private boolean appendOnly;
+    /** Whether the current generation has already decided between probing and appending. */
+    private boolean probed;
+    private long rowsAdded;
+    private int generation;
+    private static final int APPEND_ONLY_MIN_ROWS = 1 << 15;
+    private static final double APPEND_ONLY_MIN_UNIQUENESS = 0.9;
+    /** Every this many generations, an append-only table starts a generation by probing to re-check the uniqueness. */
+    private static final int APPEND_ONLY_RECHECK_MASK = 15;
+
+    /**
+     * Allows this table to stop probing when its keys are almost all distinct. The caller must guarantee that every key
+     * added from now on goes through {@link #splitPartition} and {@link #combinePartition}.
+     */
+    public void allowAppendOnly() {
+        appendAllowed = true;
+    }
+
+    private void maybeSwitchToAppendOnly() {
+        if (bigCore != null && rowsAdded >= Math.max(APPEND_ONLY_MIN_ROWS, nextGrowSize >>> 2)) {
+            probed = true;
+            appendOnly = size >= rowsAdded * APPEND_ONLY_MIN_UNIQUENESS;
+        }
+    }
+
     private final List<Releasable> toClose = new ArrayList<>();
 
     LongLongSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker) {
@@ -130,6 +165,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
      */
     @Override
     public long find(final long key1, final long key2) {
+        assert appendOnly == false : "find is not supported in append-only generations";
         final long hash = hash(key1, key2);
         if (smallCore != null) {
             return smallCore.find(key1, key2, hash);
@@ -145,6 +181,17 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
      */
     @Override
     public long add(final long key1, final long key2) {
+        rowsAdded++;
+        if (appendAllowed && probed == false) {
+            maybeSwitchToAppendOnly();
+        }
+        if (appendOnly) {
+            if (size >= nextGrowSize) {
+                bigCore.grow(size + 1);
+            }
+            bigCore.setKeys(keyOffset(size), key1, key2);
+            return size++;
+        }
         final long hash = hash(key1, key2);
         if (smallCore != null) {
             if (size < nextGrowSize) {
@@ -157,7 +204,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     @Override
     public boolean supportBulkAdd() {
-        return bigCore != null && nextGrowSize > bulkThreshold;
+        return bigCore != null && (appendOnly || nextGrowSize > bulkThreshold);
     }
 
     @Override
@@ -166,6 +213,18 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         final long needed = (long) size + length;
         if (nextGrowSize <= needed) {
             bigCore.grow(Math.toIntExact(needed + 1));
+        }
+        rowsAdded += length;
+        if (appendAllowed && probed == false) {
+            maybeSwitchToAppendOnly();
+        }
+        if (appendOnly) {
+            for (int i = 0; i < length; i++) {
+                bigCore.setKeys(keyOffset(size + i), key1s[i], key2s[i]);
+                ids[i] = size + i;
+            }
+            size += length;
+            return;
         }
         bigCore.batchAdd(key1s, key2s, ids, length);
     }
@@ -692,12 +751,12 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         /**
          * Returns {@code true} if every key was appended, allowing the caller to apply append-only optimizations.
          */
-        boolean mergeKeys(long[] keys, int[] ids, int len) {
+        boolean mergeKeys(long[] keys, int[] ids, int len, boolean unique) {
             Objects.checkFromIndexSize(0, len, keys.length / 2);
             Objects.checkFromIndexSize(0, len, ids.length);
 
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && unique) {
                 appendKeys(keys, ids, len);
                 return true;
             }
@@ -744,9 +803,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             return size == preSize + len;
         }
 
-        boolean mergeKeys(long[] key1s, int[] key2s, int[] ids, int len) {
+        boolean mergeKeys(long[] key1s, int[] key2s, int[] ids, int len, boolean unique) {
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && unique) {
                 int pageIndex = 0;
                 byte[] keyPage = keyPages[0];
                 int indexInPage = 0;
@@ -866,6 +925,8 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     abstract static class PartitionedKeys implements PartitionedHashKeys {
         final int[] partitionCounts = new int[NUM_PARTITIONS];
+        /** false if the partitions may contain duplicate keys, because they were split from an append-only generation */
+        boolean unique = true;
 
         abstract void splitKeys(CircuitBreaker breaker, byte[][] keyPages, int idOffset, short[] positions, int[] fills);
 
@@ -1041,6 +1102,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             case LONG_LONG -> new LongLongPartitionedHashKeys(breaker, estimatePartitionCount);
             case LONG_INT -> new LongIntPartitionedHashKeys(breaker, estimatePartitionCount);
         };
+        partitionedKeys.unique = appendOnly == false;
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;
         try {
@@ -1094,6 +1156,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     @Override
     public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
         Objects.requireNonNull(resultIds);
+        // a table that combines partitions holds the final, distinct keys
+        appendAllowed = false;
+        appendOnly = false;
         if (keys instanceof LongIntPartitionedHashKeys longIntKeys) {
             return combinePartition(longIntKeys, partitionIndex, resultIds);
         }
@@ -1106,7 +1171,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         if (smallCore != null) {
             return smallCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
         } else {
-            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
+            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition, subKeys.unique);
         }
     }
 
@@ -1121,7 +1186,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         ensureCapacity(Math.addExact(size, keysInPartition));
         return smallCore != null
             ? smallCore.mergeKeys(key1s, key2s, resultIds, keysInPartition)
-            : bigCore.mergeKeys(key1s, key2s, resultIds, keysInPartition);
+            : bigCore.mergeKeys(key1s, key2s, resultIds, keysInPartition, keys.unique);
     }
 
     /**
@@ -1145,6 +1210,18 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
      */
     @Override
     public void clear() {
+        generation++;
+        if (appendOnly) {
+            if (generation % 10 == 0) {
+                // start the next generation by probing, to re-check the uniqueness
+                appendOnly = false;
+            }
+        } else if (appendAllowed && probed == false) {
+            // the generation ended before it could decide: decide for the next one from all of its keys
+            appendOnly = rowsAdded >= APPEND_ONLY_MIN_ROWS && size >= rowsAdded * APPEND_ONLY_MIN_UNIQUENESS;
+        }
+        probed = appendOnly;
+        rowsAdded = 0;
         size = 0;
         growCount = 0;
         if (smallCore != null) {

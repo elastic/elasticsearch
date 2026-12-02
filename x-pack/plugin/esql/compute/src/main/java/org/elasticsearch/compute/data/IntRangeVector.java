@@ -13,7 +13,7 @@ import org.elasticsearch.core.ReleasableIterator;
 
 import java.util.Objects;
 
-final class IntRangeVector extends AbstractVector implements IntVector {
+public final class IntRangeVector extends AbstractVector implements IntVector {
     static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(IntRangeVector.class);
 
     private final int startInclusive;
@@ -23,6 +23,11 @@ final class IntRangeVector extends AbstractVector implements IntVector {
         super(computePositionCount(startInclusive, endExclusive), blockFactory);
         this.startInclusive = startInclusive;
         this.endExclusive = endExclusive;
+    }
+
+    /** The first value of the range. */
+    public int startInclusive() {
+        return startInclusive;
     }
 
     private static int computePositionCount(int startInclusive, int endExclusive) {

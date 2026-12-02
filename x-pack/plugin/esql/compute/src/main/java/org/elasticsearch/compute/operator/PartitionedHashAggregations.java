@@ -7,13 +7,16 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.ArrayUtil;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Releasable;
@@ -170,24 +173,90 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             }
             // now combine aggregations
             List<GroupingAggregator> aggregators = op.aggregators;
+            final HashAggregationOperator.TopAggregation top = op.topAggregationForCombine();
+            boolean[] needed = null;
+            int combined = -1;
+            // with a single aggregation there is nothing left to skip, so picking the top groups here would be wasted work
+            if (top != null && numGens > 1 && aggregators.size() > 1) {
+                combined = top.aggregatorIndex();
+                // Only the top groups are emitted: combine the ordering aggregation for every group, pick the top groups,
+                // then combine the other aggregations only for the generations that hold one of those groups.
+                combineAggregator(aggregators.get(top.aggregatorIndex()).aggregatorFunction(), top.aggregatorIndex(), p, numGens, null);
+                needed = generationsWithTopGroups(blockHash, aggregators.get(top.aggregatorIndex()).aggregatorFunction(), top, p, numGens);
+            }
             for (int i = 0; i < aggregators.size(); i++) {
-                final var aggregator = aggregators.get(i).aggregatorFunction();
-                // If some group in any generation is missing a value we need to track groupIds
-                for (int g = 0; g < numGens; g++) {
-                    if (generations.get(g).aggs.states[i].hasAllValues(p) == false) {
-                        aggregator.selectedMayContainUnseenGroups(new SeenGroupIds.Empty());
+                if (i == combined) {
+                    continue;
+                }
+                combineAggregator(aggregators.get(i).aggregatorFunction(), i, p, numGens, needed);
+            }
+            return true;
+        }
+
+        private void combineAggregator(GroupingAggregatorFunction aggregator, int i, int p, int numGens, boolean[] needed) {
+            // If some group in any generation is missing a value we need to track groupIds
+            for (int g = 0; g < numGens; g++) {
+                if (generations.get(g).aggs.states[i].hasAllValues(p) == false) {
+                    aggregator.selectedMayContainUnseenGroups(new SeenGroupIds.Empty());
+                    break;
+                }
+            }
+            aggregator.maybeEnsureCapacity(op.blockHash.numKeys() + 1);
+            for (int g = 0; g < numGens; g++) {
+                PartitionedKeyAndAggs keysAndAggs = generations.get(g);
+                GroupingAggregatorFunction.PartitionedState agg = keysAndAggs.aggs.states[i];
+                if (needed == null || needed[g]) {
+                    aggregator.combinePartition(agg, p, appendOnly[g], allGenIds[g], keysAndAggs.keys.keysInPartition(p));
+                }
+                agg.releasePartition(breaker, p);
+            }
+        }
+
+        /**
+         * Returns, for each generation, whether it holds a value for one of the groups that will be emitted.
+         * Returns null if every group will be emitted.
+         */
+        private boolean[] generationsWithTopGroups(
+            PartitionedBlockHash blockHash,
+            GroupingAggregatorFunction topAggregator,
+            HashAggregationOperator.TopAggregation top,
+            int p,
+            int numGens
+        ) {
+            final int numKeys = blockHash.numKeys();
+            final FixedBitSet topGroups;
+            try (IntVector all = blockHash.nonEmpty(); IntVector selected = topAggregator.selectTopN(all, top.limit(), top.asc())) {
+                if (selected.getPositionCount() >= numKeys) {
+                    return null;
+                }
+                // group ids can be as large as numKeys: some hashes reserve id 0 for the null group
+                topGroups = new FixedBitSet(numKeys + 1);
+                for (int i = 0; i < selected.getPositionCount(); i++) {
+                    topGroups.set(selected.getInt(i));
+                }
+            }
+            boolean[] needed = new boolean[numGens];
+            for (int g = 0; g < numGens; g++) {
+                final int[] ids = allGenIds[g];
+                final int n = generations.get(g).keys.keysInPartition(p);
+                if (n == 0) {
+                    continue;
+                }
+                if (appendOnly[g]) {
+                    // the ids are the run [ids[0], ids[0] + n); only the first one is guaranteed to be filled in
+                    final int first = ids[0];
+                    final int next = first <= numKeys ? topGroups.nextSetBit(first) : DocIdSetIterator.NO_MORE_DOCS;
+                    needed[g] = next < first + n;
+                    continue;
+                }
+                for (int i = 0; i < n; i++) {
+                    if (topGroups.get(ids[i])) {
+                        needed[g] = true;
                         break;
                     }
                 }
-                aggregator.maybeEnsureCapacity(blockHash.numKeys() + 1);
-                for (int g = 0; g < numGens; g++) {
-                    PartitionedKeyAndAggs keysAndAggs = generations.get(g);
-                    GroupingAggregatorFunction.PartitionedState agg = keysAndAggs.aggs.states[i];
-                    aggregator.combinePartition(agg, p, appendOnly[g], allGenIds[g], keysAndAggs.keys.keysInPartition(p));
-                    agg.releasePartition(breaker, p);
-                }
             }
-            return true;
+            return needed;
         }
 
         private void ensureGenIds(int g, int numKeys) {

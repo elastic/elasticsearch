@@ -63,10 +63,14 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
     }
 
     long get(int groupId) {
+        if (carPages != null) {
+            leaveRangeOnly();
+        }
         return pages[groupId >>> PAGE_SHIFT][groupId & PAGE_MASK];
     }
 
     void set(int groupId, long value) {
+        leaveRangeOnly();
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -75,6 +79,7 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
     }
 
     void addExact(int groupId, long value) {
+        leaveRangeOnly();
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -84,7 +89,111 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
         trackGroupId(groupId);
     }
 
+    /**
+     * While {@link #rangeOnly} is set, the groups {@code [0, rangeEnd)} were each written exactly once, by
+     * {@link #addExactRange}, and {@link #rangeBits} holds the bits their values use. A partition splitter can then
+     * choose its packing without scanning the values.
+     */
+    private boolean rangeOnly = true;
+    private int rangeEnd;
+    private long rangeBits;
+
+    private static final int CAR_SHIFT = 14;
+    private static final int CAR_SIZE = 1 << CAR_SHIFT;
+    private static final int CAR_MASK = CAR_SIZE - 1;
+    /**
+     * While {@link #rangeOnly} is set the appended values are kept here, in arrival order, and not in {@link #pages}:
+     * a value is the whole state of its group, and a partition splitter reads them in order.
+     */
+    private int[][] carPages;
+    private long carBytes;
+
+    private void appendToCar(IntVector values, int offset, int length) {
+        final int end = rangeEnd + length;
+        final int pagesNeeded = (end + CAR_MASK) >>> CAR_SHIFT;
+        int[][] car = carPages;
+        final int pagesBefore = car == null ? 0 : (rangeEnd + CAR_MASK) >>> CAR_SHIFT;
+        if (car == null || car.length < pagesNeeded) {
+            car = carPages = car == null ? new int[Math.max(8, pagesNeeded)][] : Arrays.copyOf(car, Math.max(pagesNeeded, car.length * 2));
+        }
+        for (int p = pagesBefore; p < pagesNeeded; p++) {
+            final long bytes = (long) CAR_SIZE * Integer.BYTES;
+            reserveBytes(bytes);
+            carBytes += bytes;
+            car[p] = new int[CAR_SIZE];
+        }
+        long bits = rangeBits;
+        int id = rangeEnd;
+        int position = offset;
+        while (id < end) {
+            final int[] page = car[id >>> CAR_SHIFT];
+            final int index = id & CAR_MASK;
+            final int n = Math.min(end - id, CAR_SIZE - index);
+            for (int i = 0; i < n; i++) {
+                final int v = values.getInt(position + i);
+                page[index + i] = v;
+                bits |= v ^ (v >> (Integer.SIZE - 1));
+            }
+            id += n;
+            position += n;
+        }
+        rangeBits = bits;
+        rangeEnd = end;
+    }
+
+    /** Ends the append-only state, moving the appended values into the pages. */
+    private void leaveRangeOnly() {
+        if (rangeOnly == false) {
+            return;
+        }
+        rangeOnly = false;
+        final int[][] car = carPages;
+        if (car == null) {
+            return;
+        }
+        carPages = null;
+        final int end = rangeEnd;
+        ensureCapacity(end);
+        for (int id = 0; id < end; id++) {
+            pages[id >>> PAGE_SHIFT][id & PAGE_MASK] += car[id >>> CAR_SHIFT][id & CAR_MASK];
+        }
+        releaseBytes(carBytes);
+        carBytes = 0;
+    }
+
+    /**
+     * Adds {@code length} values, starting at {@code offset}, to a run of consecutive group ids starting at {@code firstGroupId}.
+     */
+    void addExactRange(int firstGroupId, IntVector values, int offset, int length) {
+        if (length == 0) {
+            return;
+        }
+        if (rangeOnly && init == 0 && firstGroupId == rangeEnd) {
+            appendToCar(values, offset, length);
+            trackGroupIds(firstGroupId, firstGroupId + length);
+            return;
+        }
+        leaveRangeOnly();
+        ensureCapacity(firstGroupId + length);
+        int groupId = firstGroupId;
+        int valuesPosition = offset;
+        int remaining = length;
+        while (remaining > 0) {
+            final long[] page = pages[groupId >>> PAGE_SHIFT];
+            final int index = groupId & PAGE_MASK;
+            final int n = Math.min(remaining, page.length - index);
+            for (int i = 0; i < n; i++) {
+                page[index + i] = Math.addExact(page[index + i], values.getInt(valuesPosition + i));
+            }
+            groupId += n;
+            valuesPosition += n;
+            remaining -= n;
+        }
+        trackGroupIds(firstGroupId, firstGroupId + length);
+    }
+
     void min(int groupId, long value) {
+        leaveRangeOnly();
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -95,6 +204,7 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
     }
 
     void max(int groupId, long value) {
+        leaveRangeOnly();
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -105,6 +215,7 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
     }
 
     Block toValuesBlock(org.elasticsearch.compute.data.IntVector selected, DriverContext driverContext) {
+        leaveRangeOnly();
         if (false == trackingGroupIds()) {
             try (var builder = driverContext.blockFactory().newLongVectorFixedBuilder(selected.getPositionCount())) {
                 for (int i = 0; i < selected.getPositionCount(); i++) {
@@ -185,6 +296,7 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
         org.elasticsearch.compute.operator.DriverContext driverContext
     ) {
         assert blocks.length >= offset + 2;
+        leaveRangeOnly();
         boolean allHaveValue = true;
         try (
             var valuesBuilder = driverContext.blockFactory().newLongVectorFixedBuilder(selected.getPositionCount());
@@ -301,17 +413,25 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
 
         private LongPartitionSplitter(CircuitBreaker partitionBreaker) {
             this.partitionBreaker = partitionBreaker;
-            int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), Long.BYTES);
             final boolean trackSeen = trackingGroupIds();
+            if (trackSeen) {
+                leaveRangeOnly();
+            }
+            int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(Math.max(capacity, rangeEnd), NUM_PARTITIONS)), Long.BYTES);
             partitionedState = new LongPartitionedState(partitionBreaker, partitionSize, trackSeen, trackSeen ? 0 : packShift());
         }
 
         private int packShift() {
-            final int numPages = Math.max(1, capacity >>> PAGE_SHIFT);
             long bits = 0;
-            for (int p = 0; p < numPages; p++) {
-                for (long value : pages[p]) {
-                    bits |= value ^ (value >> (Long.SIZE - 1));
+            if (rangeOnly && init == 0) {
+                // every value was appended once: the bits were tracked while appending
+                bits = rangeBits;
+            } else {
+                final int numPages = Math.max(1, capacity >>> PAGE_SHIFT);
+                for (int p = 0; p < numPages; p++) {
+                    for (long value : pages[p]) {
+                        bits |= value ^ (value >> (Long.SIZE - 1));
+                    }
                 }
             }
             if (bits >>> (Short.SIZE - 1) == 0) {
@@ -328,6 +448,26 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
             final int valueBits = Long.SIZE >> packShift;
             final int indexMask = (1 << packShift) - 1;
             final long valueMask = (1L << valueBits) - 1;
+            final int[][] car = carPages;
+            if (car != null) {
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    final int count = batchPartitionCounts[p];
+                    if (count == 0) {
+                        continue;
+                    }
+                    final int offset = partitionOffsets[p];
+                    ensurePartitionCapacity(p, packedLength(offset + count, packShift));
+                    final long[] packed = partitionedState.values[p];
+                    final int base = p * PARTITION_WRITE_BATCH;
+                    for (int i = 0; i < count; i++) {
+                        final int id = firstId + shiftedIds[base + i];
+                        final int index = offset + i;
+                        final long value = car[id >>> CAR_SHIFT][id & CAR_MASK];
+                        packed[index >>> packShift] |= (value & valueMask) << ((index & indexMask) * valueBits);
+                    }
+                }
+                return;
+            }
             for (int p = 0; p < NUM_PARTITIONS; p++) {
                 final int count = batchPartitionCounts[p];
                 if (count == 0) {
@@ -472,6 +612,7 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
 
     void appendPartition(long[] src, int firstId, int length) {
         final int end = firstId + length;
+        leaveRangeOnly();
         assert end <= capacity : end + " > " + capacity;
         for (int id = firstId, i = 0; id < end;) {
             final int indexInPage = id & PAGE_MASK;

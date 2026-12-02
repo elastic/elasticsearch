@@ -112,9 +112,18 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             for (int i = 0; i < batchSize; i++) {
                 batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
             }
+            final long sizeBefore = hash.size();
             hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
-            try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
-                addInput.add(offset, groupIds);
+            if (hash.size() - sizeBefore == batchSize) {
+                // every key is new, so the ids are consecutive and in order: let the aggregators add a range
+                final int first = Math.toIntExact(sizeBefore);
+                try (var groupIds = blockFactory.newIntRangeVector(first, first + batchSize)) {
+                    addInput.add(offset, groupIds);
+                }
+            } else {
+                try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
+                    addInput.add(offset, groupIds);
+                }
             }
             offset += batchSize;
         }
@@ -572,6 +581,13 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     public void ensureCapacity(int size) {
         if (hash instanceof LongLongSwissHash swiss) {
             swiss.ensureCapacity(size);
+        }
+    }
+
+    @Override
+    public void allowAppendOnly() {
+        if (hash instanceof LongLongSwissHash swiss) {
+            swiss.allowAppendOnly();
         }
     }
 

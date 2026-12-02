@@ -80,20 +80,20 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
         assertThat(enriched.getCause().getMessage(), equalTo(CAUSE_TEXT));
     }
 
-    public void testEnrichWhenRoutingUnsetShouldNameFromPrefixAndNotSayUnspecified() {
+    public void testEnrichWhenRoutingUnsetShouldNameTheProjectAndNotSayUnspecified() {
         Exception enriched = enrich(DatafeedProjectRoutingDiagnostics.Action.START, null);
         assertThat(
             enriched.getMessage(),
             equalTo(
-                "Cannot start datafeed [my-datafeed]. No project_routing is set, so the project comes from the FROM prefix of the query ("
+                "Cannot start datafeed [my-datafeed]. A project named in the query or the indices is not linked ("
                     + CAUSE_TEXT
-                    + "). Link the missing project in Elastic Cloud project settings or correct the prefix in the FROM clause."
+                    + "). Link the missing project in Elastic Cloud project settings or correct the project name in the query or indices."
             )
         );
         assertThat(enriched.getMessage(), not(containsString("unspecified")));
     }
 
-    /** The FROM prefix is named only through the cause text. This fails loudly if the core text stops carrying the project name. */
+    /** The missing project is named only through the cause text. This fails loudly if the core text stops carrying the project name. */
     public void testEnrichShouldIncludeCauseTextVerbatim() {
         for (DatafeedProjectRoutingDiagnostics.Action action : DatafeedProjectRoutingDiagnostics.Action.values()) {
             for (String routing : new String[] { null, "_alias:nope" }) {
@@ -141,10 +141,9 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
         assertThat(
             enrich(DatafeedProjectRoutingDiagnostics.Action.RUN, null).getMessage(),
             equalTo(
-                "Datafeed [my-datafeed] cannot search any project. No project_routing is set, so the project comes from the FROM prefix "
-                    + "of the query ("
+                "Datafeed [my-datafeed] cannot search any project. A project named in the query or the indices is not linked ("
                     + CAUSE_TEXT
-                    + "). Link the missing project in Elastic Cloud project settings or correct the prefix in the FROM clause."
+                    + "). Link the missing project in Elastic Cloud project settings or correct the project name in the query or indices."
             )
         );
     }

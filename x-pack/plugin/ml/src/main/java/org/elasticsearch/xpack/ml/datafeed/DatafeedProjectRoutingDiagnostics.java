@@ -35,7 +35,7 @@ public final class DatafeedProjectRoutingDiagnostics {
 
     /**
      * Wraps a {@link NoMatchingProjectException} in an actionable message. The cause message is included verbatim because it names the
-     * missing project, which is the only way the message names the FROM prefix when no project_routing is set.
+     * missing project, which is the only way the message names the missing project when no project_routing is set.
      */
     public static Exception enrichIfNoMatchingProject(
         String datafeedId,
@@ -68,9 +68,11 @@ public final class DatafeedProjectRoutingDiagnostics {
             message.append("Cannot ").append(action.verb).append(" datafeed [").append(datafeedId).append("]. ");
         }
         if (projectRouting == null) {
-            message.append("No project_routing is set, so the project comes from the FROM prefix of the query (")
+            message.append("A project named in the query or the indices is not linked (")
                 .append(cause.getMessage())
-                .append("). Link the missing project in Elastic Cloud project settings or correct the prefix in the FROM clause.");
+                .append(
+                    "). Link the missing project in Elastic Cloud project settings or correct the project name in the query or indices."
+                );
         } else {
             message.append("project_routing [").append(projectRouting).append("] matched no linked project");
             if (run) {

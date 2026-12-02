@@ -100,7 +100,7 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(exception.getMessage(), containsString("esql-datafeed"));
     }
 
-    public void testPreviewWhenNoMatchingProjectWithoutRoutingShouldNameFromPrefixAndPreviewAction() {
+    public void testPreviewWhenNoMatchingProjectWithoutRoutingShouldNameTheProjectAndPreviewAction() {
         DatafeedConfig.Builder builder = new DatafeedConfig.Builder("df", "job");
         builder.setEsqlQuery("FROM remote1:logs | KEEP @timestamp");
         AtomicReference<Exception> failure = new AtomicReference<>();
@@ -113,9 +113,9 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(
             failure.get().getMessage(),
             equalTo(
-                "Cannot preview datafeed [df]. No project_routing is set, so the project comes from the FROM prefix of the query "
-                    + "(No such project: [remote1]). Link the missing project in Elastic Cloud project settings or correct the prefix "
-                    + "in the FROM clause."
+                "Cannot preview datafeed [df]. A project named in the query or the indices is not linked "
+                    + "(No such project: [remote1]). Link the missing project in Elastic Cloud project settings or correct the project "
+                    + "name in the query or indices."
             )
         );
     }

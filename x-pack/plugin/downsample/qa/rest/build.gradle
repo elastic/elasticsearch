@@ -26,6 +26,7 @@ dependencies {
   clusterModules project(':modules:mapper-extras')
   clusterModules project(':modules:data-streams')
   clusterModules project(':modules:aggregations')
+  clusterModules project(':modules:analysis-common') // DownsampleLimitedPrivilegesRestIT: required by an analyser of the security index
   clusterModules project(':modules:ingest-common')
 }
 

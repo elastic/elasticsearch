@@ -26,14 +26,14 @@ import java.util.Map;
  * Derives each search node's CPU and thread load from the routing table.
  * <p>
  * Only active search copies are summed. A relocating source is still considered active on its source node
- * whereas an initializing target is not.
+ * whereas an initializing target is not. {@link IncrementalRoutingNodeSearchLoadCalculation} keeps that result
+ * up to date as simulated shard starts are reported, instead of walking every shard again.
  */
 public final class NodeSearchLoadCalculator {
 
     private final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands;
     private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
     private final Metadata metadata;
-    private final Map<ShardId, SearchCopyDemand> shardDemands;
 
     /**
      * @param searchCopyDemands measured demand keyed by the node the copy was measured on
@@ -45,104 +45,204 @@ public final class NodeSearchLoadCalculator {
         Map<String, NodeSearchCapacity> nodeSearchCapacities,
         Metadata metadata
     ) {
-        this.searchCopyDemands = new HashMap<>(searchCopyDemands);
+        this.searchCopyDemands = Map.copyOf(searchCopyDemands);
         this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
         this.metadata = metadata;
-        this.shardDemands = shardDemands(this.searchCopyDemands);
-    }
-
-    private static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
-        final Map<ShardId, SearchCopyDemand> shardDemands = new HashMap<>();
-        for (Map.Entry<ClusterInfo.NodeAndShard, SearchCopyDemand> entry : searchCopyDemands.entrySet()) {
-            final ShardId shardId = entry.getKey().shardId();
-            final SearchCopyDemand demand = entry.getValue();
-            shardDemands.compute(shardId, (ignored, existing) -> {
-                if (existing == null) {
-                    return demand;
-                }
-                return new SearchCopyDemand(existing.cpuDemand() + demand.cpuDemand(), existing.threadDemand() + demand.threadDemand());
-            });
-        }
-        return Map.copyOf(shardDemands);
     }
 
     /**
-     * Sums the per-copy charges on {@code routingNodes}.
+     * Search load of the copies that are active on {@code routingNodes}.
      * <p>
      * A node with no active search copy is absent. {@code utilCpu} and {@code utilThreads} are both absent when that node has no
-     * {@link NodeSearchCapacity}.
+     * {@link NodeSearchCapacity}. This is the seed a simulator keeps; later simulated starts are applied to that object and are not
+     * visible to a new {@code calculate} call.
      */
     public NodeSearchLoads calculate(RoutingNodes routingNodes) {
-        final Map<ShardId, PerReplicaDemand> shardDemands = Maps.newHashMapWithExpectedSize(this.shardDemands.size());
-        for (ShardId shardId : this.shardDemands.keySet()) {
-            shardDemands.put(shardId, perReplicaDemand(shardId));
-        }
-        final Map<String, NodeLoad> nodeLoads = Maps.newHashMapWithExpectedSize(routingNodes.size());
-        for (RoutingNode routingNode : routingNodes) {
-            double cpuCharge = 0d;
-            double threadCharge = 0d;
-            boolean sawSearchCopy = false;
-            for (ShardRouting shardRouting : routingNode) {
-                if (shardRouting.active() == false || shardRouting.role() != ShardRouting.Role.SEARCH_ONLY) {
-                    continue;
+        return new IncrementalRoutingNodeSearchLoadCalculation(routingNodes, searchCopyDemands, nodeSearchCapacities, metadata)
+            .calculation();
+    }
+
+    /**
+     * The result of {@link #calculate(RoutingNodes)}, kept up to date as simulated shard starts are reported instead of being
+     * recomputed from every shard each time it is read.
+     * <p>
+     * It is seeded from the routing table once. After that the caller reports each simulated start, and reading the result costs a
+     * pass over the nodes rather than over the shards. A relocation drops the charge attributed to the source and charges the target
+     * the per-replica share. The demand measured on the source is left on that node id.
+     */
+    static final class IncrementalRoutingNodeSearchLoadCalculation {
+
+        private final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands;
+        private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
+        private final Metadata metadata;
+        private final Map<ShardId, SearchCopyDemand> shardDemands;
+        private final Map<ShardId, PerReplicaDemand> perReplicaDemands = new HashMap<>();
+        private final Map<String, NodeState> nodes = new HashMap<>();
+        /** Charge actually applied for each active search copy, so a later drop subtracts the same amount. */
+        private final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> attributedCharges = new HashMap<>();
+        private NodeSearchLoads calculation;
+
+        IncrementalRoutingNodeSearchLoadCalculation(
+            RoutingNodes routingNodes,
+            Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands,
+            Map<String, NodeSearchCapacity> nodeSearchCapacities,
+            Metadata metadata
+        ) {
+            this.searchCopyDemands = searchCopyDemands;
+            this.nodeSearchCapacities = nodeSearchCapacities;
+            this.metadata = metadata;
+            this.shardDemands = shardDemands(searchCopyDemands);
+            for (ShardId shardId : shardDemands.keySet()) {
+                perReplicaDemands.put(shardId, perReplicaDemand(shardId));
+            }
+            for (RoutingNode routingNode : routingNodes) {
+                for (ShardRouting shardRouting : routingNode) {
+                    if (shardRouting.active() && shardRouting.role() == ShardRouting.Role.SEARCH_ONLY) {
+                        addCharge(
+                            routingNode.nodeId(),
+                            shardRouting.shardId(),
+                            attributedCharge(routingNode.nodeId(), shardRouting.shardId())
+                        );
+                    }
                 }
-                sawSearchCopy = true;
-                final PerReplicaDemand perReplicaDemand = shardDemands.computeIfAbsent(shardRouting.shardId(), this::perReplicaDemand);
-                final SearchCopyDemand measured = searchCopyDemands.get(
-                    new ClusterInfo.NodeAndShard(shardRouting.currentNodeId(), shardRouting.shardId())
+            }
+        }
+
+        /**
+         * A shard start is being simulated. The routing table may not yet reflect it.
+         * <p>
+         * Copies that are not search copies are ignored. A relocation drops the source charge and charges the target the per-replica
+         * share. A new copy is charged the demand measured on the target when there is one, and the per-replica share otherwise.
+         */
+        void onShardStarted(ShardRouting initializingShard) {
+            if (initializingShard.role() != ShardRouting.Role.SEARCH_ONLY) {
+                return;
+            }
+            if (initializingShard.relocatingNodeId() != null) {
+                dropCharge(initializingShard.relocatingNodeId(), initializingShard.shardId());
+                addCharge(initializingShard.currentNodeId(), initializingShard.shardId(), perReplicaShare(initializingShard.shardId()));
+            } else {
+                addCharge(
+                    initializingShard.currentNodeId(),
+                    initializingShard.shardId(),
+                    attributedCharge(initializingShard.currentNodeId(), initializingShard.shardId())
                 );
-                if (measured != null) {
-                    cpuCharge += measured.cpuDemand();
-                    threadCharge += measured.threadDemand();
-                } else {
-                    cpuCharge += perReplicaDemand.cpu();
-                    threadCharge += perReplicaDemand.threads();
+            }
+        }
+
+        NodeSearchLoads calculation() {
+            if (calculation == null) {
+                final Map<String, NodeLoad> nodeLoads = Maps.newHashMapWithExpectedSize(nodes.size());
+                for (var entry : nodes.entrySet()) {
+                    final NodeState nodeState = entry.getValue();
+                    if (nodeState.activeSearchCopies == 0) {
+                        continue;
+                    }
+                    nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge, nodeState.threadCharge));
                 }
+                calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands);
             }
-            if (sawSearchCopy == false) {
-                continue;
+            return calculation;
+        }
+
+        private void addCharge(String nodeId, ShardId shardId, SearchCopyDemand charge) {
+            final ClusterInfo.NodeAndShard key = new ClusterInfo.NodeAndShard(nodeId, shardId);
+            final SearchCopyDemand previous = attributedCharges.put(key, charge);
+            assert previous == null : "search copy of " + shardId + " is already charged on [" + nodeId + "]";
+            nodes.computeIfAbsent(nodeId, ignored -> new NodeState()).add(charge.cpuDemand(), charge.threadDemand());
+            calculation = null;
+        }
+
+        private void dropCharge(String nodeId, ShardId shardId) {
+            final SearchCopyDemand charge = attributedCharges.remove(new ClusterInfo.NodeAndShard(nodeId, shardId));
+            if (charge == null) {
+                return;
             }
-            nodeLoads.put(routingNode.nodeId(), nodeLoad(routingNode.nodeId(), cpuCharge, threadCharge));
+            final NodeState nodeState = nodes.get(nodeId);
+            assert nodeState != null : "no search-load state for [" + nodeId + "]";
+            nodeState.remove(charge.cpuDemand(), charge.threadDemand());
+            calculation = null;
         }
-        return new NodeSearchLoads(nodeLoads, shardDemands);
+
+        /**
+         * Measured demand for this copy when the node it is on reported one, otherwise the per-replica share.
+         */
+        private SearchCopyDemand attributedCharge(String nodeId, ShardId shardId) {
+            final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(nodeId, shardId));
+            if (measured != null) {
+                return measured;
+            }
+            return perReplicaShare(shardId);
+        }
+
+        private SearchCopyDemand perReplicaShare(ShardId shardId) {
+            final PerReplicaDemand perReplicaDemand = perReplicaDemands.computeIfAbsent(shardId, this::perReplicaDemand);
+            return new SearchCopyDemand(perReplicaDemand.cpu(), perReplicaDemand.threads());
+        }
+
+        private static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
+            final Map<ShardId, SearchCopyDemand> shardDemands = new HashMap<>();
+            for (Map.Entry<ClusterInfo.NodeAndShard, SearchCopyDemand> entry : searchCopyDemands.entrySet()) {
+                final ShardId shardId = entry.getKey().shardId();
+                final SearchCopyDemand demand = entry.getValue();
+                shardDemands.compute(shardId, (ignored, existing) -> {
+                    if (existing == null) {
+                        return demand;
+                    }
+                    return new SearchCopyDemand(existing.cpuDemand() + demand.cpuDemand(), existing.threadDemand() + demand.threadDemand());
+                });
+            }
+            return Map.copyOf(shardDemands);
+        }
+
+        private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {
+            final NodeSearchCapacity capacity = nodeSearchCapacities.get(nodeId);
+            if (capacity == null) {
+                return new NodeLoad(cpuCharge, threadCharge, null, null);
+            }
+            return new NodeLoad(cpuCharge, threadCharge, cpuCharge / capacity.nodeCompute(), threadCharge / capacity.threadBudget());
+        }
+
+        /**
+         * {@code index.number_of_replicas} is the configured search-replica count. A count below one has no share to assign, so the
+         * projection is zero rather than dividing by zero.
+         */
+        private PerReplicaDemand perReplicaDemand(ShardId shardId) {
+            final SearchCopyDemand demand = shardDemands.get(shardId);
+            final double cpu = demand == null ? 0d : demand.cpuDemand();
+            final double threads = demand == null ? 0d : demand.threadDemand();
+            final int replicas = replicaCount(shardId.getIndex());
+            if (replicas < 1) {
+                return new PerReplicaDemand(0d, 0d);
+            }
+            return new PerReplicaDemand(cpu / (double) replicas, threads / (double) replicas);
+        }
+
+        private int replicaCount(Index index) {
+            return metadata.findIndex(index).map(IndexMetadata::getNumberOfReplicas).orElse(0);
+        }
     }
 
-    /**
-     * Moves the measurement recorded for {@code shardId} from {@code sourceNodeId} to {@code targetNodeId}.
-     * The shard's summed demand is unchanged.
-     */
-    void transferSearchCopyDemand(ShardId shardId, String sourceNodeId, String targetNodeId) {
-        final SearchCopyDemand demand = searchCopyDemands.remove(new ClusterInfo.NodeAndShard(sourceNodeId, shardId));
-        if (demand != null) {
-            searchCopyDemands.put(new ClusterInfo.NodeAndShard(targetNodeId, shardId), demand);
-        }
-    }
+    /** Running total of the search copies currently attributed to one node. */
+    private static final class NodeState {
+        private double cpuCharge;
+        private double threadCharge;
+        private int activeSearchCopies;
 
-    private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {
-        final NodeSearchCapacity capacity = nodeSearchCapacities.get(nodeId);
-        if (capacity == null) {
-            return new NodeLoad(cpuCharge, threadCharge, null, null);
+        private void add(double cpu, double threads) {
+            cpuCharge += cpu;
+            threadCharge += threads;
+            activeSearchCopies++;
         }
-        return new NodeLoad(cpuCharge, threadCharge, cpuCharge / capacity.nodeCompute(), threadCharge / capacity.threadBudget());
-    }
 
-    /**
-     * {@code index.number_of_replicas} is the configured search-replica count. A count below one has no share to assign, so the
-     * projection is zero rather than dividing by zero.
-     */
-    private PerReplicaDemand perReplicaDemand(ShardId shardId) {
-        final SearchCopyDemand demand = shardDemands.get(shardId);
-        final double cpu = demand == null ? 0d : demand.cpuDemand();
-        final double threads = demand == null ? 0d : demand.threadDemand();
-        final int replicas = replicaCount(shardId.getIndex());
-        if (replicas < 1) {
-            return new PerReplicaDemand(0d, 0d);
+        private void remove(double cpu, double threads) {
+            cpuCharge -= cpu;
+            threadCharge -= threads;
+            activeSearchCopies--;
+            assert activeSearchCopies >= 0 : "removed a search copy that was not charged";
+            assert cpuCharge >= 0d : "cpuCharge must be non-negative: " + cpuCharge;
+            assert threadCharge >= 0d : "threadCharge must be non-negative: " + threadCharge;
         }
-        return new PerReplicaDemand(cpu / (double) replicas, threads / (double) replicas);
-    }
-
-    private int replicaCount(Index index) {
-        return metadata.findIndex(index).map(IndexMetadata::getNumberOfReplicas).orElse(0);
     }
 
     /**

@@ -249,9 +249,21 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
      *                          the whole response. It then prints what it has read
      */
     public String fetch(String url, String jsonBody, Map<String, String> headers, int abortAfterBatches) {
+        return fetch("POST", url, jsonBody, headers, abortAfterBatches);
+    }
+
+    /**
+     * Same, with the HTTP method of the request. A {@code GET} has no body ({@code jsonBody} is ignored), and the client then
+     * doesn't send a {@code Content-Type} either, unless {@code headers} has one.
+     */
+    public String fetch(String method, String url, String jsonBody, Map<String, String> headers, int abortAfterBatches) {
         Map<String, String> env = new HashMap<>();
         env.put("ARROW_URL", url);
-        env.put("ARROW_BODY", jsonBody);
+        if (method.equals("POST")) {
+            env.put("ARROW_BODY", jsonBody);
+        } else {
+            env.put("ARROW_METHOD", method);
+        }
         if (headers.isEmpty() == false) {
             env.put("ARROW_HEADERS", headers.entrySet().stream().map(e -> e.getKey() + ": " + e.getValue()).collect(joining("\n")));
         }

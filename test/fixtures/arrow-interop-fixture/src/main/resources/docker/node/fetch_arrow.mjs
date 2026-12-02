@@ -2,7 +2,8 @@
 // apache-arrow library, and prints a JSON description of what was read to stdout. Exits non-zero
 // (message on stderr) if the request fails or the stream cannot be decoded.
 //
-// Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body), and optionally:
+// Inputs (environment): ARROW_URL, and ARROW_BODY (JSON request body) for a POST, which is the default method, and optionally:
+// - ARROW_METHOD: another HTTP method, GET for instance, which has no body, and no Content-Type unless ARROW_HEADERS gives one;
 // - ARROW_HEADERS: additional request headers, one "Name: value" per line, that replace the default ones (Content-Type and
 //   Accept: application/vnd.apache.arrow.stream);
 // - ARROW_ABORT_AFTER: a number of batches, after which the client closes the connection instead of reading the whole response.
@@ -269,8 +270,11 @@ function geojson(values) {
   return wkx.Geometry.parse(Buffer.from(values)).toGeoJSON();
 }
 
-function requestHeaders() {
-  const headers = { "content-type": "application/json", accept: "application/vnd.apache.arrow.stream" };
+function requestHeaders(hasBody) {
+  const headers = { accept: "application/vnd.apache.arrow.stream" };
+  if (hasBody) {
+    headers["content-type"] = "application/json";
+  }
   for (const line of (process.env.ARROW_HEADERS ?? "").split("\n")) {
     const colon = line.indexOf(":");
     if (colon > 0) {
@@ -285,8 +289,8 @@ async function main() {
   const controller = new AbortController();
   // fetch decompresses responses itself
   const response = await fetch(process.env.ARROW_URL, {
-    method: "POST",
-    headers: requestHeaders(),
+    method: process.env.ARROW_METHOD ?? "POST",
+    headers: requestHeaders(process.env.ARROW_BODY !== undefined),
     body: process.env.ARROW_BODY,
     signal: controller.signal,
   });

@@ -55,11 +55,12 @@ String json = pythonClient.fetch(url, "{\"query\": \"FROM my-index | LIMIT 10\"}
   doesn't terminate within two minutes is killed and reported the same way.
 * The request is made by the client itself, not by Java, so that the HTTP part (content negotiation, chunked
   streaming of the response) is also exercised from the client's side.
-* The client gets its inputs from two environment variables: `ARROW_URL` and `ARROW_BODY` (the JSON request
-  body, which also allows setting things like `pragma`). Two optional ones are set by `fetch(url, body, headers, abortAfterBatches)`:
-  `ARROW_HEADERS` (request headers, one `Name: value` per line, that replace the default `Content-Type` and `Accept`
-  ones, or are added to them), and `ARROW_ABORT_AFTER` (a number of batches, after which the client closes the connection
-  instead of reading the whole response, and prints what it has read).
+* The client gets its inputs from environment variables: `ARROW_URL` and `ARROW_BODY` (the JSON request
+  body, which also allows setting things like `pragma`). Optional ones are set by `fetch(url, body, headers, abortAfterBatches)`,
+  and by `fetch(method, url, body, headers, abortAfterBatches)`: `ARROW_METHOD` (an HTTP method other than `POST`, such as
+  `GET`, which then has no body and no `Content-Type`), `ARROW_HEADERS` (request headers, one `Name: value` per line, that replace
+  the default `Content-Type` and `Accept` ones, or are added to them), and `ARROW_ABORT_AFTER` (a number of batches, after which
+  the client closes the connection instead of reading the whole response, and prints what it has read).
 
 ### Requirements on the test
 

@@ -3,7 +3,8 @@ POSTs an ES|QL query to Elasticsearch, reads the Arrow IPC stream response with 
 library, and prints a JSON description of what was read to stdout. Exits non-zero (message on stderr)
 if the request fails or the stream cannot be decoded.
 
-Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body), and optionally:
+Inputs (environment): ARROW_URL, and ARROW_BODY (JSON request body) for a POST, which is the default method, and optionally:
+- ARROW_METHOD: another HTTP method, GET for instance, which has no body, and no Content-Type unless ARROW_HEADERS gives one;
 - ARROW_HEADERS: additional request headers, one "Name: value" per line, that replace the default ones (Content-Type and
   Accept: application/vnd.apache.arrow.stream);
 - ARROW_ABORT_AFTER: a number of batches, after which the client closes the connection instead of reading the whole response.
@@ -222,8 +223,10 @@ def geojson(values):
     return geojson_value(shapely.from_wkb(base64.b64decode(values["base64"])).__geo_interface__)
 
 
-def request_headers():
-    headers = {"content-type": "application/json", "accept": "application/vnd.apache.arrow.stream"}
+def request_headers(has_body):
+    headers = {"accept": "application/vnd.apache.arrow.stream"}
+    if has_body:
+        headers["content-type"] = "application/json"
     for line in os.environ.get("ARROW_HEADERS", "").splitlines():
         name, _, value = line.partition(":")
         if name.strip():
@@ -232,11 +235,12 @@ def request_headers():
 
 
 def main():
+    body = os.environ.get("ARROW_BODY")
     request = urllib.request.Request(
         os.environ["ARROW_URL"],
-        data=os.environ["ARROW_BODY"].encode("utf-8"),
-        headers=request_headers(),
-        method="POST",
+        data=body.encode("utf-8") if body is not None else None,
+        headers=request_headers(body is not None),
+        method=os.environ.get("ARROW_METHOD", "POST"),
     )
     try:
         response = urllib.request.urlopen(request)

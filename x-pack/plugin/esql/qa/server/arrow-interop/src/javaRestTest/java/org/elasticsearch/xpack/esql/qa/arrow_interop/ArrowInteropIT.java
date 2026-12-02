@@ -12,11 +12,14 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import org.apache.http.entity.ContentType;
 import org.elasticsearch.client.Request;
+import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
+import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
@@ -39,8 +42,11 @@ import org.junit.rules.TestRule;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -50,8 +56,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.joining;
 import static org.hamcrest.Matchers.containsString;
@@ -412,6 +420,213 @@ public class ArrowInteropIT extends ESRestTestCase {
     /** The schema is sent even if there are no rows. */
     public void testEmptyResult() throws IOException {
         assertColumns("FROM arrow-interop | WHERE i > 100 | KEEP i", "empty_result");
+    }
+
+    /**
+     * The results of an asynchronous query are fetched with a {@code GET}, which has no body, and is the only way to get the results
+     * of a query that was started with another format. The query is started as JSON, with no wait, so that there is an id, and
+     * the Arrow clients fetch the stored results, with the format as a parameter and with only an {@code Accept} header. The results
+     * are the ones of a synchronous query, in the same batches.
+     */
+    public void testAsyncResult() throws Exception {
+        String query = "FROM arrow-interop | SORT i | KEEP i, l, d, k, b, t, mv";
+        Request start = new Request("POST", "/_query/async");
+        start.setJsonEntity(
+            Strings.toString(
+                JsonXContent.contentBuilder()
+                    .startObject()
+                    .field("query", query)
+                    .field("wait_for_completion_timeout", "0ms")
+                    .field("keep_on_completion", true)
+                    .mapContents(pageSize(1))
+                    .endObject()
+            )
+        );
+        String id = (String) entityAsMap(client().performRequest(start)).get("id");
+        assertNotNull("Id of the asynchronous query", id);
+        try {
+            // The results are only stored once the query is done
+            assertBusy(() -> {
+                Request poll = new Request("GET", "/_query/async/" + id + "?wait_for_completion_timeout=10s");
+                poll.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+                Map<String, Object> status = entityAsMap(client().performRequest(poll));
+                assertEquals("Is the query running", false, status.get("is_running"));
+            });
+
+            List<?> expected = expectedColumns("basic_types");
+            for (ArrowInteropContainer client : clients()) {
+                for (boolean formatParam : List.of(true, false)) {
+                    String url = "http://" + ArrowInteropContainer.HOST_ADDRESS + ":" + httpPort() + "/_query/async/" + id;
+                    Map<String, Object> result = parseJson(
+                        client.fetch("GET", formatParam ? url + "?format=arrow" : url, null, Map.of(), 0)
+                    );
+                    String description = " decoded by "
+                        + client.language()
+                        + (formatParam ? " with a format parameter" : " with Accept only");
+                    assertEquals(
+                        "Content type" + description,
+                        "application/vnd.apache.arrow.stream",
+                        ContentType.parse((String) result.get("contentType")).getMimeType()
+                    );
+                    assertEquals("Rows in the batches" + description, List.of(1, 1, 1), result.get("batches"));
+                    assertEquals("Columns" + description, expected, decodedColumns(result, expected, Set.of(), client));
+                }
+            }
+        } finally {
+            Request delete = new Request("DELETE", "/_query/async/" + id);
+            // The warning about the default limit of the query is kept with its results
+            delete.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+            client().performRequest(delete);
+        }
+    }
+
+    /**
+     * A result whose columns are all dropped, as they have only nulls, has no column. Its schema is a valid one with no field, and
+     * the clients must still read the stream. The other formats are the reference for the number of rows.
+     */
+    public void testNoColumns() throws IOException {
+        String query = "FROM arrow-interop | WHERE i == 2 | KEEP l, k | LIMIT 10";
+        Request request = new Request("POST", "/_query?format=json&drop_null_columns=true");
+        request.setJsonEntity(Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject()));
+        Map<String, Object> json = entityAsMap(client().performRequest(request));
+        assertEquals("Columns of the JSON response", List.of(), json.get("columns"));
+
+        String url = "http://" + ArrowInteropContainer.HOST_ADDRESS + ":" + httpPort() + "/_query?format=arrow&drop_null_columns=true";
+        String body = Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject());
+        for (ArrowInteropContainer client : clients()) {
+            Map<String, Object> result = parseJson(client.fetch(url, body));
+            assertEquals("Columns decoded by " + client.language(), List.of(), result.get("columns"));
+            assertEquals(
+                "Rows decoded by " + client.language(),
+                ((List<?>) json.get("values")).size(),
+                ((List<?>) result.get("batches")).stream().mapToInt(batch -> (Integer) batch).sum()
+            );
+        }
+    }
+
+    /**
+     * Columns that have only nulls are dropped when {@code drop_null_columns} is set, as for the other formats, and the other columns
+     * have their values.
+     */
+    public void testDropNullColumns() throws IOException {
+        String query = "FROM arrow-interop | WHERE i == 2 | KEEP i, l, k";
+        String url = "http://" + ArrowInteropContainer.HOST_ADDRESS + ":" + httpPort() + "/_query?format=arrow&drop_null_columns=true";
+        String body = Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject());
+        for (ArrowInteropContainer client : clients()) {
+            Map<String, Object> result = parseJson(client.fetch(url, body));
+            List<?> expected = List.of(
+                Map.of("name", "i", "type", "int32", "nullable", true, "metadata", Map.of("elastic:type", "integer"), "values", List.of(2))
+            );
+            assertEquals("Columns decoded by " + client.language(), expected, decodedColumns(result, expected, Set.of(), client));
+        }
+    }
+
+    /**
+     * Names of columns, that are what the schema has to carry unchanged: spaces, dots, quotes, backslashes, characters outside of the
+     * Basic Multilingual Plane, and a very long one.
+     */
+    public void testColumnNames() throws IOException {
+        List<String> names = List.of("a b", "a.b", "é", "😀 x", "say \"hi\"", "back\\slash", "tab\there", "x".repeat(300));
+        StringBuilder query = new StringBuilder("FROM arrow-interop | SORT i | KEEP i | EVAL ");
+        for (int n = 0; n < names.size(); n++) {
+            // A backtick in a name is doubled
+            query.append(n == 0 ? "" : ", ").append('`').append(names.get(n).replace("`", "``")).append("` = i + ").append(n);
+        }
+        for (ArrowInteropContainer client : clients()) {
+            Map<String, Object> result = fetch(client, query.toString());
+            List<?> columns = (List<?>) result.get("columns");
+            List<String> expectedNames = new ArrayList<>(List.of("i"));
+            expectedNames.addAll(names);
+            assertEquals(
+                "Names decoded by " + client.language(),
+                expectedNames,
+                columns.stream().map(c -> ((Map<?, ?>) c).get("name")).toList()
+            );
+            for (int n = 0; n < names.size(); n++) {
+                assertEquals(
+                    "Values of [" + names.get(n) + "] decoded by " + client.language(),
+                    List.of(1 + n, 2 + n, 3 + n),
+                    values(columns, n + 1)
+                );
+            }
+        }
+    }
+
+    /**
+     * The {@code elastic:type} of the columns that Elasticsearch can output as Arrow: the types that
+     * {@code ArrowResponse#formatterForType} gives a formatter, as it is named in the metadata of the fields. The server checks that a
+     * new type is given a formatter, or declared as not output, but a formatter does not tell us if there is a test for it: add the new
+     * type here, and a scenario that has it.
+     */
+    private static final Set<String> ARROW_OUTPUT_TYPES = Set.of(
+        "_source",
+        "_tsid",
+        "aggregate_metric_double",
+        "boolean",
+        "cartesian_point",
+        "cartesian_shape",
+        "counter_double",
+        "counter_integer",
+        "counter_long",
+        "date",
+        "date_nanos",
+        "date_range",
+        "dense_vector",
+        "double",
+        "double_range",
+        "exponential_histogram",
+        "flattened",
+        "geo_point",
+        "geo_shape",
+        "geohash",
+        "geohex",
+        "geotile",
+        "histogram",
+        "integer",
+        "ip",
+        "keyword",
+        "long",
+        "null",
+        "tdigest",
+        "text",
+        "unsigned_long",
+        "unsupported",
+        "version"
+    );
+
+    /** Every type that can be output is in the expectations of at least one scenario, which the clients must then decode. */
+    public void testAllOutputTypesAreCovered() throws Exception {
+        URL expectations = ArrowInteropIT.class.getResource("/arrow-interop/expected");
+        assertNotNull(expectations);
+        assertEquals("The expectations must be in a directory", "file", expectations.getProtocol());
+
+        Set<String> covered = new TreeSet<>();
+        try (Stream<Path> files = Files.list(PathUtils.get(expectations.toURI()))) {
+            for (Path file : files.toList()) {
+                String name = file.getFileName().toString();
+                collectTypes(expectedColumns(name.substring(0, name.length() - ".json".length())), covered);
+            }
+        }
+
+        Set<String> missing = new TreeSet<>(ARROW_OUTPUT_TYPES);
+        missing.removeAll(covered);
+        assertEquals("Types that no scenario has", Set.of(), missing);
+        Set<String> unknown = new TreeSet<>(covered);
+        unknown.removeAll(ARROW_OUTPUT_TYPES);
+        assertEquals("Types of the scenarios that are not in the list of the types that are output", Set.of(), unknown);
+    }
+
+    /** The {@code elastic:type} of columns, and of the children of the nested ones. */
+    private static void collectTypes(List<?> columns, Set<String> types) {
+        for (Object column : columns) {
+            Map<?, ?> map = (Map<?, ?>) column;
+            if (map.get("metadata") instanceof Map<?, ?> metadata && metadata.get("elastic:type") != null) {
+                types.add((String) metadata.get("elastic:type"));
+            }
+            if (map.get("children") instanceof List<?> children) {
+                collectTypes(children, types);
+            }
+        }
     }
 
     /**

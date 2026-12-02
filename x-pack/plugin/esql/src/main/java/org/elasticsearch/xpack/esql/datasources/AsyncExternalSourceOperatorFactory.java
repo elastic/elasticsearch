@@ -182,8 +182,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     /**
      * Downstream {@link org.elasticsearch.compute.operator.LimitOperator} limiter, installed by the
      * planner when a Filter/Eval/Project chain sits between LIMIT and this source. Read-only: used
-     * only to stop producing once the operator has filled the limit. Ignored when
-     * {@link #sourceLimiter} is non-null (pushed LIMIT wins).
+     * only to stop producing once the operator has filled the limit, and to enable the filtered-LIMIT
+     * reader ramp when no LIMIT was pushed. Ignored when {@link #sourceLimiter} is non-null (pushed
+     * LIMIT wins); a pushed LIMIT behind a pushed filter drives the ramp from {@link #sourceLimiter}.
      */
     @Nullable
     private volatile Limiter observedLimiter;
@@ -233,17 +234,21 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final int maxConcurrentOpenSegments;
     /**
      * In-split open-segment window for filtered LIMIT (observed limiter, no pushed source
-     * limiter). A match in segment 0 must not fan out the rest of the split. Pushed LIMIT
-     * skips parallel parse; STATS / full scans keep {@link #maxConcurrentOpenSegments}.
+     * limiter). A match in segment 0 must not fan out the rest of the split. Any pushed LIMIT,
+     * with or without a pushed filter, skips parallel parse; STATS / full scans keep
+     * {@link #maxConcurrentOpenSegments}.
      */
     static final int FILTERED_LIMIT_SEGMENT_WINDOW = 2;
     /**
-     * Initial concurrent producers for a filtered LIMIT. Driver count is already
+     * Initial concurrent producers for a filtered LIMIT: a LIMIT observed above an unpushed
+     * filter, or a LIMIT pushed behind a pushed filter. Driver count is already
      * {@code task_concurrency}; this ramps start inside {@link #startSliceQueueRead}. A
      * match on the first split must not open one reader per driver. The cap doubles when a
      * unit finishes or after {@link FilteredLimitReaderRamp#PROGRESS_PAGES} processed pages,
-     * while the observed limiter still has remaining rows, so a filter that matches nothing
-     * early still reaches full parallelism.
+     * while the LIMIT (observed or pushed) still has remaining rows, so a filter that matches
+     * nothing early still reaches full parallelism. A pushed LIMIT behind a pushed filter starts
+     * at the readers the same LIMIT would start without the filter (see
+     * {@link Builder#filteredLimitRampStart}), never below this.
      */
     static final int FILTERED_LIMIT_READER_RAMP = 1;
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
@@ -344,6 +349,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final boolean deferredExtraction;
 
     /**
+     * True when the pushed {@link #sourceLimiter} sits behind a filter pushed into the reader: the limit caps the rows
+     * delivered, but not the rows scanned to find them. Such a read opens splits through the filtered-LIMIT
+     * {@link #readerRamp} like an observed-only LIMIT, instead of one reader per driver at once.
+     */
+    private final boolean limitBehindPushedFilter;
+
+    /**
      * Per-driver source-extractor registries. Lazily created the first time
      * {@link #sourceExtractorsFor} is called for a given driver, so the registry is shared
      * between this factory's source operator and the {@link ExternalFieldExtractOperator}'s
@@ -391,6 +403,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable Closeable onClose,
         int parallelism,
         boolean deferredExtraction,
+        boolean limitBehindPushedFilter,
+        int filteredLimitRampStart,
         ExternalSourceMetrics externalSourceMetrics
     ) {
         if (storageProvider == null) {
@@ -484,6 +498,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.onClose = onClose;
         this.parallelism = Math.max(1, parallelism);
         this.deferredExtraction = deferredExtraction;
+        this.limitBehindPushedFilter = limitBehindPushedFilter;
+        if (limitBehindPushedFilter && rowLimit != FormatReader.NO_LIMIT) {
+            readerRamp.setInitialCap(Math.max(FILTERED_LIMIT_READER_RAMP, filteredLimitRampStart));
+        }
         this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
         if (deferredExtraction && onClose != null) {
             // Hold one ref on behalf of the factory; released when operatorRefCount hits zero.
@@ -567,6 +585,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Closeable onClose;
         private int parallelism = 1;
         private boolean deferredExtraction = false;
+        private boolean limitBehindPushedFilter = false;
+        private int filteredLimitRampStart = FILTERED_LIMIT_READER_RAMP;
         private ExternalSourceMetrics externalSourceMetrics = ExternalSourceMetrics.NOOP;
 
         private Builder(
@@ -750,6 +770,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
+        /**
+         * Marks the {@link #rowLimit} as sitting behind a filter pushed into the reader, so the number of rows to scan is
+         * unknown and splits open through the filtered-LIMIT reader ramp. Ignored without a row limit.
+         */
+        public Builder limitBehindPushedFilter(boolean limitBehindPushedFilter) {
+            this.limitBehindPushedFilter = limitBehindPushedFilter;
+            return this;
+        }
+
+        /**
+         * Readers the ramp starts with for a LIMIT pushed behind a pushed filter: the drivers the same LIMIT would start
+         * without the filter, so a large LIMIT never starts below what it did before it ramped. Ignored otherwise.
+         */
+        public Builder filteredLimitRampStart(int filteredLimitRampStart) {
+            this.filteredLimitRampStart = filteredLimitRampStart;
+            return this;
+        }
+
         /** Node telemetry sink for object-store read metrics; defaults to {@link ExternalSourceMetrics#NOOP}. */
         public Builder externalSourceMetrics(ExternalSourceMetrics externalSourceMetrics) {
             this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
@@ -818,6 +856,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 onClose,
                 parallelism,
                 deferredExtraction,
+                limitBehindPushedFilter,
+                filteredLimitRampStart,
                 externalSourceMetrics
             );
         }
@@ -876,8 +916,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     /**
      * Installs the downstream {@link org.elasticsearch.compute.operator.LimitOperator} limiter so this source can stop producing once
-     * that limiter is exhausted. Must be called during planning, before the first
-     * {@link #get(DriverContext)} call. Ignored when a pushed {@link #sourceLimiter} is present.
+     * that limiter is exhausted, and so a LIMIT above an unpushed filter opens splits through the filtered-LIMIT reader
+     * ramp. Must be called during planning, before the first {@link #get(DriverContext)} call. Ignored when a pushed
+     * {@link #sourceLimiter} is present: a pushed LIMIT behind a pushed filter ramps without it.
      */
     public void setObservedLimiter(Limiter limiter) {
         if (operatorRefCount.get() != 0) {
@@ -1772,8 +1813,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     /**
      * Starts the producer immediately, parks it until a filtered-LIMIT slot opens, or completes
-     * it without I/O once the observed limiter is exhausted. Pushed LIMIT and full scans skip
-     * the ramp: every {@link #get(DriverContext)} submits as before.
+     * it without I/O once the LIMIT is exhausted. A pushed LIMIT without a pushed filter and full
+     * scans skip the ramp: every {@link #get(DriverContext)} submits as before.
      */
     private void submitSliceQueueProducer(ProducerState state, ActionListener<Void> finishBuffer) {
         if (filteredLimitRamp() == false) {
@@ -1800,8 +1841,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
     }
 
+    /**
+     * Whether splits open through the filtered-LIMIT reader ramp, because nothing tells the source how many rows it must
+     * scan: either no LIMIT was pushed and a downstream LIMIT is observed (a filter stays above the source), or the
+     * pushed LIMIT sits behind a pushed filter ({@link #limitBehindPushedFilter}).
+     */
     private boolean filteredLimitRamp() {
-        return sourceLimiter == null && observedLimiter != null;
+        return sourceLimiter == null ? observedLimiter != null : limitBehindPushedFilter;
     }
 
     private void onFilteredLimitProducerFinished() {
@@ -1813,8 +1859,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * A unit finished and the observed limiter still wants rows, so open more of the parked
-     * drivers. Doubling (rather than +1) is what lets a selective filter reach
+     * A unit finished and the LIMIT (observed, or pushed behind a pushed filter) still wants rows,
+     * so open more of the parked drivers. Doubling (rather than +1) is what lets a selective filter reach
      * {@code task_concurrency} without waiting out one split per extra reader.
      */
     private void maybeRampAfterUnit() {
@@ -1846,6 +1892,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     int filteredLimitRampCap() {
         return readerRamp.cap();
+    }
+
+    /** Whether this factory opens splits through the filtered-LIMIT reader ramp. Visible for tests. */
+    boolean filteredLimitRampEnabled() {
+        return filteredLimitRamp();
     }
 
     int filteredLimitParkedCount() {

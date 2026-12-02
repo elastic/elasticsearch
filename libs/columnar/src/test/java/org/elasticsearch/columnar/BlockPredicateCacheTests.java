@@ -14,6 +14,7 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.ConjunctionUtils;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -244,6 +245,69 @@ public class BlockPredicateCacheTests extends ESTestCase {
         }
     }
 
+    /**
+     * A leader that steps over the column, intersected with the cached iterator as a conjunction does, with blocks of
+     * every state. The two must agree on a document or the intersection never ends, so it is given a time to do so.
+     */
+    @com.carrotsearch.randomizedtesting.annotations.Timeout(millis = 60_000)
+    public void testIntersectionWithSteppingLeader() throws IOException {
+        final int maxDoc = between(20_000, 60_000);
+        final List<String> values = runs(maxDoc);
+        try (Directory dir = newDirectory()) {
+            indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, oneSlotEach(values));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final LeafReader leaf = reader.leaves().get(0).reader();
+                final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
+                final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), between(7, 12), 8);
+                final boolean[] hot = expected(values, HOT);
+                for (int round = 0; round < 6; round++) {
+                    final int step = between(1, 200);
+                    final int from = between(0, maxDoc / 2);
+                    final DocIdSetIterator leader = new DocIdSetIterator() {
+                        private int doc = -1;
+
+                        @Override
+                        public int docID() {
+                            return doc;
+                        }
+
+                        @Override
+                        public int nextDoc() {
+                            return advance(doc + 1);
+                        }
+
+                        @Override
+                        public int advance(int target) {
+                            // In long, since asked to advance to NO_MORE_DOCS a step count times the step overflows an int.
+                            final long at = Math.max(target, from);
+                            final long next = from + ((at - from + step - 1) / step) * step;
+                            return doc = next >= maxDoc ? NO_MORE_DOCS : (int) next;
+                        }
+
+                        @Override
+                        public long cost() {
+                            return maxDoc / step;
+                        }
+                    };
+                    final DocIdSetIterator cached = BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT)));
+                    final DocIdSetIterator both = ConjunctionUtils.intersectIterators(List.of(leader, cached));
+                    int found = 0;
+                    for (int doc = both.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = both.nextDoc()) {
+                        assertTrue("false match at " + doc, hot[doc]);
+                        assertEquals("not on the leader's step", 0, (doc - from) % step);
+                        found++;
+                    }
+                    int want = 0;
+                    for (int d = from; d < maxDoc; d += step) {
+                        want += hot[d] ? 1 : 0;
+                    }
+                    assertEquals("round " + round + " step " + step + " from " + from, want, found);
+                    assertStatesAreTrue(cache.states(HOT), hot);
+                }
+            }
+        }
+    }
+
     private static void driveNextDoc(DocIdSetIterator it, boolean[] expected) throws IOException {
         int next = 0;
         for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = it.nextDoc()) {
@@ -252,6 +316,15 @@ public class BlockPredicateCacheTests extends ESTestCase {
             next++;
         }
         assertEquals("nothing left", expected.length, nextMatch(expected, next));
+        assertExhausted(it);
+    }
+
+    /** An iterator that has run out stays out however it is asked again; a conjunction asks both ways. */
+    private static void assertExhausted(DocIdSetIterator it) throws IOException {
+        assertEquals(DocIdSetIterator.NO_MORE_DOCS, it.docID());
+        assertEquals(DocIdSetIterator.NO_MORE_DOCS, it.nextDoc());
+        assertEquals(DocIdSetIterator.NO_MORE_DOCS, it.advance(DocIdSetIterator.NO_MORE_DOCS));
+        assertEquals(DocIdSetIterator.NO_MORE_DOCS, it.nextDoc());
     }
 
     private void driveAdvance(DocIdSetIterator it, boolean[] expected) throws IOException {
@@ -259,7 +332,8 @@ public class BlockPredicateCacheTests extends ESTestCase {
         while (true) {
             final int previous = doc;
             final int target = doc + 1 + (randomBoolean() ? 0 : between(0, 700));
-            doc = target >= expected.length ? DocIdSetIterator.NO_MORE_DOCS : it.advance(target);
+            // Past the end is asked as the end, which is how a conjunction asks an iterator to give up.
+            doc = it.advance(target >= expected.length ? DocIdSetIterator.NO_MORE_DOCS : target);
             final int want = nextMatch(expected, target);
             assertEquals(
                 "first match at or after " + target + " (previous " + previous + ")",
@@ -267,6 +341,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
                 doc
             );
             if (doc == DocIdSetIterator.NO_MORE_DOCS) {
+                assertExhausted(it);
                 return;
             }
         }
@@ -294,6 +369,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
                 assertFalse("missed match at " + doc, expected[doc]);
             }
         }
+        assertExhausted(approximation);
         // It ran out, so no document from the last place it was asked for is a match.
         for (int skipped = target; skipped < expected.length; skipped++) {
             assertFalse("skipped a match at " + skipped, expected[skipped]);

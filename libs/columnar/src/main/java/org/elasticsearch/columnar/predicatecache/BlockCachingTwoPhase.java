@@ -179,14 +179,15 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
 
         @Override
         public int nextDoc() throws IOException {
-            return advance(doc + 1);
+            // Asked again once it has run out, as a conjunction does, and one more than the last document overflows.
+            return doc == NO_MORE_DOCS ? NO_MORE_DOCS : advance(doc + 1);
         }
 
         @Override
         public int advance(int target) throws IOException {
             int at = target;
             while (true) {
-                if (at >= maxDoc) {
+                if (at >= maxDoc || doc == NO_MORE_DOCS) {
                     return doc = NO_MORE_DOCS;
                 }
                 final int block = at >>> shift;

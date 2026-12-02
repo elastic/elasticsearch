@@ -7,8 +7,12 @@
 
 package org.elasticsearch.compute.aggregation.blockhash;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
 import org.elasticsearch.compute.aggregation.GroupRuns;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
@@ -17,6 +21,7 @@ import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.swisshash.LongSwissHash;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,11 +34,60 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 /**
- * The int hash finds the runs of equal adjacent keys and hands them to the aggregators as {@link GroupRuns}, unless the page has
- * too few repeated keys to gain from it. The runs are only a statement about the shape of the group ids, so whatever the order
- * of the keys, expanding the runs must give exactly the group ids that hashing row by row gives.
+ * The int and the long hash find the runs of equal adjacent keys and hand them to the aggregators as {@link GroupRuns}, unless the
+ * page has too few repeated keys to gain from it. The runs are only a statement about the shape of the group ids, so whatever the
+ * order of the keys, expanding the runs must give exactly the group ids that hashing row by row gives. Every test describes its keys
+ * as small ints, and the long variant maps them to values that need a long, like the milliseconds of a date, which keeps the
+ * equality of the keys and so the runs.
  */
-public class IntBlockHashRunsTests extends ComputeTestCase {
+public class BlockHashRunsTests extends ComputeTestCase {
+
+    @ParametersFactory
+    public static List<Object[]> params() {
+        return List.of(new Object[] { ElementType.INT }, new Object[] { ElementType.LONG });
+    }
+
+    /** The long key of the int key {@code k}: far outside the int range, equal exactly when the int keys are equal. */
+    private static final long LONG_BASE = 1_700_000_000_000L;
+    private static final long LONG_STRIDE = 86_400_000L;
+
+    private final ElementType keyType;
+
+    public BlockHashRunsTests(@Name("keyType") ElementType keyType) {
+        this.keyType = keyType;
+    }
+
+    private static long toLongKey(int key) {
+        return LONG_BASE + key * LONG_STRIDE;
+    }
+
+    private BlockHash newHash() {
+        return switch (keyType) {
+            case INT -> new IntBlockHash(0, blockFactory());
+            case LONG -> new LongBlockHash(0, blockFactory());
+            default -> throw new AssertionError(keyType);
+        };
+    }
+
+    /** How many rows the search for runs of the hash looked at. */
+    private static long scannedRows(BlockHash hash) {
+        return switch (hash) {
+            case IntBlockHash h -> h.scannedRows();
+            case LongBlockHash h -> h.scannedRows();
+            default -> throw new AssertionError(hash);
+        };
+    }
+
+    private Block keysBlock(int[] keys) {
+        return switch (keyType) {
+            case INT -> blockFactory().newIntArrayVector(keys.clone(), keys.length).asBlock();
+            case LONG -> blockFactory().newLongArrayVector(
+                Arrays.stream(keys).mapToLong(BlockHashRunsTests::toLongKey).toArray(),
+                keys.length
+            ).asBlock();
+            default -> throw new AssertionError(keyType);
+        };
+    }
 
     /** What a hash handed to its {@link GroupingAggregatorFunction.AddInput}, for one page. */
     private record Seen(String how, int[] groupIds, List<int[]> runBounds) {}
@@ -47,7 +101,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
                 keys[p++] = values[run];
             }
         }
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             Seen seen = add(hash, keys);
             assertThat(seen.how, equalTo("runs"));
             assertThat(seen.groupIds, equalTo(new int[] { 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3 }));
@@ -59,7 +113,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
     public void testASingleRunPage() {
         int[] keys = new int[between(4, 500)];
         Arrays.fill(keys, randomInt());
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             Seen seen = add(hash, keys);
             assertThat(seen.how, equalTo("runs"));
             assertThat(seen.runBounds.size(), equalTo(1));
@@ -74,7 +128,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
      */
     public void testGroupIdsAreTheOrderOfFirstAppearance() {
         Map<Integer, Integer> expected = new HashMap<>();
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             for (int page = 0; page < between(2, 6); page++) {
                 int[] keys = new int[between(1, 3000)];
                 int shape = between(0, 2);
@@ -98,7 +152,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
 
     /** Unique keys make every run one row long: the page is hashed row by row, and the scan stops after the probe. */
     public void testUniqueKeysAreHashedRowByRow() {
-        try (IntBlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             int key = 0;
             for (int page = 0; page < 20; page++) {
                 int[] keys = new int[8192];
@@ -112,7 +166,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
             assertThat(hash.toString(), containsString("runPages=0, rowByRowPages=20"));
             // Every row of these pages is a new run, so each page is given up on at the first run end after the 256 probe rows,
             // which is the 257th row looked at, not after its 8192 rows.
-            assertThat(hash.scannedRows(), equalTo(20L * 257));
+            assertThat(scannedRows(hash), equalTo(20L * 257));
         }
     }
 
@@ -132,10 +186,10 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
         for (int i = 96; i < positions; i++) {
             overTheLimit[i] = 1000 + i;
         }
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             assertThat(add(hash, atTheLimit).how, equalTo("runs"));
         }
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             assertThat(add(hash, overTheLimit).how, equalTo("vector"));
         }
     }
@@ -149,7 +203,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
         for (int i = 10; i < keys.length; i++) {
             keys[i] = 100 + (i - 10) / 1000;
         }
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             assertThat(add(hash, keys).how, equalTo("runs"));
         }
     }
@@ -161,7 +215,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
             keys[i] = i;
         }
         Arrays.fill(keys, 200, keys.length, 5000);
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             Seen seen = add(hash, keys);
             assertThat(seen.how, equalTo("runs"));
             assertThat(seen.runBounds.size(), equalTo(201));
@@ -180,7 +234,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
             expected[i] = i + 1;
         }
         Arrays.fill(expected, 300, keys.length, 301);
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             Seen seen = add(hash, keys);
             assertThat(seen.how, equalTo("vector"));
             assertThat(seen.groupIds, equalTo(expected));
@@ -199,21 +253,21 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
                 keys[i] = i % 2;
                 expected[i] = i % 2 + 1;
             }
-            try (IntBlockHash hash = new IntBlockHash(0, blockFactory())) {
+            try (BlockHash hash = newHash()) {
                 Seen seen = add(hash, keys);
                 assertThat("positions " + positions, seen.how, equalTo("vector"));
                 assertThat("positions " + positions, seen.groupIds, equalTo(expected));
                 assertThat(hash.toString(), containsString("runPages=0, rowByRowPages=1"));
                 // Every key is a new run, so the scan gives up at the first row where the completed runs plus the open one
                 // make more than positions / 4 runs: after looking at positions / 4 + 1 rows, not all of them.
-                assertThat("positions " + positions, hash.scannedRows(), equalTo(positions / 4L + 1));
+                assertThat("positions " + positions, scannedRows(hash), equalTo(positions / 4L + 1));
             }
         }
     }
 
     /** A page of one row has no repeated key to gain from. */
     public void testAOneRowPageIsHashedRowByRow() {
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             Seen seen = add(hash, new int[] { 42 });
             assertThat(seen.how, equalTo("vector"));
             assertThat(seen.groupIds, equalTo(new int[] { 1 }));
@@ -228,7 +282,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
             unique[i] = i;
             runs[i] = i / 100;
         }
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             assertThat(add(hash, unique).how, equalTo("vector"));
             assertThat(add(hash, runs).how, equalTo("runs"));
             assertThat(add(hash, unique).how, equalTo("vector"));
@@ -239,12 +293,21 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
 
     /** A page with a null or a multivalue has ids that are not a vector, so it never takes the runs path. */
     public void testNullsAndMultivaluesFallBack() {
-        try (BlockHash hash = new IntBlockHash(0, blockFactory()); IntBlock.Builder builder = blockFactory().newIntBlockBuilder(4)) {
-            builder.appendInt(1);
-            builder.appendNull();
-            builder.beginPositionEntry().appendInt(1).appendInt(2).endPositionEntry();
-            builder.appendInt(2);
-            try (IntBlock block = builder.build()) {
+        try (BlockHash hash = newHash(); Block.Builder builder = keyType.newBlockBuilder(4, blockFactory())) {
+            switch (builder) {
+                case IntBlock.Builder b -> {
+                    b.appendInt(1).appendNull();
+                    b.beginPositionEntry().appendInt(1).appendInt(2).endPositionEntry();
+                    b.appendInt(2);
+                }
+                case LongBlock.Builder b -> {
+                    b.appendLong(1).appendNull();
+                    b.beginPositionEntry().appendLong(1).appendLong(2).endPositionEntry();
+                    b.appendLong(2);
+                }
+                default -> throw new AssertionError(builder);
+            }
+            try (Block block = builder.build()) {
                 RecordingAddInput recorder = new RecordingAddInput();
                 hash.add(new Page(block), recorder);
                 assertThat(recorder.seen().how, not(equalTo("runs")));
@@ -252,27 +315,112 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
         }
     }
 
-    /** Only the int hash looks for runs: a long key with long runs is hashed like any other. */
-    public void testALongKeyIsHashedRowByRow() {
-        long[] keys = new long[64];
-        Arrays.fill(keys, 0, 32, 1L);
-        Arrays.fill(keys, 32, 64, 2L);
-        try (
-            BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), blockFactory(), 8192, false);
-            LongBlock block = blockFactory().newLongArrayVector(keys, keys.length).asBlock()
-        ) {
+    /**
+     * Keys that differ only above the low 32 bits are different keys. The other tests map their keys to values that need a long,
+     * but with that stride the low 32 bits already differ, so a comparison that truncated to an int would pass them. Here four
+     * runs of four rows share their low 32 bits, and a truncating comparison would merge them into one run.
+     */
+    public void testKeysThatDifferOnlyInTheHighBitsAreDifferentRuns() {
+        assumeTrue("only long keys have bits above 32", keyType == ElementType.LONG);
+        long[] keys = new long[16];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = ((long) (i / 4) << 32) | 0x1234L;
+        }
+        try (BlockHash hash = newHash(); LongBlock block = blockFactory().newLongArrayVector(keys, keys.length).asBlock()) {
             RecordingAddInput recorder = new RecordingAddInput();
             hash.add(new Page(block), recorder);
-            assertThat(recorder.seen().how, equalTo("vector"));
-            assertThat(hash.toString(), not(containsString("runPages")));
+            Seen seen = recorder.seen();
+            assertThat(seen.how, equalTo("runs"));
+            assertRuns(seen, new int[][] { { 0, 4, 1 }, { 4, 8, 2 }, { 8, 12, 3 }, { 12, 16, 4 } });
         }
+    }
+
+    /** The hash the planner builds for a group of this type takes the runs path, not only the one made by hand. */
+    public void testTheHashBuiltForAGroupTakesRuns() {
+        int[] keys = new int[64];
+        Arrays.fill(keys, 0, 32, 1);
+        Arrays.fill(keys, 32, 64, 2);
+        try (BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, keyType)), blockFactory(), 8192, false)) {
+            Seen seen = add(hash, keys);
+            assertThat(seen.how, equalTo("runs"));
+            assertRuns(seen, new int[][] { { 0, 32, 1 }, { 32, 64, 2 } });
+            assertThat(hash.toString(), containsString("runPages=1, rowByRowPages=0"));
+        }
+    }
+
+    /**
+     * A long hash that has grown into a big core prefetches when it hashes row by row, and the runs path must give the same
+     * group ids next to it: a page of runs, and a page that gives up on runs after its probe and falls back to the prefetching
+     * path. The prefetch threshold is lowered so that the primed table prefetches, and it is restored afterwards.
+     */
+    public void testRunsAndTheFallbackNextToAPrefetchingHash() {
+        assumeTrue("only the long hash prefetches", keyType == ElementType.LONG);
+        final int oldThreshold = LongSwissHash.PREFETCH_THRESHOLD;
+        LongSwissHash.PREFETCH_THRESHOLD = 1;
+        try (BlockHash hash = newHash()) {
+            Map<Integer, Integer> expected = new HashMap<>();
+            // Unique keys give up on runs at once, so every priming page is hashed row by row and the table grows into a big core.
+            for (int page = 0; page < 3; page++) {
+                int[] keys = new int[4000];
+                for (int i = 0; i < keys.length; i++) {
+                    keys[i] = page * keys.length + i;
+                }
+                assertThat("priming page " + page, ids(hash, keys), equalTo(expectedIds(expected, keys)));
+            }
+            LongBlockHash longHash = (LongBlockHash) hash;
+            // Without a swiss hash implementation there is no prefetching path to test. With one, a primed table that does not
+            // prefetch is a regression, not an unsupported environment, so that is asserted.
+            assumeTrue("the long hash is not a swiss hash, so it cannot prefetch", longHash.hash instanceof LongSwissHash);
+            assertThat(
+                "the primed table prefetches, so the fallback below goes through the prefetching path",
+                ((LongSwissHash) longHash.hash).shouldPrefetch(),
+                equalTo(true)
+            );
+
+            // Runs of 40 rows over keys that are known, new, and known again.
+            int[] runs = new int[2000];
+            for (int i = 0; i < runs.length; i++) {
+                int run = i / 40;
+                runs[i] = switch (run % 3) {
+                    case 0 -> 100_000 + run;
+                    case 1 -> 7;
+                    case 2 -> 5_000 + run;
+                    default -> throw new AssertionError();
+                };
+            }
+            Seen seen = add(hash, runs);
+            assertThat(seen.how, equalTo("runs"));
+            assertThat(seen.groupIds, equalTo(expectedIds(expected, runs)));
+
+            // 300 keys that all differ, known and new, then one long run: the probe decides against runs.
+            int[] sparseStart = new int[8192];
+            for (int i = 0; i < 300; i++) {
+                sparseStart[i] = i % 2 == 0 ? i : 200_000 + i;
+            }
+            Arrays.fill(sparseStart, 300, sparseStart.length, 7);
+            seen = add(hash, sparseStart);
+            assertThat(seen.how, equalTo("vector"));
+            assertThat(seen.groupIds, equalTo(expectedIds(expected, sparseStart)));
+            assertThat(hash.toString(), containsString("runPages=1, rowByRowPages=4"));
+        } finally {
+            LongSwissHash.PREFETCH_THRESHOLD = oldThreshold;
+        }
+    }
+
+    /** The group ids of the keys by first appearance, 1 based because this hash reserves 0 for null. */
+    private static int[] expectedIds(Map<Integer, Integer> seenKeys, int[] keys) {
+        int[] ids = new int[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            ids[i] = seenKeys.computeIfAbsent(keys[i], k -> seenKeys.size() + 1);
+        }
+        return ids;
     }
 
     public void testToStringSaysWhichPathWasTaken() {
         int[] keys = new int[16];
         Arrays.fill(keys, 0, 8, 1);
         Arrays.fill(keys, 8, 16, 2);
-        try (BlockHash hash = new IntBlockHash(0, blockFactory())) {
+        try (BlockHash hash = newHash()) {
             assertThat(hash.toString(), not(containsString("runPages")));
             ids(hash, keys);
             ids(hash, keys);
@@ -281,7 +429,7 @@ public class IntBlockHashRunsTests extends ComputeTestCase {
     }
 
     private Seen add(BlockHash hash, int[] keys) {
-        try (IntBlock block = blockFactory().newIntArrayVector(keys.clone(), keys.length).asBlock()) {
+        try (Block block = keysBlock(keys)) {
             RecordingAddInput recorder = new RecordingAddInput();
             hash.add(new Page(block), recorder);
             return recorder.seen();

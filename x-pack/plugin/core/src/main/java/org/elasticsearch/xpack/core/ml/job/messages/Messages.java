@@ -19,15 +19,17 @@ public final class Messages {
 
     public static final String DATAFEED_AGGREGATIONS_REQUIRES_JOB_WITH_SUMMARY_COUNT_FIELD =
         "A job configured with a datafeed with aggregations must set summary_count_field_name; use doc_count or suitable alternative";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD =
-        "A job configured with an ES|QL datafeed and delayed_data_check_config enabled must set "
-            + "summary_count_field_name; the field must be produced as a column by the esql_query";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN =
-        "The ES|QL query must produce the summary_count_field_name [{0}] as a numeric count column when delayed-data checking is "
-            + "enabled; produce a numeric count column and set summary_count_field_name, or disable delayed-data checking";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER =
-        "The summary_count_field_name column [{0}] has type [{1}]. When delayed-data checking is enabled, this column must have type "
-            + "long or integer. Use COUNT(*) to produce the column, or disable delayed-data checking";
+    public static final String DATAFEED_ESQL_AGGREGATED_REQUIRES_SUMMARY_COUNT_FIELD =
+        "{0} time column [{1}] is bucketed, so the datafeed treats its rows as aggregated. The job must set "
+            + "summary_count_field_name. Use a column that holds the number of documents in each row, for example "
+            + "doc_count = COUNT(*). For rows that are not aggregated, use a column with the value 1.";
+    public static final String DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN =
+        "The ES|QL query must output the summary_count_field_name column [{0}]. Add the column to the esql_query. "
+            + "To fix an existing datafeed, delete it and create it again with the new query. A job cannot change its "
+            + "summary_count_field_name.";
+    public static final String DATAFEED_ESQL_SUMMARY_COUNT_NOT_INTEGER =
+        "The summary_count_field_name column [{0}] has type [{1}]. This column must have type long or integer. "
+            + "Use COUNT(*) to produce the column. To fix an existing datafeed, delete it and create it again with the new query.";
     public static final String DATAFEED_CANNOT_DELETE_IN_CURRENT_STATE = "Cannot delete datafeed [{0}] while its status is {1}";
     public static final String DATAFEED_CANNOT_UPDATE_IN_CURRENT_STATE = "Cannot update datafeed [{0}] while its status is {1}";
     public static final String DATAFEED_CONFIG_CANNOT_USE_SCRIPT_FIELDS_WITH_AGGS =

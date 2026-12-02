@@ -6,7 +6,7 @@
 # regressions, improvements, and flaky cases on the build and the PR.
 # Regressions fail the step; comparisons that cannot run are reported as warnings.
 # A <corpus>.tar.gz release asset supplies the dataset and queries: PROMCHECK_WORKLOAD, or for oneshot the corpus the
-# PR comment names after the trigger phrase, as in "buildkite run promcheck prometheus-go".
+# PR comment names, as in "buildkite run promcheck with prometheus-go".
 #
 # Required environment for oneshot:
 #   GITHUB_PR_TARGET_BRANCH          PR target branch used to find the merge base.

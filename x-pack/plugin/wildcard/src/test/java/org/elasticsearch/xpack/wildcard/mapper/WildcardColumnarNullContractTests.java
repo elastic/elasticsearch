@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.wildcard.mapper;
 
-import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.wildcard.Wildcard;
@@ -17,14 +17,14 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 
-public class WildcardColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class WildcardColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {
         return Collections.singleton(new Wildcard());
     }
 
-    private static Scenario wildcard() {
+    static Scenario wildcard() {
         return scenario("wildcard", () -> randomAlphaOfLengthBetween(1, 8)).withDefaultIndexSetting()
             .requireBatchFor(EnumSet.allOf(Shape.class));
     }

@@ -269,7 +269,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
     /// Local recovery retry count for the shard allocation identified by `routing`, which must be
     /// assigned to this node. The tickets in [pendingAllocationStates] cover the whole recovery range,
-    /// even when [Shard] is non-existent (retry window, after shard failure, after recovery) and while
+    /// even when the [Shard] is non-existent (retry window, after shard failure, after recovery) and while
     /// we are waiting for our local cluster state to reflect a shard has started or has been removed.
     public int getLocalRecoveryRetryCount(ShardRouting routing) {
         final PendingAllocationState pending = pendingAllocationStates.get(ShardAllocationId.fromRouting(routing));

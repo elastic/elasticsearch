@@ -499,6 +499,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
         );
 
         final AtomicBoolean snapshotDeleteResponded = new AtomicBoolean(false);
+        final AtomicBoolean snapshotDeleteFailed = new AtomicBoolean(false);
         continueOrDie(createSnapshotResponseStepListener, createSnapshotResponse -> {
             scheduleNow(this::disruptMasterNode);
             testClusterNodes.randomDataNodeSafe()
@@ -506,7 +507,10 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 .admin()
                 .cluster()
                 .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapshotName)
-                .execute(ActionListener.running(() -> snapshotDeleteResponded.set(true)));
+                .execute(ActionListener.wrap(ignored -> snapshotDeleteResponded.set(true), e -> {
+                    snapshotDeleteFailed.set(true);
+                    snapshotDeleteResponded.set(true);
+                }));
         });
 
         runUntil(
@@ -524,9 +528,14 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final TestClusterNodes.TestClusterNode randomMaster = testClusterNodes.randomMasterNode()
             .orElseThrow(() -> new AssertionError("expected to find at least one active master node"));
         assertTrue(SnapshotsInProgress.get(randomMaster.clusterService().state()).isEmpty());
-        final Repository repository = randomMaster.repositoriesService().repository(repoName);
-        Collection<SnapshotId> snapshotIds = getRepositoryData(repository).getSnapshotIds();
-        assertThat(snapshotIds, hasSize(0));
+        if (snapshotDeleteFailed.get() == false) {
+            // Only a delete which the client saw succeed is guaranteed to have removed the snapshot. A master failover can legitimately
+            // fail an in-flight delete (e.g. if the cluster state update that starts the repository write is rejected by the new term),
+            // and then it is up to the client to retry, so the snapshot may still be in the repository.
+            final Repository repository = randomMaster.repositoriesService().repository(repoName);
+            Collection<SnapshotId> snapshotIds = getRepositoryData(repository).getSnapshotIds();
+            assertThat(snapshotIds, hasSize(0));
+        }
     }
 
     public void testConcurrentSnapshotCreateAndDelete() {

@@ -67,7 +67,6 @@ import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlFailureBounds;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
-import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
@@ -86,6 +85,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
+import org.elasticsearch.xpack.esql.execution.QueryMetrics;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -538,12 +538,19 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         if (executionInfo == null || executionInfo.externalSource() == false) {
             return;
         }
-        var qp = executionInfo.queryProfile();
-        // Read once and shared by the APM/phone-home and billing paths so the two cannot report different CPU values.
-        long executionCpu = ci.cpuNanos();
-        long readCpu = ci.readCpuNanos();
-        long planningCpu = qp.planningCpuNanos();
-        long splitDiscoveryCpu = qp.splitDiscoveryCpuNanos();
+        // Built once and shared by the APM/phone-home and billing paths so the two cannot report different CPU values.
+        Map<String, Long> metrics = QueryMetrics.of(
+            executionInfo.queryProfile(),
+            ci.cpuNanos(),
+            ci.readCpuNanos(),
+            ci.driverNanos(),
+            ci.readNanos(),
+            ci.bytesRead()
+        );
+        long executionCpu = metrics.get(QueryMetricsListener.CPU_NANOS);
+        long readCpu = metrics.get(QueryMetricsListener.READ_CPU_NANOS);
+        long planningCpu = metrics.get(QueryMetricsListener.PLANNING_CPU_NANOS);
+        long splitDiscoveryCpu = metrics.get(QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS);
         // APM and phone-home CPU recording — independent of the billing listener so that a failure
         // here never silently suppresses the billing call below. The CPU of the queries that did not succeed is recorded apart from
         // the one of those that succeeded, which is what is billed, so that the latter keeps matching the billing signal.
@@ -557,29 +564,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // Billing listener — kept in its own try so a CPU-recording failure above never silently skips this call.
         if (metricsCollector.equals(QueryMetricsListener.NOOP) == false) {
             try {
-                metricsCollector.onQueryCompleted(
-                    outcome,
-                    Map.of(
-                        QueryMetricsListener.PLANNING_NANOS,
-                        planningNanos(qp),
-                        QueryMetricsListener.PLANNING_CPU_NANOS,
-                        planningCpu,
-                        QueryMetricsListener.CPU_NANOS,
-                        executionCpu,
-                        QueryMetricsListener.DRIVER_NANOS,
-                        ci.driverNanos(),
-                        QueryMetricsListener.READ_NANOS,
-                        ci.readNanos(),
-                        QueryMetricsListener.READ_CPU_NANOS,
-                        readCpu,
-                        QueryMetricsListener.SPLIT_DISCOVERY_NANOS,
-                        qp.splitDiscoveryNanos(),
-                        QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS,
-                        splitDiscoveryCpu,
-                        QueryMetricsListener.BYTES_READ,
-                        ci.bytesRead()
-                    )
-                );
+                metricsCollector.onQueryCompleted(outcome, metrics);
             } catch (Exception ex) {
                 logger.warn("failed to collect query metrics", ex);
             }
@@ -592,14 +577,6 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             case FAILED -> ExternalSourceMetrics.OUTCOME_FAILURE;
             case CANCELLED -> ExternalSourceMetrics.OUTCOME_CANCELLED;
         };
-    }
-
-    /**
-     * Wall time of planning. A query that failed while it was planned never stopped the planning span, so it is measured up to now.
-     */
-    static long planningNanos(EsqlQueryProfile queryProfile) {
-        var planning = queryProfile.planning();
-        return planning.timeSpan() != null ? planning.timeSpan().durationInNanos() : planning.timeSinceStarted().nanos();
     }
 
     void recordCCSTelemetry(Task task, EsqlExecutionInfo executionInfo, EsqlQueryRequest request, @Nullable Exception exception) {

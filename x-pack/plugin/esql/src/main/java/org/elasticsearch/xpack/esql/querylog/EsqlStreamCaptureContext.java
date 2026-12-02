@@ -87,6 +87,11 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
+    Optional<EsqlExecutionInfo> getExecutionInfo() {
+        return Optional.of(executionInfo);
+    }
+
+    @Override
     Optional<RollupCounters> getRollupCounters() {
         var ci = result.completionInfo();
         return Optional.of(

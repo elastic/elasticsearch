@@ -15,12 +15,15 @@ import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
+import org.elasticsearch.xpack.esql.execution.PlanExecutor;
+import org.elasticsearch.xpack.esql.execution.QueryMetrics;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
@@ -36,6 +39,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "esql";
     private final EsqlQueryRequest request;
     private final @Nullable EsqlQueryResponse response;
+    private final @Nullable Exception error;
     // Cached index names
     private String[] indexNames = null;
 
@@ -43,12 +47,14 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         super(task, queryType(request), response.getExecutionInfo().overallTook().nanos());
         this.request = request;
         this.response = response;
+        this.error = null;
     }
 
     EsqlCaptureContext(Task task, EsqlQueryRequest request, long tookInNanos, Exception error) {
         super(task, queryType(request), tookInNanos, error);
         this.request = request;
         this.response = null;
+        this.error = error;
     }
 
     /**
@@ -60,6 +66,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         super(task, queryType(request), tookInNanos);
         this.request = request;
         this.response = null;
+        this.error = null;
     }
 
     private static String queryType(EsqlQueryRequest request) {
@@ -115,6 +122,37 @@ public class EsqlCaptureContext extends QueryCaptureContext {
 
     Optional<EsqlQueryProfile> getQueryProfile() {
         return Optional.ofNullable(response).map(it -> it.getExecutionInfo().queryProfile());
+    }
+
+    /** The query's execution info, or empty when there is none, as on failure. */
+    Optional<EsqlExecutionInfo> getExecutionInfo() {
+        return Optional.ofNullable(response).map(EsqlQueryResponse::getExecutionInfo);
+    }
+
+    /** The values metering receives for this query, built the way metering builds them; empty when it has no response. */
+    Optional<Map<String, Long>> getMeteredMetrics() {
+        return getQueryProfile().flatMap(
+            profile -> getRollupCounters().map(
+                rollup -> QueryMetrics.of(
+                    profile,
+                    rollup.cpuNanos(),
+                    rollup.readCpuNanos(),
+                    rollup.driverNanos(),
+                    rollup.readNanos(),
+                    rollup.bytesRead()
+                )
+            )
+        );
+    }
+
+    /** Whether the query read an external source, which is when metering meters it. */
+    boolean isExternalSource() {
+        return getExecutionInfo().map(EsqlExecutionInfo::externalSource).orElse(false);
+    }
+
+    /** How the query ended, decided the way metering decides it. */
+    QueryMetricsListener.Outcome getOutcome() {
+        return PlanExecutor.outcomeOf(error);
     }
 
     /**

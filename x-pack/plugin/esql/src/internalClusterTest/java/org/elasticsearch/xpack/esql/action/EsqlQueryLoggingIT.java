@@ -30,6 +30,7 @@ import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
@@ -339,6 +340,18 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         assertThat(message.get(EsqlLogProducer.SETTINGS_PREFIX + "unmapped_fields"), equalTo(set ? "NULLIFY" : "DEFAULT"));
     }
 
+    private static final List<String> METERED_KEYS = List.of(
+        QueryMetricsListener.PLANNING_NANOS,
+        QueryMetricsListener.PLANNING_CPU_NANOS,
+        QueryMetricsListener.CPU_NANOS,
+        QueryMetricsListener.DRIVER_NANOS,
+        QueryMetricsListener.READ_NANOS,
+        QueryMetricsListener.READ_CPU_NANOS,
+        QueryMetricsListener.SPLIT_DISCOVERY_NANOS,
+        QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS,
+        QueryMetricsListener.BYTES_READ
+    );
+
     private void assertQuery(String query, long hits) {
         assertQuery(syncEsqlQueryRequest(query), query, hits, null, "index-*");
     }
@@ -373,17 +386,20 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 "documents_found",
                 "values_loaded",
                 "rows_emitted",
-                "bytes_read",
-                "read_nanos",
-                "read_cpu_nanos",
-                "cpu_nanos",
-                "driver_nanos",
                 "search_load_nanos",
                 "search_cpu_nanos",
                 "search_waiting_nanos" }) {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
             }
+            // every value metering receives, under metering's names
+            for (String key : METERED_KEYS) {
+                String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
+                assertTrue("Expected metered field present: " + fullKey, message.containsKey(fullKey));
+            }
+            // an index-only query is not metered, so it has no billed total
+            assertNull(message.get(EsqlLogProducer.FQS_NANOS_FIELD));
+            assertThat(message.get(EsqlLogProducer.OUTCOME_FIELD), equalTo("success"));
             if (hits > 0) {
                 // the drivers that read the shards charged them
                 assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));
@@ -406,6 +422,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, expectedException, expectedMessage);
         assertSettingsLogged(message, query);
+        assertThat(message.get(EsqlLogProducer.OUTCOME_FIELD), equalTo("failed"));
     }
 
     private int setupIndex(String name, String prefix) {

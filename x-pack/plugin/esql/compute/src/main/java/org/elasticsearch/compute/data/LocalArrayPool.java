@@ -20,6 +20,8 @@ final class LocalArrayPool implements Releasable {
     static final long MIN_ARRAY_BYTES = ByteSizeValue.ofKb(2).getBytes();
     static final long MAX_ARRAY_BYTES = ByteSizeValue.ofKb(256).getBytes();
     static final long MAX_IDLE_BYTES = ByteSizeValue.ofMb(2).getBytes();
+    static final int BYTE_SLOTS = 2;
+    static final long MAX_BYTE_ARRAY_BYTES = ByteSizeValue.ofMb(2).getBytes();
 
     private final LocalCircuitBreaker breaker;
     private final long[][] longs = new long[SLOTS][];
@@ -29,6 +31,10 @@ final class LocalArrayPool implements Releasable {
     private int intCount;
     private int doubleCount;
     private long idleBytes;
+
+    private final byte[][] bytes = new byte[BYTE_SLOTS][];
+    private int byteCount;
+    private long idleByteArrayBytes;
 
     LocalArrayPool(LocalCircuitBreaker breaker) {
         this.breaker = breaker;
@@ -123,12 +129,61 @@ final class LocalArrayPool implements Releasable {
         }
     }
 
+    byte[] pollBytes(int size) {
+        assert breaker.assertSingleThread();
+        if (byteCount == 0 || size > MAX_BYTE_ARRAY_BYTES) {
+            return null;
+        }
+        int best = -1;
+        int smallest = 0;
+        for (int i = 0; i < byteCount; i++) {
+            final int length = bytes[i].length;
+            if (length >= size && (best == -1 || length < bytes[best].length)) {
+                best = i;
+            }
+            if (length < bytes[smallest].length) {
+                smallest = i;
+            }
+        }
+        if (best != -1) {
+            return removeBytes(best);
+        }
+        // nothing fits: free a slot so the larger array can be pooled when it is recycled
+        breaker.addWithoutBreaking(-removeBytes(smallest).length);
+        return null;
+    }
+
+    private byte[] removeBytes(int slot) {
+        final byte[] arr = bytes[slot];
+        bytes[slot] = bytes[--byteCount];
+        bytes[byteCount] = null;
+        idleByteArrayBytes -= arr.length;
+        assert idleByteArrayBytes >= 0 : idleByteArrayBytes;
+        return arr;
+    }
+
+    void recycleBytes(byte[] arr) {
+        assert breaker.assertSingleThread();
+        assert breaker.assertNotClosed();
+        final long length = arr.length;
+        if (byteCount < BYTE_SLOTS && length >= MIN_ARRAY_BYTES && length <= MAX_BYTE_ARRAY_BYTES) {
+            bytes[byteCount++] = arr;
+            idleByteArrayBytes += length;
+        } else {
+            breaker.addWithoutBreaking(-length);
+        }
+    }
+
     @Override
     public void close() {
         assert breaker.assertSingleThread();
 
         breaker.addWithoutBreaking(-idleBytes);
         idleBytes = 0;
+        breaker.addWithoutBreaking(-idleByteArrayBytes);
+        idleByteArrayBytes = 0;
+        Arrays.fill(bytes, null);
+        byteCount = 0;
         Arrays.fill(longs, null);
         Arrays.fill(ints, null);
         Arrays.fill(doubles, null);

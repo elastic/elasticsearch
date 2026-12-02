@@ -642,9 +642,12 @@ public class BlockFactory {
         return b;
     }
 
-    public BytesRefVector newDirectBytesRefVector(byte[] bytes, int[] startOffsets, int positionCount) {
+    /**
+     * Create a {@link BytesRefVector} directly from an array of bytes and integers for offsets
+     */
+    public BytesRefVector newDirectBytesRefVector(byte[] bytes, int[] startOffsets, int positionCount, long preAdjustedBytes) {
         var v = new DirectBytesRefVector(bytes, startOffsets, positionCount, this);
-        adjustBreaker(v.ramBytesUsed());
+        adjustBreaker(v.ramBytesUsed() - preAdjustedBytes);
         return v;
     }
 
@@ -922,6 +925,23 @@ public class BlockFactory {
             localPool.recycleInts(values);
         } else {
             breaker.addWithoutBreaking(-LocalArrayPool.usedBytesForInts(values.length));
+        }
+    }
+
+    public final byte[] acquireBytes(int size) {
+        final byte[] arr = localPool != null ? localPool.pollBytes(size) : null;
+        if (arr != null) {
+            return arr;
+        }
+        breaker.addEstimateBytesAndMaybeBreak(size, "<esql_block_factory>");
+        return new byte[size];
+    }
+
+    public final void recycleBytes(byte[] values) {
+        if (localPool != null) {
+            localPool.recycleBytes(values);
+        } else {
+            breaker.addWithoutBreaking(-values.length);
         }
     }
 

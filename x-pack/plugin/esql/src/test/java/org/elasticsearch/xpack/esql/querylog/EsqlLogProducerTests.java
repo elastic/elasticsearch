@@ -13,6 +13,7 @@ import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
@@ -59,6 +60,6 @@ public class EsqlLogProducerTests extends ESTestCase {
     }
 
     private static ESLogMessage produce(EsqlCaptureContext context) {
-        return new EsqlLogProducer().produce(context, new ActionLoggingFields(null) {}).orElseThrow();
+        return new EsqlLogProducer().produce(context, new ActionLoggingFields(null) {}, ToXContent.EMPTY_PARAMS).orElseThrow();
     }
 }

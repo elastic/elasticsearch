@@ -727,6 +727,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .producerExecutor(producerExecutor)
                     .externalSourceMetrics(externalSourceMetrics)
                     .rowLimit(context.rowLimit())
+                    .limitBehindPushedFilter(context.pushedFilter() != null)
+                    .filteredLimitRampStart(context.filteredLimitRampStart())
                     .fileList(context.fileList())
                     .schemaMap(context.schemaMap())
                     .partitionColumnNames(context.partitionColumnNames())

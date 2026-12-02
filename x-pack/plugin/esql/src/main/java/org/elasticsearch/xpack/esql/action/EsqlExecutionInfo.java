@@ -297,12 +297,10 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return externalSource;
     }
 
-    /** Records a dataset the analyzed plan read, and its data source if it is still known. Not serialized. */
-    public void addDataset(String dataset, @Nullable String dataSource) {
+    /** Records a dataset the analyzed plan read, and its data source. Not serialized. */
+    public void addDataset(String dataset, String dataSource) {
         datasets.add(dataset);
-        if (dataSource != null) {
-            dataSources.add(dataSource);
-        }
+        dataSources.add(dataSource);
     }
 
     /** @return the datasets the analyzed plan read */

@@ -164,9 +164,8 @@ class ExpandSearchPhase extends SearchPhase {
 
     /**
      * The inner search releases its charge with its response, but the outer hits keep its hits alive, so the charge
-     * moves to them. Hits that the inner search did not charge, like a single shard searched in one round trip, are
-     * estimated here instead. The inner multi-search has already admitted them and releases them only after this phase,
-     * so they are added without breaking.
+     * moves to them. Hits that the inner search did not charge are estimated here instead. The inner multi-search has
+     * already admitted them and releases them only after this phase, so they are added without breaking.
      */
     @Nullable
     private Releasable chargeInnerHits(SearchResponse response) {

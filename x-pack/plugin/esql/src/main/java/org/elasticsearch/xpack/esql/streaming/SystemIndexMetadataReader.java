@@ -13,7 +13,10 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
 
+import java.util.Map;
+
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 
 public class SystemIndexMetadataReader {
 
@@ -26,12 +29,22 @@ public class SystemIndexMetadataReader {
         this.client = client;
     }
 
+    /**
+     * Reads the metadata of the stream with a realtime get, so a status written a moment ago is seen without waiting for a refresh.
+     * Fails with a {@link ResourceNotFoundException} if the stream or the index does not exist.
+     */
     public void getStreamMetadata(String streamId, ActionListener<StreamMetadata> listener) {
         client.prepareGet(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(get -> {
             if (get.isExists() == false) {
                 throw new ResourceNotFoundException(streamId);
             }
-            listener.onResponse(StreamMetadataDocument.fromSource(get.getSourceAsMap()));
+            Map<String, Object> source = get.getSourceAsMap();
+            if (source.containsKey(STREAM_STATUS) == false) {
+                // The pages of a stream are documents of the same index, with the id <stream id>_<seq>. An id like that can find a
+                // page, which is not a stream: only the metadata document has a status.
+                throw new ResourceNotFoundException(streamId);
+            }
+            listener.onResponse(StreamMetadataDocument.fromSource(source));
         }, e -> {
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onFailure(new ResourceNotFoundException(streamId));

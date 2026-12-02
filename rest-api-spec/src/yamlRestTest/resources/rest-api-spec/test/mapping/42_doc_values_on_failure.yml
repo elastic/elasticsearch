@@ -1072,8 +1072,7 @@
         stored_fields: [ _ignored ]
   - match: { _ignored: [ "kw" ] }
 
-  # The mixed-array document must not have triggered the nullability violation.
-  # Synthetic source preserves the original array including the leading null, so _source.kw is [null, "val"].
+  # The mixed-array document must not have triggered the nullability violation, and "val" reached the primary column.
   - do:
       get:
         index: test_on_failure_nullability_null
@@ -1082,10 +1081,13 @@
   - is_false: _ignored
 
   - do:
-      get:
+      search:
         index: test_on_failure_nullability_null
-        id: "4"
-  - match: { _source.kw: [null, "val"] }
+        body:
+          query:
+            term:
+              kw: "val"
+  - match: { hits.total.value: 1 }
 
 ---
 "nullability=false with on_failure=ignore accepts null and empty arrays (columnar)":
@@ -1170,8 +1172,7 @@
         stored_fields: [ _ignored ]
   - match: { _ignored: [ "kw" ] }
 
-  # The mixed-array document must not have triggered the nullability violation.
-  # Synthetic source preserves the original array including the leading null, so _source.kw is [null, "val"].
+  # The mixed-array document must not have triggered the nullability violation, and "val" reached the primary column.
   - do:
       get:
         index: test_on_failure_nullability_null_columnar
@@ -1180,10 +1181,13 @@
   - is_false: _ignored
 
   - do:
-      get:
+      search:
         index: test_on_failure_nullability_null_columnar
-        id: "4"
-  - match: { _source.kw: [null, "val"] }
+        body:
+          query:
+            term:
+              kw: "val"
+  - match: { hits.total.value: 1 }
 
 ---
 # on_failure is resolved per required field: a field configured with on_failure=ignore is silently

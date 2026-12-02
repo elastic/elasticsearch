@@ -9,25 +9,29 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
-import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.TopDocs;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansByteVectorValues;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 
+import java.io.IOException;
+import java.util.List;
 import java.util.function.Supplier;
 
+import static org.hamcrest.Matchers.greaterThan;
+
 /**
- * Merge abort over byte vectors. ESNext DiskBBQ is the only format that merges byte fields natively, so it is always
- * the format under test.
+ * Merge abort over byte vectors.
  */
 public class ByteDiskBBQMergeAbortTests extends AbstractDiskBBQMergeAbortTestCase<byte[]> {
 
     @Override
-    protected KnnVectorsFormat randomFormat() {
-        return randomDiskBBQFormat(DenseVectorFieldMapper.ElementType.BYTE);
+    protected DenseVectorFieldMapper.ElementType elementType() {
+        return DenseVectorFieldMapper.ElementType.BYTE;
     }
 
     @Override
@@ -43,5 +47,12 @@ public class ByteDiskBBQMergeAbortTests extends AbstractDiskBBQMergeAbortTestCas
     @Override
     protected Class<?> valuesClass() {
         return KMeansByteVectorValues.class;
+    }
+
+    @Override
+    protected void assertSearchable(LeafReader leaf, List<byte[]> vectors) throws IOException {
+        assertEquals(vectors.size(), leaf.getByteVectorValues(VECTOR_FIELD).size());
+        TopDocs topDocs = leaf.searchNearestVectors(VECTOR_FIELD, vectors.get(0), 10, acceptAll(leaf), Integer.MAX_VALUE);
+        assertThat(topDocs.scoreDocs.length, greaterThan(0));
     }
 }

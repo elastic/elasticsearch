@@ -12,25 +12,36 @@ package org.elasticsearch.index.codec.vectors.diskbbq;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.TopDocs;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 
+import java.io.IOException;
+import java.util.List;
 import java.util.function.Supplier;
 
+import static org.hamcrest.Matchers.greaterThan;
+
 /**
- * Merge abort over float vectors, with ESNext DiskBBQ or ESNext ASH as the format.
+ * Merge abort over float vectors.
  */
 public class FloatDiskBBQMergeAbortTests extends AbstractDiskBBQMergeAbortTestCase<float[]> {
+
+    @Override
+    protected DenseVectorFieldMapper.ElementType elementType() {
+        return DenseVectorFieldMapper.ElementType.FLOAT;
+    }
 
     @Override
     protected KnnVectorsFormat randomFormat() {
         if (randomBoolean()) {
             return new ESNextDiskASHVectorsFormat(randomVectorsPerCluster(), randomCentroidsPerParentCluster(), null);
         }
-        return randomDiskBBQFormat(DenseVectorFieldMapper.ElementType.FLOAT);
+        return super.randomFormat();
     }
 
     @Override
@@ -46,5 +57,12 @@ public class FloatDiskBBQMergeAbortTests extends AbstractDiskBBQMergeAbortTestCa
     @Override
     protected Class<?> valuesClass() {
         return KMeansFloatVectorValues.class;
+    }
+
+    @Override
+    protected void assertSearchable(LeafReader leaf, List<float[]> vectors) throws IOException {
+        assertEquals(vectors.size(), leaf.getFloatVectorValues(VECTOR_FIELD).size());
+        TopDocs topDocs = leaf.searchNearestVectors(VECTOR_FIELD, vectors.get(0), 10, acceptAll(leaf), Integer.MAX_VALUE);
+        assertThat(topDocs.scoreDocs.length, greaterThan(0));
     }
 }

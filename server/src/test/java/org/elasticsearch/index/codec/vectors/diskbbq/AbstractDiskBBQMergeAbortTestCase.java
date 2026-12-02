@@ -15,14 +15,17 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.OneMergeWrappingMergePolicy;
 import org.apache.lucene.index.SerialMergeScheduler;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsWriter;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.test.ESTestCase;
 
@@ -58,9 +61,9 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
     private static final int NUM_DOCS = 3_000;
 
     /**
-     * The format to use for the index.
+     * The element type of the field under test.
      */
-    protected abstract KnnVectorsFormat randomFormat();
+    protected abstract DenseVectorFieldMapper.ElementType elementType();
 
     /**
      * Creates random vectors of {@code dims} dimensions in the encoding under test, one per call.
@@ -73,31 +76,57 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
     protected abstract IndexableField field(V vector);
 
     /**
-     * The values class the clustering reads the vectors through at merge time. The dry run must see polls from it,
-     * and one of the abort runs aborts at one of those polls.
+     * The values class the clustering reads the vectors through at merge time.
      */
     protected abstract Class<?> valuesClass();
 
     /**
-     * Force merges the index and aborts the merge at the first poll made by {@link #valuesClass()}, which proves the
-     * abort check reaches that reader and the abort comes back out of the clustering. Then checks the index is left in
-     * a clean state and merges fine once the abort is lifted.
+     * Asserts that {@code leaf} holds every one of {@code vectors} and that a nearest-vector search for the first of
+     * them returns hits.
      */
-    public void testMergeAbort() throws IOException {
+    protected abstract void assertSearchable(LeafReader leaf, List<V> vectors) throws IOException;
+
+    /**
+     * The format to use for the index.
+     */
+    protected KnnVectorsFormat randomFormat() {
+        return randomDiskBBQFormat(elementType());
+    }
+
+    /**
+     * Aborts the merge at the first poll made by {@link #valuesClass()}, which proves the abort check reaches the
+     * reader the clustering uses and the abort comes back out of the clustering.
+     */
+    public void testAbortDuringClustering() throws IOException {
+        abortDuring(randomFormat(), new AbortSite(valuesClass().getSimpleName(), null));
+    }
+
+    /**
+     * Aborts the merge at the first per-centroid poll of the postings pass, which proves the writer still polls while
+     * it writes the posting lists and cleans up the quantized vectors temp file.
+     */
+    public void testAbortDuringPostingsWrite() throws IOException {
+        AbortSite postingsWrite = new AbortSite(ESNextDiskBBQVectorsWriter.class.getSimpleName(), "buildAndWritePostingsLists");
+        abortDuring(randomDiskBBQFormat(elementType()), postingsWrite);
+    }
+
+    /**
+     * Force merges a fresh index with {@code format}, aborting the merge at {@code site}. Then checks the index is left
+     * in a clean state and merges fine afterwards.
+     */
+    private void abortDuring(KnnVectorsFormat format, AbortSite site) throws IOException {
         int dims = randomIntBetween(16, 32);
-        KnnVectorsFormat format = randomFormat();
-        logger.info("merge abort test with {} dims and format {}", dims, format);
+        logger.info("merge abort at [{}] with {} dims and format {}", site, dims, format);
         Supplier<V> randomVector = randomVectorSupplier(dims);
         List<V> vectors = new ArrayList<>(NUM_DOCS);
         for (int i = 0; i < NUM_DOCS; i++) {
             vectors.add(randomVector.get());
         }
-        String valuesClass = valuesClass().getSimpleName();
 
         try (Directory dir = newDirectory()) {
             try (IndexWriter writer = newIndexWriter(dir, format, vectors)) {
-                writer.getConfig().setMergePolicy(new AbortingMergePolicy(valuesClass));
-                IOException e = expectThrows(IOException.class, valuesClass + " never polled for an abort", () -> writer.forceMerge(1));
+                writer.getConfig().setMergePolicy(new AbortingMergePolicy(site));
+                IOException e = expectThrows(IOException.class, "no poll from [" + site + "]", () -> writer.forceMerge(1));
                 assertThat(e.getCause(), instanceOf(MergePolicy.MergeAbortedException.class));
                 // the writer deletes its own temp files as soon as the merge is abandoned
                 assertNoFile(
@@ -113,7 +142,12 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
             // the index merges fine once the abort is lifted
             try (IndexWriter writer = new IndexWriter(dir, indexWriterConfig(format))) {
                 writer.forceMerge(1);
-                assertMerged(writer, vectors.size());
+                try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                    assertEquals(1, reader.leaves().size());
+                    LeafReader leaf = reader.leaves().get(0).reader();
+                    assertEquals(vectors.size(), leaf.numDocs());
+                    assertSearchable(leaf, vectors);
+                }
             }
         }
     }
@@ -135,8 +169,7 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
     }
 
     /**
-     * An ESNext DiskBBQ format for {@code elementType} with the quantization and preconditioning randomized the same way
-     * the format tests do it.
+     * Random DiskBBQ format and parameters.
      */
     protected static KnnVectorsFormat randomDiskBBQFormat(DenseVectorFieldMapper.ElementType elementType) {
         boolean precondition = randomBoolean();
@@ -155,6 +188,10 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
             preconditioningBlockDimension,
             null
         );
+    }
+
+    protected static AcceptDocs acceptAll(LeafReader leaf) {
+        return AcceptDocs.fromLiveDocs(leaf.getLiveDocs(), leaf.maxDoc());
     }
 
     /**
@@ -191,25 +228,36 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
         return config;
     }
 
-    /** The merge produced a single segment and no document was lost on the way. */
-    private static void assertMerged(IndexWriter writer, int numDocs) throws IOException {
-        try (DirectoryReader reader = DirectoryReader.open(writer)) {
-            assertEquals(1, reader.leaves().size());
-            assertEquals(numDocs, reader.numDocs());
+    /**
+     * A poll site in the vectors code: the outer class of the innermost vectors frame on the stack and, when set, a
+     * method that must be on the stack above it.
+     */
+    private record AbortSite(String innermostClass, String enclosingMethod) {
+
+        boolean matches(List<StackWalker.StackFrame> frames) {
+            return frames.isEmpty() == false
+                && outerSimpleName(frames.get(0).getClassName()).equals(innermostClass)
+                && (enclosingMethod == null || frames.stream().anyMatch(frame -> frame.getMethodName().equals(enclosingMethod)));
+        }
+
+        @Override
+        public String toString() {
+            return enclosingMethod == null ? innermostClass : innermostClass + " within " + enclosingMethod;
         }
     }
 
     /**
-     * Wraps every merge so that {@code isAborted()} marks the merge as aborted only on the first poll made by the class named
-     * {@code abortAtSource}.
+     * Wraps every merge so that {@code isAborted()} marks the merge as aborted on the first poll made from {@code site},
+     * the same way the stateless {@code IndexEngine} marks a merge as aborted from its {@code isAborted()} override once
+     * a relocation starts.
      */
     private static class AbortingMergePolicy extends OneMergeWrappingMergePolicy {
 
-        AbortingMergePolicy(String abortAtSource) {
+        AbortingMergePolicy(AbortSite site) {
             super(new TieredMergePolicy(), toWrap -> new MergePolicy.OneMerge(toWrap) {
                 @Override
                 public boolean isAborted() {
-                    if (super.isAborted() == false && abortAtSource.equals(pollSource())) {
+                    if (super.isAborted() == false && site.matches(vectorsFrames())) {
                         setAborted();
                     }
                     return super.isAborted();
@@ -219,17 +267,19 @@ public abstract class AbstractDiskBBQMergeAbortTestCase<V> extends ESTestCase {
     }
 
     /**
-     * The simple name of the class that we need to abort merges in this test. {@code null} if the abort comes from somewhere else.
+     * The frames from the vectors code on the current stack, innermost first, skipping this test.
      */
-    private static String pollSource() {
+    private static List<StackWalker.StackFrame> vectorsFrames() {
         String thisTest = AbstractDiskBBQMergeAbortTestCase.class.getName();
         return StackWalker.getInstance()
             .walk(
-                stack -> stack.map(StackWalker.StackFrame::getClassName)
-                    .filter(name -> name.startsWith(VECTORS_PACKAGE) && name.startsWith(thisTest) == false)
-                    .findFirst()
-                    .map(name -> name.substring(name.lastIndexOf('.') + 1).split("\\$")[0])
-                    .orElse(null)
+                stack -> stack.filter(
+                    frame -> frame.getClassName().startsWith(VECTORS_PACKAGE) && frame.getClassName().startsWith(thisTest) == false
+                ).toList()
             );
+    }
+
+    private static String outerSimpleName(String className) {
+        return className.substring(className.lastIndexOf('.') + 1).split("\\$")[0];
     }
 }

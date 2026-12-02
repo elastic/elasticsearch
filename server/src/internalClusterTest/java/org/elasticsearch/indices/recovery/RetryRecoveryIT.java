@@ -29,6 +29,9 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.AwaitingRecoveryRetry;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.FailureReported;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.InFlight;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -46,6 +49,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.cluster.action.shard.ShardStateAction.SHARD_FAILED_ACTION_NAME;
 import static org.elasticsearch.indices.recovery.RetryRecoveryIT.FailureTarget.AFTER_INDEX_SHARD_RECOVERY;
@@ -262,7 +266,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -321,7 +325,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -385,7 +389,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -455,7 +459,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -477,6 +481,10 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
         } finally {
             transportService.clearAllRules();
         }
+    }
+
+    private static Predicate<IndicesClusterStateService.PendingAllocationState> recoveryNotConcluded() {
+        return ticket -> ticket instanceof AwaitingRecoveryRetry || ticket instanceof FailureReported || ticket instanceof InFlight;
     }
 
     public void testRetryOnExceptionFromTempWriterDuringCreateEmptyFromEmptyStore() {

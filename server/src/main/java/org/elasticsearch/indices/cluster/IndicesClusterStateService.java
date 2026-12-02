@@ -104,6 +104,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.core.Strings.format;
@@ -163,7 +164,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     }
 
     /// The lifecycle state of an attempt to get one shard allocation created locally.
-    sealed interface PendingAllocationState {
+    // Public for testing
+    public sealed interface PendingAllocationState {
         long primaryTerm();
 
         int localRecoveryRetries();
@@ -257,12 +259,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     // Visible for tests
     final ConcurrentMap<ShardAllocationId, PendingAllocationState> pendingAllocationStates = ConcurrentCollections.newConcurrentMap();
 
-    /// Whether this shard has a live [PendingAllocationState.InFlight] ticket. Used by tests outside this package,
+    /// Whether this shard has a live ticket that matches the predicate. Used by tests outside this package,
     /// which cannot see [pendingAllocationStates].
-    public boolean hasInFlightAllocationState(ShardId shardId) {
+    public boolean hasAllocationState(ShardId shardId, Predicate<PendingAllocationState> predicate) {
         return pendingAllocationStates.entrySet()
             .stream()
-            .anyMatch(entry -> entry.getKey().shardId().equals(shardId) && entry.getValue() instanceof PendingAllocationState.InFlight);
+            .anyMatch(entry -> entry.getKey().shardId().equals(shardId) && predicate.test(entry.getValue()));
     }
 
     /// Local recovery retry count for the shard allocation identified by `routing`, which must be

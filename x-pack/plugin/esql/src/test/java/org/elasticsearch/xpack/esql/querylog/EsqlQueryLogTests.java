@@ -399,27 +399,14 @@ public class EsqlQueryLogTests extends ESTestCase {
             .orElseThrow();
     }
 
-    /** The datasets and data sources a query read are logged sorted, each once. */
+    /** The datasets and data sources a query resolved are logged sorted, each once. */
     public void testProducerLogsDatasetsAndDataSources() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        executionInfo.markEndQuery();
         executionInfo.addDataset("sales", "s3_main");
         executionInfo.addDataset("clicks", "gcs_web");
         executionInfo.addDataset("returns", "s3_main");
-        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, executionInfo, null);
-        EsqlCaptureContext context = new EsqlStreamCaptureContextBuilder(
-            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
-            syncEsqlQueryRequest("FROM sales, clicks, returns"),
-            executionInfo,
-            new PageStreamPublisher(),
-            () -> result
-        ).build(ActionResponse.Empty.INSTANCE);
 
-        ESLogMessage msg = new EsqlLogProducer().produce(
-            context,
-            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
-            ToXContent.EMPTY_PARAMS
-        ).orElseThrow();
+        ESLogMessage msg = produce(executionInfo, syncEsqlQueryRequest("FROM sales, clicks, returns"));
 
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));

@@ -149,7 +149,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
      */
     private transient volatile boolean externalSource;
-    // The data source of each dataset the query named, for the query log. Coordinator-only, not serialized.
+    // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
     private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
@@ -298,17 +298,17 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return externalSource;
     }
 
-    /** Records a dataset the query named, and its data source. Not serialized. */
+    /** Records a dataset the query resolved, and its data source. */
     public void addDataset(String dataset, String dataSource) {
         dataSourceByDataset.put(dataset, dataSource);
     }
 
-    /** @return the datasets the query named */
+    /** @return the datasets the query resolved */
     public Set<String> datasets() {
         return dataSourceByDataset.keySet();
     }
 
-    /** @return the data sources of the datasets the query named */
+    /** @return the data sources of the datasets the query resolved */
     public Set<String> dataSources() {
         return Set.copyOf(dataSourceByDataset.values());
     }

@@ -12,7 +12,6 @@ import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
-import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
 
@@ -82,18 +81,8 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
-    Optional<EsqlQueryProfile> getQueryProfile() {
-        return Optional.ofNullable(executionInfo.queryProfile());
-    }
-
-    @Override
-    String[] getDatasets() {
-        return sorted(executionInfo.datasets());
-    }
-
-    @Override
-    String[] getDataSources() {
-        return sorted(executionInfo.dataSources());
+    Optional<EsqlExecutionInfo> executionInfo() {
+        return Optional.of(executionInfo);
     }
 
     @Override

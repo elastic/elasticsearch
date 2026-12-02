@@ -114,18 +114,23 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
+    /** The execution info of the query; empty without one. */
+    Optional<EsqlExecutionInfo> executionInfo() {
+        return Optional.ofNullable(response).map(EsqlQueryResponse::getExecutionInfo);
+    }
+
     Optional<EsqlQueryProfile> getQueryProfile() {
-        return Optional.ofNullable(response).map(it -> it.getExecutionInfo().queryProfile());
+        return executionInfo().map(EsqlExecutionInfo::queryProfile);
     }
 
-    /** The datasets the query read, sorted; null without a response, as {@link #getIndices()} is. */
+    /** The datasets the query resolved, sorted; null without an execution info. */
     String[] getDatasets() {
-        return response == null ? null : sorted(response.getExecutionInfo().datasets());
+        return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
     }
 
-    /** The data sources of the datasets the query read, sorted; null without a response, as {@link #getIndices()} is. */
+    /** The data sources of the datasets the query resolved, sorted; null without an execution info. */
     String[] getDataSources() {
-        return response == null ? null : sorted(response.getExecutionInfo().dataSources());
+        return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
 
     static String[] sorted(Set<String> names) {

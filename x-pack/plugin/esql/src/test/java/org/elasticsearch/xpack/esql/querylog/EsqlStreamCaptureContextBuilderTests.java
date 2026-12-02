@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
-import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -53,7 +52,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat("context must be streaming-specific on success path", context, instanceOf(EsqlStreamCaptureContext.class));
         assertThat(context.getTookInNanos(), greaterThanOrEqualTo(0L));
         assertThat(context.getResultCount(), equalTo(0)); // publisher has no rows
-        // the query read no dataset
+        // the query resolved no dataset
         assertThat(context.getDatasets(), emptyArray());
         assertThat(context.getDataSources(), emptyArray());
     }
@@ -107,9 +106,6 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
 
     public void testBuildSuccessProducesStreamingContext() {
         EsqlExecutionInfo executionInfo = makeExecutionInfoWithTook();
-        executionInfo.addDataset("sales", "s3_main");
-        executionInfo.addDataset("clicks", "gcs_web");
-        executionInfo.addDataset("sales", "s3_main");
         PageStreamPublisher publisher = new PageStreamPublisher();
         Result result = makeResult(executionInfo);
 
@@ -125,9 +121,6 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat("successful build with a Result must yield a streaming context", context, instanceOf(EsqlStreamCaptureContext.class));
         assertThat(context.getTookInNanos(), greaterThan(0L));
         assertThat(context.getResultCount(), equalTo(0)); // no rows published
-        // sorted, each once
-        assertThat(context.getDatasets(), arrayContaining("clicks", "sales"));
-        assertThat(context.getDataSources(), arrayContaining("gcs_web", "s3_main"));
     }
 
     private static Task task() {

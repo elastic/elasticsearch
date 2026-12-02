@@ -107,6 +107,8 @@ public final class SearchCapabilities {
     private static final String DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT = "doc_lookup_enumeration_illegal_argument";
     /** The response reports failures that are not bound to a shard and did not fail the search in {@code phase_failures}. */
     private static final String SEARCH_PHASE_FAILURES = "search_phase_failures";
+    /** A {@code distance_feature} query on a field without doc values is rejected with a 400 instead of a 500. */
+    private static final String DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST = "distance_feature_no_doc_values_bad_request";
 
     public static final Set<String> CAPABILITIES;
     static {
@@ -158,6 +160,7 @@ public final class SearchCapabilities {
         capabilities.add(NUMERIC_VALUE_SCRIPT_NULL_IS_MISSING);
         capabilities.add(DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT);
         capabilities.add(SEARCH_PHASE_FAILURES);
+        capabilities.add(DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST);
         CAPABILITIES = Set.copyOf(capabilities);
     }
 }

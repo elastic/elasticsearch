@@ -19,14 +19,17 @@ import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtract
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.InfoCommandPlanUtils;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.session.QueryTimeRangeExtractor.TimeRange;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -43,14 +46,50 @@ final class MetricsInfoTimeRangeRewriter {
     private MetricsInfoTimeRangeRewriter() {}
 
     /**
+     * The range of {@code @timestamp} that the query itself restricts {@code METRICS_INFO} and {@code TS_INFO} to, with a
+     * {@code WHERE} ahead of them. It is the time range that the query asks for, just like the one of the request filter, so
+     * that a query reads the same data whichever of the two carries its time range.
+     * <p>
+     * The range is read from the parsed plan, see {@link QueryTimeRangeExtractor}, which is why it is not found while capping
+     * the analyzed plan. A query with more than one of these commands gets the range that covers what each of them asks for.
+     */
+    static TimeRange queryTimeRange(LogicalPlan parsed, Configuration configuration, EsqlFunctionRegistry functionRegistry) {
+        TimeRange covering = null;
+        for (LogicalPlan info : parsed.collect(MetricsInfoTimeRangeRewriter::isInfoCommand)) {
+            // Only what sits below the command filters the data that it reads
+            for (LogicalPlan child : info.children()) {
+                for (TimeRange range : QueryTimeRangeExtractor.ranges(child, configuration, functionRegistry).values()) {
+                    covering = covering == null ? range : covering.cover(range);
+                }
+            }
+        }
+        return covering == null ? TimeRange.UNBOUNDED : covering;
+    }
+
+    /**
      * Caps the time range filter of {@code METRICS_INFO} and {@code TS_INFO} to {@code maxTimeRange}, and warns if that narrows
      * the time range.
+     *
+     * @param queryTimeRange the time range that the query restricts these commands to, see {@link #queryTimeRange}. The
+     *                       requested time range is what both this and the range of {@code requestFilter} allow.
      */
-    static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, @Nullable QueryBuilder requestFilter, Instant now) {
-        if (maxTimeRange.millis() <= 0 || plan.anyMatch(p -> p instanceof TsInfo || p instanceof MetricsInfo) == false) {
+    static LogicalPlan capTimeRange(
+        LogicalPlan plan,
+        TimeValue maxTimeRange,
+        @Nullable QueryBuilder requestFilter,
+        TimeRange queryTimeRange,
+        Instant now
+    ) {
+        if (maxTimeRange.millis() <= 0 || plan.anyMatch(MetricsInfoTimeRangeRewriter::isInfoCommand) == false) {
             return plan;
         }
-        return capTimeRange(plan, maxTimeRange, requestedRange(requestFilter, now), now);
+        TimestampBounds filterBounds = requestedRange(requestFilter, now);
+        TimeRange requested = filterBounds == null ? queryTimeRange : queryTimeRange.intersect(TimeRange.of(filterBounds));
+        return capTimeRange(plan, maxTimeRange, requested, now);
+    }
+
+    private static boolean isInfoCommand(LogicalPlan plan) {
+        return plan instanceof TsInfo || plan instanceof MetricsInfo;
     }
 
     @Nullable
@@ -68,14 +107,19 @@ final class MetricsInfoTimeRangeRewriter {
         return QueryDslTimestampBoundsExtractor.extractTimestampBounds(requestFilter, nowMillis, BoundSemantics.LEGACY);
     }
 
-    private static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, @Nullable TimestampBounds requested, Instant now) {
-        Instant end = requested == null ? now : requested.end();
-        Instant from = Instant.ofEpochMilli(Math.max(end.toEpochMilli() - maxTimeRange.millis(), 0));
-        if (requested != null && from.isAfter(requested.start()) == false) {
+    /**
+     * Reads {@code [max(t1, t2 - cap), t2]} of a requested range {@code [t1, t2]}. A range with no end is taken to end now, and
+     * one with no start to go back further than the cap.
+     */
+    private static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, TimeRange requested, Instant now) {
+        long end = requested.to() == null ? now.toEpochMilli() : requested.to();
+        long fromMillis = end > maxTimeRange.millis() ? end - maxTimeRange.millis() : 0;
+        if (requested.from() != null && fromMillis <= requested.from()) {
             return plan;
         }
+        Instant from = Instant.ofEpochMilli(fromMillis);
         var rewritten = plan.transformUp(UnaryPlan.class, p -> {
-            if (p instanceof TsInfo || p instanceof MetricsInfo) {
+            if (isInfoCommand(p)) {
                 LogicalPlan capped = p.child().transformUp(EsRelation.class, r -> capRelation(r, from));
                 return capped == p.child() ? p : p.replaceChild(capped);
             }
@@ -83,7 +127,7 @@ final class MetricsInfoTimeRangeRewriter {
         });
         if (rewritten != plan) {
             rewritten.forEachDown(LogicalPlan.class, LogicalPlan::setAnalyzed);
-            HeaderWarning.addWarning("METRICS_INFO and TS_INFO are limited to the most recent [{}]", maxTimeRange);
+            HeaderWarning.addWarning(InfoCommandPlanUtils.TIME_RANGE_LIMIT_WARNING_PREFIX + "[{}]", maxTimeRange);
         }
         return rewritten;
     }

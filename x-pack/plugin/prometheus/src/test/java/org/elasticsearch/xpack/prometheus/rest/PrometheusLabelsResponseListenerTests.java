@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
@@ -63,7 +65,7 @@ public class PrometheusLabelsResponseListenerTests extends ESTestCase {
 
     public void testBuildSuccessResponseAlwaysEmitsNameLabelFirst() throws Exception {
         // OTel case: __name__ is absent from the ESQL result — injected by serialisation
-        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("job", "env"), 0).content().utf8ToString();
+        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("job", "env"), 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"__name__\""));
         // __name__ must appear before other labels in the JSON array
         assertThat(body.indexOf("\"__name__\"") < body.indexOf("\"env\""), is(true));
@@ -72,28 +74,32 @@ public class PrometheusLabelsResponseListenerTests extends ESTestCase {
 
     public void testBuildSuccessResponseDeduplicatesNameLabelForPrometheus() throws Exception {
         // Prometheus case: __name__ comes through from the ESQL plan — must not appear twice
-        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("__name__", "job"), 0).content().utf8ToString();
+        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("__name__", "job"), 0, List.of())
+            .content()
+            .utf8ToString();
         int first = body.indexOf("\"__name__\"");
         int second = body.indexOf("\"__name__\"", first + 1);
         assertThat("__name__ should appear exactly once", second, is(-1));
     }
 
     public void testBuildSuccessResponseBodyShape() throws Exception {
-        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("job"), 0).content().utf8ToString();
+        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("job"), 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"status\":\"success\""));
         assertThat(body, containsString("\"__name__\""));
         assertThat(body, containsString("\"job\""));
     }
 
     public void testNoWarningWhenResultsBelowLimit() throws Exception {
-        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("env", "job"), 5).content().utf8ToString();
+        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("env", "job"), 5, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
     }
 
     public void testWarningWhenResultsEqualLimitPlusOne() throws Exception {
         // The plan builder emits LIMIT limit+1 as a sentinel. If ESQL returns limit+1 rows the
         // result was truncated. The sentinel row is excluded from the output.
-        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("env", "job", "sentinel"), 2).content().utf8ToString();
+        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("env", "job", "sentinel"), 2, List.of())
+            .content()
+            .utf8ToString();
         assertThat(body, containsString("warnings"));
         assertThat(body, containsString("results truncated due to limit"));
         // sentinel row must not be emitted
@@ -101,14 +107,14 @@ public class PrometheusLabelsResponseListenerTests extends ESTestCase {
     }
 
     public void testNoWarningWhenLimitIsZero() throws Exception {
-        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("env", "job"), 0).content().utf8ToString();
+        String body = PrometheusLabelsResponseListener.buildSuccessResponse(List.of("env", "job"), 0, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
     }
 
     public void testOnFailureBadRequest() throws Exception {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        var listener = PrometheusLabelsResponseListener.create(channel, 0);
+        var listener = PrometheusLabelsResponseListener.create(channel, 0, new ThreadContext(Settings.EMPTY));
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("bad selector syntax", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);
@@ -120,7 +126,7 @@ public class PrometheusLabelsResponseListenerTests extends ESTestCase {
     public void testOnFailureInternalError() throws Exception {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        var listener = PrometheusLabelsResponseListener.create(channel, 0);
+        var listener = PrometheusLabelsResponseListener.create(channel, 0, new ThreadContext(Settings.EMPTY));
 
         listener.onFailure(new RuntimeException("something went wrong"));
 
@@ -131,7 +137,7 @@ public class PrometheusLabelsResponseListenerTests extends ESTestCase {
     public void testOnFailureResponseBodyContainsErrorType() throws Exception {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        var listener = PrometheusLabelsResponseListener.create(channel, 0);
+        var listener = PrometheusLabelsResponseListener.create(channel, 0, new ThreadContext(Settings.EMPTY));
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("invalid parameter", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);

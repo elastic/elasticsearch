@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestChannel;
@@ -41,10 +42,15 @@ public class PrometheusSeriesResponseListener implements ActionListener<EsqlQuer
 
     private final RestChannel channel;
     private final int limit;
+    private final ThreadContext threadContext;
 
-    public PrometheusSeriesResponseListener(RestChannel channel, int limit) {
+    /**
+     * @param threadContext the context that the query responds in, which holds its warnings, see {@link PrometheusWarnings}
+     */
+    public PrometheusSeriesResponseListener(RestChannel channel, int limit, ThreadContext threadContext) {
         this.channel = channel;
         this.limit = limit;
+        this.threadContext = threadContext;
     }
 
     @Override
@@ -53,7 +59,7 @@ public class PrometheusSeriesResponseListener implements ActionListener<EsqlQuer
         // decRef() after this method returns, which is the correct single release.
         try {
             List<Map<String, String>> seriesList = extractSeries(response);
-            channel.sendResponse(buildSuccessResponse(seriesList, limit));
+            channel.sendResponse(buildSuccessResponse(seriesList, limit, PrometheusWarnings.ofQuery(threadContext)));
         } catch (Exception e) {
             PrometheusErrorResponse.send(channel, e, logger);
         }
@@ -152,9 +158,10 @@ public class PrometheusSeriesResponseListener implements ActionListener<EsqlQuer
      * builder requests {@code limit+1} rows from ESQL; if exactly {@code limit+1} rows are
      * returned the result was truncated and a {@code warnings} entry is added. The extra sentinel
      * row is never included in the output. When {@code limit == 0} (unlimited) no truncation check
-     * is performed. Package-private for testing.
+     * is performed. The warnings of the query follow, see {@link PrometheusWarnings#ofQuery}. Package-private for testing.
      */
-    static RestResponse buildSuccessResponse(List<Map<String, String>> seriesList, int limit) throws IOException {
+    static RestResponse buildSuccessResponse(List<Map<String, String>> seriesList, int limit, List<String> queryWarnings)
+        throws IOException {
         boolean truncated = limit > 0 && seriesList.size() == limit + 1;
         List<Map<String, String>> series = truncated ? seriesList.subList(0, limit) : seriesList;
         XContentBuilder builder = JsonXContent.contentBuilder();
@@ -169,11 +176,7 @@ public class PrometheusSeriesResponseListener implements ActionListener<EsqlQuer
             builder.endObject();
         }
         builder.endArray();
-        if (truncated) {
-            builder.startArray("warnings");
-            builder.value("results truncated due to limit");
-            builder.endArray();
-        }
+        PrometheusWarnings.write(builder, truncated, queryWarnings);
         builder.endObject();
         return new RestResponse(RestStatus.OK, CONTENT_TYPE, Strings.toString(builder));
     }

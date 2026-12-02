@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestChannel;
@@ -48,13 +49,16 @@ public class PrometheusLabelValuesResponseListener {
 
     private PrometheusLabelValuesResponseListener() {}
 
-    public static ActionListener<EsqlQueryResponse> create(RestChannel channel, int limit) {
+    /**
+     * @param threadContext the context that the query responds in, which holds its warnings, see {@link PrometheusWarnings}
+     */
+    public static ActionListener<EsqlQueryResponse> create(RestChannel channel, int limit, ThreadContext threadContext) {
         // Do NOT close/decRef the response here: the framework (via respondAndRelease) calls
         // decRef() after this method returns, which is the correct single release.
         return ActionListener.<Void>wrap(ignored -> {}, e -> { PrometheusErrorResponse.send(channel, e, logger); })
             .delegateFailureAndWrap((l, response) -> {
                 List<String> values = collectValues(response.rows());
-                channel.sendResponse(buildSuccessResponse(values, limit));
+                channel.sendResponse(buildSuccessResponse(values, limit, PrometheusWarnings.ofQuery(threadContext)));
             });
     }
 
@@ -90,9 +94,9 @@ public class PrometheusLabelValuesResponseListener {
     /**
      * Builds the success response. Uses the {@code limit + 1} sentinel to detect truncation:
      * if collected size equals {@code limit + 1}, truncates to {@code limit} and adds a warning.
-     * Package-private for testing.
+     * The warnings of the query follow, see {@link PrometheusWarnings#ofQuery}. Package-private for testing.
      */
-    static RestResponse buildSuccessResponse(List<String> values, int limit) throws IOException {
+    static RestResponse buildSuccessResponse(List<String> values, int limit, List<String> queryWarnings) throws IOException {
         boolean truncated = false;
         List<String> output = values;
         if (limit > 0 && values.size() == limit + 1) {
@@ -107,11 +111,7 @@ public class PrometheusLabelValuesResponseListener {
             builder.value(v);
         }
         builder.endArray();
-        if (truncated) {
-            builder.startArray("warnings");
-            builder.value("results truncated due to limit");
-            builder.endArray();
-        }
+        PrometheusWarnings.write(builder, truncated, queryWarnings);
         builder.endObject();
         return new RestResponse(RestStatus.OK, CONTENT_TYPE, Strings.toString(builder));
     }

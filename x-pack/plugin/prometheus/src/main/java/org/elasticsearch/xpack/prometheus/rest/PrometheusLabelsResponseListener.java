@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestChannel;
@@ -46,10 +47,13 @@ public class PrometheusLabelsResponseListener {
 
     private PrometheusLabelsResponseListener() {}
 
-    static ActionListener<EsqlQueryResponse> create(RestChannel channel, int limit) {
+    /**
+     * @param threadContext the context that the query responds in, which holds its warnings, see {@link PrometheusWarnings}
+     */
+    static ActionListener<EsqlQueryResponse> create(RestChannel channel, int limit, ThreadContext threadContext) {
         return ActionListener.wrap(response -> {
             List<String> labelNames = collectLabelNames(response.rows());
-            channel.sendResponse(buildSuccessResponse(labelNames, limit));
+            channel.sendResponse(buildSuccessResponse(labelNames, limit, PrometheusWarnings.ofQuery(threadContext)));
         }, e -> { PrometheusErrorResponse.send(channel, e, logger); });
     }
 
@@ -80,9 +84,9 @@ public class PrometheusLabelsResponseListener {
      * requests {@code limit+1} rows from ESQL; if exactly {@code limit+1} rows are returned the
      * result was truncated and a {@code warnings} entry is added. The extra sentinel row is never
      * included in the output. When {@code limit == 0} (unlimited) no truncation check is performed.
-     * Package-private for testing.
+     * The warnings of the query follow, see {@link PrometheusWarnings#ofQuery}. Package-private for testing.
      */
-    static RestResponse buildSuccessResponse(List<String> labelNames, int limit) throws IOException {
+    static RestResponse buildSuccessResponse(List<String> labelNames, int limit, List<String> queryWarnings) throws IOException {
         boolean truncated = limit > 0 && labelNames.size() == limit + 1;
         // When truncated the last entry is the sentinel row, exclude it from the output
         List<String> names = truncated ? labelNames.subList(0, limit) : labelNames;
@@ -98,11 +102,7 @@ public class PrometheusLabelsResponseListener {
             }
         }
         builder.endArray();
-        if (truncated) {
-            builder.startArray("warnings");
-            builder.value("results truncated due to limit");
-            builder.endArray();
-        }
+        PrometheusWarnings.write(builder, truncated, queryWarnings);
         builder.endObject();
         return new RestResponse(RestStatus.OK, CONTENT_TYPE, Strings.toString(builder));
     }

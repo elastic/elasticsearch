@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestChannel;
@@ -46,11 +47,19 @@ public class PrometheusMetadataResponseListener {
 
     private PrometheusMetadataResponseListener() {}
 
-    public static ActionListener<EsqlQueryResponse> create(RestChannel channel, int limit, int limitPerMetric) {
+    /**
+     * @param threadContext the context that the query responds in, which holds its warnings, see {@link PrometheusWarnings}
+     */
+    public static ActionListener<EsqlQueryResponse> create(
+        RestChannel channel,
+        int limit,
+        int limitPerMetric,
+        ThreadContext threadContext
+    ) {
         return ActionListener.<Void>wrap(ignored -> {}, e -> { PrometheusErrorResponse.send(channel, e, logger); })
             .delegateFailureAndWrap((l, response) -> {
                 LinkedHashMap<String, List<MetadataEntry>> entries = collectEntries(response.rows(), limit, limitPerMetric);
-                channel.sendResponse(buildSuccessResponse(entries, limit));
+                channel.sendResponse(buildSuccessResponse(entries, limit, PrometheusWarnings.ofQuery(threadContext)));
             });
     }
 
@@ -104,9 +113,10 @@ public class PrometheusMetadataResponseListener {
 
     /**
      * Builds the Prometheus metadata success response. Uses the {@code limit + 1} sentinel to detect truncation.
-     * Package-private for testing.
+     * The warnings of the query follow, see {@link PrometheusWarnings#ofQuery}. Package-private for testing.
      */
-    static RestResponse buildSuccessResponse(LinkedHashMap<String, List<MetadataEntry>> entries, int limit) throws IOException {
+    static RestResponse buildSuccessResponse(LinkedHashMap<String, List<MetadataEntry>> entries, int limit, List<String> queryWarnings)
+        throws IOException {
         XContentBuilder builder = JsonXContent.contentBuilder();
         builder.startObject();
         builder.field("status", "success");
@@ -130,11 +140,7 @@ public class PrometheusMetadataResponseListener {
         builder.endObject();
 
         boolean truncated = limit > 0 && entries.size() > limit;
-        if (truncated) {
-            builder.startArray("warnings");
-            builder.value("results truncated due to limit");
-            builder.endArray();
-        }
+        PrometheusWarnings.write(builder, truncated, queryWarnings);
 
         builder.endObject();
         return new RestResponse(RestStatus.OK, CONTENT_TYPE, Strings.toString(builder));

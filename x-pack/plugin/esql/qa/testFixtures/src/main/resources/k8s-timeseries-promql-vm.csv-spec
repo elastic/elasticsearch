@@ -1387,6 +1387,42 @@ PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z
 result:double
 ;
 
+// Two aggregates grouping by the same label container each define their own: they pair on their labels like any match.
+without_plus_the_same_without
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum without (pod) (last_over_time(network.eth0.tx[5m])) + sum without (pod) (last_over_time(network.cost[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1089.375      | "{""cluster"":""prod"",""region"":[""eu"",""us""]}"
+1938.25       | "{""cluster"":""qa""}"
+1296.25       | "{""cluster"":""staging"",""region"":""us""}"
+;
+
+// A topk without over a match ranks within the labels of the result but the listed ones, and the kept series keep them all.
+topk_without_over_group_left
+required_capability: promql_command_v0
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (1, last_over_time(network.eth0.tx[5m]) * on (cluster, region) group_left () sum by (cluster, region) (last_over_time(network.cost[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, region, _timeseries
+| SORT cluster;
+
+result:double | cluster:keyword | region:keyword | _timeseries:keyword
+8742.375      | prod            | [eu, us]       | "{""pod"":""one""}"
+22019.0       | qa              | null           | "{""pod"":""two""}"
+14278.0       | staging         | us             | "{""pod"":""two""}"
+;
+
 // group_left () copies no label: each left series keeps its own labels, without __name__ after arithmetic.
 group_left_empty_include_keeps_left_labels
 required_capability: promql_command_v0

@@ -401,6 +401,17 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
     }
 
     /** The sampling key names carried by the offset function. */
+    /**
+     * A match outputs the labels it declares as columns beside a label container that leaves them out. Every label container
+     * is named {@code _timeseries}, so the sample is keyed by the container and the labels beside it, not by the name alone:
+     * else every series of {@code on (cluster, pod)} would share one key.
+     */
+    public void testLimitRatioOverAMatchSamplesByTheLabelsBesideTheContainer() {
+        assumeTrue("a match over raw operands requires the label container functions", containerFunctions());
+        var offset = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster, pod) network.eth0.rx))");
+        assertThat(samplingKeyNames(offset), equalTo(List.of(MetadataAttribute.TIMESERIES, "cluster", "pod")));
+    }
+
     private static List<String> samplingKeyNames(HashOffset offset) {
         return offset.children().stream().map(c -> {
             assertThat(c, instanceOf(Attribute.class));

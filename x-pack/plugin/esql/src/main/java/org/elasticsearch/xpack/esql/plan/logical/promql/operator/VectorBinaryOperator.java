@@ -625,8 +625,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 && sharesGrouping(left, right) == false
                 && PromqlPlan.returnsScalar(left()) == false
                 && PromqlPlan.returnsScalar(right()) == false) {
-                // Aggregates over different groupings, such as two different without, pair like any match. A scalar has no
-                // labels to match on.
+                // Aggregates over different groupings, or grouping by a label container as a without does, pair like any
+                // match. A scalar has no labels to match on.
                 return translateContainerJoin(outer);
             }
             plan = emitBinaryOperatorAggregateExpression(left, right);
@@ -899,17 +899,20 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * Whether both operands' aggregates group by the same columns, so they fold into one. Every label container is named
-     * {@code _timeseries}, whatever labels it leaves out, so the schemas tell two of them apart rather than the names.
+     * Whether both operands' aggregates group by the same columns, so they fold into one. Aggregates grouping by a label
+     * container never do: each defines a container of its own, which the plan of the other does not hold, and every one
+     * is named {@code _timeseries}, whatever labels it leaves out. They pair like any match.
      */
     private static boolean sharesGrouping(IntermediateResult left, IntermediateResult right) {
+        if (left.schema().isOpen() || right.schema().isOpen()) {
+            return false;
+        }
         List<Aggregate> leftAggregates = left.plan().collect(Aggregate.class);
         List<Aggregate> rightAggregates = right.plan().collect(Aggregate.class);
         if (leftAggregates.isEmpty() || rightAggregates.isEmpty()) {
             return true;
         }
-        return Objects.equals(left.schema().finestSkip(), right.schema().finestSkip())
-            && groupingNames(leftAggregates.getFirst()).equals(groupingNames(rightAggregates.getFirst()))
+        return groupingNames(leftAggregates.getFirst()).equals(groupingNames(rightAggregates.getFirst()))
             && leftAggregates.getFirst().groupings().size() == rightAggregates.getFirst().groupings().size();
     }
 

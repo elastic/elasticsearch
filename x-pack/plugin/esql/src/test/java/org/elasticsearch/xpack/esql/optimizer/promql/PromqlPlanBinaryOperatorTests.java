@@ -610,6 +610,26 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /** Translates as a join of independent pipelines matched on label containers, which takes the container functions. */
+    /**
+     * Two aggregates grouping by a label container, as two {@code without} over the same labels, each define a container of
+     * their own, which the plan of the other does not hold: they do not fold into one aggregate but pair on their labels.
+     */
+    public void testAggregatesGroupingByALabelContainerJoin() {
+        assumeTrue("binary operators over without require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "sum without (pod) (network.eth0.tx) / max without (pod) (network.eth0.tx)",
+            "sum without (pod) (network.eth0.tx) + sum without (pod) (network.cost)"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+            assertThat(
+                query,
+                plan.output().stream().map(Attribute::name).toList(),
+                equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES))
+            );
+        }
+    }
+
     public void testVectorMatchOpaqueWithoutOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "

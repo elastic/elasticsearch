@@ -611,9 +611,9 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     /**
      * Uploads a blob using the "multipart upload" method (a single
      * 'multipart/related' request containing both data and metadata). The client gzips the
-     * request body by default. We turn that off because blob contents are already
-     * compressed or incompressible, so gzip only costs CPU. GCS still verifies the CRC32C
-     * checksum that the client sends with the metadata. See:
+     * request body by default. We turn that off because blob contents are usually already
+     * compressed, so gzip only costs CPU. GCS still verifies the checksums that the client
+     * sends with the metadata. See:
      * https://cloud.google.com/storage/docs/json_api/v1/how-tos/multipart-upload
      * @param purpose the operation purpose
      * @param blobInfo the info for the blob to be uploaded

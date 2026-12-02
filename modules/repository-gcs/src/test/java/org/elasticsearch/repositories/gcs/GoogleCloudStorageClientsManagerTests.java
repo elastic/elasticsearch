@@ -26,7 +26,6 @@ import org.elasticsearch.common.settings.ProjectSecrets;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.IOUtils;
-import org.elasticsearch.repositories.gcs.GoogleCloudStorageService.GoogleCloudStorageClientsManager;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -66,7 +65,6 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
     private Map<String, GoogleCloudStorageClientSettings> clusterClientsSettings;
     private TestThreadPool threadPool;
     private ClusterService clusterService;
-    private GoogleCloudStorageService googleCloudStorageService;
     private GoogleCloudStorageClientsManager gcsClientsManager;
 
     @Before
@@ -98,12 +96,14 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
         clusterClientsSettings = GoogleCloudStorageClientSettings.load(settings);
         threadPool = new TestThreadPool(getTestName());
         clusterService = ClusterServiceUtils.createClusterService(threadPool, settings);
-        googleCloudStorageService = new GoogleCloudStorageService(
+        // with multiple projects support
+        gcsClientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
-            TestProjectResolvers.allProjects() // with multiple projects support
+            new GoogleCloudStorageClientBuilder(),
+            TestProjectResolvers.allProjects().supportsMultipleProjects()
         );
-        googleCloudStorageService.refreshAndClearCache(clusterClientsSettings);
-        gcsClientsManager = googleCloudStorageService.getClientsManager();
+        gcsClientsManager.start();
+        gcsClientsManager.refreshAndClearCacheForClusterClients(clusterClientsSettings);
         assertThat(gcsClientsManager.getClusterClientsHolder().allClientSettings(), equalTo(clusterClientsSettings));
         assertNotNull(gcsClientsManager.getPerProjectClientsHolders());
     }
@@ -112,6 +112,7 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
     public void cleanup() throws Exception {
         clusterService.close();
         threadPool.close();
+        gcsClientsManager.close();
     }
 
     public void testDoesNotCreateClientWhenSecretsAreNotConfigured() {
@@ -213,9 +214,6 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
                 assertClientPresent(projectId, clientName);
             }
         }
-        for (var clientName : clientNames) {
-            gcsClientsManager.closeRepositoryClients(projectId, repoNameForClient(clientName));
-        }
     }
 
     public void testClientsForMultipleProjects() throws InterruptedException {
@@ -260,54 +258,47 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
             updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
         }
 
-        final var clusterClientRef = getClientFromService(projectIdForClusterClient(), clientName);
+        final var clusterClientRef = getClientFromManager(projectIdForClusterClient(), clientName);
         if (configureProjectClientsFirst == false) {
             assertThat(gcsClientsManager.getPerProjectClientsHolders(), anEmptyMap());
             updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
         }
-        final var projectClientRef = getClientFromService(projectId, clientName);
+        final var projectClientRef = getClientFromManager(projectId, clientName);
         assertThat(projectClientRef, not(sameInstance(clusterClientRef)));
 
         IOUtils.close(clusterClientRef, projectClientRef);
 
         // Release the cluster client
-        googleCloudStorageService.closeRepositoryClients(projectIdForClusterClient(), repoNameForClient(clientName));
-        assertFalse(
-            googleCloudStorageService.getClientsManager()
-                .getClusterClientsHolder()
-                .hasCachedClientForRepository(repoNameForClient(clientName))
-        );
+        gcsClientsManager.closeRepositoryClients(projectIdForClusterClient(), repoNameForClient(clientName));
+        assertFalse(gcsClientsManager.getClusterClientsHolder().hasCachedClientForRepository(repoNameForClient(clientName)));
 
         // Release the project client
-        googleCloudStorageService.closeRepositoryClients(projectId, repoNameForClient(clientName));
+        gcsClientsManager.closeRepositoryClients(projectId, repoNameForClient(clientName));
         assertFalse(
-            googleCloudStorageService.getClientsManager()
-                .getPerProjectClientsHolders()
-                .get(projectId)
-                .hasCachedClientForRepository(repoNameForClient(clientName))
+            gcsClientsManager.getPerProjectClientsHolders().get(projectId).hasCachedClientForRepository(repoNameForClient(clientName))
         );
     }
 
     public void testProjectClientsDisabled() throws IOException {
         final var clusterService = spy(this.clusterService);
-        final var serviceWithNoProjectSupport = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-        serviceWithNoProjectSupport.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clusterService.getSettings()));
+        final var managerWithNoProjectSupport = new GoogleCloudStorageClientsManager(
+            clusterService,
+            null,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        managerWithNoProjectSupport.refreshAndClearCacheForClusterClients(
+            GoogleCloudStorageClientSettings.load(clusterService.getSettings())
+        );
         verify(clusterService, never()).addHighPriorityApplier(any());
-        assertNull(serviceWithNoProjectSupport.getClientsManager().getPerProjectClientsHolders());
+        assertNull(managerWithNoProjectSupport.getPerProjectClientsHolders());
 
         // Cluster client still works
         final String clientName = randomFrom(clientNames);
         assertClientPresent(projectIdForClusterClient(), clientName);
-
-        gcsClientsManager.closeRepositoryClients(projectIdForClusterClient(), repoNameForClient(clientName));
     }
 
     private StorageReference getClientFromManager(ProjectId projectId, String clientName) throws IOException {
         return gcsClientsManager.client(projectId, clientName, repoNameForClient(clientName), statsCollector);
-    }
-
-    private StorageReference getClientFromService(ProjectId projectId, String clientName) {
-        return googleCloudStorageService.client(projectId, clientName, repoNameForClient(clientName), statsCollector);
     }
 
     private ProjectId projectIdForClusterClient() {

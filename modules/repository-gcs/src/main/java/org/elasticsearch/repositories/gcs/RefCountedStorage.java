@@ -25,13 +25,11 @@ public class RefCountedStorage implements Releasable {
     private final AbstractRefCounted refCounted;
 
     public RefCountedStorage(HttpTransport storageHttpTransport, MeteredStorage storage) {
-        logger.error("CREATE");
         this.storage = storage;
         this.refCounted = new AbstractRefCounted() {
             @Override
             protected void closeInternal() {
                 try {
-                    logger.error("CLOSE");
                     storageHttpTransport.shutdown();
                 } catch (IOException e) {
                     // Not much we can do about this.

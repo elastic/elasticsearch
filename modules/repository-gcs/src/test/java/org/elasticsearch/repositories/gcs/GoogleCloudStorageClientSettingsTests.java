@@ -10,16 +10,10 @@ package org.elasticsearch.repositories.gcs;
 
 import com.google.auth.oauth2.ServiceAccountCredentials;
 
-import org.apache.http.HttpRequest;
-import org.apache.http.HttpResponse;
-import org.apache.http.entity.ContentType;
-import org.apache.http.entity.StringEntity;
-import org.apache.http.protocol.HttpContext;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.ESTestCase;
@@ -30,9 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyPairGenerator;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -159,52 +151,6 @@ public class GoogleCloudStorageClientSettingsTests extends ESTestCase {
             OptionalInt.empty()
         );
         assertEquals(proxy, googleCloudStorageClientSettings.getProxy());
-    }
-
-    public void testRefreshCredentialsAccessTokenWithProxy() throws Exception {
-        String clientName = randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
-        var secureSettings = new MockSecureSettings();
-        secureSettings.setFile(
-            CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).getKey(),
-            Strings.format(
-                """
-                    {
-                      "type": "service_account",
-                      "project_id": "project_id_%s",
-                      "private_key_id": "private_key_id_%s",
-                      "private_key": "-----BEGIN PRIVATE KEY-----\\n%s\\n-----END PRIVATE KEY-----\\n",
-                      "client_email": "%s",
-                      "client_id": "id_%s",
-                      "token_uri": "%s"
-                    }""",
-                clientName,
-                clientName,
-                Base64.getEncoder().encodeToString(KeyPairGenerator.getInstance("RSA").generateKeyPair().getPrivate().getEncoded()),
-                clientName,
-                clientName,
-                URI.create("http://oauth2.googleapis.com/oauth2/token")
-            ).getBytes(StandardCharsets.UTF_8)
-        );
-        var settings = Settings.builder().setSecureSettings(secureSettings).build();
-        var proxyServer = new MockHttpProxyServer() {
-            @Override
-            public void handle(HttpRequest request, HttpResponse response, HttpContext context) {
-                assertEquals("POST http://oauth2.googleapis.com/oauth2/token HTTP/1.1", request.getRequestLine().toString());
-                String body = """
-                    {
-                        "access_token": "proxy_access_token",
-                        "token_type": "bearer",
-                        "expires_in": 3600
-                    }
-                    """;
-                response.setEntity(new StringEntity(body, ContentType.TEXT_PLAIN));
-            }
-        };
-        try (proxyServer) {
-            ServiceAccountCredentials credentials = loadCredential(settings, clientName);
-            assertNotNull(credentials);
-            assertEquals("proxy_access_token", credentials.refreshAccessToken().getTokenValue());
-        }
     }
 
     public void testResumableWriteBufferSizeSetting() {

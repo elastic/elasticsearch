@@ -46,6 +46,7 @@ import java.util.OptionalInt;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomFiniteRetryingPurpose;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
@@ -397,6 +398,10 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
         assertExpectedNumberOfSuppressedExceptions(retryContentSizes, meaningfulProgressSize.get(), maxRetries, exception);
     }
 
+    protected Predicate<Throwable> suppressedExceptionsFilter() {
+        return null;
+    }
+
     /**
      * Assert that we see the same number of suppressed exceptions as we'd expect to see, given the payloads
      * we delivered on each retry.
@@ -406,7 +411,7 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
      * @param maxRetries The configured retry limit
      * @param exception The exception that was thrown
      */
-    private static void assertExpectedNumberOfSuppressedExceptions(
+    private void assertExpectedNumberOfSuppressedExceptions(
         List<Long> sentContentSizes,
         long meaningfulProgressSize,
         int maxRetries,
@@ -420,7 +425,17 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
         // client read enough of it to also consider it meaningful
         final int maximumSuppressed = Math.min(10, maxRetries + meaningfulProgressRetries);
         final int minimumSuppressed = Math.min(10, maxRetries);
-        assertThat(exception.getSuppressed().length, allOf(greaterThanOrEqualTo(minimumSuppressed), lessThanOrEqualTo(maximumSuppressed)));
+
+        var filter = suppressedExceptionsFilter();
+        if (filter != null) {
+            var filteredCount = Arrays.stream(exception.getSuppressed()).filter(filter).count();
+            assertThat((int) filteredCount, allOf(greaterThanOrEqualTo(minimumSuppressed), lessThanOrEqualTo(maximumSuppressed)));
+        } else {
+            assertThat(
+                exception.getSuppressed().length,
+                allOf(greaterThanOrEqualTo(minimumSuppressed), lessThanOrEqualTo(maximumSuppressed))
+            );
+        }
     }
 
     private long extractMeaningfulProgressSize(InputStream stream) {

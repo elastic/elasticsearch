@@ -15,7 +15,6 @@ import com.google.cloud.storage.Storage;
 import com.sun.net.httpserver.HttpHandler;
 
 import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.blobstore.BlobStoreActionStats;
 import org.elasticsearch.common.blobstore.OperationPurpose;
@@ -27,9 +26,11 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.repositories.RepositoryStats;
 import org.elasticsearch.repositories.gcs.GcsRepositoryStatsCollector;
+import org.elasticsearch.repositories.gcs.GoogleCloudStorageClientBuilder;
+import org.elasticsearch.repositories.gcs.GoogleCloudStorageClientsManager;
 import org.elasticsearch.repositories.gcs.GoogleCloudStoragePlugin;
-import org.elasticsearch.repositories.gcs.GoogleCloudStorageService;
 import org.elasticsearch.repositories.gcs.MeteredStorage;
+import org.elasticsearch.repositories.gcs.StorageReference;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -202,45 +203,62 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
         }
 
         @Override
-        protected GoogleCloudStorageService createStorageService(ClusterService clusterService, ProjectResolver projectResolver) {
-            return new TestGoogleCloudStorageService(clusterService, projectResolver, shouldInjectErrorRef);
-        }
-    }
-
-    public static class TestGoogleCloudStorageService extends GoogleCloudStorageService {
-        private final AtomicReference<BooleanSupplier> shouldInjectErrorRef;
-
-        public TestGoogleCloudStorageService(
+        protected GoogleCloudStorageClientsManager createClientsManager(
+            Settings nodeSettings,
+            GoogleCloudStorageClientBuilder clientBuilder,
             ClusterService clusterService,
-            ProjectResolver projectResolver,
-            AtomicReference<BooleanSupplier> shouldInjectErrorRef
+            boolean supportsMultipleProjects
         ) {
-            super(clusterService, projectResolver);
-            this.shouldInjectErrorRef = shouldInjectErrorRef;
+            return new TestGoogleCloudStorageClientsManager(
+                nodeSettings,
+                clientBuilder,
+                clusterService,
+                supportsMultipleProjects,
+                shouldInjectErrorRef
+            );
         }
 
-        @Override
-        public MeteredStorage client(
-            ProjectId projectId,
-            String clientName,
-            String repositoryName,
-            GcsRepositoryStatsCollector statsCollector
-        ) throws IOException {
-            final MeteredStorage original = super.client(projectId, clientName, repositoryName, statsCollector);
+        public static class TestGoogleCloudStorageClientsManager extends GoogleCloudStorageClientsManager {
+            private final AtomicReference<BooleanSupplier> shouldInjectErrorRef;
 
-            final var shouldInjectError = shouldInjectErrorRef.get();
-            if (shouldInjectError != null && shouldInjectError.getAsBoolean()) {
-                final MeteredStorage spied = Mockito.spy(original);
-                doAnswer(invocation -> {
-                    final OperationPurpose purpose = invocation.getArgument(0);
-                    if (purpose == OperationPurpose.INDICES) {
-                        throw new UnknownHostException("simulated");
+            public TestGoogleCloudStorageClientsManager(
+                Settings nodeSettings,
+                GoogleCloudStorageClientBuilder clientBuilder,
+                ClusterService clusterService,
+                boolean supportsMultipleProjects,
+                AtomicReference<BooleanSupplier> shouldInjectErrorRef
+            ) {
+                super(nodeSettings, clientBuilder, clusterService, supportsMultipleProjects);
+                this.shouldInjectErrorRef = shouldInjectErrorRef;
+            }
+
+            @Override
+            public StorageReference client(
+                ProjectId projectId,
+                String clientName,
+                String repositoryName,
+                GcsRepositoryStatsCollector statsCollector
+            ) {
+                final StorageReference original = super.client(projectId, clientName, repositoryName, statsCollector);
+
+                final var shouldInjectError = shouldInjectErrorRef.get();
+                if (shouldInjectError != null && shouldInjectError.getAsBoolean()) {
+                    final MeteredStorage spied = Mockito.spy(original.storage());
+                    try {
+                        doAnswer(invocation -> {
+                            final OperationPurpose purpose = invocation.getArgument(0);
+                            if (purpose == OperationPurpose.INDICES) {
+                                throw new UnknownHostException("simulated");
+                            }
+                            return invocation.callRealMethod();
+                        }).when(spied).meteredList(any(OperationPurpose.class), any(String.class), any(Storage.BlobListOption[].class));
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
                     }
-                    return invocation.callRealMethod();
-                }).when(spied).meteredList(any(OperationPurpose.class), any(String.class), any(Storage.BlobListOption[].class));
-                return spied;
-            } else {
-                return original;
+                    return new StorageReference(spied, original::close);
+                } else {
+                    return original;
+                }
             }
         }
     }

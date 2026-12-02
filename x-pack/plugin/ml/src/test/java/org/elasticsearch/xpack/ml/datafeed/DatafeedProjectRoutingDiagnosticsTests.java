@@ -7,8 +7,11 @@
 
 package org.elasticsearch.xpack.ml.datafeed;
 
+import org.elasticsearch.search.crossproject.CrossProjectIndexExpressionsRewriter;
 import org.elasticsearch.search.crossproject.NoMatchingProjectException;
 import org.elasticsearch.test.ESTestCase;
+
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -96,6 +99,24 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
             for (String routing : new String[] { null, "_alias:nope" }) {
                 assertThat(enrich(action, routing).getMessage(), containsString("(" + CAUSE_TEXT + ")"));
             }
+        }
+    }
+
+    /** The cause comes from the core resolver, so a core change that drops the alias from its message fails here. */
+    public void testEnrichWhenCoreResolverRejectsFromPrefixShouldNameThePrefix() {
+        NoMatchingProjectException coreFailure = expectThrows(
+            NoMatchingProjectException.class,
+            () -> CrossProjectIndexExpressionsRewriter.validateIndexExpressionWithoutRewrite(
+                "remote1:logs",
+                "origin",
+                Set.of("origin"),
+                null
+            )
+        );
+        for (DatafeedProjectRoutingDiagnostics.Action action : DatafeedProjectRoutingDiagnostics.Action.values()) {
+            Exception enriched = DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject("my-datafeed", null, coreFailure, action);
+            assertThat(enriched.getMessage(), containsString("remote1"));
+            assertThat(enriched.getMessage(), containsString(coreFailure.getMessage()));
         }
     }
 

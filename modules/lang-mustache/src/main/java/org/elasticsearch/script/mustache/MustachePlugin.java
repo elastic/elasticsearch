@@ -58,7 +58,8 @@ public class MustachePlugin extends Plugin implements ScriptPlugin, ActionPlugin
         return Arrays.asList(
             new RestSearchTemplateAction(clusterSupportsFeature, restHandlersServices.crossProjectModeDecider()),
             new RestMultiSearchTemplateAction(settings, restHandlersServices.crossProjectModeDecider()),
-            new RestRenderSearchTemplateAction()
+            new RestRenderSearchTemplateAction(),
+            new RestStoredSearchTemplateAction()
         );
     }
 

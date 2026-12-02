@@ -28,7 +28,15 @@ public final class WorkflowResolver {
         .addAllowedRestHandlers("search_application_query_action")
         .build();
 
-    private static final Set<Workflow> ALL_WORKFLOWS = Set.of(SEARCH_APPLICATION_QUERY_WORKFLOW);
+    /**
+     * Allows access to the stored search template REST API.
+     */
+    public static final Workflow SEARCH_TEMPLATE_QUERY_WORKFLOW = Workflow.builder()
+        .name("search_template_query")
+        .addAllowedRestHandlers("stored_search_template_action")
+        .build();
+
+    private static final Set<Workflow> ALL_WORKFLOWS = Set.of(SEARCH_APPLICATION_QUERY_WORKFLOW, SEARCH_TEMPLATE_QUERY_WORKFLOW);
 
     private static final Map<String, Workflow> WORKFLOW_LOOKUP_MAP_BY_REST_HANDLER;
     private static final Map<String, Workflow> WORKFLOW_LOOKUP_MAP_BY_NAME;

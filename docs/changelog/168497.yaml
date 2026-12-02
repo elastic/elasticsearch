@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
-pr: 0
+pr: 168497
 summary: Log the datasets and data sources an ES|QL query read
 type: enhancement

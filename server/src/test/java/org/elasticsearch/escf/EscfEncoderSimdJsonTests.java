@@ -19,6 +19,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.simdjson.JsonParsingException;
 import org.elasticsearch.simdjson.SimdJsonParserPool;
 import org.elasticsearch.sourcebatch.ArrayReader;
@@ -700,21 +701,28 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             {"data":[[1,"two"],[true,null]]}""");
     }
 
-    public void testReusedBuffersDoNotLeakIntoShorterArraysOfOtherTypes() throws IOException {
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
+    public void testReusedBuffersDoNotLeakIntoShorterArraysOfOtherTypes() {
+        assumeTrue("arrays are accumulated by the direct walk only on the simdjson path", EscfEncoder.isSimdEnabled());
         String longArray = IntStream.range(0, 40).mapToObj(Integer::toString).collect(Collectors.joining(",", "[", "]"));
-        assertSameOutputAllSourceShapes("{\"a\":" + longArray + ",\"m\":[[1,2,3],[\"x\",{\"k\":[4,5]}]],\"b\":[\"p\",\"q\"]}", """
-            {"a":["s","t"],"m":[[true]],"b":[1.5]}""", """
-            {"a":[2.5],"m":[],"b":["r"]}""");
+        assertNoFallback(
+            () -> assertSameOutputAllSourceShapes("{\"a\":" + longArray + ",\"m\":[[1,2,3],[\"x\",{\"k\":[4,5]}]],\"b\":[\"p\",\"q\"]}", """
+                {"a":["s","t"],"m":[[true]],"b":[1.5]}""", """
+                {"a":[2.5],"m":[],"b":["r"]}""")
+        );
     }
 
-    public void testReplacingBuffersPastTheCapDoesNotAffectLaterArrays() throws IOException {
-        String longArray = IntStream.range(0, EscfArrayAccumulators.MAX_RETAINED_CAPACITY + 1)
-            .mapToObj(Integer::toString)
-            .collect(Collectors.joining(",", "[", "]"));
-        assertSameOutputAllSourceShapes("{\"a\":" + longArray + ",\"m\":[[\"x\"]," + longArray + "]}", """
-            {"a":["s",1],"m":[[true],["t"]]}""");
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
+    public void testReplacingBuffersPastTheCapDoesNotAffectLaterArrays() {
+        assumeTrue("arrays are accumulated by the direct walk only on the simdjson path", EscfEncoder.isSimdEnabled());
+        String longArray = "[" + "1,".repeat(EscfArrayAccumulators.MAX_RETAINED_CAPACITY) + "1]";
+        String json = "{\"a\":" + longArray + ",\"m\":[[\"x\"]," + longArray + "]}";
+        assertTrue("walked directly only up to the size limit", json.length() <= MAX_DOC_BYTES);
+        assertNoFallback(() -> assertSameOutputAllSourceShapes(json, """
+            {"a":["s",1],"m":[[true],["t"]]}"""));
     }
 
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
     public void testFailedWalkMidArrayDoesNotLeakIntoLaterArrays() throws IOException {
         assumeTrue("arrays are accumulated by the direct walk only on the simdjson path", EscfEncoder.isSimdEnabled());
         try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
@@ -722,11 +730,36 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
                 {"a":["x",["y","bad\\qescape"]]}"""), XContentType.JSON, LeafSink.NO_OP));
             String json = """
                 {"a":["z"],"m":[["w"]]}""";
-            encoder.addDocument(new BytesArray(json), XContentType.JSON, 0);
+            assertNoFallback(() -> encoder.addDocument(new BytesArray(json), XContentType.JSON, 0));
             try (EscfBatch batch = encoder.buildPartition(0)) {
                 assertEquals(asMap(json), reconstruct(batch, 0));
             }
         }
+    }
+
+    /** Runs {@code check}, failing if any document in it falls back from the direct walk to Jackson. */
+    private static void assertNoFallback(CheckedRunnable<IOException> check) {
+        MockLog.assertThatLogger(() -> {
+            try {
+                check.run();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        },
+            EscfEncoder.class,
+            new MockLog.UnseenEventExpectation(
+                "direct walk fallback",
+                EscfEncoder.class.getCanonicalName(),
+                Level.DEBUG,
+                "Direct walk failed*"
+            ),
+            new MockLog.UnseenEventExpectation(
+                "unexpected direct walk fallback",
+                EscfEncoder.class.getCanonicalName(),
+                Level.WARN,
+                "Unexpected direct walk failure*"
+            )
+        );
     }
 
     // -----------------------------------------------------------------------

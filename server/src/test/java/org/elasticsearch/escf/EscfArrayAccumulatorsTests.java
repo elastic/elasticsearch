@@ -53,12 +53,17 @@ public class EscfArrayAccumulatorsTests extends ESTestCase {
         assertNull(level.vars[level.vars.length - 1]);
     }
 
-    public void testFinishReplacesBuffersPastTheCap() {
+    public void testFinishClearsElementsAndReplacesBuffersPastTheCap() {
         EscfArrayAccumulators.Level level = new EscfArrayAccumulators().level(0);
         while (level.types.length <= EscfArrayAccumulators.MAX_RETAINED_CAPACITY) {
             level.grow();
         }
-        level.finish(level.vars.length);
+        Object[] vars = level.vars;
+        vars[0] = new Object();
+        vars[vars.length - 1] = new Object();
+        level.finish(vars.length);
+        assertNull(vars[0]);
+        assertNull(vars[vars.length - 1]);
         assertEquals(EscfArrayAccumulators.INITIAL_CAPACITY, level.types.length);
         assertEquals(EscfArrayAccumulators.INITIAL_CAPACITY, level.numerics.length);
         assertEquals(EscfArrayAccumulators.INITIAL_CAPACITY, level.vars.length);

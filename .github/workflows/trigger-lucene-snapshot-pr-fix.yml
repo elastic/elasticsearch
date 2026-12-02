@@ -87,10 +87,10 @@ jobs:
             const alreadyReacted = reactions.some(
               (reaction) =>
                 reaction.content === reactionContent &&
-                (reaction.user?.login === 'github-actions[bot]' || reaction.user?.type === 'Bot')
+                reaction.user?.login === 'github-actions[bot]'
             );
             if (alreadyReacted) {
-              core.info(`PR #${number} already has a :${reactionContent}: reaction from a bot; skipping`);
+              core.info(`PR #${number} already has a :${reactionContent}: reaction from github-actions; skipping`);
             }
             core.setOutput('alreadyProcessed', alreadyReacted);
         env:

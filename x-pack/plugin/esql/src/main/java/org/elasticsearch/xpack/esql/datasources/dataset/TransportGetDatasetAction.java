@@ -13,6 +13,8 @@ import org.elasticsearch.action.support.local.TransportLocalProjectMetadataActio
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
+import org.elasticsearch.cluster.metadata.Dataset;
+import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -21,8 +23,12 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.datasources.DatasetRewriter;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Local transport handler for {@link GetDatasetAction}. */
 public class TransportGetDatasetAction extends TransportLocalProjectMetadataAction<GetDatasetAction.Request, GetDatasetAction.Response> {
@@ -71,7 +77,17 @@ public class TransportGetDatasetAction extends TransportLocalProjectMetadataActi
             listener.onFailure(new ResourceNotFoundException("dataset [{}] not found", missing));
             return;
         }
-        listener.onResponse(new GetDatasetAction.Response(List.of(result.datasets())));
+        DatasetMetadata datasetMetadata = DatasetMetadata.get(project.metadata());
+        DataSourceMetadata dataSourceMetadata = DataSourceMetadata.get(project.metadata());
+        Map<String, String> effectiveStates = new HashMap<>();
+        for (Dataset dataset : result.datasets()) {
+            // The same rule as the query path, so a dataset that queries refuse as closed is never shown as open here.
+            effectiveStates.put(
+                dataset.name(),
+                DatasetRewriter.isClosed(dataset.name(), datasetMetadata, dataSourceMetadata) ? "closed" : "open"
+            );
+        }
+        listener.onResponse(new GetDatasetAction.Response(List.of(result.datasets()), effectiveStates));
     }
 
     @Override

@@ -11,25 +11,29 @@ const WORKLOAD = PROMCHECK_ENV.PROMCHECK_WORKLOAD;
 const JQ = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
 const VERSION = PROMCHECK_ENV.PROMCHECK_VER;
 
-type Status = "match" | "mismatch" | "error" | "error4xx" | "error5xx" | "flaky" | "filtered";
+type Status = "match" | "mismatch" | "error" | "error4xx" | "error5xx" | "flaky" | "filtered" | "notRunnable" | "bothRejected";
 type Case = [id: string, status: Status, expr: string];
 
 /** JSONL records matching promcheck --output json, with the full expression. */
 function promcheckLog(cases: Case[]): string {
   const count = (status: Status) => cases.filter(([, value]) => value === status).length;
+  const SKIP_REASONS: Partial<Record<Status, string>> = { flaky: "flaky", filtered: "response_filtered", notRunnable: "not_runnable" };
   const rows = cases.map(([name, status, query]) => ({
     type: "query", name, query,
-    status: status === "flaky" || status === "filtered" ? "skipped" : status.startsWith("error") ? "error" : status,
+    status: status in SKIP_REASONS ? "skipped" : status.startsWith("error") ? "error" : status === "bothRejected" ? "both_rejected" : status,
     ...(status === "error4xx" ? { es_status: 400 } : status === "error5xx" ? { es_status: 503 } : {}),
-    ...(status === "flaky" || status === "filtered" ? { skip_reason: status === "flaky" ? "flaky" : "response_filtered" } : {}),
+    ...(status in SKIP_REASONS ? { skip_reason: SKIP_REASONS[status] } : {}),
   }));
+  // Like promcheck, the summary leaves out the counts only some corpora have while they are zero.
+  const optional = (key: string, status: Status) => (count(status) > 0 ? { [key]: count(status) } : {});
   return [
     { type: "build_info", version: VERSION },
     ...rows,
     { type: "summary", total: cases.length, inspected: cases.length,
       match: count("match"), mismatch: count("mismatch"),
       es_4xx: count("error4xx"), es_5xx: count("error5xx"), error: count("error"),
-      request_filtered: 0, response_filtered: count("filtered"), flaky: count("flaky") },
+      request_filtered: 0, response_filtered: count("filtered"), flaky: count("flaky"),
+      ...optional("not_runnable", "notRunnable"), ...optional("both_rejected", "bothRejected") },
   ].map((row) => JSON.stringify(row)).join("\n") + "\n";
 }
 
@@ -626,6 +630,32 @@ exec "${JQ}" "$@"
     expect(r.status).toBe(0);
     expect(r.agent).toContain("**Promcheck running**");
     expect(r.agent).toContain("corpus `prometheus-go`\n");
+  });
+
+  test("queries a corpus cannot run and queries both engines reject are compared like any other", () => {
+    const before: Case[] = [
+      ["001", "notRunnable", "histogram_quantile(0.9, native)"],
+      ["002", "bothRejected", "sum(1, 2)"],
+      ["003", "bothRejected", "rate(up)"],
+      ["004", "error4xx", "up and on (job) up"],
+      ["005", "match", "up"],
+    ];
+    const after: Case[] = [
+      ["001", "notRunnable", "histogram_quantile(0.9, native)"],
+      ["002", "bothRejected", "sum(1, 2)"],
+      ["003", "mismatch", "rate(up)"],
+      ["004", "match", "up and on (job) up"],
+      ["005", "match", "up"],
+    ];
+    const r = run(before, after);
+    expect(r.status, r.output).toBe(1);
+    expect(r.report).toContain("**Regression detected**\n\n1 regression, 1 improvement, 0 flaky cases\n");
+    expect(r.report).toContain("| 003 | `PASS -> FAIL` | `rate(up)` |");
+    expect(r.report).toContain("| 004 | `ERROR 4xx -> PASS` | `up and on (job) up` |");
+    expect(r.report).not.toContain("histogram_quantile");
+    expect(r.report).not.toContain("sum(1, 2)");
+    expect(r.output).toContain('"not_runnable":1');
+    expect(r.output).toContain('"both_rejected":2');
   });
 
   test("a misconfigured pipeline fails the job", () => {

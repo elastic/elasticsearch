@@ -141,17 +141,21 @@ promcheck_run() {
 }
 
 # Reject truncated/malformed logs and inconsistent counts before either caller reports a result.
+# Only a corpus with such cases reports not_runnable (queries its dataset cannot carry) and both_rejected (queries
+# Prometheus rejects and Elasticsearch refuses with a 4xx).
 promcheck_summary() {
   jq -enc '
     reduce inputs as $row ({count: 0};
       if $row.type == "summary" then {count: (.count + 1), summary: $row} else . end)
     | if .count == 1 then .summary else error("Expected one complete promcheck summary") end
+    | . + {not_runnable: (.not_runnable // 0), both_rejected: (.both_rejected // 0)}
     | if all([.total, .inspected, .match, .mismatch, .es_4xx, .es_5xx, .error,
-              .request_filtered, .response_filtered, .flaky][]; type == "number" and . >= 0 and . == floor)
+              .request_filtered, .response_filtered, .flaky, .not_runnable, .both_rejected][];
+             type == "number" and . >= 0 and . == floor)
       then . else error("Invalid promcheck counts") end
     | . + {errors: (.es_4xx + .es_5xx + .error)}
     | if .total > 0 and .total == (.inspected + .request_filtered)
-         and .inspected == (.match + .mismatch + .errors + .response_filtered + .flaky)
+         and .inspected == (.match + .mismatch + .errors + .response_filtered + .flaky + .not_runnable + .both_rejected)
       then . else error("Inconsistent promcheck counts") end
   ' -- "$1"
 }
@@ -287,10 +291,13 @@ query_status() {
   local -n status_ref="$1"
   case "$2" in
     match|mismatch) status_ref="$2" ;;
+    # Prometheus rejects the query and so does Elasticsearch: they agree.
+    both_rejected) status_ref=match ;;
     skipped)
       case "$4" in
         flaky) status_ref=flaky ;;
-        response_filtered) status_ref=filtered ;;
+        # A not runnable query is one the corpus marks as needing data its dataset cannot carry: no run evaluates it.
+        response_filtered|not_runnable) status_ref=filtered ;;
         *) log "Unknown promcheck skip reason: $4"; return 1 ;;
       esac ;;
     error)

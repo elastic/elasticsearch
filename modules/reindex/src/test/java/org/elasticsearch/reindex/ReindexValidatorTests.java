@@ -193,6 +193,19 @@ public class ReindexValidatorTests extends ESTestCase {
         assertNull(request.getSearchRequest().routing());
     }
 
+    /**
+     * The indices of another cluster are not in this cluster state, so the validator cannot tell whether they are slice-enabled.
+     */
+    public void testSourceInAnotherClusterIsMarkedAsReadingEverySlice() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        ReindexValidator validator = validatorWithProject(projectMetadataWithDestinationSliceSetting(false));
+        ReindexRequest request = new ReindexRequest().setSourceIndices("other-cluster:source-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
+        assertNull(request.getSearchRequest().routing());
+    }
+
     public void testSourceSliceIsKeptWhenMarkingTheSource() {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexValidator validator = validatorWithProject(projectMetadataWithSliceEnabledSourceAndDestination());

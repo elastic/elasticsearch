@@ -150,8 +150,9 @@ public class EsqlFlags {
      * subquery runs as a query of its own with its own cap. Each filled column is an operator copying the page's block array, a cost no
      * breaker tracks that grows with columns times page width, and consecutive FILLNULLs chain into one pipeline, so they add up.
      */
-    // Operator-only where operator privileges are enabled (Cloud, Serverless) while FILLNULL is snapshot-only; make it Dynamic once
-    // FILLNULL ships.
+    // Dynamic, like every other esql.query.* guard: it bounds GC and throughput rather than untracked memory
+    // (esql-planning#2419 measured no OOM at the default), and the sharper parenthesis/operator caps that guard ANTLR heap are
+    // Dynamic too, so there is no safety case for gating this one behind operator privileges.
     public static final Setting<Integer> ESQL_MAX_FILLNULL_FIELDS = Setting.intSetting(
         "esql.query.max_fillnull_fields",
         // the default of index.mapping.total_fields.limit; HeapAttackFillNullSweepIT measures the cost
@@ -159,7 +160,7 @@ public class EsqlFlags {
         1,
         100_000,
         Setting.Property.NodeScope,
-        Setting.Property.OperatorDynamic
+        Setting.Property.Dynamic
     );
 
     /**

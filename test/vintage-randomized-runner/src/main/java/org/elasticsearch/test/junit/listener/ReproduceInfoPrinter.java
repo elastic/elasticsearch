@@ -10,6 +10,7 @@ package org.elasticsearch.test.junit.listener;
 
 import com.carrotsearch.randomizedtesting.ReproduceErrorMessageBuilder;
 
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.elasticsearch.test.junit.runner.IterationSeeds;
 import org.junit.internal.AssumptionViolatedException;
 import org.junit.runner.Description;
@@ -27,12 +28,7 @@ import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTMETHOD;
 
 /**
  * A {@link RunListener} that emits a command you can use to re-run a failing test with the failing random seed to
- * {@link System#err}.
- * <p>
- * This listener is registered with {@code @Listeners}, which is handled by the {@code RandomizedRunner} that
- * {@link org.elasticsearch.test.junit.runner.ESRandomizedRunner} wraps, not by the wrapper. It therefore sees the descriptions as
- * {@code RandomizedRunner} creates them, where with {@code tests.iters} the name of a test has the seed of its iteration
- * ({@code testFoo {seed=[X:Y]}}).
+ * {@link System#err}. Automatically added by the {@link ESRandomizedRunner}.
  */
 public class ReproduceInfoPrinter extends RunListener {
 

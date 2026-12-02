@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.codec.tsdb;
 
-import com.carrotsearch.randomizedtesting.annotations.Listeners;
 import com.carrotsearch.randomizedtesting.generators.RandomNumbers;
 
 import org.apache.lucene.store.ByteArrayDataInput;
@@ -26,7 +25,6 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.packed.PackedInts;
 import org.elasticsearch.index.codec.ForUtil;
-import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.runner.RunWith;
 
@@ -34,7 +32,6 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Random;
 
-@Listeners(ReproduceInfoPrinter.class)
 @LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class DocValuesForUtilTests extends LuceneTestCase {

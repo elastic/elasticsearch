@@ -243,7 +243,7 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
                         assertSame(desc + " (two builds should return the same singleton)", first, second);
                         assertSame(
                             desc + " (build must match InstancesLookup)",
-                            RoutingFieldMapper.InstancesLookup.lookup(required, docValues),
+                            RoutingFieldMapper.InstancesLookup.lookup(required, docValues, requiredByDefault),
                             first
                         );
                     }

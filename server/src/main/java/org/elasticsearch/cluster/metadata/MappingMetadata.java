@@ -50,14 +50,15 @@ public class MappingMetadata implements SimpleDiffable<MappingMetadata>, Account
     private volatile long ramBytesUsed = -1;
 
     /**
-     * {@code routingRequired} is derived from the mapping source rather than taken from the {@link RoutingFieldMapper}: on a
-     * slice-enabled index routing is required by default, which is not written to the source, and this instance is shared across
-     * indices by the hash of its source (see {@link ProjectMetadata#getMappingsByHash()}), so it must not carry anything the source
-     * does not say. See {@link IndexMetadata#isRoutingRequired()} for the effective requirement of an index.
+     * {@code routingRequired} is what the mapping source says, not {@link RoutingFieldMapper#required()}: on a slice-enabled index
+     * routing is required by default, which is not written to the source, and this instance is shared across indices by the hash of
+     * its source (see {@link ProjectMetadata#getMappingsByHash()}), so it must not carry anything the source does not say. See
+     * {@link IndexMetadata#isRoutingRequired()} for the effective requirement of an index.
      */
     public MappingMetadata(DocumentMapper docMapper) {
-        this(docMapper.mappingSource());
-        assert this.type.equals(docMapper.type()) : this.type + " vs " + docMapper.type();
+        this.type = docMapper.type();
+        this.source = docMapper.mappingSource();
+        this.routingRequired = docMapper.routingFieldMapper().requiredInSource();
     }
 
     @SuppressWarnings({ "this-escape", "unchecked" })

@@ -1217,11 +1217,15 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                 assertEquals(1, absent.length);
                 assertEquals("f", absent[0].fullPath());
 
+                // one resolution for the two chunks, as a shard does
                 final int split = randomIntBetween(1, items.length - 1);
-                assertEquals(Collections.nCopies(split, Set.of("f")), ignoredFieldsPerDoc(mapChunk(shard, items, batch, 0, split)));
+                assertEquals(
+                    Collections.nCopies(split, Set.of("f")),
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, 0, split))
+                );
                 assertEquals(
                     Collections.nCopies(items.length - split, Set.of("f")),
-                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, split, items.length))
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, split, items.length))
                 );
             }
         } finally {
@@ -1423,6 +1427,17 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
             shard.indexSettings()
         );
         assertNotNull("the batch must resolve", resolution);
+        return mapChunk(shard, items, batch, resolution, from, to);
+    }
+
+    private EngineBatch mapChunk(
+        IndexShard shard,
+        BulkItemRequest[] items,
+        SourceBatch batch,
+        BatchMapperResolution resolution,
+        int from,
+        int to
+    ) {
         return releaseAfterTest(
             ShardBatchMapper.mapColumnBatch(
                 items,

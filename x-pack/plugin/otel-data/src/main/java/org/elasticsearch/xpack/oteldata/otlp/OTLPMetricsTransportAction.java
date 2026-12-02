@@ -79,9 +79,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>When {@link BatchIndexingEnabled} and {@link XPackSettings#METRICS_BATCH_INDEXING_ENABLED} are active cluster-wide,
  * the target backing indices support batch indexing (regardless of {@code index.batch_indexing}), no default or final ingest
- * pipeline applies to the target, exemplar ingestion does not apply, and all attributes in the request are expressible as ESCF columns (string/bool/int/double values and arrays thereof),
- * metrics of every type are written directly into an {@link EscfBatch} without a CBOR intermediate representation,
- * and the coordinator derives {@code _tsid} column-major via
+ * pipeline applies to the target, exemplar ingestion does not apply, and all attributes in the request are expressible as
+ * ESCF columns (string/bool/int/double values and arrays thereof), metrics of every type are written directly into an
+ * {@link EscfBatch} without a CBOR intermediate representation, and the coordinator derives {@code _tsid} column-major via
  * {@link org.elasticsearch.cluster.routing.ColumnarTsidCalculator}. For all other cases
  * (non-scalar attributes, or the setting disabled) the existing XContent path is used unchanged.
  *

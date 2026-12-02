@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.IP;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
@@ -100,16 +99,16 @@ public class LenientCastAnalyzerTests extends AnalyzerTestCase {
 
     public void testConversionFunctionsOfTypeTheyDoNotAccept() {
         assertLenientCast(
-            "FROM test | EVAL x = TO_RADIANS(still_hired) | KEEP x | LIMIT 1",
-            DOUBLE,
-            "TO_RADIANS(still_hired)",
+            "FROM test | EVAL x = TO_DATETIME(still_hired) | KEEP x | LIMIT 1",
+            DataType.DATETIME,
+            "TO_DATETIME(still_hired)",
             "still_hired",
             DataType.BOOLEAN
         );
         assertLenientCast(
-            "FROM test | EVAL x = TO_DEGREES(still_hired) | KEEP x | LIMIT 1",
-            DOUBLE,
-            "TO_DEGREES(still_hired)",
+            "FROM test | EVAL x = TO_VERSION(still_hired) | KEEP x | LIMIT 1",
+            DataType.VERSION,
+            "TO_VERSION(still_hired)",
             "still_hired",
             DataType.BOOLEAN
         );
@@ -187,10 +186,9 @@ public class LenientCastAnalyzerTests extends AnalyzerTestCase {
      */
     public void testNoWarningWhenTheInputConverts() {
         TestAnalyzer analyzer = defaultAnalyzer();
-        // ImplicitCasting still turns the keyword literal into a double.
-        LogicalPlan plan = analyzer.query("ROW x = TO_RADIANS(\"1.5\") | LIMIT 1");
+        LogicalPlan plan = analyzer.query("ROW x = TO_LONG(\"15\") | LIMIT 1");
         assertTrue(plan.resolved());
-        assertThat(plan.output().getLast().dataType(), equalTo(DOUBLE));
+        assertThat(plan.output().getLast().dataType(), equalTo(LONG));
         analyzer.query("ROW x = null::ip | LIMIT 1");
         analyzer.query("FROM test | EVAL x = first_name::ip | KEEP x | LIMIT 1");
         analyzer.query("FROM test | EVAL x = salary::long | KEEP x | LIMIT 1");

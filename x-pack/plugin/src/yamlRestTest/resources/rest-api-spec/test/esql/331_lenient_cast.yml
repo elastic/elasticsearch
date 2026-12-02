@@ -47,11 +47,11 @@ setup:
 "conversion function of a field it doesn't accept":
   - do:
       warnings_regex:
-        - "\\[flag\\] of type \\[boolean\\] cannot be converted to \\[DOUBLE\\] and will be null\\."
+        - "\\[flag\\] of type \\[boolean\\] cannot be converted to \\[DATETIME\\] and will be null\\."
       esql.query:
         body:
-          query: 'FROM test | EVAL x = TO_RADIANS(flag) | SORT id | KEEP id, x | LIMIT 10'
-  - match: { columns: [ { name: id, type: integer }, { name: x, type: double } ] }
+          query: 'FROM test | EVAL x = TO_DATETIME(flag) | SORT id | KEEP id, x | LIMIT 10'
+  - match: { columns: [ { name: id, type: integer }, { name: x, type: date } ] }
   - match: { values: [ [ 1, null ], [ 2, null ] ] }
 
 ---

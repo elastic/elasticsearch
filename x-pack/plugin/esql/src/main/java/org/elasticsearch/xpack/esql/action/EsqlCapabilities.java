@@ -5286,7 +5286,7 @@ public class EsqlCapabilities {
 
         /**
          * A cast, or a type conversion function, whose input has a type it can't convert is {@code null} with a warning instead of
-         * failing the query: {@code ip_field::long}, {@code (a + 1)::ip}, {@code true::ip} or {@code TO_DEGREES("1")}. Conversions that
+         * failing the query: {@code ip_field::long}, {@code (a + 1)::ip}, {@code true::ip} or {@code TO_DATETIME(true)}. Conversions that
          * need the input's type to know their own result ({@code TO_GAUGE}, {@code TO_COUNTER}), or a constant
          * ({@code TO_DATEPERIOD}, {@code TO_TIMEDURATION}), and {@code TO_LONG(x, base)} and {@code TO_INTEGER(x, base)}, keep failing.
          * Invalid options and other arguments still fail. Union fields, and fields of a type ES|QL doesn't support, are

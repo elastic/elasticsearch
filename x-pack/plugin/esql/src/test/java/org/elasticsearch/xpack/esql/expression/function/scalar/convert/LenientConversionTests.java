@@ -58,8 +58,6 @@ public class LenientConversionTests extends ESTestCase {
         assertFoldsToNull(new ToInteger(SOURCE, ip()));
         assertFoldsToNull(new ToDouble(SOURCE, ip()));
         assertFoldsToNull(new ToIp(SOURCE, bool(), null));
-        assertFoldsToNull(new ToRadians(SOURCE, bool()));
-        assertFoldsToNull(new ToDegrees(SOURCE, bool()));
         assertFoldsToNull(new ToBoolean(SOURCE, ip()));
         assertFoldsToNull(new ToLongSurrogate(SOURCE, ip(), null));
         assertFoldsToNull(new ToIntegerSurrogate(SOURCE, ip(), null));

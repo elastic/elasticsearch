@@ -18,6 +18,7 @@ import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
@@ -700,6 +701,11 @@ public class EsqlCapabilities {
         SPATIAL_DISTANCE_PUSHDOWN_ENHANCEMENTS,
 
         /**
+         * Supports splitting time-series queries into {@code _tsid} ranges.
+         */
+        SPLIT_TIME_SERIES_QUERIES,
+
+        /**
          * Fix for a bug where {@code ST_DISTANCE} threw a {@code ClassCastException} when both its
          * {@code geo_point} or {@code cartesian_point} arguments were extracted from doc-values
          * simultaneously.
@@ -1235,6 +1241,11 @@ public class EsqlCapabilities {
          * {@code LEFT OUTER JOIN} on a subquery, as in {@code FROM a | LEFT OUTER JOIN (FROM b | ...) ON key}.
          */
         JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
+
+        /**
+         * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
+         */
+        INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
@@ -2845,6 +2856,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_OFFSET_PRECEDENCE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Gates the tests of PromQL plans that read and rewrite labels in {@code _timeseries} with the label container functions.
+         * Follows {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}, which the translation checks.
+         */
+        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
          * Support for the {@code TS_COLLAPSE} pipe command, which collapses PromQL results
          * into one multi-valued row per series.
          */
@@ -4364,6 +4381,19 @@ public class EsqlCapabilities {
         PROMQL_LABEL_FUNCTIONS_V2(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
+         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
+         * functions: an {@code or} matches its branches on the labels without the name, which only they derive.
+         */
+        FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
+         * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
+         * function derives.
+         */
+        FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
          */
         PROMQL_SORT(PROMQL_COMMAND_V0.isEnabled()),
@@ -4557,11 +4587,12 @@ public class EsqlCapabilities {
         FILLNULL_INLINE_STATS_PASS_THROUGH(FILLNULL.isEnabled()),
 
         /**
-         * {@code FILLNULL ... ON *} leaves a column with a metadata name, such as {@code _index}, alone after a union of subqueries, where
-         * it filled it once the union had turned the metadata column into a plain one.
+         * {@code FILLNULL ... ON *} leaves alone every column whose name starts with an underscore, such as {@code _index} or
+         * {@code _score}, also after a union of subqueries or a {@code FORK} has turned a metadata column into a plain one. A column
+         * that is named is still filled.
          * See <a href="https://github.com/elastic/elasticsearch/issues/165855">#165855</a>.
          */
-        FILLNULL_ALL_COLUMNS_SKIPS_METADATA_AFTER_UNION(FILLNULL.isEnabled()),
+        FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
@@ -4726,6 +4757,12 @@ public class EsqlCapabilities {
          * subquery name, instead of {@code null} for both.
          */
         NAMED_SUBQUERY_LET_METADATA_CLASS_AND_NAME,
+
+        /**
+         * A {@code LET} named subquery that is declared but never referenced is analyzed like a referenced one and gets a
+         * warning, instead of failing the query.
+         */
+        NAMED_SUBQUERY_LET_UNREFERENCED_WARNING,
 
         /**
          * {@code DESCRIBE} returns one row per input column with its role, origin, metric type and unit.
@@ -5067,6 +5104,13 @@ public class EsqlCapabilities {
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
+         * The {@code collisions} option of {@code INTO} ({@code abort}, {@code keep} or {@code replace}), a {@code _id} column that sets
+         * the id of each document, and the summary row {@code total, created, updated, version_conflicts, failures, failure_details}.
+         * Nodes without this do not know the option and return fewer columns, so a mixed cluster must not run tests of the new behavior.
+         */
+        INTO_COLLISIONS(Build.current().isSnapshot()),
+
+        /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
          * {@code ROW} has no {@code _source}, so it adds no unmapped fields and its rows have a null {@code _unmapped_fields}. Only
          * meaningful when {@link #OPTIONAL_FIELDS_LOAD_ALL_V2} is available.
@@ -5120,6 +5164,14 @@ public class EsqlCapabilities {
         LOOKUP_JOIN_EXPRESSION_ON_UNMAPPED_LEFT_KEY,
 
         /**
+         * Under {@code unmapped_fields="load"} or {@code "load_all"}, {@code STATS ... BY x = a, x = unmapped_field} resolves a reference
+         * to {@code x} in the aggregates to the last grouping of that name, as it does when every field is mapped. It resolved to the
+         * first one when the last was unmapped, and failed with "optimized incorrectly due to missing references". See
+         * <a href="https://github.com/elastic/elasticsearch/issues/165753">#165753</a>.
+         */
+        STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
+
+        /**
          * The {@code unmapped_fields} setting is accepted in the request body, under {@code settings.unmapped_fields}, as well as
          * with {@code SET}. See <a href="https://github.com/elastic/elasticsearch/issues/164668">#164668</a>.
          */
@@ -5147,6 +5199,12 @@ public class EsqlCapabilities {
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
 
         /**
+         * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
+         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         */
+        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+
+        /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
          * field is missing from some indices, as it does without that setting.
          * <p>
@@ -5165,6 +5223,32 @@ public class EsqlCapabilities {
          * without the position of the call.
          */
         UNION_TYPES_CONVERSION_WITH_BASE,
+
+        /**
+         * The usage information for ESQL has a {@code rest_origins} section that splits {@code queries.rest} by the Elastic
+         * product in the {@code X-elastic-product-origin} header.
+         */
+        USAGE_REST_ORIGINS,
+
+        /**
+         * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
+         * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
+         * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
+         * running against nodes that don't emit it.
+         */
+        WARN_UNDERSCORE_COLUMN_NAMES,
+
+        /**
+         * The usage information for ESQL has a {@code source_commands} section.
+         */
+        USAGE_SOURCE_COMMANDS,
+
+        /**
+         * The {@code _score} column merged by {@code FORK} stays as live score, classified from the branches as it is for a
+         * subquery union (see {@link #FROM_SUBQUERY_MERGE_KEEPS_METADATA_SCORE}), so a scoring search that stays above the
+         * {@code FORK}, such as a runtime {@code MATCH}, adds to it instead of being dropped.
+         */
+        FORK_MERGE_KEEPS_METADATA_SCORE,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

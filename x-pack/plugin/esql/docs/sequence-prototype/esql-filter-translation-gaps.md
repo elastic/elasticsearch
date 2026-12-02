@@ -12,7 +12,7 @@ While translating EQL rules to ES|QL, we hit several ordinary (non-sequence) ES|
 
 In Auditd SUID (excluding root activity), scalar `user.effective.id != "0"` evaluated to `null` and dropped a qualifying event with no `user.effective.id`, whereas EQL kept it. `NOT MV_CONTAINS(user.effective.id, "0")` restored all four expected events when the field was mapped. Unmapped fields remain separate because EQL's per-field optional syntax and ES|QL's request-wide `unmapped_fields: nullify` have different scopes (see [elastic/elasticsearch#153650](https://github.com/elastic/elasticsearch/issues/153650)).
 
-## 3. Ordinary ES|QL defects reproduced on official 9.5.7 (to be filed separately)
+## 3. ES|QL filter behavior observed on Elasticsearch 9.5.7
 
 - **Caseless pushdown Unicode mismatch.** On Elasticsearch 9.5.7, indexed `TO_LOWER(x) LIKE "i?"` missed `\u0130` (dotted capital `I`) that row evaluation kept; under `NOT`, the discrepancy added a row (`ReplaceStringCasingWithInsensitiveRegexMatch`).
 - **Indexed filter vs. row evaluation divergence.** On Elasticsearch 9.5.7, pushed filters dropped rows that row evaluation kept for normalized keyword inequality and exact double equality on signed zero. (On `e603a1185a50`, raising `ignore_above` showed the same gap under `STORED`, while default extraction agreed in both forms.)

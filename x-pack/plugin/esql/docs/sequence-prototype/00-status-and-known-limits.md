@@ -80,7 +80,7 @@ Not repaired in this code.
 
 ## Tracked
 
-- **Ordinary ES|QL defects** met while translating rules do not depend on `SEQUENCE` and are to be filed as separate issues. Their links will be added in [Filter translation gaps](esql-filter-translation-gaps.md), section 3.
+- [Filter translation gaps](esql-filter-translation-gaps.md) documents the ordinary ES|QL behavior we observed while translating rules.
 - **Per-field optional fields** (EQL's `?field`): [elastic/elasticsearch#153650](https://github.com/elastic/elasticsearch/issues/153650).
 - Nothing else on this page has an issue. This page is its record.
 

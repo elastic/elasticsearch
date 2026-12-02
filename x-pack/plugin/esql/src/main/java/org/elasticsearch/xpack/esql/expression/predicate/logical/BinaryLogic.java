@@ -14,7 +14,6 @@ import org.elasticsearch.compute.data.DoubleVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
-import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -149,16 +148,16 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
         @Override
         public DoubleBlock eval(Page page) {
+            DoubleVector.Builder builder = driverContext.blockFactory().newDoubleVectorFixedBuilder(page.getPositionCount());
             try (
-                DoubleVector.Builder builder = driverContext.blockFactory().newDoubleVectorFixedBuilder(page.getPositionCount());
                 DoubleVector leftVector = ((DoubleBlock) left.eval(page)).asVector();
                 DoubleVector rightVector = ((DoubleBlock) right.eval(page)).asVector()
             ) {
                 for (int i = 0; i < page.getPositionCount(); i++) {
                     builder.appendDouble(leftVector.getDouble(i) + rightVector.getDouble(i));
                 }
-                return builder.build().asBlock();
             }
+            return builder.build().asBlock();
         }
 
         @Override
@@ -168,7 +167,8 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
         @Override
         public void close() {
-            Releasables.closeExpectNoException(left, right);
+            left.close();
+            right.close();
         }
     }
 }

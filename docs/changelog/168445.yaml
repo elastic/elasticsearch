@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 168445
-summary: Map the sides of a scored AND/OR once and release scorer memory on failure
-type: bug
+summary: Map the sides of a scored `AND`/`OR` once per query instead of once per driver
+type: enhancement

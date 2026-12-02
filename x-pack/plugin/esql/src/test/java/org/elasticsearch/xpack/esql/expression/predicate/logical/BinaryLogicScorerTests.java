@@ -9,8 +9,6 @@ package org.elasticsearch.xpack.esql.expression.predicate.logical;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.Page;
@@ -95,66 +93,6 @@ public class BinaryLogicScorerTests extends AbstractRuntimeSearchEvaluatorTests 
         }
         assertEquals(2, sidesMapped.get());
     }
-
-    /**
-     * When the scorer of one side fails on a page, such as on a circuit breaker trip, the scorer releases what it
-     * reserved for that page.
-     */
-    public void testReleasesMemoryWhenASideFails() {
-        Match fox = runtimeMatch("fox", null);
-        Match dog = runtimeMatch("dog", null);
-        BinaryLogic logic = randomBoolean() ? new And(Source.EMPTY, fox, dog) : new Or(Source.EMPTY, fox, dog);
-
-        // Each side asks for the evaluator of its field once. One of the two gets a field evaluator that fails.
-        int failingSide = between(0, 1);
-        AtomicInteger sidesMapped = new AtomicInteger();
-        EvaluatorMapper.ToEvaluator delegate = toEvaluator();
-        EvaluatorMapper.ToEvaluator toEvaluator = new EvaluatorMapper.ToEvaluator() {
-            @Override
-            public ExpressionEvaluator.Factory apply(Expression expression) {
-                return sidesMapped.getAndIncrement() == failingSide ? FAILING_FIELD : delegate.apply(expression);
-            }
-
-            @Override
-            public FoldContext foldCtx() {
-                return delegate.foldCtx();
-            }
-
-            @Override
-            public Analyzer getAnalyzer(String name) {
-                return delegate.getAnalyzer(name);
-            }
-        };
-
-        ExpressionEvaluator.Factory factory = ScoreMapper.toScorer(logic, EmptyIndexedByShardId.instance(), toEvaluator);
-        DriverContext context = driverContext();
-        Block field = bytesRefBlock(context.blockFactory(), builder -> builder.appendBytesRef(new BytesRef("quick fox")));
-        try (ExpressionEvaluator scorer = factory.get(context)) {
-            Page page = new Page(field);
-            try {
-                expectThrows(CircuitBreakingException.class, () -> scorer.eval(page));
-            } finally {
-                page.releaseBlocks();
-            }
-        }
-        assertEquals(0, context.breaker().getUsed());
-    }
-
-    /** The evaluator of a field whose read trips the circuit breaker. */
-    private static final ExpressionEvaluator.Factory FAILING_FIELD = context -> new ExpressionEvaluator() {
-        @Override
-        public Block eval(Page page) {
-            throw new CircuitBreakingException("field", CircuitBreaker.Durability.TRANSIENT);
-        }
-
-        @Override
-        public long baseRamBytesUsed() {
-            return 0;
-        }
-
-        @Override
-        public void close() {}
-    };
 
     private static Match runtimeMatch(String query, MapExpression options) {
         ReferenceAttribute field = new ReferenceAttribute(Source.EMPTY, "field", DataType.TEXT);

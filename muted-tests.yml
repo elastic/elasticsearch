@@ -784,3 +784,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testCrankyEvaluateBlockWithoutNulls {TestCase=<int, 3 ints> null in 1}
   issue: https://github.com/elastic/elasticsearch/issues/168293
+- class: org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExecSerializationTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testDeeplyNestedFields
+  issue: https://github.com/elastic/elasticsearch/issues/168295

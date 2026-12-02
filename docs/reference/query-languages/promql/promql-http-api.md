@@ -3,8 +3,8 @@ description: Prometheus-compatible clients can use HTTP endpoints for PromQL que
 navigation_title: HTTP API
 type: overview
 applies_to:
-  stack: preview 9.4, ga 9.5
-  serverless: ga
+  stack: preview 9.4+
+  serverless: preview
 products:
   - id: elasticsearch
 ---
@@ -35,7 +35,7 @@ Those calls consider indices with `index.mode: time_series`, such as [time serie
 
 {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` The [query exemplars]({{es-apis}}operation/operation-prometheus-query-exemplars) call still uses `{index}` for the metrics indices, then also reads the matching `exemplars-*` data streams (`metrics-<name>` maps to `exemplars-<name>`). An API key that can read only the metrics indices cannot run that call.
 
-{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` The [build information]({{es-apis}}operation/operation-prometheus-status-buildinfo) call accepts `{index}` so a client can use one scoped base URL for every call. The response is the same for either path.
+{applies_to}`stack: preview 9.5+` {applies_to}`serverless: preview` The [build information]({{es-apis}}operation/operation-prometheus-status-buildinfo) call accepts `{index}` so a client can use one scoped base URL for every call. The response is the same for either path.
 
 ## Request parameter formats [promql-http-api-parameters]
 
@@ -43,10 +43,10 @@ Parameter encodings match the [{{prom}} HTTP API](https://prometheus.io/docs/pro
 
 For `GET` requests, send parameters in the query string.
 
-{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` For endpoints that support `POST`, send parameters in an `application/x-www-form-urlencoded` request body. Do not repeat a parameter in both the URL and the form body.
+{applies_to}`stack: preview 9.5+` {applies_to}`serverless: preview` For endpoints that support `POST`, send parameters in an `application/x-www-form-urlencoded` request body. Do not repeat a parameter in both the URL and the form body.
 
 :::{note}
-:applies_to: { "stack": "ga 9.5+", "serverless": "ga" }
+:applies_to: { "stack": "preview 9.5+", "serverless": "preview" }
 Form-encoded `POST` requests are accepted only when [security](/reference/elasticsearch/configuration-reference/security-settings.md) is enabled, [`xpack.security.http.ssl.enabled`](/reference/elasticsearch/configuration-reference/security-settings.md) is `true` on the {{es}} HTTP interface, and the request is authenticated (not anonymous). The check uses the {{es}} HTTP TLS setting, so deployments that terminate TLS before {{es}} and expose plain HTTP to the node must use `GET` with query-string parameters instead. Unauthenticated or plain-HTTP `POST` requests with `application/x-www-form-urlencoded` bodies return HTTP `406 Not Acceptable`.
 :::
 

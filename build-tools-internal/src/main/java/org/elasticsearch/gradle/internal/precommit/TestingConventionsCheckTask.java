@@ -348,7 +348,7 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
                     clazz.getClassLoader()
                 );
                 return luceneTestCase.isAssignableFrom(clazz);
-            } catch (NoClassDefFoundError e) {
+            } catch (RuntimeException e) {
                 // does not have lucene test framework on classpath
                 return false;
             }

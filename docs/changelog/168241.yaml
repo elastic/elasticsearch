@@ -1,5 +1,6 @@
 area: Search
-issues: []
+issues:
+ - 114392
 pr: 168241
 summary: Add an opt-in node-wide cache for the automata that `wildcard` field queries compile
 type: enhancement

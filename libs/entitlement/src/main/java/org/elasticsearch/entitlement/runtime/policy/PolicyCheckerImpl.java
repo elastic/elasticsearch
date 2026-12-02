@@ -367,6 +367,19 @@ public class PolicyCheckerImpl implements PolicyChecker {
         }
 
         ModuleEntitlements entitlements = policyManager.getEntitlements(requestingClass);
+        // code that may write all system properties may write this one
+        if (entitlements.hasEntitlement(WriteAllSystemPropertiesEntitlement.class)) {
+            PolicyManager.generalLogger.debug(
+                () -> Strings.format(
+                    "Entitled: component [%s], module [%s], class [%s], entitlement [write_all_system_properties], property [%s]",
+                    entitlements.componentName(),
+                    entitlements.moduleName(),
+                    requestingClass,
+                    property
+                )
+            );
+            return;
+        }
         if (entitlements.getEntitlements(WriteSystemPropertiesEntitlement.class).anyMatch(e -> e.properties().contains(property))) {
             PolicyManager.generalLogger.debug(
                 () -> Strings.format(

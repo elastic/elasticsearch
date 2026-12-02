@@ -9,19 +9,26 @@ package org.elasticsearch.xpack.esql.heap_attack;
 
 import com.carrotsearch.randomizedtesting.annotations.TimeoutSuite;
 
+import org.apache.http.HttpHost;
 import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Booleans;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -65,58 +72,110 @@ public class HeapAttackFillNullIT extends HeapAttackFillNullTestCase {
 
     /**
      * Index: 500 {@code long} columns, each null in half of the documents.
-     * Query: several {@code FILLNULL 0 ON *} run at once over every row.
-     * Expected: every query either returns all columns filled or is rejected with a 429, never OOMing the node, and the
-     * request breaker returns to empty afterwards. The {@code COALESCE} block-array copies are not tracked by any
-     * breaker, so running wide fills in parallel is where an untracked leak or an out-of-memory would show up; the
-     * {@code @After} {@link #assertRequestBreakerEmpty()} probe confirms every copied block was released.
+     * Query: eight {@code FILLNULL 0 ON *} released together from a start gate so they truly overlap.
+     * Expected: each query either returns the fully filled result (checked value by value) or is shed with a 429, and no
+     * node dies. The {@code COALESCE} block-array copies are not tracked by any breaker, so running wide fills in parallel
+     * is where an out-of-memory would surface. Each query goes through a client pinned to one node, so a dropped request
+     * cannot fail over and hide a node that died; every node is then probed again after the burst for an explicit
+     * liveness check; and the {@code @After} {@link HeapAttackRestHelpers#assertRequestBreakerEmpty()} probe confirms the
+     * breaker-accounted allocations return to zero - it cannot see the untracked array copies, which are transient
+     * garbage rather than retained.
      */
     public void testFillNullConcurrentWideQueries() throws Exception {
+        assumeTrue(
+            "clients pinned to one node do not carry the project of a multi-project run",
+            Booleans.parseBoolean(System.getProperty("tests.multi_project.enabled", "false")) == false
+        );
         int fields = 500;
         int docs = 100;
+        int clients = 8;
         initWideIndex(fields, docs, Shape.MIXED_NULL);
         allowFillNullOnAll(fields);
 
-        int concurrency = 8;
-        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        List<RestClient> nodes = new ArrayList<>();
         try {
-            List<Future<Integer>> futures = new ArrayList<>();
-            for (int i = 0; i < concurrency; i++) {
-                futures.add(executor.submit(() -> runOneWideFillNull(fields, docs)));
+            for (HttpHost host : getClusterHosts()) {
+                nodes.add(buildClient(restClientSettings(), new HttpHost[] { host }));
             }
+            ExecutorService pool = Executors.newFixedThreadPool(clients);
+            AtomicBoolean abandoned = new AtomicBoolean();
+            Throwable failure = null;
             int completed = 0;
-            for (Future<Integer> future : futures) {
-                if (future.get() >= 0) {
-                    completed++;
+            try {
+                CountDownLatch go = new CountDownLatch(1);
+                List<Future<Integer>> outcomes = new ArrayList<>(clients);
+                boolean allSubmitted = false;
+                try {
+                    for (int c = 0; c < clients; c++) {
+                        RestClient node = nodes.get(c % nodes.size());
+                        outcomes.add(pool.submit(() -> {
+                            go.await();
+                            // A worker still at the gate when submission failed does not start its query.
+                            return abandoned.get() ? 0 : runOneWideFillNull(node, fields, docs, Shape.MIXED_NULL);
+                        }));
+                    }
+                    allSubmitted = true;
+                } finally {
+                    // Whatever stopped the submission, release the parked workers only to give up.
+                    abandoned.set(allSubmitted == false);
+                    go.countDown();
                 }
+                for (Future<Integer> outcome : outcomes) {
+                    try {
+                        if (outcome.get() > 0) {
+                            completed++;
+                        }
+                    } catch (ExecutionException e) {
+                        if (failure == null) {
+                            failure = e.getCause();
+                        }
+                    }
+                }
+            } finally {
+                // Let every started query finish; shutdownNow would leave their reservations held into teardown.
+                pool.shutdown();
+                assertTrue("the concurrent fills did not finish", pool.awaitTermination(10, TimeUnit.MINUTES));
             }
-            // At least one of the concurrent fills must complete; any others may be shed with a 429 under load.
+            if (failure != null) {
+                throw new AssertionError("a concurrent fill failed", failure);
+            }
+            // At least one fill completes; the rest may be shed with a 429 under load.
             assertThat(completed, greaterThanOrEqualTo(1));
+            // Explicit liveness the timeout backstop alone would not give: every node still coordinates a query.
+            for (RestClient node : nodes) {
+                assertNodeAnswers(node, docs);
+            }
         } finally {
-            executor.shutdown();
-            assertTrue("concurrent fills did not finish", executor.awaitTermination(10, TimeUnit.MINUTES));
+            IOUtils.close(nodes);
         }
     }
 
     /**
-     * Runs one {@code FILLNULL 0 ON *} over the wide index, returning its column count ({@code fields + 1}) when it
-     * completes, or {@code -1} when the coordinator sheds it with a 429 rather than running out of memory - the safety
-     * property this exercises. A node that instead crashed would fail the test through the OOM backstop in
-     * {@link HeapAttackRestHelpers#runQuery}.
+     * Runs one {@code FILLNULL 0 ON *} over the wide index through {@code node}, returning its column count
+     * ({@code fields + 1}) when it completes, or {@code -1} when the coordinator sheds it with a 429 rather than running
+     * out of memory - the safety property this exercises. A completed response is checked value by value, so a
+     * regression that left nulls unfilled would fail rather than count as a success.
      */
     @SuppressWarnings("unchecked")
-    private int runOneWideFillNull(int fields, int docs) throws IOException {
+    private int runOneWideFillNull(RestClient node, int fields, int docs, Shape shape) throws IOException {
         try {
-            Map<String, Object> response = responseAsMap(query(wideQuery(true, docs, false), "columns,values"));
-            List<Map<String, Object>> columns = (List<Map<String, Object>>) response.get("columns");
-            assertThat(columns, hasSize(fields + 1));
-            List<List<Object>> values = (List<List<Object>>) response.get("values");
-            assertThat(values, hasSize(docs));
-            return columns.size();
+            Map<String, Object> response = responseAsMap(query(node, wideQuery(true, docs, false), "columns,values"));
+            assertFilledResponse(response, fields, docs, shape);
+            return ((List<Map<String, Object>>) response.get("columns")).size();
         } catch (ResponseException e) {
             assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(429));
             return -1;
         }
+    }
+
+    /** A cheap probe that {@code node} still coordinates a query after the concurrent burst. */
+    @SuppressWarnings("unchecked")
+    private void assertNodeAnswers(RestClient node, int docs) throws IOException {
+        String count = startQuery().append("FROM ").append(INDEX).append(" | STATS c = COUNT(*)").append('"').append('}').toString();
+        Map<String, Object> response = responseAsMap(query(node, count, "values"));
+        List<List<Object>> values = (List<List<Object>>) response.get("values");
+        assertThat(values, hasSize(1));
+        assertThat(((Number) values.get(0).get(0)).longValue(), equalTo((long) docs));
     }
 
     @SuppressWarnings("unchecked")
@@ -152,9 +211,17 @@ public class HeapAttackFillNullIT extends HeapAttackFillNullTestCase {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private void assertFilled(int fields, int docs, Shape shape) throws IOException {
-        Map<String, Object> response = responseAsMap(query(wideQuery(true, docs, false), "columns,values"));
+        assertFilledResponse(responseAsMap(query(wideQuery(true, docs, false), "columns,values")), fields, docs, shape);
+    }
+
+    /**
+     * Asserts a {@code FILLNULL 0 ON *} response over the wide index filled every column: {@code fields + 1} long columns
+     * including {@code sort_key}, {@code docs} rows, and each cell either the document's value (a populated
+     * {@link Shape#MIXED_NULL} cell) or {@code 0} (a null that was filled).
+     */
+    @SuppressWarnings("unchecked")
+    private static void assertFilledResponse(Map<String, Object> response, int fields, int docs, Shape shape) {
         List<Map<String, Object>> columns = (List<Map<String, Object>>) response.get("columns");
         assertThat(columns, hasSize(fields + 1));
         int sortKey = -1;

@@ -113,6 +113,35 @@ public class EsqlParser {
         return parseQuery(query, new QueryParams());
     }
 
+    /**
+     * Like {@link #parseQuery(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set. Meant for tests that parse a query just to rewrite it: the warnings are recorded in the
+     * thread contexts of the running nodes, which outlive the test, so they would show up in the responses of later queries.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, boolean warnReservedColumnNames) {
+        return parseQuery(query, new QueryParams(), warnReservedColumnNames);
+    }
+
+    /**
+     * Like {@link #parseQuery(String, boolean)}, with the parameters of the query.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, QueryParams params, boolean warnReservedColumnNames) {
+        return invokeParser(
+            query,
+            params,
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            anyParamValue(Map.of()),
+            warnReservedColumnNames,
+            EsqlBaseParser::singleStatement,
+            AstBuilder::plan
+        );
+    }
+
     // testing utility
     public LogicalPlan parseQuery(String query, QueryParams params) {
         return parseQuery(query, params, new InferenceSettings(Settings.EMPTY));
@@ -131,6 +160,7 @@ public class EsqlParser {
             QueryPragmas.EMPTY,
             EsqlFlags.DEFAULTS,
             anyParamValue(Map.of()),
+            true,
             EsqlBaseParser::singleStatement,
             AstBuilder::plan
         );
@@ -139,6 +169,26 @@ public class EsqlParser {
     // testing utility
     public EsqlStatement createStatement(String query) {
         return createStatement(query, new QueryParams());
+    }
+
+    /**
+     * Like {@link #createStatement(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set, for tests that use such names without being about them.
+     */
+    // testing utility
+    public EsqlStatement createStatement(String query, boolean warnReservedColumnNames) {
+        var parsed = createStatement(
+            query,
+            new QueryParams(),
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            Map.of(),
+            warnReservedColumnNames
+        );
+        QuerySettings.validate(parsed, new SettingsValidationContext(false, config.isDevVersion())); // TODO: wire CPS in
+        return parsed;
     }
 
     // testing utility
@@ -150,7 +200,8 @@ public class EsqlParser {
             null,
             QueryPragmas.EMPTY,
             EsqlFlags.DEFAULTS,
-            Map.of()
+            Map.of(),
+            true
         );
     }
 
@@ -197,7 +248,7 @@ public class EsqlParser {
         EsqlFlags flags,
         Map<QuerySettingDef<?>, Object> requestSettings
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags, requestSettings);
+        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags, requestSettings, true);
         if (log.isDebugEnabled()) {
             log.debug("Parsed logical plan:\n{}", parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
@@ -223,7 +274,25 @@ public class EsqlParser {
         QueryPragmas pragmas,
         EsqlFlags flags
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags, Map.of());
+        return parseView(query, params, inferenceSettings, viewName, pragmas, flags, false);
+    }
+
+    /**
+     * Like {@link #parseView(String, QueryParams, InferenceSettings, String, QueryPragmas, EsqlFlags)}, but also warns about
+     * column names in the definition that start with {@code _} if {@code warnReservedColumnNames} is set. That is meant for when
+     * a view is created or updated, so its author learns about such names once. When a query reads from a view, the definition
+     * is parsed again; warning then would repeat on every query, pointing into a definition the user may not be able to change.
+     */
+    public EsqlStatement parseView(
+        String query,
+        QueryParams params,
+        InferenceSettings inferenceSettings,
+        String viewName,
+        QueryPragmas pragmas,
+        EsqlFlags flags,
+        boolean warnReservedColumnNames
+    ) {
+        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags, Map.of(), warnReservedColumnNames);
         if (log.isDebugEnabled()) {
             log.debug("Parsed view '{}' logical plan:\n{}", viewName, parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
@@ -242,7 +311,8 @@ public class EsqlParser {
         String viewName,
         QueryPragmas pragmas,
         EsqlFlags flags,
-        Map<QuerySettingDef<?>, Object> requestSettings
+        Map<QuerySettingDef<?>, Object> requestSettings,
+        boolean warnReservedColumnNames
     ) {
         if (log.isDebugEnabled()) {
             log.debug("Parsing as statement: {}", query);
@@ -255,6 +325,7 @@ public class EsqlParser {
             pragmas,
             flags,
             anyParamValue(requestSettings),
+            warnReservedColumnNames,
             EsqlBaseParser::statements,
             AstBuilder::statement
         );
@@ -305,6 +376,7 @@ public class EsqlParser {
         QueryPragmas pragmas,
         EsqlFlags flags,
         @Nullable String anyParamValue,
+        boolean warnReservedColumnNames,
         Function<EsqlBaseParser, ParserRuleContext> parseFunction,
         BiFunction<AstBuilder, ParserRuleContext, T> result
     ) {
@@ -338,10 +410,14 @@ public class EsqlParser {
                 log.trace("Parse tree: {}", tree.toStringTree());
             }
 
-            return result.apply(
-                new AstBuilder(new ExpressionBuilder.ParsingContext(params, inferenceSettings, viewName, pragmas, flags, anyParamValue)),
-                tree
+            AstBuilder builder = new AstBuilder(
+                new ExpressionBuilder.ParsingContext(params, inferenceSettings, viewName, pragmas, flags, anyParamValue)
             );
+            T parsed = result.apply(builder, tree);
+            if (warnReservedColumnNames) {
+                builder.addReservedColumnNameWarning();
+            }
+            return parsed;
         } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
             throw new ParsingException("ESQL statement is too large, causing stack overflow when generating the parsing tree: [{}]", query);
             // likely thrown by an invalid popMode (such as extra closing parenthesis)

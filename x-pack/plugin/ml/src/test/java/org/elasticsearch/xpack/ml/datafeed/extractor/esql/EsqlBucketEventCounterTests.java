@@ -43,17 +43,16 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
     private static final long BUCKET_THREE_MIN_MS = TimeValue.timeValueMinutes(3).millis();
     private static final String TIME_FIELD = "ts";
     private static final String COUNT_FIELD = "event_count";
-    private static final String SOURCE_TIME_FIELD = "@timestamp";
     private static final String USER_QUERY = "FROM index1";
 
     public void testUserQueryEndingInLineCommentShouldKeepSuffixOnNewLine() {
         String userQuery = "FROM logs // trailing";
-        assertThat(EsqlBucketEventCounter.bucketEventCountQuery(userQuery), equalTo(userQuery + "\n" + expectedSuffix()));
+        assertThat(EsqlBucketEventCounter.bucketEventCountQuery(userQuery, true), equalTo(userQuery + expectedSuffix()));
     }
 
-    public void testUserQueryWithoutTrailingCommentShouldNotGetExtraNewline() {
-        assertThat(EsqlBucketEventCounter.bucketEventCountQuery("FROM logs"), equalTo("FROM logs" + expectedSuffix()));
-        assertThat(expectedSuffix().startsWith(" | STATS"), is(true));
+    public void testUserQueryShouldGetTheSuffixAsANewPipeLine() {
+        assertThat(EsqlBucketEventCounter.bucketEventCountQuery("FROM logs", true), equalTo("FROM logs" + expectedSuffix()));
+        assertThat(expectedSuffix().startsWith("\n| STATS"), is(true));
     }
 
     public void testRowsShouldMapBucketIndexToBucketStartAndSkipNullKeys() {
@@ -98,7 +97,7 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
 
         assertThat(filter.get(), instanceOf(RangeQueryBuilder.class));
         RangeQueryBuilder range = (RangeQueryBuilder) filter.get();
-        assertThat(range.fieldName(), equalTo(SOURCE_TIME_FIELD));
+        assertThat(range.fieldName(), equalTo(TIME_FIELD));
         assertThat(range.from(), equalTo(START_MS));
         assertThat(range.to(), equalTo(END_MS));
         assertThat(
@@ -110,6 +109,80 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
                     new EsqlQueryParam("bucketSpan", BUCKET_SPAN_MS, VALUE)
                 )
             )
+        );
+    }
+
+    public void testJobWithoutSummaryCountFieldShouldCountRowsPerBucket() {
+        AtomicReference<String> capturedQuery = new AtomicReference<>();
+        AtomicReference<List<EsqlQueryParam>> params = new AtomicReference<>();
+        EsqlBucketEventCounter counter = newRowCounter((query, filter, queryParams) -> {
+            capturedQuery.set(query);
+            params.set(queryParams);
+            return responseWithRows(
+                List.of(countsRow(bucketIndex(BUCKET_TWO_MIN_MS), 6L), countsRow(bucketIndex(BUCKET_THREE_MIN_MS), 2L))
+            );
+        });
+
+        assertThat(counter.currentBucketEventCounts(START_MS, END_MS), equalTo(Map.of(BUCKET_TWO_MIN_MS, 6L, BUCKET_THREE_MIN_MS, 2L)));
+        assertThat(
+            capturedQuery.get(),
+            equalTo(
+                USER_QUERY
+                    + "\n| STATS "
+                    + ML_COUNT_COLUMN
+                    + " = COUNT(*)\n   BY "
+                    + ML_BUCKET_COLUMN
+                    + " = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan\n| LIMIT 10000"
+            )
+        );
+        // The count field param would be unbound in the query, so it must not be sent.
+        assertThat(
+            params.get(),
+            equalTo(
+                List.of(new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER), new EsqlQueryParam("bucketSpan", BUCKET_SPAN_MS, VALUE))
+            )
+        );
+    }
+
+    public void testEmptySummaryCountFieldShouldCountRowsLikeAnUnsetOne() {
+        AtomicReference<String> capturedQuery = new AtomicReference<>();
+        AtomicReference<List<EsqlQueryParam>> params = new AtomicReference<>();
+        EsqlBucketEventCounter counter = counterWithSummaryCountField("", capturedQuery, params);
+
+        counter.currentBucketEventCounts(START_MS, END_MS);
+
+        assertThat(capturedQuery.get().contains("COUNT(*)"), is(true));
+        assertThat(capturedQuery.get().contains("SUM("), is(false));
+        assertThat(params.get().stream().map(EsqlQueryParam::name).toList(), equalTo(List.of("timeField", "bucketSpan")));
+    }
+
+    public void testWhitespaceSummaryCountFieldShouldBeSummedAsAColumnName() {
+        AtomicReference<String> capturedQuery = new AtomicReference<>();
+        AtomicReference<List<EsqlQueryParam>> params = new AtomicReference<>();
+        EsqlBucketEventCounter counter = counterWithSummaryCountField("  ", capturedQuery, params);
+
+        counter.currentBucketEventCounts(START_MS, END_MS);
+
+        assertThat(capturedQuery.get().contains("SUM(??countField)"), is(true));
+        assertThat(params.get().get(0), equalTo(new EsqlQueryParam("countField", "  ", IDENTIFIER)));
+    }
+
+    private static EsqlBucketEventCounter counterWithSummaryCountField(
+        String summaryCountField,
+        AtomicReference<String> capturedQuery,
+        AtomicReference<List<EsqlQueryParam>> params
+    ) {
+        return new EsqlBucketEventCounter(
+            "test-job",
+            BUCKET_SPAN_MS,
+            TIME_FIELD,
+            summaryCountField,
+            USER_QUERY,
+            (query, filter, queryParams) -> {
+                capturedQuery.set(query);
+                params.set(queryParams);
+                return responseWithRows(List.of());
+            }
         );
     }
 
@@ -145,11 +218,15 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
     }
 
     private static String expectedSuffix() {
-        return EsqlBucketEventCounter.bucketEventCountQuery("");
+        return EsqlBucketEventCounter.bucketEventCountQuery("", true);
     }
 
     private static EsqlBucketEventCounter newCounter(EsqlSyncQueryRunner queryRunner) {
-        return new EsqlBucketEventCounter("test-job", BUCKET_SPAN_MS, TIME_FIELD, COUNT_FIELD, USER_QUERY, SOURCE_TIME_FIELD, queryRunner);
+        return new EsqlBucketEventCounter("test-job", BUCKET_SPAN_MS, TIME_FIELD, COUNT_FIELD, USER_QUERY, queryRunner);
+    }
+
+    private static EsqlBucketEventCounter newRowCounter(EsqlSyncQueryRunner queryRunner) {
+        return new EsqlBucketEventCounter("test-job", BUCKET_SPAN_MS, TIME_FIELD, null, USER_QUERY, queryRunner);
     }
 
     private static long bucketIndex(long bucketStartMs) {

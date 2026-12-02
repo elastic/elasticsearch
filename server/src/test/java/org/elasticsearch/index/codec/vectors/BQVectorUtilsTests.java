@@ -24,6 +24,7 @@ import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.runner.RunWith;
 
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class BQVectorUtilsTests extends LuceneTestCase {
 

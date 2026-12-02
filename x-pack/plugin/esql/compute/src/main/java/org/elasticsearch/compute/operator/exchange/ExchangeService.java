@@ -31,6 +31,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -96,7 +97,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * Exchange ids with a cancelled fetch, including sinks that stay registered for their owner. A compute request that
      * has not yet resolved such a sink fails as cancelled rather than with a missing exchange, which would replace the
      * query's own error. It must not complete empty: a fetch can be cancelled without its query, and an empty compute
-     * would then drop this node's rows from a result that is not marked partial. Entries expire like
+     * would then drop this node's rows from a result that is not marked partial. A close that the coordinator sends
+     * afterwards is still recorded in {@link #sourcesFinishedSinks}, and that one wins. Entries expire like
      * {@link #sourcesFinishedSinks}.
      */
     private final Map<String, CancelledSink> cancelledSinks = ConcurrentCollections.newConcurrentMap();
@@ -224,7 +226,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * A sink with a cancelled fetch throws {@link TaskCancelledException}, which the caller fails its compute request
      * with, also while the cancel is still failing and unregistering it. A cancellation cannot replace the query's own
      * error, and an empty result would drop this node's rows when only the fetch, not the query, was cancelled. When the
-     * coordinator also finished the exchange, that wins: the coordinator has stopped reading either way.
+     * coordinator also finished the exchange, before or after the cancel, that wins: the coordinator has stopped reading
+     * either way.
      * <p>
      * The caller owns the sink it gets: a cancelled fetch leaves it registered for the caller to unregister. See
      * {@link ExchangeSinkHandler#markOwned()}.
@@ -414,6 +417,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             };
             final ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
             if (sinkHandler == null) {
+                // A cancelled fetch may have removed the sink before this close. The coordinator has stopped reading, so the close is
+                // recorded as it is for a sink that is still there, and a late compute request completes empty. Only for an exchange
+                // that is remembered already: a close for any other id leaves nothing behind.
+                if (request.sourcesFinished() && cancelledSinks.containsKey(exchangeId)) {
+                    rememberSourcesFinished(exchangeId);
+                }
                 listener.onResponse(new ExchangeResponse(null, true));
             } else {
                 final CancellableTask task = (CancellableTask) exchangeTask;
@@ -516,6 +525,37 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             }
             expireSinkMarkers();
         }
+    }
+
+    /**
+     * Asks the remote node to remove the sink of an exchange that the caller opened there but will not use, e.g. because its query was
+     * cancelled before the compute request was sent. No {@link RemoteSink} exists for the exchange at that point, so this sends the
+     * {@code sourcesFinished} request that {@link RemoteSink#close} would. That request carries no parent task
+     * ({@link ExchangeRequest#getParentTask()}), so it reaches the remote node even though the query's task is cancelled. Best effort:
+     * if the request fails, the remote node's inactive-sink reaper removes the sink.
+     */
+    public void finishUnusedRemoteSink(TransportService transportService, Transport.Connection connection, String exchangeId) {
+        transportService.sendRequest(
+            connection,
+            EXCHANGE_ACTION_NAME,
+            new ExchangeRequest(exchangeId, true),
+            TransportRequestOptions.EMPTY,
+            new ActionListenerResponseHandler<>(ActionListener.wrap(r -> {
+                final Page page = r.takePage();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            },
+                e -> logger.debug(
+                    () -> Strings.format("failed to finish unused exchange sink [%s] on [%s]", exchangeId, connection.getNode()),
+                    e
+                )
+            ), in -> {
+                try (BlockStreamInput bsi = new BlockStreamInput(in, blockFactory)) {
+                    return new ExchangeResponse(bsi);
+                }
+            }, executor)
+        );
     }
 
     /**

@@ -196,7 +196,8 @@ id:keyword | host:keyword
 k1         | k
 ;
 
-// Rule 4 and 5: the wildcard keeps the map open, and the union merges the children of both branches
+// Which index gets the column for a key follows unmapped_fields="load": the main index has a column attributes.host, so the
+// name is that column, and the subquery is not asked for its key
 keysOfAMapThatASubqueryKeptOpen
 required_capability: map_value_reads
 required_capability: subquery_in_from_command
@@ -209,7 +210,6 @@ FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP id, attributes
 ;
 
 id:keyword | host:keyword
-f1         | a
 k1         | k
 ;
 

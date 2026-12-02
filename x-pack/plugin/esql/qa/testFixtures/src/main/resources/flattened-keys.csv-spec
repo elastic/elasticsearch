@@ -207,9 +207,12 @@ c:long
 // [attributes.host] is a key of the flattened [attributes] in [flattened_paths_mapped], a keyword in
 // [flattened_paths_keyword] and unmapped in [flattened_paths_unmapped].
 
+// Which index gets the column for a key follows unmapped_fields="load": the subquery has a column of that name, so the name is
+// that column, and the main index is not asked for its key
 keyInSubquery
 skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: subquery_in_from_command
 
 FROM flattened_paths_mapped, (FROM flattened_paths_keyword | KEEP attributes.host)
@@ -218,9 +221,9 @@ FROM flattened_paths_mapped, (FROM flattened_paths_keyword | KEEP attributes.hos
 ;
 
 attributes.host:keyword
-a
-c
 k
+null
+null
 ;
 
 keyInMainBranch
@@ -310,8 +313,10 @@ null
 null
 ;
 
+// As for an unmapped field: the subquery names it and has the column, so the main index is not asked
 keyInSubqueryUnderLoad
 required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: subquery_in_from_command
 required_capability: optional_fields_load_with_fork_subqueries_and_views
 
@@ -322,9 +327,9 @@ FROM flattened_paths_mapped, (FROM flattened_paths_unmapped | KEEP attributes.ho
 ;
 
 attributes.host:keyword
-a
-c
 d
+null
+null
 ;
 
 // As for a mapped field, a branch that does not name the key does not load it
@@ -345,8 +350,11 @@ c
 null
 ;
 
+// As for an unmapped field: no branch has a column of that name, so the name reaches every branch. One answers with its key, the
+// other from _source
 keyUnderLoadNotNamedBySubquery
 required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: subquery_in_from_command
 required_capability: optional_fields_load_with_fork_subqueries_and_views
 
@@ -359,7 +367,7 @@ FROM flattened_paths_mapped, (FROM flattened_paths_unmapped)
 attributes.host:keyword
 a
 c
-null
+d
 ;
 
 keyInSubqueryUnderLoadAll

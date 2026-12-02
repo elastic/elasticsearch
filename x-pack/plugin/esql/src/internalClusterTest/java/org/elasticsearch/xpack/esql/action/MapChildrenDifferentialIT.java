@@ -311,18 +311,10 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
     );
 
     /**
-     * Shapes where a child does not behave as a loaded field does, with the reason. They are differences of how {@code FROM} gets
-     * the field for a child, which is by name and before analysis, and are open: see the pull request.
+     * Shapes where a child does not behave as a loaded field does, with the reason. There are none: which index gets the column for
+     * a child is decided by the code that decides it for a loaded field.
      */
-    private static final Map<String, String> KNOWN_DIFFERENCES = Map.of(
-        "FROM $ | FORK (WHERE u.msg == \"x1\") (WHERE u.dur == \"20\") (WHERE true) | SORT id, _fork",
-        "column order: a child is a field of its index, in the order of the mapping; a loaded field is added where it is first named",
-        "FROM (FROM $ | SORT u.msg), (FROM $ | WHERE msg == \"b\") | KEEP id, u.m* | SORT id",
-        "scope: every index of the query gets the field for a child that the query names; load adds a field named inside one"
-            + " subquery only to that subquery",
-        "FROM (FROM $ | WHERE msg == \"a\" | KEEP id, u.msg), (FROM $ | WHERE msg == \"b\") | SORT id",
-        "scope: as above"
-    );
+    private static final Map<String, String> KNOWN_DIFFERENCES = Map.of();
 
     public void testChildrenFollowLoad() {
         assumeTrue("requires keys of flattened fields", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());

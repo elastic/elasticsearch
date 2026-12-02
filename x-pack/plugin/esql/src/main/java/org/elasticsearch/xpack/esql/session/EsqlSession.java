@@ -3010,7 +3010,8 @@ public class EsqlSession {
                 Map.of(indexName, new IndexProperties(IndexMode.LOOKUP, 0)),
                 lookupIndexResolution.get().originalIndices(),
                 lookupIndexResolution.get().concreteIndices(),
-                lookupIndexResolution.get().fieldSemantics()
+                lookupIndexResolution.get().fieldSemantics(),
+                lookupIndexResolution.get().childNames()
             );
             return IndexResolution.valid(newIndex, newIndex.concreteQualifiedIndices(), lookupIndexResolution.failures());
         }

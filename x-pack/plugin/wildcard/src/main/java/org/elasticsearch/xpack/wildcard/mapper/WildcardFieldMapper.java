@@ -119,6 +119,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.index.mapper.Mapper.IgnoreAbove.getIgnoreAboveDefaultValue;
@@ -814,16 +815,20 @@ public class WildcardFieldMapper extends FieldMapper {
             throw new IllegalStateException("Invalid query type found parsing regex query:" + approxQuery);
         }
 
+        /** Collects the folded ngrams of a fragment, without saying which of them are partial ngrams. */
         private void getNgramTokens(Set<String> tokens, String fragment) {
-            Set<QueryNgram> ngrams = new LinkedHashSet<>();
-            getQueryNgrams(ngrams, fragment);
-            for (QueryNgram ngram : ngrams) {
-                tokens.addAll(ngram.forms());
+            if (fragment.equals(TOKEN_START_STRING) || fragment.equals(TOKEN_END_STRING)) {
+                return;
+            }
+            if (analyzeNgrams(fragment, tokens::add) == 0 && fragment.length() > 0) {
+                tokens.add(normalizeFragment(fragment));
             }
         }
 
         /**
-         * Breaks a fragment into ngrams for indexing
+         * Breaks a fragment of a query into the ngrams it is matched against. A fragment shorter than {@link #NGRAM_SIZE} is a
+         * partial ngram: its text is only the start of the indexed ngrams, so it is matched by prefix and not looked up as an exact
+         * term.
          */
         private void getQueryNgrams(Set<QueryNgram> ngrams, String fragment) {
             if (fragment.equals(TOKEN_START_STRING) || fragment.equals(TOKEN_END_STRING)) {
@@ -831,14 +836,21 @@ public class WildcardFieldMapper extends FieldMapper {
                 // terms which can be ignored.
                 return;
             }
-            // Break fragment into multiple Ngrams
+            if (analyzeNgrams(fragment, ngram -> ngrams.add(new QueryNgram(Set.of(ngram), false))) == 0 && fragment.length() > 0) {
+                // fragment must have been less than NGRAM_SIZE - add a placeholder which may be used in a prefix query e.g. ab*
+                ngrams.add(new QueryNgram(Set.of(normalizeFragment(fragment)), true));
+            }
+        }
+
+        /** Passes each ngram that index analysis breaks the fragment into to the consumer, and returns how many there were. */
+        private int analyzeNgrams(String fragment, Consumer<String> ngrams) {
             TokenStream tokenizer = analyzer.tokenStream(name(), fragment);
             CharTermAttribute termAtt = tokenizer.addAttribute(CharTermAttribute.class);
             int foundTokens = 0;
             try {
                 tokenizer.reset();
                 while (tokenizer.incrementToken()) {
-                    ngrams.add(new QueryNgram(Set.of(termAtt.toString()), false));
+                    ngrams.accept(termAtt.toString());
                     foundTokens++;
                 }
                 tokenizer.end();
@@ -846,11 +858,7 @@ public class WildcardFieldMapper extends FieldMapper {
             } catch (IOException ioe) {
                 throw new ElasticsearchParseException("Error parsing wildcard regex pattern fragment [" + fragment + "]");
             }
-
-            if (foundTokens == 0 && fragment.length() > 0) {
-                // fragment must have been less than NGRAM_SIZE - add a placeholder which may be used in a prefix query e.g. ab*
-                ngrams.add(new QueryNgram(Set.of(normalizeFragment(fragment)), true));
-            }
+            return foundTokens;
         }
 
         /**
@@ -1054,9 +1062,10 @@ public class WildcardFieldMapper extends FieldMapper {
         }
 
         /**
-         * An ngram and all the forms that it will be indexed as.
+         * An ngram of a query and all the forms that it may be indexed as.
          * <p>
-         * Partial ngrams may be indexed into a prefix subfield
+         * A partial ngram is a query fragment shorter than {@link #NGRAM_SIZE}. Its text is only the start of the indexed ngrams, so
+         * it is matched by prefix and not looked up as an exact term.
          */
         record QueryNgram(Set<String> forms, boolean partial) {}
 

@@ -382,7 +382,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             + scenario.name()
                             + "]: ShardBatchMapper.resolveMappers refused this mapping and schema, so production would fall back to the "
                             + "row path for it; test data must only include batches the batch path accepts. "
-                            + describeRefusal(mappingLookup, indexSettings, escfBatch.filterEmptyColumns().schema())
+                            + describeRefusal(mappingLookup, indexSettings, escfBatch.schema())
                     );
                 }
                 // Drive every metadata mapper through its columnar hooks, mirroring the preParse-all / postParse-all ordering of the
@@ -391,19 +391,17 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 for (MetadataFieldMapper m : metadataMappers) {
                     m.preColumnarParse(ctx);
                 }
-                // the mappers are resolved for the batch without the columns that only the other shard has values for
-                final EscfBatch resolvedBatch = (EscfBatch) resolution.batch();
                 final FieldMapper[] columnMappers = resolution.columnMappers();
                 for (int c = 0; c < columnMappers.length; c++) {
                     if (columnMappers[c] != null) {
-                        columnMappers[c].mapColumnBatch(ctx, resolvedBatch.column(c));
+                        columnMappers[c].mapColumnBatch(ctx, escfBatch.column(c));
                     }
                 }
                 for (ColumnGroupResolver.ColumnGroupResolution group : resolution.columnGroups()) {
                     final int[] leafIndexes = group.leafIndexes();
                     final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
                     for (int i = 0; i < leafIndexes.length; i++) {
-                        groupColumns[i] = resolvedBatch.column(leafIndexes[i]);
+                        groupColumns[i] = escfBatch.column(leafIndexes[i]);
                     }
                     group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativeKeys());
                 }

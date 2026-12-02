@@ -69,18 +69,14 @@ public final class ShardBatchMapper {
     /**
      * Result of {@link #resolveMappers(SourceSchema, MappingLookup, IndexSettings)}.
      *
-     * <p>{@code batch} is the batch that was resolved: the source batch without its columns that have no value, see
-     * {@link EscfBatch#filterEmptyColumns()}. The leaf indexes of this resolution are those of its schema, not those of the source
-     * batch. It is {@code null} when only a schema was resolved.
-     *
      * <p>{@code columnMappers} holds one entry per schema leaf; a {@code null} entry means the column is
-     * silently ignored (nearest parent has {@code dynamic=false}) or the leaf is owned by a group mapper
-     * and will be dispatched via {@code columnGroups} instead.
+     * silently ignored (nearest parent has {@code dynamic=false}, or no document of the batch has a value in it) or the leaf is
+     * owned by a group mapper and will be dispatched via {@code columnGroups} instead.
      *
      * <p>{@code columnGroups} holds one entry per group mapper (e.g. {@code flattened}), ordered by the
      * first schema leaf that mapped to that group.
      */
-    public record BatchMapperResolution(@Nullable SourceBatch batch, FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups) {}
+    public record BatchMapperResolution(FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups) {}
 
     /**
      * Resolve each schema leaf to a {@link FieldMapper}. Returns {@code null} if any scenario
@@ -88,13 +84,15 @@ public final class ShardBatchMapper {
      * sequential path.
      */
     public static BatchMapperResolution resolveMappers(SourceBatch batch, MappingLookup lookup, IndexSettings indexSettings) {
-        // The shards of a bulk share one schema, so this batch has a column for each field that only documents of other shards have.
-        // Such a column has no value and the default kind. It says nothing about the documents of this shard, so it is not resolved.
-        final SourceBatch resolved = batch instanceof EscfBatch escf ? escf.filterEmptyColumns() : batch;
-        final ColumnSupport columnSupport = resolved instanceof EscfBatch escf
+        ColumnSupport columnSupport = batch instanceof EscfBatch escf
             ? (mapper, leaf) -> mapper.supportsColumnKind(escf.column(leaf).kind())
             : (mapper, leaf) -> true;
-        return resolveMappers(resolved, resolved.schema(), lookup, indexSettings, resolved::isEmptyObjectColumn, columnSupport);
+        return resolveMappers(batch.schema(), lookup, indexSettings, batch::isEmptyObjectColumn, hasValues(batch), columnSupport);
+    }
+
+    /** Whether the column of a schema leaf has a value in at least one document of {@code batch}. */
+    private static IntPredicate hasValues(SourceBatch batch) {
+        return batch instanceof EscfBatch escf ? leaf -> escf.column(leaf).hasPresentDoc() : leaf -> true;
     }
 
     /**
@@ -102,7 +100,7 @@ public final class ShardBatchMapper {
      * cannot be detected and any unmapped leaf under a dynamic parent causes the usual fallback.
      */
     public static BatchMapperResolution resolveMappers(SourceSchema schema, MappingLookup lookup, IndexSettings indexSettings) {
-        return resolveMappers(null, schema, lookup, indexSettings, leaf -> false, (mapper, leaf) -> true);
+        return resolveMappers(schema, lookup, indexSettings, leaf -> false, leaf -> true, (mapper, leaf) -> true);
     }
 
     /**
@@ -114,11 +112,11 @@ public final class ShardBatchMapper {
     }
 
     private static BatchMapperResolution resolveMappers(
-        @Nullable SourceBatch batch,
         SourceSchema schema,
         MappingLookup lookup,
         IndexSettings indexSettings,
         IntPredicate isEmptyObjectColumn,
+        IntPredicate hasValues,
         ColumnSupport columnSupport
     ) {
         // Runtime fields or index-time scripts anywhere in the mapping would require the normal
@@ -179,6 +177,12 @@ public final class ShardBatchMapper {
         HashMap<String, Integer> groupObjects = null;
 
         for (int leaf = 0; leaf < leafCount; leaf++) {
+            // The shards of a bulk share one schema, so a column can have values only in documents of other shards. It has the default
+            // kind and says nothing about the documents of this shard, so no check below applies to it and no mapper gets it.
+            if (hasValues.test(leaf) == false) {
+                columnMappers[leaf] = null;
+                continue;
+            }
             final String fullPath = schema.getFullPath(leaf);
             if (hasBlankPathSegment(fullPath)) {
                 logger.debug("batch indexing disabled: malformed field name [{}]", fullPath);
@@ -357,7 +361,7 @@ public final class ShardBatchMapper {
                 return null;
             }
         }
-        return new BatchMapperResolution(batch, columnMappers, columnGroups);
+        return new BatchMapperResolution(columnMappers, columnGroups);
     }
 
     /**
@@ -568,12 +572,8 @@ public final class ShardBatchMapper {
             for (MetadataFieldMapper metadataMapper : metadataMappers) {
                 metadataMapper.preColumnarParse(context);
             }
-            // Invoke field mappers. They were resolved for the batch without its columns that have no value, so they map the rows of
-            // that batch. The engine keeps the source batch, with its serialized bytes.
-            final SourceBatch resolvedBatch = resolution.batch();
-            final SourceBatch sourceBatch = resolvedBatch == null || resolvedBatch == batch
-                ? indexBatch.sourceBatch()
-                : resolvedBatch.slice(chunkStart, chunkEnd);
+            // Invoke field mappers
+            final SourceBatch sourceBatch = indexBatch.sourceBatch();
             if (sourceBatch instanceof EscfBatch escfChunk) {
                 final FieldMapper[] columnMappers = resolution.columnMappers();
                 for (int c = 0; c < columnMappers.length; c++) {
@@ -594,12 +594,17 @@ public final class ShardBatchMapper {
                 // Enforce nullability=false for fields absent from the ESCF schema. Fields that
                 // are present in the schema but carry null/absent values are checked by
                 // FieldMapper.mapColumnBatch(); this block covers the remaining case where the
-                // field has no column at all because every document in the batch omitted it.
+                // field produced no column at all because every document in the batch omitted it.
                 if (mappingLookup.hasRequiredFields()) {
                     final SourceSchema escfSchema = escfChunk.schema();
                     final HashSet<String> schemaLeafPaths = new HashSet<>(escfSchema.leafCount() * 2);
+                    // A column without values in the shard's batch got no mapper in resolveMappers, so it counts as absent. This is
+                    // per batch, not per chunk: a column with values in other chunks only has a mapper, which does the check.
+                    final IntPredicate hasValues = hasValues(batch);
                     for (int c = 0; c < escfSchema.leafCount(); c++) {
-                        schemaLeafPaths.add(escfSchema.getFullPath(c));
+                        if (hasValues.test(c)) {
+                            schemaLeafPaths.add(escfSchema.getFullPath(c));
+                        }
                     }
                     final int batchDocCount = chunkEnd - chunkStart;
                     // TODO: requiredFields("") returns only top-level required fields. This is

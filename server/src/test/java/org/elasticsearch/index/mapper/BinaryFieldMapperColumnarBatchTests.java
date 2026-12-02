@@ -103,23 +103,34 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
     public void testFieldOnlyInDocsOfOtherShardStaysOnBatchPath() throws IOException {
         MapperService mapperService = mapperService(SourceFieldMapper.Mode.SYNTHETIC, false);
         int docCount = between(1, 5);
-        try (EscfEncoder encoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE)) {
+        IndexRequest[] requests = new IndexRequest[docCount];
+        BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+        try (EscfEncoder encoder = new EscfEncoder(recycler)) {
             // the base64 string makes a STRING column for the other shard, which a binary field does not take
             encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON, 1);
             for (int i = 0; i < docCount; i++) {
+                requests[i] = new IndexRequest("test-index").id("d" + i).source("{}", XContentType.JSON);
                 encoder.addDocument(new BytesArray("{}"), XContentType.JSON, 0);
             }
-            try (EscfBatch batch = encoder.buildPartition(0)) {
+            try (
+                EscfBatch batch = encoder.buildPartition(0);
+                BatchMappingContext ctx = new BatchMappingContext(
+                    EngineTestCase.initFromRequests(requests),
+                    mapperService.mappingLookup(),
+                    mapperService.getIndexSettings(),
+                    recycler
+                )
+            ) {
                 assertEquals(FIELD, batch.schema().getLeafName(0));
                 assertFalse(batch.column(0).hasPresentDoc());
-                ShardBatchMapper.BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
-                    batch,
-                    mapperService.mappingLookup(),
-                    mapperService.getIndexSettings()
-                );
-                assertNotNull(resolution);
-                // the column has no value, so no mapper gets it
-                assertEquals(0, resolution.columnMappers().length);
+                assertNotNull(ShardBatchMapper.resolveMappers(batch, mapperService.mappingLookup(), mapperService.getIndexSettings()));
+                fieldMapper(mapperService).mapColumnBatch(ctx, batch.column(0));
+
+                MappedColumns.RowCursor cursor = ctx.rowCursor(c -> true);
+                for (int i = 0; i < docCount; i++) {
+                    cursor.advance();
+                    assertTrue(cursor.fields().stream().noneMatch(f -> f.name().equals(FIELD)));
+                }
             }
         }
     }

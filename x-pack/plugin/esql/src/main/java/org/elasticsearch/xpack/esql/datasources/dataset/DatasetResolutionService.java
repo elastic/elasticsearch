@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.index.IndexNotFoundException;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -32,6 +33,8 @@ import static org.elasticsearch.action.ResolvedIndexExpression.LocalIndexResolut
  * co-resident foreign resource rather than 404-ing it; see the dataset-strict contract from #152497.
  */
 public class DatasetResolutionService {
+
+    private static final String ALL = "_all";
 
     private final IndexNameExpressionResolver indexNameExpressionResolver;
 
@@ -49,12 +52,15 @@ public class DatasetResolutionService {
             return new DatasetResolutionResult(new Dataset[0], resolvedIndexExpressions);
         }
 
+        // `_all` means every dataset, as `*` does. Resolved on its own it is taken for the name of a dataset, and so refused as one
+        // that does not exist.
+        final String[] patterns = Arrays.stream(indexPatterns).map(pattern -> ALL.equals(pattern) ? "*" : pattern).toArray(String[]::new);
         IndexAbstractionResolver indexAbstractionResolver = new IndexAbstractionResolver(indexNameExpressionResolver);
         var indicesLookup = projectState.metadata().getIndicesLookup();
 
         if (resolvedIndexExpressions == null) {
             resolvedIndexExpressions = indexAbstractionResolver.resolveIndexAbstractions(
-                List.of(indexPatterns),
+                List.of(patterns),
                 indicesOptions,
                 projectState.metadata(),
                 componentSelector -> indicesLookup.keySet(),
@@ -86,6 +92,7 @@ public class DatasetResolutionService {
                 throw new IndexNotFoundException(expression.original());
             }
             if (Regex.isSimpleMatchPattern(expression.original()) == false
+                && ALL.equals(expression.original()) == false
                 && expression.localExpressions().indices().isEmpty() == false
                 && expression.localExpressions()
                     .indices()

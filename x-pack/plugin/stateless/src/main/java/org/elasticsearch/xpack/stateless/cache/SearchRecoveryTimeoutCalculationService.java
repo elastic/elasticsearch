@@ -84,11 +84,25 @@ public class SearchRecoveryTimeoutCalculationService {
         Setting.Property.Dynamic
     );
 
-    /// Only shutdowns of search nodes that still hold shards shorten or skip the warming wait, since only their shards can relocate to
-    /// a search node. When disabled, any removal-type shutdown does.
-    public static final Setting<Boolean> OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING = Setting.boolSetting(
-        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_ignore_non_search_node_shutdowns",
-        true,
+    /// When enabled, a shard relocating from a source that is not shutting down while a search node is shutting down shares the target's
+    /// free relocation slots with the shards of the shutting-down node, which makes delaying them past their grace period less likely, see
+    /// [RelocationOtherNodeShutdownTimeouts#timeout]. When disabled, or while a shutting-down search node still holds shards that the
+    /// master has not begun to relocate, such a shard waits for the plain relocation-with-shutdown timeout.
+    public static final Setting<Boolean> OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING = Setting.boolSetting(
+        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_share_slots_with_shutting_down_nodes",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /// How long a shard relocating from a source that is not shutting down may still warm once the grace deadline of a shutting-down node
+    /// has passed. We want to give at least few seconds to such shards, since our calculation is a heuristic and may be inadequate.
+    /// Timing them out may be too aggressive.
+    public static final Setting<TimeValue> OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING = Setting.timeSetting(
+        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME
+            + ".recovery_warming_other_node_shutdown_grace_elapsed_timeout",
+        TimeValue.timeValueSeconds(5),
+        TimeValue.ZERO,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -101,7 +115,6 @@ public class SearchRecoveryTimeoutCalculationService {
     private volatile TimeValue searchRecoveryWarmingTotalTimeoutCap;
     private volatile boolean searchRecoveryWarmingTimeoutReevaluationEnabled;
     private volatile TimeValue searchRecoveryReevaluationAbortThreshold;
-    private volatile boolean ignoreNonSearchNodeShutdowns;
 
     public SearchRecoveryTimeoutCalculationService(
         StatelessSharedBlobCacheService cacheService,
@@ -111,15 +124,22 @@ public class SearchRecoveryTimeoutCalculationService {
         ByteSizeValue maxHeap,
         TelemetryProvider telemetryProvider
     ) {
+        final var targetRelocationSlotsEstimator = new TargetRelocationSlotsEstimator(clusterSettings, nodeSettings, maxHeap);
+        final var shutdownWarmingDeadline = new ShutdownWarmingDeadline(clusterSettings);
         this.relocationSourceShutdownTimeouts = new RelocationSourceShutdownTimeouts(
-            new TargetRelocationSlotsEstimator(clusterSettings, nodeSettings, maxHeap),
-            new ShutdownWarmingDeadline(clusterSettings),
+            targetRelocationSlotsEstimator,
+            shutdownWarmingDeadline,
             cacheService,
             threadPool,
             clusterSettings,
             telemetryProvider
         );
-        this.relocationOtherNodeShutdownTimeouts = new RelocationOtherNodeShutdownTimeouts(clusterSettings);
+        this.relocationOtherNodeShutdownTimeouts = new RelocationOtherNodeShutdownTimeouts(
+            targetRelocationSlotsEstimator,
+            shutdownWarmingDeadline,
+            threadPool,
+            clusterSettings
+        );
         clusterSettings.initializeAndWatch(
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_SETTING,
             value -> this.searchRecoveryWarmingRelocationTimeout = value
@@ -143,10 +163,6 @@ public class SearchRecoveryTimeoutCalculationService {
         clusterSettings.initializeAndWatch(
             OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
             value -> this.searchRecoveryReevaluationAbortThreshold = value
-        );
-        clusterSettings.initializeAndWatch(
-            OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING,
-            value -> this.ignoreNonSearchNodeShutdowns = value
         );
     }
 
@@ -224,7 +240,7 @@ public class SearchRecoveryTimeoutCalculationService {
                 );
             }
             if (hasShuttingDownSearchNodeWithShards(state)) {
-                return relocationOtherNodeShutdownTimeouts.timeout();
+                return relocationOtherNodeShutdownTimeouts.timeout(state, targetNodeId, previousPlan);
             }
             return new SearchRecoveryTimeout(
                 searchRecoveryWarmingRelocationTimeout,
@@ -258,8 +274,8 @@ public class SearchRecoveryTimeoutCalculationService {
         return shardTable.getActiveSearchShardCount() > 0;
     }
 
-    /// Whether a search node still holding shards is shutting down for removal, i.e. may need this node's relocation slots. Any
-    /// removal-type shutdown of a node in the cluster when [#OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING] is disabled.
+    /// Whether a search node still holding shards is shutting down for removal, i.e. may need this node's relocation slots. Only
+    /// their shards can relocate to a search node, so shutdowns of other nodes are ignored.
     private boolean hasShuttingDownSearchNodeWithShards(ClusterState state) {
         for (Map.Entry<String, SingleNodeShutdownMetadata> entry : state.metadata().nodeShutdowns().getAll().entrySet()) {
             if (entry.getValue().getType().isRemovalType() == false) {
@@ -268,9 +284,6 @@ public class SearchRecoveryTimeoutCalculationService {
             final DiscoveryNode node = state.nodes().get(entry.getKey());
             if (node == null) {
                 continue;
-            }
-            if (ignoreNonSearchNodeShutdowns == false) {
-                return true;
             }
             if (node.hasRole(DiscoveryNodeRole.SEARCH_ROLE.roleName()) == false) {
                 continue;

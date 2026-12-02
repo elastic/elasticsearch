@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,10 +41,11 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_WARNINGS;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
 
 final class StreamMetadataDocument {
 
-    private static final int METADATA_PAGE_SEQ = 0;
+    private static final int METADATA_PAGE_SEQ = -1;
 
     private StreamMetadataDocument() {}
 
@@ -63,6 +65,7 @@ final class StreamMetadataDocument {
             .field(PAGE_SEQ_FIELD, METADATA_PAGE_SEQ)
             .field(STREAM_TASK, metadata.taskId().toString())
             .field(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli())
+            .field(STREAM_ZONE_ID, metadata.zoneId().getId())
             .field(STREAM_STATUS, metadata.status().name())
             .field(STREAM_COLUMNS, Strings.toString(columns))
             .field(STREAM_HEADERS, Strings.toString(jsonBuilder().map(metadata.headers())))
@@ -118,6 +121,7 @@ final class StreamMetadataDocument {
             (String) source.get(STREAM_ID_FIELD),
             new TaskId((String) source.get(STREAM_TASK)),
             Instant.ofEpochMilli(((Number) source.get(STREAM_EXPIRATION_TIME_FIELD)).longValue()),
+            ZoneId.of((String) source.get(STREAM_ZONE_ID)),
             columns,
             headers,
             warnings,

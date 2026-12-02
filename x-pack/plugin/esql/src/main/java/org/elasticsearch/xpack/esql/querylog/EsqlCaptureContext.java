@@ -117,11 +117,6 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return Optional.ofNullable(response).map(it -> it.getExecutionInfo().queryProfile());
     }
 
-    /** Whether the query read an external source, which is when metering meters it. */
-    boolean isExternalSource() {
-        return response != null && response.getExecutionInfo().externalSource();
-    }
-
     /**
      * Returns the response-root rollup counters for the slow-log walk, or {@link Optional#empty()}
      * when no response is available (failure paths). These values mirror what appears under

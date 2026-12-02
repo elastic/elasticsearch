@@ -204,8 +204,16 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
         SourceIdentity noCluster = new SourceIdentity("node-1", "deployment-1", null, "aws", "eu-west-1");
         SourceIdentity noClusterNoRegion = new SourceIdentity("node-1", "deployment-1", " ", "aws", null);
 
-        ErrorCounter first = new ErrorCounter("missing: [cluster id]", 1);
-        ErrorCounter second = new ErrorCounter("missing: [cluster id, region]", 1);
+        ErrorCounter first = new ErrorCounter(
+            "usage-reporting identity-incomplete: deployment=\"deployment-1\" missing=\"cluster id\" detail=\"usage records are "
+                + "not built and the usage of this node is lost\"",
+            1
+        );
+        ErrorCounter second = new ErrorCounter(
+            "usage-reporting identity-incomplete: deployment=\"deployment-1\" missing=\"cluster id, region\" detail=\"usage "
+                + "records are not built and the usage of this node is lost\"",
+            1
+        );
         try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
             mockLog.addExpectation(first);
             mockLog.addExpectation(second);
@@ -223,7 +231,11 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
         UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.SUCCESS, execution(5_000_000)));
         SourceIdentity incomplete = new SourceIdentity("node-1", "deployment-1", null, "aws", "eu-west-1");
 
-        ErrorCounter errors = new ErrorCounter("missing: [cluster id]", 2);
+        ErrorCounter errors = new ErrorCounter(
+            "usage-reporting identity-incomplete: deployment=\"deployment-1\" missing=\"cluster id\" detail=\"usage records are "
+                + "not built and the usage of this node is lost\"",
+            2
+        );
         try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
             mockLog.addExpectation(errors);
             assertThat(builder.build(snapshot, incomplete, PERIOD, CREATION_TIME), empty());

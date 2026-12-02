@@ -40,6 +40,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * drain, which for the first drain after a start, a late tick or the final drain on shutdown is not the nominal interval. Usage
  * drained for an identity that is not complete is dropped, not kept: nothing can be attributed to it, and the settings check keeps a
  * node with an incomplete identity from reporting at all.
+ * <p>
+ * Precondition on the caller: two drains of one node never share a drain time. The Usage API answers a record that reuses an id with a
+ * success and keeps the first, so a second record with the same id and other content is lost silently. The reporter guarantees it
+ * by moving a drain time that would not be later than the previous one.
  */
 public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
 
@@ -147,7 +151,18 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
         addIfMissing(missing, "region", identity.region());
         String problem = String.join(", ", missing);
         if (problem.equals(lastLoggedProblem.getAndSet(problem)) == false) {
-            logger.error("usage records are not built because the identity of this node is incomplete, missing: [{}]", problem);
+            logger.error(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.IDENTITY_INCOMPLETE,
+                    "deployment",
+                    identity.deploymentId(),
+                    "missing",
+                    problem,
+                    "detail",
+                    "usage records are not built and the usage of this node is lost"
+                )
+            );
         }
     }
 

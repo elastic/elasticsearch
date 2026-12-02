@@ -268,6 +268,17 @@ public class FillNullTests extends ESTestCase {
         List.of("841f059ffffffff")
     );
 
+    /** The types that DEFAULT fills, because {@link FillNull#defaultForType} gives each of them a zero-like literal. */
+    private static final Set<DataType> FILLED_BY_DEFAULT = Set.of(
+        DataType.INTEGER,
+        DataType.LONG,
+        DataType.UNSIGNED_LONG,
+        DataType.DOUBLE,
+        DataType.KEYWORD,
+        DataType.TEXT,
+        DataType.BOOLEAN
+    );
+
     public void testDefaultFillLeavesTypesWithoutADefaultUnchanged() {
         for (DataType type : UNFILLABLE_TYPES) {
             Attribute column = getFieldAttribute("c", type);
@@ -305,6 +316,33 @@ public class FillNullTests extends ESTestCase {
                 FillNull materialized = materialize(fillNull, List.of(column), TEST_CFG);
                 assertTrue(fill + " is not converted into " + type, materialized.fillAliases().isEmpty());
                 assertEquals(type + " is reported", Set.of("c"), unfillableNames(materialized));
+            }
+        }
+    }
+
+    /**
+     * Every type a column can carry into a result is either one DEFAULT fills or one FILLNULL reports as un-fillable: unfilled and
+     * unreported is the one outcome FILLNULL must never produce. Driving this off {@link DataType#isRepresentableInOutput} rather than
+     * the hand-kept {@link #UNFILLABLE_TYPES} matrix means a type added to ES|QL has to be classified here before it can slip through
+     * silently, which the fixed matrix cannot catch on its own.
+     */
+    public void testEveryRepresentableColumnTypeIsEitherFilledByDefaultOrReported() {
+        for (DataType type : DataType.values()) {
+            if (DataType.isRepresentableInOutput(type) == false
+                || type == DataType.NULL             // a NULL column has its own coverage, see testNullTypedColumnIsSkipped
+                || type == DataType.UNSUPPORTED      // FILLNULL does not yet report an unsupported-type column, tracked by #167575
+                || type == DataType.SOURCE           // the _source document container, never a plain user column; a bare `*` skips it
+                || type == DataType.TSID_DATA_TYPE) {// likewise _tsid, whose underscore name keeps it out of a bare `*`
+                continue;
+            }
+            Attribute column = getFieldAttribute("c", type);
+            FillNull materialized = materialize(allFields(List.of(column)), List.of(column), TEST_CFG);
+            if (FILLED_BY_DEFAULT.contains(type)) {
+                assertEquals(type + " has a DEFAULT, so it is filled", Set.of("c"), filledNames(materialized));
+                assertTrue(type + " is filled, so it must not also be reported", unfillableNames(materialized).isEmpty());
+            } else {
+                assertTrue(type + " has no DEFAULT, so DEFAULT must leave it unchanged", materialized.fillAliases().isEmpty());
+                assertEquals(type + " must be reported, not silently dropped", Set.of("c"), unfillableNames(materialized));
             }
         }
     }

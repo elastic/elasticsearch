@@ -2,6 +2,7 @@ config:
   trigger-phrase: '.*run\W+elasticsearch-ci/bwc.*'
   skip-labels:
     - ">test-mute"
+    - "no-ci"
     - "test-full-bwc"
 steps:
   - group: bwc-snapshots

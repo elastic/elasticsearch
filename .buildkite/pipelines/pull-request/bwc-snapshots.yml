@@ -4,6 +4,7 @@ config:
     - "patch/serverless-fix"
   skip-labels:
     - ">test-mute"
+    - "no-ci"
     - "test-full-bwc"
 steps:
   - group: bwc-snapshots

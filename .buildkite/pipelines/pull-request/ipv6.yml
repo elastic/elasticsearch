@@ -2,6 +2,7 @@ config:
   allow-labels: test-ipv6
   skip-labels:
     - ">test-mute"
+    - "no-ci"
 steps:
   - group: ipv6-tests
     steps:

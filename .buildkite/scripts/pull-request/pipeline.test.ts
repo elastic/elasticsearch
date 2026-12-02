@@ -47,6 +47,30 @@ describe("generatePipelines", () => {
     testWithTriggerCheck(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"]);
   });
 
+  test("should generate no pipelines when the PR has the no-ci label", () => {
+    process.env["GITHUB_PR_LABELS"] = "test-label-1,no-ci";
+
+    expect(generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"])).toEqual([]);
+
+    process.env["GITHUB_PR_TRIGGER_COMMENT"] = "buildkite test this";
+    expect(generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"])).toEqual([]);
+  });
+
+  test("should generate no real pipelines when the PR has the no-ci label", () => {
+    process.env["GITHUB_PR_LABELS"] = "no-ci";
+    process.env["GITHUB_PR_TARGET_BRANCH"] = "main";
+
+    expect(generatePipelines(undefined, ["build.gradle"])).toEqual([]);
+  });
+
+  test("should still generate a pipeline requested by trigger comment when the PR has the no-ci label", () => {
+    process.env["GITHUB_PR_LABELS"] = "no-ci";
+    process.env["GITHUB_PR_TRIGGER_COMMENT"] = "run elasticsearch-ci/using-defaults";
+
+    const pipelines = generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"]);
+    expect(pipelines.map((p) => p.name)).toEqual(["using-defaults"]);
+  });
+
   test("should generate correct pipelines with a different branch that is not skipped", () => {
     process.env["GITHUB_PR_TARGET_BRANCH"] = "main";
 

@@ -1,6 +1,7 @@
 config:
   skip-labels:
     - ">test-mute"
+    - "no-ci"
     - ":Delivery/Packaging"
 steps:
   - group: packaging-tests-windows-sample

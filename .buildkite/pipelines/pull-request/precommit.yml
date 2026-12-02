@@ -1,7 +1,8 @@
 config:
   auto-retry: false
   allow-labels: ">test-mute"
-  skip-labels: []
+  skip-labels:
+    - "no-ci"
 steps:
   - label: precommit
     command: |

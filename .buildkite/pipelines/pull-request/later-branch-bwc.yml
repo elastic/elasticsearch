@@ -12,6 +12,7 @@ config:
     - "patch/serverless-fix"
   skip-labels:
     - ">test-mute"
+    - "no-ci"
 steps:
   - group: later-branch-bwc
     steps:

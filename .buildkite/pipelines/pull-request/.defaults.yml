@@ -3,6 +3,7 @@ env:
 config:
   skip-labels:
     - ">test-mute"
+    - "no-ci"
   excluded-regions:
     - ^docs/.*
     - ^x-pack/docs/.*

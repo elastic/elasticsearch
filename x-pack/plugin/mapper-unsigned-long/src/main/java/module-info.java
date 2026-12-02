@@ -7,6 +7,7 @@
 
 module org.elasticsearch.mapper.unsignedlong {
     requires org.apache.lucene.core;
+    requires org.elasticsearch.base;
     requires org.elasticsearch.server;
     requires org.apache.lucene.sandbox;
     requires org.elasticsearch.xcontent;

@@ -12,14 +12,30 @@ import org.apache.lucene.document.LongField;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.column.LongColumn;
+import org.apache.lucene.document.column.LongTupleCursor;
+import org.apache.lucene.document.column.ObjectTupleCursor;
+import org.apache.lucene.index.IndexableFieldType;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSortSortedNumericDocValuesRangeQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Explicit;
 import org.elasticsearch.common.Numbers;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.recycler.Recycler;
+import org.elasticsearch.escf.ColumnarOffsetsBuilder;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnData;
+import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.escf.LuceneBinaryColumn;
+import org.elasticsearch.escf.LuceneLongColumn;
+import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
@@ -27,6 +43,7 @@ import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.plain.SortedNumericIndexFieldData;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
@@ -58,6 +75,7 @@ import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.support.TimeSeriesValuesSourceType;
 import org.elasticsearch.search.aggregations.support.ValuesSourceType;
 import org.elasticsearch.search.lookup.SearchLookup;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
@@ -755,6 +773,8 @@ public class UnsignedLongFieldMapper extends FieldMapper {
     private final String nullValue;
     private final Long nullValueIndexed; // null value to use for indexing, represented as shifted to signed long range
     private final boolean dimension;
+    // Only gates the columnar path; parseCreateField writes to routing fields that are a no-op when this is false.
+    private final boolean writeDimensionRouting;
     private final IndexSettings indexSettings;
     private final String offsetsFieldName;
 
@@ -785,6 +805,9 @@ public class UnsignedLongFieldMapper extends FieldMapper {
             this.nullValueIndexed = unsignedToSortableSignedLong(parsed);
         }
         this.dimension = builder.dimension.getValue();
+        this.writeDimensionRouting = this.dimension
+            && builder.indexSettings.getIndexRouting() instanceof IndexRouting.ExtractFromSource efs
+            && efs.extractDimensionsWhileMapping();
         this.indexSettings = builder.indexSettings;
         this.offsetsFieldName = offsetsFieldName;
     }
@@ -817,6 +840,194 @@ public class UnsignedLongFieldMapper extends FieldMapper {
     protected boolean readsEmptyStringAsNull() {
         // parseCreateField reads an empty string as null; unsigned_long has no coerce parameter to turn that off.
         return true;
+    }
+
+    // The field types that parseCreateField emits for a field with doc values.
+    private static final IndexableFieldType LONG_FIELD_TYPE = new LongField("_sentinel", 0L, Field.Store.NO).fieldType();
+    private static final IndexableFieldType SORTED_NUMERIC_DV_INDEXED_FIELD_TYPE = SortedNumericDocValuesField.indexedField("_sentinel", 0L)
+        .fieldType();
+
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+        // Without doc values the row path also writes _field_names. A stored value is a string, which has no column counterpart.
+        // ignore_malformed is not enforced by mapColumnBatch: a malformed value throws, and the chunk falls back to the row path.
+        return docValuesParameters.enabled() && stored == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
+    }
+
+    @Override
+    protected boolean shouldEnforceSingleValueBatch() {
+        return docValuesParameters.multiValue() == false;
+    }
+
+    /** A {@code null} element is a value only when {@code null_value} replaces it. */
+    @Override
+    protected boolean nullCountsAsValueBatch() {
+        return nullValue != null;
+    }
+
+    /**
+     * A BOOL or BINARY column takes the row path before any column is mapped.
+     */
+    @Override
+    public boolean supportsColumnKind(byte kind) {
+        return kind == EscfColumnKind.LONG
+            || kind == EscfColumnKind.DOUBLE
+            || kind == EscfColumnKind.STRING
+            || kind == EscfColumnKind.UNION
+            || kind == EscfColumnKind.ARRAY;
+    }
+
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
+        final EscfColumnData outData = switch (source.kind()) {
+            case EscfColumnKind.LONG -> shiftedFromLongs(source, ctx.recycler());
+            case EscfColumnKind.DOUBLE -> shiftedFromDoubles(source, ctx.recycler());
+            case EscfColumnKind.STRING -> shiftedFromStrings(source, ctx.recycler(), false);
+            case EscfColumnKind.UNION -> shiftedFromUnion(source, ctx.recycler());
+            // The cursors of an ARRAY column return one value per element, so an array uses the loop of its element kind.
+            case EscfColumnKind.ARRAY -> switch (source.leafValueKind()) {
+                case EscfColumnKind.LONG -> shiftedFromLongs(source, ctx.recycler());
+                case EscfColumnKind.DOUBLE -> shiftedFromDoubles(source, ctx.recycler());
+                case EscfColumnKind.STRING -> shiftedFromStrings(source, ctx.recycler(), recordsOffsets);
+                default -> throw new UnsupportedOperationException(
+                    Strings.format(
+                        "mapColumnBatch: ESCF array element kind [%s] is not yet supported for field [%s]",
+                        EscfColumnKind.name(source.leafValueKind()),
+                        fullPath()
+                    )
+                );
+            };
+            default -> throw new UnsupportedOperationException(
+                Strings.format(
+                    "mapColumnBatch: ESCF column kind [%s] is not yet supported for field [%s]",
+                    EscfColumnKind.name(source.kind()),
+                    fullPath()
+                )
+            );
+        };
+        ctx.addResource(outData);
+        final String name = fieldType().name();
+        final IndexableFieldType columnType;
+        if (indexed) {
+            columnType = LONG_FIELD_TYPE;
+        } else if (fieldType().indexType().hasDocValuesSkipper()) {
+            columnType = SORTED_NUMERIC_DV_INDEXED_FIELD_TYPE;
+        } else {
+            columnType = SortedNumericDocValuesField.TYPE;
+        }
+        ctx.addColumn(LuceneLongColumn.of(outData, name, columnType, LongColumn.NumericKind.LONG));
+        if (recordsOffsets && outData.kind() == EscfColumnKind.ARRAY) {
+            final LuceneBinaryColumn offsets = ColumnarOffsetsBuilder.build(
+                EscfColumn.from(outData),
+                offsetsFieldName,
+                ctx.recycler(),
+                ctx::addResource
+            );
+            if (offsets != null) {
+                ctx.addColumn(offsets);
+            }
+        }
+    }
+
+    private static EscfColumnData shiftedFromLongs(EscfColumn source, Recycler<BytesRef> recycler) {
+        try (EscfColumnBuilder builder = newLongColumn(recycler)) {
+            final LongTupleCursor cursor = source.longCursor();
+            for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromLong(cursor.longValue())));
+            }
+            return builder.finish(source.docCount());
+        }
+    }
+
+    private static EscfColumnData shiftedFromDoubles(EscfColumn source, Recycler<BytesRef> recycler) {
+        try (EscfColumnBuilder builder = newLongColumn(recycler)) {
+            final LongTupleCursor cursor = source.longCursor();
+            for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromDouble(Double.longBitsToDouble(cursor.longValue()))));
+            }
+            return builder.finish(source.docCount());
+        }
+    }
+
+    // The encoders write an integer above Long.MAX_VALUE as a string, so this is also the path for the upper half of the range.
+    private EscfColumnData shiftedFromStrings(EscfColumn source, Recycler<BytesRef> recycler, boolean rejectDroppedValues) {
+        try (EscfColumnBuilder builder = newLongColumn(recycler)) {
+            // retainValues=false: each value is parsed inside the loop body, before the cursor advances.
+            final ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
+            for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                setFromString(builder, doc, cursor.value(), rejectDroppedValues);
+            }
+            return builder.finish(source.docCount());
+        }
+    }
+
+    // A field that has more than one JSON value type in one batch, for example 1 and 18446744073709551615, is a UNION column.
+    private EscfColumnData shiftedFromUnion(EscfColumn source, Recycler<BytesRef> recycler) {
+        try (EscfColumnBuilder builder = newLongColumn(recycler)) {
+            final PresentDocIterator docs = source.presentDocs();
+            for (int doc = docs.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docs.nextDoc()) {
+                final byte type = source.getTypeByte(doc);
+                switch (type) {
+                    case SourceValueType.LONG -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromLong(source.getLongValue(doc)))
+                    );
+                    case SourceValueType.INT -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromLong(source.getIntValue(doc)))
+                    );
+                    case SourceValueType.DOUBLE -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromDouble(source.getDoubleValue(doc)))
+                    );
+                    case SourceValueType.FLOAT -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromDouble(source.getFloatValue(doc)))
+                    );
+                    case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
+                    // A scalar null records no offsets slot on the row path, so it is absent unless null_value replaces it.
+                    case SourceValueType.NULL -> {
+                        if (nullValueIndexed != null) {
+                            builder.setLong(doc, nullValueIndexed);
+                        }
+                    }
+                    // Booleans and arrays in a UNION column stay on the row path.
+                    default -> throw new UnsupportedOperationException(
+                        Strings.format(
+                            "mapColumnBatch: ESCF value type [%s] is not yet supported for field [%s]",
+                            SourceValueType.name(type),
+                            fullPath()
+                        )
+                    );
+                }
+            }
+            return builder.finish(source.docCount());
+        }
+    }
+
+    // rejectDroppedValues: an array element without an output value is a null slot in the row path's offsets, which
+    // ColumnarOffsetsBuilder does not emit.
+    private void setFromString(EscfColumnBuilder builder, int doc, BytesRef value, boolean rejectDroppedValues) {
+        if (value.length == 0) {
+            // An empty string is a null on the row path.
+            if (nullValueIndexed != null) {
+                builder.setLong(doc, nullValueIndexed);
+            } else if (rejectDroppedValues) {
+                throw new UnsupportedOperationException(
+                    Strings.format("mapColumnBatch: an empty string in an array of field [%s] records a null offsets slot", fullPath())
+                );
+            }
+            // else leave absent: no slot written, validity bit stays clear
+            return;
+        }
+        builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromString(value.utf8ToString())));
+    }
+
+    private static EscfColumnBuilder newLongColumn(Recycler<BytesRef> recycler) {
+        EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler);
+        builder.lockScalar(EscfColumnKind.LONG);
+        return builder;
     }
 
     @Override
@@ -909,17 +1120,15 @@ public class UnsignedLongFieldMapper extends FieldMapper {
     private static long parseUnsignedLong(Object value) {
         if (value instanceof Number) {
             if ((value instanceof Long) || (value instanceof Integer) || (value instanceof Short) || (value instanceof Byte)) {
-                long lv = ((Number) value).longValue();
-                if (lv < 0) {
-                    throw new IllegalArgumentException("Value [" + lv + "] is out of range for unsigned long.");
-                }
-                return lv;
-            } else if (value instanceof Double || value instanceof Float) {
-                final Number v = (Number) value;
-                if (Double.compare(v.doubleValue(), Math.floor(v.doubleValue())) != 0) {
+                return unsignedFromLong(((Number) value).longValue());
+            } else if (value instanceof Double doubleValue) {
+                return unsignedFromDouble(doubleValue);
+            } else if (value instanceof Float floatValue) {
+                // Not widened to a double, so that the message shows the float as it was sent.
+                if (hasDecimalPart(floatValue)) {
                     throw new IllegalArgumentException("Value \"" + value + "\" has a decimal part");
                 }
-                return parseUnsignedLong(v.longValue());
+                return unsignedFromLong(floatValue.longValue());
             } else if (value instanceof BigInteger bigIntegerValue) {
                 if (bigIntegerValue.compareTo(BIGINTEGER_2_64_MINUS_ONE) > 0 || bigIntegerValue.compareTo(BigInteger.ZERO) < 0) {
                     throw new IllegalArgumentException("Value [" + bigIntegerValue + "] is out of range for unsigned long");
@@ -931,21 +1140,45 @@ public class UnsignedLongFieldMapper extends FieldMapper {
             // throw exception for all other numeric types with decimal parts
             throw new IllegalArgumentException("For input string: [" + value + "].");
         } else {
-            final String stringValue = (value instanceof BytesRef) ? ((BytesRef) value).utf8ToString() : value.toString();
+            return unsignedFromString((value instanceof BytesRef) ? ((BytesRef) value).utf8ToString() : value.toString());
+        }
+    }
+
+    // The primitive parts of parseUnsignedLong(Object), which the columnar path calls without boxing.
+
+    private static long unsignedFromLong(long value) {
+        if (value < 0) {
+            throw new IllegalArgumentException("Value [" + value + "] is out of range for unsigned long.");
+        }
+        return value;
+    }
+
+    private static long unsignedFromDouble(double value) {
+        if (hasDecimalPart(value)) {
+            throw new IllegalArgumentException("Value \"" + value + "\" has a decimal part");
+        }
+        // The cast saturates as Double#longValue does.
+        return unsignedFromLong((long) value);
+    }
+
+    private static boolean hasDecimalPart(double value) {
+        return Double.compare(value, Math.floor(value)) != 0;
+    }
+
+    private static long unsignedFromString(String stringValue) {
+        try {
+            return Long.parseUnsignedLong(stringValue);
+        } catch (NumberFormatException ignored) {
+            final BigInteger bigInteger;
             try {
-                return Long.parseUnsignedLong(stringValue);
-            } catch (NumberFormatException ignored) {
-                final BigInteger bigInteger;
-                try {
-                    final BigDecimal bigDecimal = Numbers.newBigDecimal(stringValue);
-                    bigInteger = bigDecimal.toBigIntegerExact();
-                } catch (ArithmeticException e) {
-                    throw new IllegalArgumentException("Value \"" + stringValue + "\" has a decimal part");
-                } catch (NumberFormatException e) {
-                    throw new IllegalArgumentException("For input string: \"" + stringValue + "\"");
-                }
-                return parseUnsignedLong(bigInteger);
+                final BigDecimal bigDecimal = Numbers.newBigDecimal(stringValue);
+                bigInteger = bigDecimal.toBigIntegerExact();
+            } catch (ArithmeticException e) {
+                throw new IllegalArgumentException("Value \"" + stringValue + "\" has a decimal part");
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("For input string: \"" + stringValue + "\"");
             }
+            return parseUnsignedLong(bigInteger);
         }
     }
 

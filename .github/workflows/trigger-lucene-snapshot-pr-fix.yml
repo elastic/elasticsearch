@@ -12,13 +12,13 @@ permissions:
   pull-requests: write
 
 jobs:
-  trigger-lucene-snapshot-pr-fix:
-    name: Trigger Buildkite lucene snapshot PR fix
+  match:
+    name: Find lucene snapshot bot PR
     # elasticsearch-ci is only a context name. The Buildkite GitHub app publishes
     # the real umbrella status. The branch check is a prefilter: it skips a red
     # build whose tip is not on a lucene_snapshot* branch. A failure on
     # lucene_snapshot_11 itself, or on a manual PR from such a branch, still
-    # starts a runner. The next step looks up the PR and keeps only an
+    # starts a runner. This step looks up the PR and keeps only an
     # elasticsearchmachine work-branch PR.
     if: |
       github.repository == 'elastic/elasticsearch' &&
@@ -31,6 +31,12 @@ jobs:
       group: lucene-snapshot-pr-fix-${{ github.event.sha }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    outputs:
+      matched: ${{ steps.match.outputs.matched }}
+      number: ${{ steps.match.outputs.number }}
+      url: ${{ steps.match.outputs.url }}
+      title: ${{ steps.match.outputs.title }}
+      base: ${{ steps.match.outputs.base }}
     steps:
       - name: Find matching lucene_snapshot bot PR
         id: match
@@ -71,9 +77,20 @@ jobs:
             core.setOutput('title', pr.title);
             core.setOutput('base', pr.base.ref);
 
+  trigger:
+    name: Trigger Buildkite lucene snapshot PR fix
+    needs: match
+    if: needs.match.outputs.matched == 'true'
+    # The PR number is only known after the lookup above. Queue the check, the
+    # Buildkite dispatch, and the eyes reaction on that number so a second
+    # revision cannot pass the check before the first revision has marked the PR.
+    concurrency:
+      group: lucene-snapshot-pr-fix-pr-${{ needs.match.outputs.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
       - name: Check if a fix was already triggered
         id: check-processed
-        if: steps.match.outputs.matched == 'true'
         uses: actions/github-script@v7
         with:
           script: |
@@ -94,16 +111,16 @@ jobs:
             }
             core.setOutput('alreadyProcessed', alreadyReacted);
         env:
-          PR_NUMBER: ${{ steps.match.outputs.number }}
+          PR_NUMBER: ${{ needs.match.outputs.number }}
 
       - name: Trigger Buildkite pipeline
-        if: steps.match.outputs.matched == 'true' && steps.check-processed.outputs.alreadyProcessed != 'true'
+        if: steps.check-processed.outputs.alreadyProcessed != 'true'
         env:
           BUILDKITE_API_TOKEN: ${{ secrets.BUILDKITE_API_TOKEN }}
-          PR_URL: ${{ steps.match.outputs.url }}
-          PR_TITLE: ${{ steps.match.outputs.title }}
-          PR_NUMBER: ${{ steps.match.outputs.number }}
-          PR_BASE: ${{ steps.match.outputs.base }}
+          PR_URL: ${{ needs.match.outputs.url }}
+          PR_TITLE: ${{ needs.match.outputs.title }}
+          PR_NUMBER: ${{ needs.match.outputs.number }}
+          PR_BASE: ${{ needs.match.outputs.base }}
         run: |
           set -euo pipefail
 
@@ -131,7 +148,7 @@ jobs:
             --data "$BODY"
 
       - name: "Mark PR as processed (:eyes: reaction)"
-        if: steps.match.outputs.matched == 'true' && steps.check-processed.outputs.alreadyProcessed != 'true'
+        if: steps.check-processed.outputs.alreadyProcessed != 'true'
         uses: actions/github-script@v7
         with:
           script: |
@@ -144,4 +161,4 @@ jobs:
             });
             core.info(`Added :eyes: reaction to PR #${number}`);
         env:
-          PR_NUMBER: ${{ steps.match.outputs.number }}
+          PR_NUMBER: ${{ needs.match.outputs.number }}

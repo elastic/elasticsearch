@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Helper class for processing field data of any type, as provided by the {@link XContentParser}.
@@ -203,6 +204,21 @@ public final class XContentDataHelper {
      */
     static void writeMerged(XContentParserConfiguration parserConfig, XContentBuilder b, String fieldName, List<BytesRef> encodedParts)
         throws IOException {
+        writeMerged(() -> parserConfig, b, fieldName, encodedParts);
+    }
+
+    /**
+     * Like {@link #writeMerged(XContentParserConfiguration, XContentBuilder, String, List)}, but takes the configuration from a supplier
+     * that is only called for a part that is an object, as a plain value is written as it is. A configuration that filters can be costly
+     * to make, so the caller can avoid making it when there is no object to filter. The supplier should return the same configuration
+     * every time, as it is called once for each part that is an object.
+     */
+    static void writeMerged(
+        Supplier<XContentParserConfiguration> parserConfig,
+        XContentBuilder b,
+        String fieldName,
+        List<BytesRef> encodedParts
+    ) throws IOException {
         if (encodedParts.isEmpty()) {
             return;
         }
@@ -238,7 +254,7 @@ public final class XContentDataHelper {
                 try (
                     XContentParser parser = encodedXContentType.get()
                         .xContent()
-                        .createParser(parserConfig, encodedValue.bytes, encodedValue.offset + 1, encodedValue.length - 1)
+                        .createParser(parserConfig.get(), encodedValue.bytes, encodedValue.offset + 1, encodedValue.length - 1)
                 ) {
                     if ((parser.currentToken() == null) && (parser.nextToken() == null)) {
                         // the entire content is filtered by include/exclude rules

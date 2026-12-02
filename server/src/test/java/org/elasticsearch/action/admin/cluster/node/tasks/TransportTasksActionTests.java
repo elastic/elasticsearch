@@ -941,7 +941,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
 
     private CircuitBreakerService[] inFlightBreakerServices;
 
-    private HierarchyCircuitBreakerService[] setupNodesWithInFlightLimit() {
+    private HierarchyCircuitBreakerService[] setupNodesWithInFlightLimit() throws Exception {
         final Settings settings = Settings.builder()
             .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
             .put(HierarchyCircuitBreakerService.IN_FLIGHT_REQUESTS_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), IN_FLIGHT_LIMIT)
@@ -958,7 +958,16 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         });
         connectNodes(testNodes);
         inFlightBreakerServices = breakerServices;
+        awaitIdleBreakers(breakerServices);
         return breakerServices;
+    }
+
+    private static void awaitIdleBreakers(HierarchyCircuitBreakerService[] breakerServices) throws Exception {
+        assertBusy(() -> {
+            for (final HierarchyCircuitBreakerService breakerService : breakerServices) {
+                assertThat(breakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS).getUsed(), equalTo(0L));
+            }
+        });
     }
 
     private void respondWhen(BooleanSupplier ready, Runnable respond, Consumer<Exception> fail) {
@@ -1855,6 +1864,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         });
         inFlightBreakerServices = nodeBreakerServices;
         connectNodes(testNodes);
+        awaitIdleBreakers(breakerServices);
         final CountDownLatch blockedActionLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(blockedActionLatch);
         final TestTasksAction[] tasksActions = newTasksActions(2, bigReplyLength, 16);

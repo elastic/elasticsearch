@@ -239,6 +239,10 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
 
     public static final class GeoShapeWithDocValuesFieldType extends AbstractShapeGeometryFieldType<Geometry> implements GeoShapeQueryable {
 
+        /** Steps in degrees to which doc values quantize longitudes and latitudes. */
+        private static final double DOC_VALUES_LON_STEP = 360d / (1L << 32);
+        private static final double DOC_VALUES_LAT_STEP = 180d / (1L << 32);
+
         private final GeoFormatterFactory<Geometry> geoFormatterFactory;
         private final FieldValues<Geometry> scriptValues;
         private final boolean isSyntheticSource;
@@ -374,39 +378,25 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 && format.startsWith(SimpleVectorTileFormatter.MVT)
                 // Nested values are fetched with the doc id of the root document, which holds no doc values for the field
                 && context.nestedLookup().getNestedParent(name()) == null
-                && docValuesHavePixelPrecision(format)) {
+                // Without source the doc values are the only way to render the geometry, even if not at pixel precision
+                && (context.isSourceEnabled() == false || docValuesHavePixelPrecision(format))) {
                 // Vector tiles are rendered at pixel precision, so the quantized geometries in the doc values are good enough
                 return docValuesValueFetcher(getFormatter(format));
             }
             return super.valueFetcher(context, format);
         }
 
-        /**
-         * Doc values quantize longitudes to steps of 360 / 2^32 degrees, which span {@code 2^zoom * extent / 2^32} pixels.
-         * Latitudes are quantized to steps half as wide, but Mercator stretches them by {@code 1 / cos(lat)}, so they are
-         * bounded at the latitude closest to the pole that the tile, including its buffer, renders.
-         */
         private static boolean docValuesHavePixelPrecision(String format) {
             final int start = format.indexOf('(');
             if (start == -1 || format.endsWith(")") == false) {
                 // Let the source path report the invalid format
                 return false;
             }
-            final int[] params = SimpleVectorTileFormatter.parse(format.substring(start + 1, format.length() - 1));
-            final int z = params[0];
-            final int y = params[2];
-            final int extent = params[3];
-            final double buffer = (double) params[4] / extent;
-            final double tiles = 1L << z;
-            final double maxLat = Math.max(Math.abs(tileYToLat(y - buffer, tiles)), Math.abs(tileYToLat(y + 1 + buffer, tiles)));
-            final double lonStepPixels = tiles * extent / (1L << 32);
-            final double latStepPixels = lonStepPixels / (2 * Math.cos(Math.toRadians(maxLat)));
-            return Math.max(lonStepPixels, latStepPixels) <= 1;
-        }
-
-        private static double tileYToLat(double tileY, double tiles) {
-            final double clamped = Math.min(Math.max(tileY, 0), tiles);
-            return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * clamped / tiles))));
+            return SimpleVectorTileFormatter.hasPixelPrecision(
+                format.substring(start + 1, format.length() - 1),
+                DOC_VALUES_LON_STEP,
+                DOC_VALUES_LAT_STEP
+            );
         }
 
         private ValueFetcher docValuesValueFetcher(Function<List<Geometry>, List<Object>> formatter) {
@@ -436,8 +426,9 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                     try {
                         // geometries are already normalized
                         return formatter.apply(List.of(geometry));
-                    } catch (Exception e) {
-                        // Mirror fetching from source, which drops values that cannot be formatted
+                    } catch (IllegalArgumentException e) {
+                        // Geometries that cannot be rendered, e.g. out of the Mercator range, produce no features. Unlike fetching
+                        // from source they are not reported as ignored values, as there is no source value to report.
                         return List.of();
                     }
                 }

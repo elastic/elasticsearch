@@ -414,6 +414,16 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
         assertFetchesFromDocValues(fieldType, context, "mvt(17/0/0@4096)", true);
         assertFetchesFromDocValues(fieldType, context, "mvt(18/0/0@4096)", false);
         assertFetchesFromDocValues(fieldType, context, "mvt(20/0/0@4096)", false);
+        // The buffer widens a polar tile past ±85.05° of latitude
+        assertFetchesFromDocValues(fieldType, context, "mvt(17/65536/0@4096:50000000)", false);
+    }
+
+    public void testFetchVectorTileFromDocValuesWhenSourceIsDisabled() {
+        final MappedFieldType fieldType = docValuesVectorTileFieldType();
+        final SearchExecutionContext context = searchExecutionContext(NestedLookup.EMPTY);
+        when(context.isSourceEnabled()).thenReturn(false);
+        assertFetchesFromDocValues(fieldType, context, "mvt(21/0/1048576@4096)", true);
+        assertFetchesFromDocValues(fieldType, context, "mvt(20/0/0@4096)", true);
     }
 
     private static void assertFetchesFromDocValues(

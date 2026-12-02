@@ -105,7 +105,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     }
 
     /**
-     * Only LEGACY applies a time zone, so the range is read with it if there is one.
+     * The range is read with the time zone of the filter, and rounded like the range query rounds it.
      */
     public void testRangeWithTimeZone() {
         LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
@@ -113,9 +113,41 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
             .gte("2026-10-28T00:00:00")
             .lte("2026-10-29T22:00:00")
             .timeZone("+01:00");
-        // the range ends at 2026-10-29T21:00:00Z
-        Instant from = Instant.parse("2026-10-29T20:00:00Z");
+        // the range ends with the second that starts at 2026-10-29T21:00:00Z
+        Instant from = Instant.parse("2026-10-29T20:00:00.999Z");
         assertLimitedFrom(from, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, TimeRange.UNBOUNDED, NOW));
+        assertWarnings(WARNING);
+
+        // a date without a time ends at the end of that day in the time zone, 2024-05-10T22:59:59.999Z
+        QueryBuilder dates = QueryBuilders.rangeQuery("@timestamp").gte("2024-05-09").lte("2024-05-10").timeZone("+01:00");
+        assertLimitedFrom(
+            Instant.parse("2024-05-10T21:59:59.999Z"),
+            MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, dates, TimeRange.UNBOUNDED, NOW)
+        );
+        assertWarnings(WARNING);
+    }
+
+    /**
+     * A filter can set one end with a time zone and the other one without. Both ends count: here they are half an hour
+     * apart in the past, which reading only one of them would cap as if it ended now, or started before the cap.
+     */
+    public void testRangesWithAndWithoutTimeZone() {
+        LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
+        QueryBuilder requested = QueryBuilders.boolQuery()
+            .filter(QueryBuilders.rangeQuery("@timestamp").gte(Instant.parse("2024-05-10T00:00:00Z").toEpochMilli()))
+            .filter(QueryBuilders.rangeQuery("@timestamp").lte("2024-05-10T01:30:00").timeZone("+01:00"));
+        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, TimeRange.UNBOUNDED, NOW));
+    }
+
+    /**
+     * An upper end with a time zone is rounded up too. Read as the start of the day, it is before the start of the
+     * {@code WHERE}, and a range that looks empty is not capped although the query reads most of a day.
+     */
+    public void testWhereAndOneEndWithTimeZone() {
+        String query = "TS k8s | WHERE @timestamp >= \"2024-05-10T06:00:00Z\" | METRICS_INFO";
+        LogicalPlan plan = analyze(k8s(), query);
+        QueryBuilder until = QueryBuilders.rangeQuery("@timestamp").lte("2024-05-10").timeZone("+01:00");
+        assertLimitedFrom(Instant.parse("2024-05-10T21:59:59.999Z"), cap(plan, query, until));
         assertWarnings(WARNING);
     }
 

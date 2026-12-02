@@ -34,7 +34,6 @@ import org.elasticsearch.xpack.esql.session.QueryTimeRangeExtractor.TimeRange;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
-import java.util.function.LongSupplier;
 
 /**
  * Caps how far back {@code METRICS_INFO} and {@code TS_INFO} read, see {@link EsqlFlags#ESQL_METRICS_INFO_MAX_TIME_RANGE}.
@@ -93,18 +92,17 @@ final class MetricsInfoTimeRangeRewriter {
     /**
      * The time range of the request filter. An end that the filter leaves open is open here too, for the {@code WHERE} of the
      * query to set: the two can each carry one end of the time range.
+     * <p>
+     * The range is the one that the filter matches on the index, with its time zone and with an upper end such as a date
+     * without a time rounded up. An end that is read earlier than that moves the cap to before the data that the query reads,
+     * or makes the range look empty and so within the cap.
      */
     private static TimeRange requestedRange(@Nullable QueryBuilder requestFilter, Instant now) {
-        LongSupplier nowMillis = now::toEpochMilli;
         OpenTimestampBounds bounds = QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(
             requestFilter,
-            nowMillis,
-            BoundSemantics.RANGE_QUERY
+            now::toEpochMilli,
+            BoundSemantics.ZONED_RANGE_QUERY
         );
-        if (bounds == null) {
-            // retry with legacy semantic
-            bounds = QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(requestFilter, nowMillis, BoundSemantics.LEGACY);
-        }
         return bounds == null ? TimeRange.UNBOUNDED : TimeRange.of(bounds.start(), bounds.end());
     }
 

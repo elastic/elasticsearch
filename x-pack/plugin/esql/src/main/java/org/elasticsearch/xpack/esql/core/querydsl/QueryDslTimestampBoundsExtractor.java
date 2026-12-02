@@ -39,10 +39,14 @@ public final class QueryDslTimestampBoundsExtractor {
      * {@code time_zone} is applied. {@link #RANGE_QUERY} matches the Query DSL range rewrite used as the
      * row filter: {@code gte}/{@code lt} round down, {@code lte}/{@code gt} round up, and a clause
      * {@link #unsupportedRangeReason} would drop contributes no listing narrowing.
+     * {@link #ZONED_RANGE_QUERY} is the range query as an index runs it: it rounds like {@link #RANGE_QUERY} and applies a
+     * {@code time_zone} rather than leaving the clause out. It is for a caller that needs the range that the filter matches,
+     * which {@link #LEGACY} is short of on a rounded upper end and {@link #RANGE_QUERY} does not have for a zoned clause.
      */
     public enum BoundSemantics {
         LEGACY,
-        RANGE_QUERY
+        RANGE_QUERY,
+        ZONED_RANGE_QUERY
     }
 
     /**
@@ -172,7 +176,7 @@ public final class QueryDslTimestampBoundsExtractor {
         // RANGE_QUERY matches DateFieldMapper / the translator: a Number with no format (or epoch_millis)
         // is epoch millis. Stringifying would let "2024" parse as a year and listing would drop 1970 folders
         // the row filter still matches.
-        if (semantics == BoundSemantics.RANGE_QUERY && value instanceof Number n && isEpochMillisFormat(format)) {
+        if (semantics != BoundSemantics.LEGACY && value instanceof Number n && isEpochMillisFormat(format)) {
             return Instant.ofEpochMilli(n.longValue());
         }
         String stringValue = value.toString();
@@ -209,8 +213,8 @@ public final class QueryDslTimestampBoundsExtractor {
                 return;
             }
             foundTimestampRange = true;
-            boolean lowerRoundUp = semantics == BoundSemantics.RANGE_QUERY && range.includeLower() == false;
-            boolean upperRoundUp = semantics == BoundSemantics.RANGE_QUERY && range.includeUpper();
+            boolean lowerRoundUp = semantics != BoundSemantics.LEGACY && range.includeLower() == false;
+            boolean upperRoundUp = semantics != BoundSemantics.LEGACY && range.includeUpper();
             Instant lowerBound = parseInstant(range.from(), range.format(), range.timeZone(), nowSupplier, lowerRoundUp, semantics);
             if (range.from() != null && lowerBound == null) {
                 invalid = true;

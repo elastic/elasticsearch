@@ -278,6 +278,33 @@ public class QueryDslTimestampBoundsExtractorTests extends ESTestCase {
         assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY), nullValue());
     }
 
+    /**
+     * {@link BoundSemantics#ZONED_RANGE_QUERY} reads a clause with a time zone, which {@link BoundSemantics#RANGE_QUERY}
+     * leaves out, and rounds its upper end up, which {@link BoundSemantics#LEGACY} does not.
+     */
+    public void testZonedRangeQueryBounds() {
+        LongSupplier now = () -> 0L;
+        Instant start = Instant.parse("2024-12-31T23:00:00Z");
+        var zoned = new RangeQueryBuilder("@timestamp").gte("2025-01-01").lte("2025-01-02").timeZone("+01:00");
+
+        assertThat(QueryDslTimestampBoundsExtractor.extractTimestampBounds(zoned, now, BoundSemantics.RANGE_QUERY), nullValue());
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractTimestampBounds(zoned, now, BoundSemantics.LEGACY),
+            equalTo(new TimestampBounds(start, Instant.parse("2025-01-01T23:00:00Z")))
+        );
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractTimestampBounds(zoned, now, BoundSemantics.ZONED_RANGE_QUERY),
+            equalTo(new TimestampBounds(start, Instant.parse("2025-01-02T22:59:59.999999999Z")))
+        );
+
+        // Without a time zone it is RANGE_QUERY
+        var plain = new RangeQueryBuilder("@timestamp").gt("2025-01-01").lte("2025-01-02");
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractTimestampBounds(plain, now, BoundSemantics.ZONED_RANGE_QUERY),
+            equalTo(QueryDslTimestampBoundsExtractor.extractTimestampBounds(plain, now, BoundSemantics.RANGE_QUERY))
+        );
+    }
+
     public void testExtractTimestampBoundsReturnsNullForUnparseableValue() {
         var filter = new RangeQueryBuilder("@timestamp").format("strict_date_optional_time").gte("not-a-date").lte("also-not-a-date");
 

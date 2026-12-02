@@ -61,9 +61,21 @@ The following table compares the available strategies:
 
 ### How `first_file_wins` handles type mismatches [first-file-wins-type-mismatches]
 
-A type mismatch in a later Parquet file doesn't fail the query. If a column's type can't be read as the type from the first file, that column contains null values for the file, and the response includes a warning. The [`error_mode`](esql-data-federation-dataset-settings.md#error-mode) setting doesn't control this case.
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` If a column in a later Parquet file has a different type that can be converted to the query's type, such as a 64-bit integer where the first file has a 32-bit integer, each value is converted. If a value can't be converted, [`error_mode`](esql-data-federation-dataset-settings.md#error-mode) decides what happens, and only when a query reads the column:
 
-{applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` If the column is [declared in `mappings`](#declare-a-schema-explicitly), `error_mode` decides instead, and only when a query reads the column:
+- `fail_fast` (default): The query fails, naming the column and the value.
+- `null_field`: That value is null, and the response includes a warning.
+- `skip_row`: That row is dropped and counted as a malformed row against [`max_errors`](esql-data-federation-dataset-settings.md#max-errors) and [`max_error_ratio`](esql-data-federation-dataset-settings.md#max-error-ratio).
+
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` If a column's type in a later Parquet file can't be converted to the query's type at all, `error_mode` applies to the whole file rather than to each value:
+
+- `fail_fast` (default): The query fails.
+- `null_field`: The column contains null values for that file, and the response includes a warning.
+- `skip_row`: All rows of that file are skipped. Each counts as a malformed row, so the file exceeds any nonzero `max_error_ratio` below `1.0`, and a large file can exceed a small `max_errors`.
+
+{applies_to}`stack: experimental =9.5, preview =9.6` A type mismatch in a later Parquet file doesn't fail the query. If a column's type can't be read as the type from the first file, that column contains null values for the file, and the response includes a warning. The [`error_mode`](esql-data-federation-dataset-settings.md#error-mode) setting doesn't control this case.
+
+{applies_to}`stack: preview =9.6` If the column is [declared in `mappings`](#declare-a-schema-explicitly), `error_mode` decides instead, and only when a query reads the column:
 
 - `fail_fast`: The query fails.
 - `null_field`: The column contains null values for that file, and the response includes a warning.
@@ -255,3 +267,22 @@ When a declared column can't be found, it reads as null for each file that lacks
 For Parquet, a declared type must match the file's type or be one it can be converted to. An incompatible type makes the query fail. With `dynamic: false`, this check uses one file. With `dynamic: true`, it uses the merged schema.
 
 {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` If another file has a type that can't be read as the declared type, [`error_mode`](esql-data-federation-dataset-settings.md#error-mode) decides, as described in [How `first_file_wins` handles type mismatches](#first-file-wins-type-mismatches). With `dynamic: true` and `schema_resolution` set to `union_by_name`, the types of every file are known when the query is planned, so `fail_fast` fails the query then, whether or not the query reads the column.
+
+## Schema width limits [schema-width-limits]
+```{applies_to}
+stack: preview 9.6+
+serverless: preview
+```
+
+The [`schema_max_fields`](esql-data-federation-dataset-settings.md#csv-schema-max-fields) dataset setting, and the `esql.external.schema_max_fields` [cluster setting](esql-data-federation-cluster-settings.md#esql-external-schema-max-fields) that sets its default, limit how many fields or columns a schema can have. If a file's schema exceeds the limit, the query fails with an HTTP 400 error.
+
+The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. With `dynamic: true`, each file's inferred schema is held to the limit as well.
+
+{applies_to}`stack: preview 9.7+` Under `first_file_wins`, only the first file is checked against the limit. Later files are read with the first file's schema even if they have more columns or fields than the limit.
+
+With a declared schema, a Parquet file with more than 100,000 columns, the highest value the limit accepts, can still fail the query whatever the limit is set to, because the planner reads the file's footer to check the declared types.
+
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` CSV, TSV, and NDJSON files wider than 100,000 columns or fields can also fail the query whatever the limit is set to:
+
+- **CSV and TSV:** A file whose header names more than 100,000 columns, or a gzip- or zstd-compressed file whose sample is wider than that.
+- **NDJSON:** A file compressed with gzip or zstd that has more than 100,000 fields.

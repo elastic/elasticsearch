@@ -4848,6 +4848,15 @@ public class EsqlCapabilities {
         FIX_DERIVED_EXTERNAL_GROUPING_MULTIVALUE,
 
         /**
+         * A column whose file type differs from the type the query reads it as is converted value by value, whether or
+         * not the dataset declared that column. Older nodes converted only declared columns and replaced an undeclared
+         * one with nulls for its whole length, plus a warning. The read now follows {@code error_mode} for every column,
+         * and the refusal text names the type the query uses rather than a declared type. Used to gate the external
+         * csv-spec tests asserting the converted values and the new text, which such nodes still fail.
+         */
+        EXTERNAL_SOURCE_CONVERTS_UNDECLARED_COLUMNS,
+
+        /**
          * A Parquet column declared {@code date} is read as epoch milliseconds unless the file column itself carries
          * the {@code DATE} annotation, whose values are day counts. Older nodes scaled every physical {@code INT32}
          * by 86,400,000 -- so a {@code uint32} or {@code TIME(MILLIS)} column read as an instant hundreds of years

@@ -1,0 +1,35 @@
+pr: 161930
+summary: External dataset columns that can't be read as the query's type now follow `error_mode` instead of returning nulls, so queries can fail by default
+area: ES|QL
+type: bug
+issues: []
+breaking:
+  area: ES|QL
+  title: An external dataset column that cannot be read now follows the error mode
+  details: >-
+    A column whose type in a file cannot be read as the type a query uses was previously returned
+    as nulls for its whole length, under every error mode, unless the dataset declared that
+    column's type. It now follows the mode that was asked for. Under the default `fail_fast` the
+    query fails naming the column and the file, where it previously returned a column of nulls and
+    a warning. Under `skip_row` the file's rows are dropped, and under `null_field` the column is
+    nulled as before. Separately, a column whose values the query's type can hold is now converted
+    per value rather than nulled, so queries that returned nulls for a widened or narrowed column
+    now return its values. Separately again, `esql.external.schema_max_fields` and a dataset's
+    `schema_max_fields` now limit the schema a query reads with, rather than every file's width.
+    When that schema is already fixed, by `mappings` or by the first file under `first_file_wins`,
+    a later file is read with it even if the file has more columns than the limit, where under
+    `first_file_wins` that file was refused.
+  impact: >-
+    Queries over external datasets whose files disagree with the query's column types, or whose
+    files drift from the first file under `first_file_wins` schema resolution, may now fail where
+    they returned nulls and a warning. Setting the dataset's `error_mode` to `null_field` keeps the
+    previous null-filling behavior. A Parquet column the query reads as `date` from a file that
+    stores it as a plain 64-bit integer is now read as epoch milliseconds, where it was null unless
+    the dataset declared the column, so a
+    file storing epoch seconds there reads as dates in January 1970. A CSV, TSV, or NDJSON file with more columns than
+    `esql.external.schema_max_fields` allows, reached under `first_file_wins` behind a narrower
+    first file, is now read rather than refused. In the other direction, a dataset that declares
+    its columns over a CSV or TSV file whose header has more columns than
+    `esql.external.schema_max_fields` can be set to (100,000) is now refused, where the header it
+    read was previously unlimited. Affects deployments where ES|QL Data Federation is enabled.
+  notable: false

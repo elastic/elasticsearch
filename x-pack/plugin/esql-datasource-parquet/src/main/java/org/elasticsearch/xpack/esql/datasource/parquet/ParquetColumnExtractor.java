@@ -272,7 +272,7 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                 // what the eager scan hands them. Retyping every admissible pair here puts this route on that one
                 // decision instead of a second copy of it, and leaves nothing for the stitched block to coerce.
                 DataType target = targetTypes == null ? null : targetTypes[c];
-                if (target != null && target != infos[c].esqlType() && coercionAdmissible(infos[c].esqlType(), target, columnNames[c])) {
+                if (target != null && target != infos[c].esqlType() && coercionAdmissible(infos[c].esqlType(), target)) {
                     infos[c] = infos[c].targetTyped(target, reader.declaredDateFormatterFor(columnNames[c]));
                 }
             }
@@ -908,13 +908,13 @@ final class ParquetColumnExtractor implements ColumnExtractor {
     }
 
     /**
-     * Mirrors {@code validatePlannerTypesAgainstFile}: the narrowing {@link DeclaredTypeCoercions#supports} admits
-     * is licensed only for a DECLARED column, so an inferred narrowing null-fills instead. {@code columnName} is
-     * the physical name.
+     * Whether this file's column can be converted to the query's type at all: {@link DeclaredTypeCoercions#supports},
+     * the same question {@code validatePlannerTypesAgainstFile} asks on the eager scan, for every column. A column
+     * must read the same whether or not its extraction was deferred. A column the query carries no type for
+     * ({@code NULL} or {@code UNSUPPORTED}) is not admissible: both eager validations skip it and read it as null.
      */
-    private boolean coercionAdmissible(DataType fileType, DataType target, String columnName) {
-        return DeclaredTypeCoercions.supports(fileType, target)
-            && (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(target, fileType) || reader.isDeclaredTypeColumn(columnName));
+    private static boolean coercionAdmissible(DataType fileType, DataType target) {
+        return target != DataType.NULL && target != DataType.UNSUPPORTED && DeclaredTypeCoercions.supports(fileType, target);
     }
 
     /**
@@ -934,7 +934,7 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         try {
             // Inside the try: the caller has already cleared its slot, so an AssertionError thrown before the
             // finally below would leak `physical` and contradict this method's "always consumes" contract.
-            assert coercionAdmissible(fileType, target, columnName) == false
+            assert coercionAdmissible(fileType, target) == false
                 : "admissible pair ["
                     + fileType.typeName()
                     + " -> "
@@ -942,20 +942,21 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                     + "] on column ["
                     + columnName
                     + "] reached the null-fill sink; extract retypes every admissible pair, so the decode loops own it";
-            if (reader.isDeclaredTypeColumn(columnName)) {
-                // A declared column follows the policy, as on the eager scan; skip_row never defers extraction
-                // for a declared read, so a live sink here means null_field.
-                DeclaredTypeCoercions.onUncoercibleColumn(
-                    columnName,
-                    messageLocation,
-                    fileType,
-                    target,
-                    castBlockWarnings() == null ? null : uncoercibleColumnWarnings()
-                );
-            } else {
-                // Once per column: every deferred batch rediscovers the same file-level mismatch.
-                uncoercibleColumnWarnings().addOnce(DeclaredTypeCoercions.uncoercibleColumnDetail(columnName, fileType, target));
+            // A column the query carries no type for is not a conversion failure: the eager scan reads it as null
+            // with no warning, and a deferred read of the same column has to as well.
+            if (target == DataType.NULL || target == DataType.UNSUPPORTED) {
+                return factory.newConstantNullBlock(count);
             }
+            // A typed pair nothing can convert follows the read's policy: fail_fast fails the read (the sink is
+            // null), and any other mode reads the column as null under the eager scan's summary. A read that drops
+            // rows cannot drop them here - the positions were chosen before extraction - so it nulls instead.
+            DeclaredTypeCoercions.onUncoercibleColumn(
+                columnName,
+                messageLocation,
+                fileType,
+                target,
+                castBlockWarnings() == null ? null : uncoercibleColumnWarnings()
+            );
             return factory.newConstantNullBlock(count);
         } finally {
             physical.close();
@@ -1026,10 +1027,10 @@ final class ParquetColumnExtractor implements ColumnExtractor {
     /**
      * The per-value coercion-failure sink handed to {@code castBlock}, or {@code null} under
      * {@code fail_fast} so the failure propagates — identical to the eager iterators'
-     * policy-aware {@code coercionWarnings()}. Its being {@code null} also fails a declared column the
-     * file cannot supply at all ({@link #nullFillUncoercible}) under {@code fail_fast}, exactly as the eager
-     * per-file validation does; otherwise that column, and the same fallback for an inferred column
-     * (which widens or nulls under every policy), report on {@link #uncoercibleColumnWarnings()}.
+     * policy-aware {@code coercionWarnings()}. Its being {@code null} also fails a column the file cannot
+     * supply at all ({@link #nullFillUncoercible}) under {@code fail_fast}, exactly as the eager per-file
+     * validation does; otherwise that column reports on {@link #uncoercibleColumnWarnings()}. Which
+     * columns reach that fallback is decided by the type pair, not by who typed the column.
      */
     @Nullable
     private SkipWarnings castBlockWarnings() {

@@ -93,8 +93,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withBlockFactory", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withSchemaSampleShare", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
-        Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -280,7 +279,6 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withSchemaSampleShare" -> List.<Object[]>of(new Object[] { 8 });
             case "withSchemaSampleBytes" -> List.<Object[]>of(new Object[] { 4096L });
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
-            case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

@@ -96,6 +96,8 @@ public class HashJoin extends Join implements SortPreserving {
 
     /**
      * The command a hash join runs.
+     * <p>
+     * Serialized by ordinal: add new entries only at the end, and never reorder or remove one.
      */
     public enum Kind {
         /**

@@ -1696,18 +1696,15 @@ public class EsqlSession {
                     plannerSettings.intermediateLocalRelationMaxSize()
                 );
             }
-        } else if (firstJoin instanceof HashJoin) {
+        } else if (firstJoin instanceof HashJoin hashJoin) {
             HashJoin.LogicalPlanTuple subPlans = HashJoin.firstSubPlan(mainPlan, subPlansResults);
             if (subPlans != null) {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.subPlan(), result -> {
-                    // The join may run on the data nodes, so its build side's data is sent along with it.
-                    LocalRelation resultWrapper = resultToPlan(
-                        subPlans.subPlan().source(),
-                        result,
-                        sendableBlockFactory(blockFactory),
-                        true
-                    );
+                    // A join that may run on the data nodes sends its build side's data along with it.
+                    LocalRelation resultWrapper = hashJoin.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR
+                        ? resultToPlan(subPlans.subPlan().source(), result)
+                        : resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory(blockFactory), true);
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return HashJoin.newMainPlan(mainPlan, subPlans, resultWrapper);

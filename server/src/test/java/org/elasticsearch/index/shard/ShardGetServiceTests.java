@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.VersionType;
@@ -29,6 +30,7 @@ import org.elasticsearch.index.get.GetStats;
 import org.elasticsearch.index.get.ShardGetService;
 import org.elasticsearch.index.mapper.InferenceMetadataFieldsMapper;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
+import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.lookup.SourceFilter;
@@ -460,6 +462,73 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertTrue(testGet2.getFields().containsKey("foo"));
         assertEquals(expectedFooVal, testGet2.getFields().get("foo").getValue());
         assertEquals(translogInMemorySegmentCountExpected, translogInMemorySegmentCount.getAsLong());
+
+        closeShards(primary);
+    }
+
+    public void testGetFromTranslogWithColumnarStoredSourceAndNestedField() throws IOException {
+        Settings settings = indexSettings(IndexVersion.current(), 1, 1).put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
+            .build();
+        IndexMetadata metadata = IndexMetadata.builder("test").putMapping("""
+            {
+              "properties": {
+                "id": { "type": "keyword" },
+                "comments": {
+                  "type": "nested",
+                  "properties": {
+                    "author": { "type": "keyword" },
+                    "votes": { "type": "long" }
+                  }
+                }
+              }
+            }""").settings(settings).primaryTerm(0, 1).build();
+        // An identity wrapper (null gets randomized) keeps the leaf a SequentialStoredFieldsLeafReader, which the nested loader requires
+        IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, reader -> reader);
+        recoverShardFromStore(primary);
+        LongSupplier translogInMemorySegmentCount = ((InternalEngine) primary.getEngine()).translogInMemorySegmentsCount::get;
+
+        // the first realtime get refreshes and starts to track translog locations
+        indexDoc(primary, "test", "0", """
+            {"id":"post-0"}""");
+        assertTrue(getForUpdate(primary, "0", UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM).isExists());
+        assertEquals(0, translogInMemorySegmentCount.getAsLong());
+
+        String[] ids = { "1", "2", "3" };
+        indexDoc(primary, "test", "1", """
+            {"id":"post-1","comments":[{"author":"alice","votes":3},{"author":"bob","votes":1}]}""");
+        indexDoc(primary, "test", "2", """
+            {"id":"post-2","comments":[{"author":"carol","votes":5}]}""");
+        indexDoc(primary, "test", "3", """
+            {"id":"post-3"}""");
+        assertTrue(primary.getEngine().refreshNeeded());
+
+        String[] fromTranslog = new String[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            GetResult get = getForUpdate(primary, ids[i], UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM);
+            assertTrue(get.isExists());
+            fromTranslog[i] = get.sourceRef().utf8ToString();
+        }
+        assertEquals(ids.length, translogInMemorySegmentCount.getAsLong());
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
+            assertEquals(1, searcher.getIndexReader().numDocs()); // we read from the translog
+        }
+        assertEquals("""
+            {"comments":[{"author":"alice","votes":3},{"author":"bob","votes":1}],"id":"post-1"}""", fromTranslog[0]);
+        assertEquals("""
+            {"comments":{"author":"carol","votes":5},"id":"post-2"}""", fromTranslog[1]);
+        assertEquals("""
+            {"id":"post-3"}""", fromTranslog[2]);
+
+        primary.getEngine().refresh("test");
+        for (int i = 0; i < ids.length; i++) {
+            GetResult get = getForUpdate(primary, ids[i], UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM);
+            assertEquals(fromTranslog[i], get.sourceRef().utf8ToString());
+        }
+        assertEquals(ids.length, translogInMemorySegmentCount.getAsLong());
 
         closeShards(primary);
     }

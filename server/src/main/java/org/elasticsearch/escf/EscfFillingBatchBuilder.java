@@ -1,21 +1,18 @@
 /*
  * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
- * or more contributor license agreements. Licensed under the Elastic License
- * 2.0; you may not use this file except in compliance with the Elastic License
- * 2.0.
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.xpack.oteldata.otlp.docbuilder;
-
-import com.google.protobuf.ByteString;
+package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
-import org.elasticsearch.escf.EscfBatch;
-import org.elasticsearch.escf.EscfColumnBuilder;
-import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.xcontent.XContentString;
@@ -26,12 +23,13 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Shared infrastructure for building a single-partition {@link EscfBatch} from OTLP data whose document
- * layout is known upfront. A domain-specific alternative to the generic
- * {@link org.elasticsearch.escf.EscfBatchBuilder}: rather than discovering the schema one field at a time via
- * name-based {@code startObject}/{@code endObject} calls, subclasses declare their fixed object and leaf
- * fields once (see {@link #objectField}, {@link #leafField}, {@link #lazyLeafField}) and then write values by
- * their resolved column index. This class carries no knowledge of any particular schema.
+ * Builds a single-partition {@link EscfBatch} for callers that know their document layout upfront, such as
+ * ingest endpoints that translate a protocol (OTLP, Prometheus remote write, ...) into documents. An alternative
+ * to {@link EscfBatchBuilder} for such callers: rather than discovering the schema one field at a time via
+ * name-based {@code startObject}/{@code endObject} calls, the caller declares its object and leaf fields once
+ * (see {@link #objectField}, {@link #leafField}, {@link #lazyLeafField}) and then writes values by their
+ * resolved column index. This class carries no knowledge of any particular schema; callers wrap an instance
+ * and translate their domain model into column writes.
  *
  * <p>There is no intermediate row buffer: every {@code xxxField(colIdx, value)} writer writes straight into
  * the target column's {@link EscfColumnBuilder}. A column that a given row skips simply falls behind;
@@ -51,20 +49,20 @@ import java.util.function.Consumer;
  * that tombstones the partially-written row instead, so a single failed row doesn't force discarding the rest
  * of an otherwise-good batch.
  *
- * <p><b>Bulk writes:</b> a caller that knows a value is shared by many consecutive rows (e.g. a resource
- * attribute repeated for every data-point group under the same resource) marks the start of the range with
+ * <p><b>Fills:</b> a caller that knows a value is shared by many consecutive rows (e.g. an attribute of a
+ * common parent entity that is repeated in every document derived from it) marks the start of the range with
  * {@link #prepareFill()}, commits the rows without that value, and then writes it once for the whole range with
- * the {@code fillX} writers (see {@link #fillLong}).
+ * the {@code fillX} writers (see {@link #fillLong}). This is what gives the builder its name.
  */
-public abstract class AbstractOTLPBatchBuilder implements Releasable {
+public final class EscfFillingBatchBuilder implements Releasable {
 
     private static final int INITIAL_LEAF_CAPACITY = 32;
 
     /** Parent index of top-level fields. */
-    protected static final int ROOT = 0;
+    public static final int ROOT = 0;
 
     /** Sentinel for a {@link #lazyLeafField} that hasn't been registered on this builder yet. */
-    protected static final int NOT_REGISTERED = -1;
+    public static final int NOT_REGISTERED = -1;
 
     private final SourceSchema schema = new SourceSchema();
     private final Recycler<BytesRef> recycler;
@@ -73,7 +71,8 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
     private int docCount;
     private boolean built;
 
-    protected AbstractOTLPBatchBuilder(Recycler<BytesRef> recycler) {
+    /** Creates a builder using {@code recycler} to back column byte buffers. */
+    public EscfFillingBatchBuilder(Recycler<BytesRef> recycler) {
         this.recycler = recycler;
     }
 
@@ -82,17 +81,17 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
     // -------------------------------------------------------------------------
 
     /** Registers (or reuses) the object field {@code name} under {@code parentIdx} and returns its index. */
-    protected final int objectField(String name, int parentIdx) {
+    public int objectField(String name, int parentIdx) {
         return schema.appendNonLeaf(name, parentIdx);
     }
 
     /** Registers (or reuses) the leaf field {@code name} under {@code parentIdx} and returns its column index. */
-    protected final int leafField(String name, int parentIdx) {
+    public int leafField(String name, int parentIdx) {
         return schema.appendLeaf(name, parentIdx);
     }
 
     /** Returns the sub-schema of {@code name} under {@code parentIdx}, see {@link SourceSchema#getSubSchema}. */
-    protected final <T> T getSubSchema(int parentIdx, String name, SourceSchema.SubSchemaFactory<T> factory) {
+    public <T> T getSubSchema(int parentIdx, String name, SourceSchema.SubSchemaFactory<T> factory) {
         return schema.getSubSchema(parentIdx, name, factory);
     }
 
@@ -102,7 +101,7 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * calls skip the schema lookup. Use for optional fields that are absent far more often than not, so
      * batches that never write them don't carry an all-absent column.
      */
-    protected final int lazyLeafField(int cached, String name, int parentIdx) {
+    public int lazyLeafField(int cached, String name, int parentIdx) {
         return cached != NOT_REGISTERED ? cached : schema.appendLeaf(name, parentIdx);
     }
 
@@ -115,12 +114,12 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * per row, after every field write for that row has succeeded. There is no {@code beginRow()}: writes go
      * directly into the column builders, so there's no per-row state to set up or flush.
      */
-    public final int commitRow() {
+    public int commitRow() {
         return docCount++;
     }
 
     /** Returns the number of rows committed so far. */
-    public final int docCount() {
+    public int docCount() {
         return docCount;
     }
 
@@ -128,7 +127,7 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * Finalizes all column builders and returns the resulting {@link EscfBatch}. The batch owns the column
      * buffers; close it to release them. Calling this twice is an error.
      */
-    public final EscfBatch build() {
+    public EscfBatch build() {
         if (built) {
             throw new IllegalStateException("build() already called");
         }
@@ -139,10 +138,10 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
         }
         built = true;
         // Each column owns its recycler-backed buffers; the batch releases them all on close.
-        return EscfBatch.of(schema, docCount, columns, Releasables.wrap(columns));
+        return new EscfBatch(schema, docCount, columns, Releasables.wrap(columns));
     }
 
-    /** Releases all unbuilt column builders, freeing their recycler-backed buffers. */
+    /** Releases all unbuilt column builders, freeing their recycler-backed buffers. A no-op after {@link #build()}. */
     @Override
     public void close() {
         if (built == false) {
@@ -155,32 +154,28 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
     // -------------------------------------------------------------------------
 
     /** Writes a long value at {@code colIdx}. */
-    public final void longField(int colIdx, long value) {
+    public void longField(int colIdx, long value) {
         catchUp(colIdx, docCount).addLong(value);
     }
 
     /** Writes a double value at {@code colIdx}. */
-    public final void doubleField(int colIdx, double value) {
+    public void doubleField(int colIdx, double value) {
         catchUp(colIdx, docCount).addDouble(value);
     }
 
     /** Writes a boolean value at {@code colIdx}. */
-    public final void booleanField(int colIdx, boolean value) {
+    public void booleanField(int colIdx, boolean value) {
         catchUp(colIdx, docCount).addBoolean(value);
     }
 
     /** Writes a UTF-8 string value at {@code colIdx} from a raw byte slice. */
-    public final void stringField(int colIdx, byte[] bytes, int offset, int length) {
+    public void stringField(int colIdx, byte[] bytes, int offset, int length) {
         catchUp(colIdx, docCount).addString(new XContentString.UTF8Bytes(bytes, offset, length));
     }
 
-    public final void stringField(int colIdx, String value) {
+    /** Writes a string value at {@code colIdx}. */
+    public void stringField(int colIdx, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        stringField(colIdx, bytes, 0, bytes.length);
-    }
-
-    public final void stringField(int colIdx, ByteString value) {
-        byte[] bytes = value.toByteArray();
         stringField(colIdx, bytes, 0, bytes.length);
     }
 
@@ -189,10 +184,10 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * {@link SourceBatchEncodeHelper#packAccumulatedElements}. An array whose elements share one fixed kind is
      * decoded into a columnar child; anything heterogeneous or nested stays inline on a union column.
      */
-    public final void arrayField(int colIdx, SourceBatchEncodeHelper.PackedArray array) {
+    public void arrayField(int colIdx, SourceBatchEncodeHelper.PackedArray array) {
         // Packed rather than streamed through EscfColumnBuilder#beginArray/appendX/endArray: the streaming API
-        // cannot append a boolean or a null element, and OTLP arrays can contain both.
-        // TODO: we should probably extend COlumnBuilder.beginArray() / endArray() to properly work with bools and nulls
+        // cannot append a boolean or a null element.
+        // TODO: we should probably extend EscfColumnBuilder.beginArray() / endArray() to properly work with bools and nulls
         catchUp(colIdx, docCount).addArray(array.arrayType(), array.packed());
     }
 
@@ -203,30 +198,29 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
     /**
      * Marks the start of a fill range and returns the marker to pass as {@code fillFrom} to the {@code fillX}
      * writers. Every row committed after this call, up to the moment a {@code fillX} writer is called, is part of
-     * the range. Use for values shared by many consecutive rows (e.g. resource attributes repeated for every
-     * data-point group under the same resource): the value is encoded once and repeated at the byte level instead
-     * of being re-encoded for every row.
+     * the range. Use for values shared by many consecutive rows: the value is encoded once and repeated at the byte
+     * level instead of being re-encoded for every row.
      *
      * <p>A filled column must not be written by any row of the range through the per-row {@code xxxField}
      * writers, and the fill must happen between rows, never while a row is partially written: either shows up as
      * a duplicate field.
      */
-    public final int prepareFill() {
+    public int prepareFill() {
         return docCount;
     }
 
     /** Writes {@code value} at {@code colIdx} for every row committed since {@code fillFrom}, see {@link #prepareFill}. */
-    public final void fillLong(int colIdx, long value, int fillFrom) {
+    public void fillLong(int colIdx, long value, int fillFrom) {
         fillValue(colIdx, fillFrom, colBuilder -> colBuilder.addLong(value));
     }
 
     /** Writes {@code value} at {@code colIdx} for every row committed since {@code fillFrom}, see {@link #prepareFill}. */
-    public final void fillDouble(int colIdx, double value, int fillFrom) {
+    public void fillDouble(int colIdx, double value, int fillFrom) {
         fillValue(colIdx, fillFrom, colBuilder -> colBuilder.addDouble(value));
     }
 
     /** Writes {@code value} at {@code colIdx} for every row committed since {@code fillFrom}, see {@link #prepareFill}. */
-    public final void fillBoolean(int colIdx, boolean value, int fillFrom) {
+    public void fillBoolean(int colIdx, boolean value, int fillFrom) {
         fillValue(colIdx, fillFrom, colBuilder -> colBuilder.addBoolean(value));
     }
 
@@ -234,19 +228,13 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * Writes a UTF-8 string from a raw byte slice at {@code colIdx} for every row committed since {@code fillFrom},
      * see {@link #prepareFill}.
      */
-    public final void fillString(int colIdx, byte[] bytes, int offset, int length, int fillFrom) {
+    public void fillString(int colIdx, byte[] bytes, int offset, int length, int fillFrom) {
         fillValue(colIdx, fillFrom, colBuilder -> colBuilder.addString(new XContentString.UTF8Bytes(bytes, offset, length)));
     }
 
     /** Writes {@code value} at {@code colIdx} for every row committed since {@code fillFrom}, see {@link #prepareFill}. */
-    public final void fillString(int colIdx, String value, int fillFrom) {
+    public void fillString(int colIdx, String value, int fillFrom) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        fillString(colIdx, bytes, 0, bytes.length, fillFrom);
-    }
-
-    /** Writes {@code value} at {@code colIdx} for every row committed since {@code fillFrom}, see {@link #prepareFill}. */
-    public final void fillString(int colIdx, ByteString value, int fillFrom) {
-        byte[] bytes = value.toByteArray();
         fillString(colIdx, bytes, 0, bytes.length, fillFrom);
     }
 
@@ -254,7 +242,7 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * Writes a packed inline array at {@code colIdx} for every row committed since {@code fillFrom}, see
      * {@link #prepareFill} and {@link #arrayField}.
      */
-    public final void fillArray(int colIdx, SourceBatchEncodeHelper.PackedArray array, int fillFrom) {
+    public void fillArray(int colIdx, SourceBatchEncodeHelper.PackedArray array, int fillFrom) {
         fillValue(colIdx, fillFrom, colBuilder -> colBuilder.addArray(array.arrayType(), array.packed()));
     }
 
@@ -263,7 +251,7 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * The fill counterpart of {@link #hasValue}, for fills whose field name comes from the payload. Always
      * {@code false} for an empty range, since filling one writes nothing.
      */
-    public final boolean isFilled(int colIdx, int fillFrom) {
+    public boolean isFilled(int colIdx, int fillFrom) {
         return colIdx < builders.size() && builders.get(colIdx).nextAppendRow() > fillFrom;
     }
 
@@ -284,7 +272,7 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * may be open at the same time, but each must be closed with {@link EscfColumnBuilder#endArray} before the
      * column is written again or the batch is built.
      */
-    public final EscfColumnBuilder beginArray(int colIdx) {
+    public EscfColumnBuilder beginArray(int colIdx) {
         EscfColumnBuilder builder = catchUp(colIdx, docCount);
         builder.beginArray(docCount);
         return builder;
@@ -295,7 +283,7 @@ public abstract class AbstractOTLPBatchBuilder implements Releasable {
      * Callers writing fields whose name comes from the payload (e.g. attribute keys) use this to skip
      * duplicates, which a column can't represent.
      */
-    public final boolean hasValue(int colIdx) {
+    public boolean hasValue(int colIdx) {
         return colIdx < builders.size() && builders.get(colIdx).nextAppendRow() > docCount;
     }
 

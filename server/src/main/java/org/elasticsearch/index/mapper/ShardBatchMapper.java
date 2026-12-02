@@ -70,13 +70,16 @@ public final class ShardBatchMapper {
      * Result of {@link #resolveMappers(SourceSchema, MappingLookup, IndexSettings)}.
      *
      * <p>{@code columnMappers} holds one entry per schema leaf; a {@code null} entry means the column is
-     * silently ignored (nearest parent has {@code dynamic=false}) or the leaf is owned by a group mapper
-     * and will be dispatched via {@code columnGroups} instead.
+     * silently ignored (nearest parent has {@code dynamic=false}, or no document of the batch has a value in it) or the leaf is
+     * owned by a group mapper and will be dispatched via {@code columnGroups} instead.
      *
      * <p>{@code columnGroups} holds one entry per group mapper (e.g. {@code flattened}), ordered by the
      * first schema leaf that mapped to that group.
+     *
+     * <p>{@code leafHasValues} tells for each schema leaf whether a document of the batch has a value in it. A {@code nullability=false}
+     * field without such a leaf gets no mapper, so {@link #mapColumnBatch} does its check.
      */
-    public record BatchMapperResolution(FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups) {}
+    public record BatchMapperResolution(FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups, boolean[] leafHasValues) {}
 
     /**
      * Resolve each schema leaf to a {@link FieldMapper}. Returns {@code null} if any scenario
@@ -87,7 +90,12 @@ public final class ShardBatchMapper {
         ColumnSupport columnSupport = batch instanceof EscfBatch escf
             ? (mapper, leaf) -> mapper.supportsColumnKind(escf.column(leaf).kind())
             : (mapper, leaf) -> true;
-        return resolveMappers(batch.schema(), lookup, indexSettings, batch::isEmptyObjectColumn, columnSupport);
+        return resolveMappers(batch.schema(), lookup, indexSettings, batch::isEmptyObjectColumn, hasValues(batch), columnSupport);
+    }
+
+    /** Whether the column of a schema leaf has a value in at least one document of {@code batch}. */
+    private static IntPredicate hasValues(SourceBatch batch) {
+        return batch instanceof EscfBatch escf ? leaf -> escf.column(leaf).hasPresentDoc() : leaf -> true;
     }
 
     /**
@@ -95,7 +103,7 @@ public final class ShardBatchMapper {
      * cannot be detected and any unmapped leaf under a dynamic parent causes the usual fallback.
      */
     public static BatchMapperResolution resolveMappers(SourceSchema schema, MappingLookup lookup, IndexSettings indexSettings) {
-        return resolveMappers(schema, lookup, indexSettings, leaf -> false, (mapper, leaf) -> true);
+        return resolveMappers(schema, lookup, indexSettings, leaf -> false, leaf -> true, (mapper, leaf) -> true);
     }
 
     /**
@@ -111,6 +119,7 @@ public final class ShardBatchMapper {
         MappingLookup lookup,
         IndexSettings indexSettings,
         IntPredicate isEmptyObjectColumn,
+        IntPredicate hasValues,
         ColumnSupport columnSupport
     ) {
         // Runtime fields or index-time scripts anywhere in the mapping would require the normal
@@ -169,8 +178,16 @@ public final class ShardBatchMapper {
         HashSet<String> mappedPaths = null;
         // Owner path → the one schema object a group that needs a single source object takes its leaves from.
         HashMap<String, Integer> groupObjects = null;
+        final boolean[] leafHasValues = new boolean[leafCount];
 
         for (int leaf = 0; leaf < leafCount; leaf++) {
+            // The shards of a bulk share one schema, so a column can have values only in documents of other shards. It has the default
+            // kind and says nothing about the documents of this shard, so no check below applies to it and no mapper gets it.
+            if (hasValues.test(leaf) == false) {
+                columnMappers[leaf] = null;
+                continue;
+            }
+            leafHasValues[leaf] = true;
             final String fullPath = schema.getFullPath(leaf);
             if (hasBlankPathSegment(fullPath)) {
                 logger.debug("batch indexing disabled: malformed field name [{}]", fullPath);
@@ -359,7 +376,7 @@ public final class ShardBatchMapper {
                 return null;
             }
         }
-        return new BatchMapperResolution(columnMappers, columnGroups);
+        return new BatchMapperResolution(columnMappers, columnGroups, leafHasValues);
     }
 
     /**
@@ -596,8 +613,13 @@ public final class ShardBatchMapper {
                 if (mappingLookup.hasRequiredFields()) {
                     final SourceSchema escfSchema = escfChunk.schema();
                     final HashSet<String> schemaLeafPaths = new HashSet<>(escfSchema.leafCount() * 2);
+                    // A column without values in the shard's batch got no mapper in resolveMappers, so it counts as absent. This is
+                    // per batch, not per chunk: a column with values in other chunks only has a mapper, which does the check.
+                    final boolean[] leafHasValues = resolution.leafHasValues();
                     for (int c = 0; c < escfSchema.leafCount(); c++) {
-                        schemaLeafPaths.add(escfSchema.getFullPath(c));
+                        if (leafHasValues[c]) {
+                            schemaLeafPaths.add(escfSchema.getFullPath(c));
+                        }
                     }
                     final int batchDocCount = chunkEnd - chunkStart;
                     // TODO: requiredFields("") returns only top-level required fields. This is
@@ -605,6 +627,7 @@ public final class ShardBatchMapper {
                     // contains nested fields, so nested batches never reach this code. When batch
                     // support is extended to nested fields, this will need to handle nested required
                     // fields as well.
+                    // The mapping is that of this chunk, not that of resolveMappers: an update can add a required field between chunks.
                     for (String fieldName : mappingLookup.requiredFields("")) {
                         // A multi-field has no column of its own: it is mapped from its parent's, so it is present whenever the parent is.
                         final String sourcePath = isMultiFieldSubField(fieldName, mappingLookup)

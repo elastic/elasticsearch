@@ -203,7 +203,6 @@ import org.elasticsearch.xpack.esql.inference.completion.CompletionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
-import org.elasticsearch.xpack.esql.into.IntoDestination;
 import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
@@ -1116,7 +1115,7 @@ public class LocalExecutionPlanner {
             ? IntoPageWriter.Factory.Indexing.DISCARD
             : IntoPageWriter.Factory.Indexing.INDEX;
         // Resolved once, so the refresh targets the index that was written to, not one that date math resolves to a moment later
-        String target = IntoDestination.resolveName(into.destination());
+        String target = IntoDestinations.resolveName(into.destination());
         return switch (into.mode()) {
             case WRITE -> {
                 boolean discard = configuration.explainOnly();

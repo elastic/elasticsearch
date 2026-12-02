@@ -13,6 +13,7 @@ import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
 import org.elasticsearch.index.mapper.DocCountFieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.IndicesModule;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -196,33 +197,44 @@ public final class IntoMappingCheck {
      * columns that {@code mapping} does not map and leaves out of the fields it indexes.
      */
     public static void check(Into into, IntoDestinationMapping mapping, Failures failures, Consumer<String> warnings) {
-        boolean hasTimestamp = false;
-        boolean timestampIsNull = false;
         List<String> unindexed = new ArrayList<>();
         for (Attribute column : into.child().output()) {
-            if (column.name().equals(DataStreamTimestampFieldMapper.DEFAULT_PATH)) {
-                // The writer leaves out a column of nulls, so the destination would see no timestamp at all.
-                boolean nulls = column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED;
-                hasTimestamp |= nulls == false;
-                timestampIsNull |= nulls;
-            }
             checkColumn(into, column, mapping, failures, unindexed);
         }
         if (unindexed.isEmpty() == false) {
             warnings.accept(unindexedWarning(into, unindexed));
         }
-        if (mapping.dataStream() && hasTimestamp == false) {
-            // Failures are deduplicated by node, so this one is attached to a node of its own rather than to the command.
-            Attribute timestamp = new ReferenceAttribute(into.source(), DataStreamTimestampFieldMapper.DEFAULT_PATH, DataType.DATETIME);
-            failures.add(
-                fail(
-                    timestamp,
-                    "INTO destination [{}] is a data stream and needs a [{}] column" + (timestampIsNull ? " that is not null" : ""),
-                    into.destination(),
-                    DataStreamTimestampFieldMapper.DEFAULT_PATH
-                )
-            );
+        if (mapping.dataStream()) {
+            checkTimestamp(into, failures);
         }
+    }
+
+    /** A data stream rejects a document without a timestamp, and the writer leaves out a column of nulls. */
+    private static void checkTimestamp(Into into, Failures failures) {
+        Attribute timestamp = into.child()
+            .output()
+            .stream()
+            .filter(column -> column.name().equals(DataStreamTimestampFieldMapper.DEFAULT_PATH))
+            .findFirst()
+            .orElse(null);
+        if (timestamp != null && holdsOnlyNulls(timestamp) == false) {
+            return;
+        }
+        // Failures are deduplicated by node, so this one is attached to a node of its own rather than to the command.
+        Attribute at = new ReferenceAttribute(into.source(), DataStreamTimestampFieldMapper.DEFAULT_PATH, DataType.DATETIME);
+        failures.add(
+            fail(
+                at,
+                "INTO destination [{}] is a data stream and needs a [{}] column" + (timestamp != null ? " that is not null" : ""),
+                into.destination(),
+                DataStreamTimestampFieldMapper.DEFAULT_PATH
+            )
+        );
+    }
+
+    /** Such a column holds only nulls, which the writer omits, so the destination never sees it. */
+    private static boolean holdsOnlyNulls(Attribute column) {
+        return column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED;
     }
 
     private static String unindexedWarning(Into into, List<String> columns) {
@@ -230,6 +242,12 @@ public final class IntoMappingCheck {
         return "INTO " + subject + " not mapped in [" + into.destination() + "] and will not be indexed";
     }
 
+    /**
+     * Adds to {@code failures} what makes {@code mapping} unable to take {@code column}, or to {@code unindexed} the name of a
+     * column that {@code mapping} does not map and will not index. It never throws. The first of these decides: the {@code _id}
+     * column, a column of nulls, a type that cannot be written, a disabled object, a mapped field, a multi-field, an object, a
+     * runtime field, a sub-field of a leaf, and last a field the mapping does not know, which its {@code dynamic} decides.
+     */
     private static void checkColumn(
         Into into,
         Attribute column,
@@ -246,8 +264,7 @@ public final class IntoMappingCheck {
             // It names the document and is not a field of it. Into checks its type.
             return;
         }
-        if (type == DataType.NULL || type == DataType.UNSUPPORTED) {
-            // Such a column holds only nulls, which the writer omits, so the destination never sees it.
+        if (holdsOnlyNulls(column)) {
             return;
         }
         if (IntoValueKind.forType(type) == null) {
@@ -323,36 +340,37 @@ public final class IntoMappingCheck {
 
     private static void checkMappedField(Into into, Attribute at, Attribute column, MappedField field, Failures failures) {
         Compatibility compatibility = compatibility(column.dataType(), field);
-        String name = column.name();
-        String typeName = column.dataType().typeName();
         switch (compatibility.outcome()) {
             case OK, RUNTIME -> checkDateFormat(into, at, column, field, failures);
             case LOSSY -> failures.add(
-                fail(
+                cannotWriteToField(
+                    into,
                     at,
-                    "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}] without losing data;"
-                        + " use {}({}) to convert it explicitly",
-                    name,
-                    typeName,
-                    name,
-                    field.type(),
-                    into.destination(),
+                    column,
+                    field,
+                    " without losing data; use {}({}) to convert it explicitly",
                     compatibility.cast(),
-                    identifier(name)
+                    identifier(column.name())
                 )
             );
-            case INCOMPATIBLE -> failures.add(
-                fail(
-                    at,
-                    "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}]",
-                    name,
-                    typeName,
-                    name,
-                    field.type(),
-                    into.destination()
-                )
-            );
+            case INCOMPATIBLE -> failures.add(cannotWriteToField(into, at, column, field, ""));
         }
+    }
+
+    /** A failure to write {@code column} to {@code field}, whose {@code detail} formats {@code detailArgs} after what they share. */
+    private static Failure cannotWriteToField(
+        Into into,
+        Attribute at,
+        Attribute column,
+        MappedField field,
+        String detail,
+        Object... detailArgs
+    ) {
+        Object[] args = Stream.concat(
+            Stream.of(column.name(), column.dataType().typeName(), column.name(), field.type(), into.destination()),
+            Stream.of(detailArgs)
+        ).toArray();
+        return fail(at, "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}]" + detail, args);
     }
 
     /** {@code name} as ES|QL needs it written to refer to the column. */
@@ -379,15 +397,12 @@ public final class IntoMappingCheck {
             DateFormatter.forPattern(format.toString()).parse(sample);
         } catch (IllegalArgumentException e) {
             failures.add(
-                fail(
+                cannotWriteToField(
+                    into,
                     at,
-                    "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}]: its format [{}] cannot parse"
-                        + " dates written as [{}]{}",
-                    column.name(),
-                    column.dataType().typeName(),
-                    column.name(),
-                    field.type(),
-                    into.destination(),
+                    column,
+                    field,
+                    ": its format [{}] cannot parse dates written as [{}]{}",
                     format,
                     sample,
                     epochHint(column, format.toString())

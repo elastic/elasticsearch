@@ -14,7 +14,6 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
-import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.compress.CompressedXContent;
@@ -84,28 +83,24 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.field("msg").type(), equalTo("keyword"));
     }
 
-    public void testMissingNameUsesComposableTemplateWithComponentsInOrder() {
+    public void testComponentsAndTheTemplateMergeInOrder() {
         ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
         builder.put("first", component("""
             {"dynamic": "false", "properties": {"a": {"type": "keyword"}, "b": {"type": "keyword"}, "c": {"type": "keyword"}}}"""));
         builder.put("second", component("""
             {"properties": {"b": {"type": "long"}, "c": {"type": "long"}}}"""));
-        builder.put(
-            "tmpl",
-            ComposableIndexTemplate.builder()
-                .indexPatterns(List.of("logs-*"))
-                .componentTemplates(List.of("first", "second"))
-                .template(Template.builder().mappings(compressed("{\"dynamic\": \"strict\", \"properties\": {\"c\": {\"type\": \"ip\"}}}")))
-                .build()
-        );
 
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+        IntoDestinationMapping mapping = resolveRollingOverWithMappings(
+            builder,
+            "{\"dynamic\": \"strict\", \"properties\": {\"c\": {\"type\": \"ip\"}}}",
+            "first",
+            "second"
+        );
 
         assertThat(mapping.field("a").type(), equalTo("keyword"));
         assertThat(mapping.field("b").type(), equalTo("long"));
         assertThat(mapping.field("c").type(), equalTo("ip"));
         assertThat(mapping.dynamicFor("unknown"), equalTo(Dynamic.STRICT));
-        assertThat(mapping.dataStream(), equalTo(false));
     }
 
     public void testComponentTemplatesMergeObjectProperties() {
@@ -114,72 +109,31 @@ public class IntoDestinationMappingTests extends ESTestCase {
             {"properties": {"o": {"properties": {"a": {"type": "keyword"}}}}}"""));
         builder.put("second", component("""
             {"properties": {"o": {"dynamic": "strict", "properties": {"b": {"type": "long"}}}}}"""));
-        builder.put(
-            "tmpl",
-            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
-        );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+        IntoDestinationMapping mapping = resolveRollingOver(builder, "first", "second");
 
         assertThat(mapping.field("o.a").type(), equalTo("keyword"));
         assertThat(mapping.field("o.b").type(), equalTo("long"));
         assertThat(mapping.dynamicFor("o.c"), equalTo(Dynamic.STRICT));
     }
 
-    public void testDataStreamTemplateAddsTimestamp() {
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        builder.put(
-            "ds-tmpl",
-            ComposableIndexTemplate.builder()
-                .indexPatterns(List.of("auto-ds-*"))
-                .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
-                .template(Template.builder().mappings(compressed("{\"properties\": {\"msg\": {\"type\": \"keyword\"}}}")))
-                .build()
+    public void testRolloverAddsTheDefaultTimestamp() {
+        IntoDestinationMapping mapping = resolveRollingOverWithMappings(
+            ProjectMetadata.builder(randomProjectIdOrDefault()),
+            "{\"properties\": {\"msg\": {\"type\": \"keyword\"}}}"
         );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "auto-ds-new");
 
         assertThat(mapping.dataStream(), equalTo(true));
         assertThat(mapping.field("@timestamp").type(), equalTo("date"));
         assertThat(mapping.field("msg").type(), equalTo("keyword"));
     }
 
-    public void testDataStreamTemplateKeepsItsOwnTimestamp() {
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        builder.put(
-            "ds-tmpl",
-            ComposableIndexTemplate.builder()
-                .indexPatterns(List.of("auto-ds-*"))
-                .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
-                .template(Template.builder().mappings(compressed("{\"properties\": {\"@timestamp\": {\"type\": \"date_nanos\"}}}")))
-                .build()
+    public void testRolloverKeepsTheTemplatesOwnTimestamp() {
+        IntoDestinationMapping mapping = resolveRollingOverWithMappings(
+            ProjectMetadata.builder(randomProjectIdOrDefault()),
+            "{\"properties\": {\"@timestamp\": {\"type\": \"date_nanos\"}}}"
         );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "auto-ds-new");
 
         assertThat(mapping.field("@timestamp").type(), equalTo("date_nanos"));
-    }
-
-    public void testMissingNameUsesLegacyTemplatesByOrder() throws IOException {
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        builder.put(
-            IndexTemplateMetadata.builder("low")
-                .patterns(List.of("legacy-*"))
-                .order(1)
-                .putMapping("_doc", "{\"_doc\": {\"properties\": {\"a\": {\"type\": \"keyword\"}, \"b\": {\"type\": \"keyword\"}}}}")
-        );
-        builder.put(
-            IndexTemplateMetadata.builder("high")
-                .patterns(List.of("legacy-n*"))
-                .order(2)
-                .putMapping("_doc", "{\"_doc\": {\"dynamic\": \"strict\", \"properties\": {\"b\": {\"type\": \"long\"}}}}")
-        );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "legacy-new");
-
-        assertThat(mapping.field("a").type(), equalTo("keyword"));
-        assertThat(mapping.field("b").type(), equalTo("long"));
-        assertThat(mapping.dynamicFor("c"), equalTo(Dynamic.STRICT));
     }
 
     public void testNoMatchDoesNotResolve() {
@@ -252,12 +206,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
         ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
         builder.put("first", component("{\"properties\": {\"a.b\": {\"type\": \"keyword\"}, \"a.c\": {\"type\": \"keyword\"}}}"));
         builder.put("second", component("{\"properties\": {\"a\": {\"properties\": {\"b\": {\"type\": \"long\"}}}}}"));
-        builder.put(
-            "tmpl",
-            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
-        );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+        IntoDestinationMapping mapping = resolveRollingOver(builder, "first", "second");
 
         assertThat(mapping.field("a.b").type(), equalTo("long"));
         assertThat(mapping.field("a.c").type(), equalTo("keyword"));
@@ -267,9 +216,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
     public void testDottedNamesStayWhenSubobjectsAreDisabled() {
         ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
         builder.put("only", component("{\"subobjects\": false, \"properties\": {\"a.b\": {\"type\": \"keyword\"}}}"));
-        builder.put("tmpl", ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("only")).build());
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+        IntoDestinationMapping mapping = resolveRollingOver(builder, "only");
 
         assertThat(mapping.field("a.b").type(), equalTo("keyword"));
         assertThat(mapping.isObject("a"), equalTo(false));
@@ -279,12 +226,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
         ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
         builder.put("first", component("{\"runtime\": {\"r1\": {\"type\": \"keyword\"}}}"));
         builder.put("second", component("{\"runtime\": {\"r2\": {\"type\": \"long\"}}}"));
-        builder.put(
-            "tmpl",
-            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
-        );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+        IntoDestinationMapping mapping = resolveRollingOver(builder, "first", "second");
 
         assertThat(mapping.isRuntimeField("r1"), equalTo(true));
         assertThat(mapping.isRuntimeField("r2"), equalTo(true));
@@ -346,12 +288,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
             {"properties": {"o": {"dynamic": "strict", "properties": {"a": {"type": "keyword"}}}}}"""));
         builder.put("second", component("""
             {"properties": {"o": {"properties": {"b": {"type": "long"}}}}}"""));
-        builder.put(
-            "tmpl",
-            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
-        );
-
-        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+        IntoDestinationMapping mapping = resolveRollingOver(builder, "first", "second");
 
         assertThat(mapping.field("o.a").type(), equalTo("keyword"));
         assertThat(mapping.field("o.b").type(), equalTo("long"));
@@ -418,6 +355,39 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         assertThat(mapping.field("fresh").type(), equalTo("keyword"));
         assertThat(mapping.field("extra").type(), equalTo("ip"));
+    }
+
+    /**
+     * Resolves a data stream due to roll over, whose next backing index is created from a template that has the {@code components}
+     * and no mappings of its own.
+     */
+    private static IntoDestinationMapping resolveRollingOver(ProjectMetadata.Builder builder, String... components) {
+        return resolveRollingOverWithMappings(builder, null, components);
+    }
+
+    /** As {@link #resolveRollingOver}, with the template also having {@code mappings} of its own. */
+    private static IntoDestinationMapping resolveRollingOverWithMappings(
+        ProjectMetadata.Builder builder,
+        String mappings,
+        String... components
+    ) {
+        IndexMetadata backing = index(BACKING_INDEX, "{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}").build();
+        builder.put(backing, false);
+        builder.put(
+            DataStream.builder(
+                "logs-ds",
+                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+            ).build()
+        );
+        ComposableIndexTemplate.Builder template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("logs-*"))
+            .componentTemplates(List.of(components))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate());
+        if (mappings != null) {
+            template.template(Template.builder().mappings(compressed(mappings)));
+        }
+        builder.put("tmpl", template.build());
+        return IntoDestinationMapping.resolve(builder.build(), "logs-ds");
     }
 
     private static ProjectMetadata project(IndexMetadata.Builder index) {

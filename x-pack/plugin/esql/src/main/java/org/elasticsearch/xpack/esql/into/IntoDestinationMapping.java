@@ -11,7 +11,6 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -27,7 +26,6 @@ import java.io.UncheckedIOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -37,18 +35,13 @@ import java.util.Set;
  * {@link IntoMappingCheck} can look up each output column by name. It reads only the coordinator's {@link ProjectMetadata},
  * with no transport calls, so it can run inside the analyzer's verifier.
  * <p>
- * An existing index, alias or data stream resolves to the mapping of its write index, except for a data stream that is due
- * to roll over on its next write, whose first write goes to a new backing index created from the current template. A name
- * that does not exist yet resolves to the mappings of the index template that would create it, since that is what the first
- * write applies. The template resolution runs ahead of the writer: {@link IntoPageWriter} does not yet accept a destination
- * that a template would create, and the coordinator rejects a destination that does not exist before the analyzer runs, except
- * for an {@code EXPLAIN}, which never writes. So today it is only reached for an {@code EXPLAIN}.
+ * An index, alias or data stream resolves to the mapping of its write index, except for a data stream that is due to roll over
+ * on its next write, whose first write goes to a new backing index created from the current template.
  * <p>
  * Information disclosure: resolving and checking a destination tells the caller whether it exists, whether it is a data
- * stream, its field names and types, its {@code dynamic} settings and, for a missing name, the mappings of the matching
- * template. Callers must therefore run this only after the caller's write access to the destination has been authorized.
- * {@code EsqlSession#authorizeIntoDestinations} does so before the analyzer runs, and reports nothing about a destination
- * before it.
+ * stream, its field names and types and its {@code dynamic} settings. Callers must therefore run this only after the caller's
+ * write access to the destination has been authorized. {@code EsqlSession#authorizeIntoDestinations} does so before the
+ * analyzer runs, and reports nothing about a destination before it.
  */
 public final class IntoDestinationMapping {
 
@@ -119,17 +112,12 @@ public final class IntoDestinationMapping {
 
     /**
      * Resolves the mapping {@code destinationExpression} writes against, or {@code null} when it cannot be known in advance:
-     * an alias without a write index, or a missing name no template matches, which is created with a default dynamic mapping.
+     * a name that does not exist or an alias without a write index.
      */
     @Nullable
     public static IntoDestinationMapping resolve(ProjectMetadata project, String destinationExpression) {
-        String name = IntoDestination.resolveName(destinationExpression);
-        return switch (IntoDestination.find(project, name)) {
-            case IntoDestination.Existing existing -> fromExisting(project, existing.abstraction());
-            case IntoDestination.ComposableTemplate template -> fromComposableTemplate(project, template.templateName(), name);
-            case IntoDestination.LegacyTemplates legacy -> fromLegacyTemplates(legacy.templates());
-            case IntoDestination.Unmatched unmatched -> null;
-        };
+        IndexAbstraction destination = project.getIndicesLookup().get(IntoDestinations.resolveName(destinationExpression));
+        return destination == null ? null : fromExisting(project, destination);
     }
 
     /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
@@ -160,7 +148,7 @@ public final class IntoDestinationMapping {
         return runtimeFields.contains(path);
     }
 
-    /** Whether the destination is, or would be created as, a data stream. */
+    /** Whether the destination is a data stream, or the alias of one. */
     public boolean dataStream() {
         return dataStream;
     }
@@ -230,10 +218,6 @@ public final class IntoDestinationMapping {
         return fromMapping(source, dataStream);
     }
 
-    private static IntoDestinationMapping fromComposableTemplate(ProjectMetadata project, String templateName, String destination) {
-        return fromComposableTemplate(project, project.templatesV2().get(templateName), destination);
-    }
-
     private static IntoDestinationMapping fromComposableTemplate(
         ProjectMetadata project,
         ComposableIndexTemplate template,
@@ -249,21 +233,10 @@ public final class IntoDestinationMapping {
         }
         boolean dataStream = template.getDataStreamTemplate() != null;
         if (dataStream) {
-            // collectMappings only adds the default @timestamp for a backing index name, which a missing destination is not.
+            // collectMappings only adds the default @timestamp for a backing index name, which the stream's name is not.
             addDefaultTimestamp(merged);
         }
         return fromMapping(merged, dataStream);
-    }
-
-    private static IntoDestinationMapping fromLegacyTemplates(List<IndexTemplateMetadata> templatesByDescendingOrder) {
-        Map<String, Object> merged = new HashMap<>();
-        // Apply the lowest order first, so that a higher order template wins, as when the index is created.
-        for (IndexTemplateMetadata template : templatesByDescendingOrder.reversed()) {
-            if (template.mappings() != null) {
-                deepMerge(merged, parse(template.mappings()));
-            }
-        }
-        return fromMapping(merged, false);
     }
 
     @SuppressWarnings("unchecked")

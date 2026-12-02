@@ -11,8 +11,6 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.cluster.metadata.Template;
-import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -27,8 +25,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
@@ -202,7 +198,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations()).stripErrorPrefix(true);
         String error = "INTO cannot write column [amd] of type [integer] to field [amd] of type [aggregate_metric_double] in [strict]";
         analyzer.error("ROW amd = 1 | INTO strict", equalTo("1:15: " + error));
-        analyzer.error("ROW amd = 1 | INTO strict WITH {\"keep_going\": true}", equalTo("1:15: " + error));
     }
 
     public void testLossyColumnIsRejectedWithACastHint() {
@@ -220,7 +215,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
         String error = "INTO cannot write column [nope]: [strict] does not map it and its mapping is [dynamic: strict]";
         analyzer.error("ROW k = \"a\", nope = 1 | INTO strict", containsString(error));
-        analyzer.error("ROW k = \"a\", nope = 1 | INTO strict WITH {\"keep_going\": true}", containsString(error));
     }
 
     public void testUnknownColumnIsAWarningUnderFalseDynamic() {
@@ -247,17 +241,8 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         assertThat(into.destination(), equalTo("fresh"));
     }
 
-    public void testMissingDestinationIsCheckedAgainstItsTemplate() {
-        analyzer().projectMetadata(projectWithDestinations())
-            .error(
-                "ROW l = \"x\", nope = 1 | INTO templated-new",
-                containsString("INTO cannot write column [nope]: [templated-new] does not map it and its mapping is [dynamic: strict]")
-            );
-    }
-
     /**
-     * {@code strict} has a {@code dynamic: strict} mapping, {@code loose} a {@code dynamic: false} one, and a template with a
-     * strict mapping matches {@code templated-*}. Nothing matches {@code fresh}.
+     * {@code strict} has a {@code dynamic: strict} mapping, {@code loose} a {@code dynamic: false} one. Nothing is named {@code fresh}.
      */
     private static ProjectMetadata projectWithDestinations() {
         ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
@@ -268,20 +253,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
             }}"""));
         builder.put(index("loose", """
             {"dynamic": false, "properties": {"k": {"type": "keyword"}}}"""));
-        try {
-            builder.put(
-                "templated",
-                ComposableIndexTemplate.builder()
-                    .indexPatterns(List.of("templated-*"))
-                    .template(
-                        Template.builder()
-                            .mappings(new CompressedXContent("{\"dynamic\": \"strict\", \"properties\": {\"l\": {\"type\": \"keyword\"}}}"))
-                    )
-                    .build()
-            );
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
         return builder.build();
     }
 

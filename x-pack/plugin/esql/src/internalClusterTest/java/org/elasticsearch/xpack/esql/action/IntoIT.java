@@ -58,6 +58,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.elasticsearch.test.MapMatcher.assertMap;
+import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -516,28 +518,23 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "m": { "type": "aggregate_metric_double", "metrics": ["max"], "default_metric": "max" }
               }
             }"""));
-        VerificationException e = expectThrows(
+        expectThrows(
             VerificationException.class,
-            () -> run("ROW k = [\"a\", \"b\"], m = TO_LONG(1) | MV_EXPAND k | INTO " + metrics).close()
-        );
-        assertThat(
-            e.getMessage(),
             containsString(
                 "INTO cannot write column [m] of type [long] to field [m] of type [aggregate_metric_double] in [" + metrics + "]"
-            )
+            ),
+            () -> run("ROW k = [\"a\", \"b\"], m = TO_LONG(1) | MV_EXPAND k | INTO " + metrics).close()
         );
         refresh(metrics);
         assertThat(countDestinationDocuments(metrics), equalTo(0L));
     }
 
     public void testLossyColumnIsRejectedUntilCastExplicitly() {
-        for (String options : List.of("", " WITH {\"keep_going\": true}")) {
-            VerificationException e = expectThrows(
-                VerificationException.class,
-                () -> run("ROW k = \"x\", l = 2.5 | INTO " + DESTINATION + options).close()
-            );
-            assertThat(e.getMessage(), containsString("use TO_LONG(l) to convert it explicitly"));
-        }
+        expectThrows(
+            VerificationException.class,
+            containsString("use TO_LONG(l) to convert it explicitly"),
+            () -> run("ROW k = \"x\", l = 2.5 | INTO " + DESTINATION).close()
+        );
         assertInto("ROW k = \"x\", l = TO_LONG(2.0)", 1);
         assertReadBack("KEEP k, l", List.of(List.of("x", 2L)));
     }
@@ -546,13 +543,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String error = "INTO cannot write column [unmapped_col]: ["
             + DESTINATION
             + "] does not map it and its mapping is [dynamic: strict]";
-        for (String options : List.of("", " WITH {\"keep_going\": true}")) {
-            VerificationException e = expectThrows(
-                VerificationException.class,
-                () -> run("ROW k = \"ok\", unmapped_col = \"nope\" | INTO " + DESTINATION + options).close()
-            );
-            assertThat(e.getMessage(), containsString(error));
-        }
+        expectThrows(
+            VerificationException.class,
+            containsString(error),
+            () -> run("ROW k = \"ok\", unmapped_col = \"nope\" | INTO " + DESTINATION).close()
+        );
         assertReadBack(List.of());
     }
 
@@ -561,52 +556,52 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertAcked(
             indicesAdmin().prepareCreate(loose).setMapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
         );
-        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<List<String>> warnings = new AtomicReference<>();
-        AtomicReference<Exception> failure = new AtomicReference<>();
-        EsqlQueryRequest request = syncEsqlQueryRequest("ROW k = \"x\", extra = 7 | INTO " + loose);
-        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, request, ActionListener.runAfter(ActionListener.wrap(response -> {
-            ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
-                .getThreadPool()
-                .getThreadContext();
-            warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
-        }, failure::set), latch::countDown));
-        assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
-        assertNull(failure.get());
-        List<String> values = warnings.get().stream().map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false)).toList();
+        List<String> values = warningsOf("ROW k = \"x\", extra = 7 | INTO " + loose);
         assertThat(values, hasItem("INTO column [extra] is not mapped in [" + loose + "] and will not be indexed"));
 
         assertSources(loose, List.of(Map.of("k", "x", "extra", 7)));
-        Map<String, Object> properties = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, loose)
+        Map<String, Object> mapping = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, loose)
             .get()
             .mappings()
             .get(loose)
             .sourceAsMap();
-        assertThat(properties.toString(), properties.get("properties"), equalTo(Map.of("k", Map.of("type", "keyword"))));
+        assertMap(
+            mapping,
+            matchesMap().entry("dynamic", "false").entry("properties", matchesMap().entry("k", matchesMap().entry("type", "keyword")))
+        );
     }
 
     public void testMetadataColumnsAreDroppedWithAWarningAndIdNamesTheDocument() throws Exception {
         String dest = "dest-into-metadata";
         assertAcked(indicesAdmin().prepareCreate(dest).setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
-        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<List<String>> warnings = new AtomicReference<>();
-        AtomicReference<Exception> failure = new AtomicReference<>();
-        EsqlQueryRequest request = syncEsqlQueryRequest("ROW k = \"x\", _score = 1.5, _id = \"doc-1\" | INTO " + dest);
-        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, request, ActionListener.runAfter(ActionListener.wrap(response -> {
-            ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
-                .getThreadPool()
-                .getThreadContext();
-            warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
-        }, failure::set), latch::countDown));
-        assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
-        assertNull(failure.get());
-        List<String> values = warnings.get().stream().map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false)).toList();
+        List<String> values = warningsOf("ROW k = \"x\", _score = 1.5, _id = \"doc-1\" | INTO " + dest);
         assertThat(values, hasItem("INTO dropped metadata column [_score] from the rows it writes"));
 
         assertSources(dest, List.of(Map.of("k", "x")));
         assertThat(client().prepareGet(dest, "doc-1").get().isExists(), equalTo(true));
+    }
+
+    /** Runs {@code query} through a random coordinator and returns the warnings it responded with. */
+    private List<String> warningsOf(String query) throws Exception {
+        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<List<String>> warnings = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        client(coordinator.getName()).execute(
+            EsqlQueryAction.INSTANCE,
+            syncEsqlQueryRequest(query),
+            ActionListener.runAfter(ActionListener.wrap(response -> {
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                    .getThreadPool()
+                    .getThreadContext();
+                warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            }, failure::set), latch::countDown)
+        );
+        assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw failure.get();
+        }
+        return warnings.get().stream().map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false)).toList();
     }
 
     public void testRefreshByDefaultMakesRowsVisible() {

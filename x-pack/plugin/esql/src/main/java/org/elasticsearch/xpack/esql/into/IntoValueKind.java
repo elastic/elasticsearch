@@ -18,21 +18,17 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  * a kind once, and both sides then agree on what it becomes.
  */
 public enum IntoValueKind {
-    /** A JSON long. */
     LONG,
-    /** A JSON long holding a 32-bit value. */
+    /** A JSON long that fits 32 bits. */
     INT,
-    /** A JSON double. */
     DOUBLE,
     /** An array of JSON doubles, one per dimension. */
     DENSE_VECTOR,
-    /** A JSON boolean. */
     BOOLEAN,
     /** A JSON long holding a non-negative value. */
     UNSIGNED_LONG,
     /** A JSON string holding the column's value as is. */
     KEYWORD,
-    /** A JSON object. */
     SOURCE,
     /** A JSON string holding the column's value formatted the way the ES|QL response formats it. */
     STRINGIFIED;

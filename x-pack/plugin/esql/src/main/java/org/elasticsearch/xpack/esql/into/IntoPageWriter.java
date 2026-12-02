@@ -21,6 +21,7 @@ import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Strings;
@@ -383,20 +384,10 @@ public final class IntoPageWriter {
         }
 
         private static boolean routesFromSource(ProjectMetadata project, String target) {
-            return switch (IntoDestination.find(project, target)) {
-                case IntoDestination.Existing existing -> {
-                    Index writeIndex = existing.abstraction().getWriteIndex();
-                    yield writeIndex != null
-                        && IndexRouting.fromIndexMetadata(project.getIndexSafe(writeIndex)) instanceof IndexRouting.ExtractFromSource;
-                }
-                // Any matching template can create the index with source routing. Applying the template
-                // is what resolves that routing, so a match is rejected.
-                // TODO: the design allows a destination that a composable template matches, which the first bulk creates. Resolve the
-                // template's routing and pipeline here instead of rejecting every match.
-                case IntoDestination.ComposableTemplate template -> true;
-                case IntoDestination.LegacyTemplates templates -> true;
-                case IntoDestination.Unmatched unmatched -> false;
-            };
+            IndexAbstraction destination = project.getIndicesLookup().get(target);
+            Index writeIndex = destination == null ? null : destination.getWriteIndex();
+            return writeIndex != null
+                && IndexRouting.fromIndexMetadata(project.getIndexSafe(writeIndex)) instanceof IndexRouting.ExtractFromSource;
         }
     }
 

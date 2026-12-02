@@ -36,6 +36,7 @@ import static org.elasticsearch.common.xcontent.ChunkedToXContent.wrapAsToXConte
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1148,7 +1149,13 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
                 assertThat("external scan must run on a data node via the distributed fragment path", scanNodes, greaterThanOrEqualTo(1));
             }
 
-            if (statsFold == false) {
+            if (statsFold) {
+                assertThat(
+                    "[" + tail + "] COUNT(*) must fold (0) or prune to " + expectedFilesScanned + " of " + totalFiles,
+                    profile.filesScanned(),
+                    either(equalTo(0)).or(equalTo(expectedFilesScanned))
+                );
+            } else {
                 assertThat(
                     "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + totalFiles + " files",
                     profile.filesScanned(),

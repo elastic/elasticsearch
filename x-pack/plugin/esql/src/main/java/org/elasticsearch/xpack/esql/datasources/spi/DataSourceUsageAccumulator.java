@@ -87,8 +87,10 @@ public final class DataSourceUsageAccumulator {
     public static final int OP_UPDATED = 1;
     public static final int OP_DELETED = 2;
     public static final int OP_REJECTED = 3;
-    public static final int OP_COUNT = 4;
-    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected");
+    public static final int OP_OPENED = 4;
+    public static final int OP_CLOSED = 5;
+    public static final int OP_COUNT = 6;
+    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected", "opened", "closed");
 
     // ---- failure error-type vocabulary (queries.failures.by_error_type / discovery.failures.by_error_type) ----
 
@@ -102,6 +104,8 @@ public final class DataSourceUsageAccumulator {
     public static final String ERROR_TYPE_CIRCUIT_BREAKER = "circuit_breaker";
     public static final String ERROR_TYPE_TIMEOUT = "timeout";
     public static final String ERROR_TYPE_RESOURCE_LIMIT = "resource_limit";
+    /** The query named a dataset that an admin closed, or whose data source is closed. Not a query mistake, and not {@code other}. */
+    public static final String ERROR_TYPE_CLOSED = "closed";
     public static final String ERROR_TYPE_OTHER = "other";
     /** The closed set of failure categories. Anything else is a programming error, never a runtime value. */
     public static final List<String> ERROR_TYPE_NAMES = List.of(
@@ -115,6 +119,7 @@ public final class DataSourceUsageAccumulator {
         ERROR_TYPE_CIRCUIT_BREAKER,
         ERROR_TYPE_TIMEOUT,
         ERROR_TYPE_RESOURCE_LIMIT,
+        ERROR_TYPE_CLOSED,
         ERROR_TYPE_OTHER
     );
     public static final int ERROR_TYPE_COUNT = ERROR_TYPE_NAMES.size();
@@ -229,6 +234,8 @@ public final class DataSourceUsageAccumulator {
     // ---- per-component CPU counter (ns, indexed by CPU_* constants) ----
 
     private final LongAdder[] queryCpuNanos = adders(CPU_COMPONENT_COUNT);
+    // ---- the same for the queries that failed or were cancelled, indexed by OUTCOME_* then CPU_*; the success row is not used ----
+    private final LongAdder[][] unsuccessfulQueryCpuNanos = adders2(OUTCOME_COUNT, CPU_COMPONENT_COUNT);
 
     private final LongAdder[][] configChanges = new LongAdder[KIND_COUNT][];
     /** Rejected changes by [kind][reason]. Sums to {@code configChanges[kind][OP_REJECTED]} when every rejection carries a reason. */
@@ -338,10 +345,23 @@ public final class DataSourceUsageAccumulator {
 
     /** Accumulates per-component CPU nanos for one successful external-source query. Clamps negatives to zero. */
     public void recordQueryCpu(long execution, long read, long planning, long splitDiscovery) {
-        queryCpuNanos[CPU_EXECUTION].add(Math.max(0L, execution));
-        queryCpuNanos[CPU_READ].add(Math.max(0L, read));
-        queryCpuNanos[CPU_PLANNING].add(Math.max(0L, planning));
-        queryCpuNanos[CPU_SPLIT_DISCOVERY].add(Math.max(0L, splitDiscovery));
+        recordQueryCpu(OUTCOME_SUCCESS, execution, read, planning, splitDiscovery);
+    }
+
+    /**
+     * Accumulates per-component CPU nanos for one external-source query that ended with the outcome of {@code outcomeIndex}.
+     * Clamps negatives to zero. The CPU of the queries that succeeded is what is billed and has its own counters, the ones read
+     * by {@link #queryCpuNanos(int)}, so that those keep matching the billing signal.
+     *
+     * @param outcomeIndex one of the {@code OUTCOME_*} constants
+     */
+    public void recordQueryCpu(int outcomeIndex, long execution, long read, long planning, long splitDiscovery) {
+        checkOutcomeIndex(outcomeIndex);
+        LongAdder[] cpu = outcomeIndex == OUTCOME_SUCCESS ? queryCpuNanos : unsuccessfulQueryCpuNanos[outcomeIndex];
+        cpu[CPU_EXECUTION].add(Math.max(0L, execution));
+        cpu[CPU_READ].add(Math.max(0L, read));
+        cpu[CPU_PLANNING].add(Math.max(0L, planning));
+        cpu[CPU_SPLIT_DISCOVERY].add(Math.max(0L, splitDiscovery));
     }
 
     public void recordTimeToFirstRow(long millis) {
@@ -392,7 +412,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind {@code datasources} or {@code datasets}
-     * @param op {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      */
     public void recordConfigChange(String kind, String op) {
         recordConfigChange(kind, op, Type.UNKNOWN, null);
@@ -400,7 +420,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind   {@code datasources} or {@code datasets}
-     * @param op     {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op     {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      * @param type   the storage / data-source type the change applies to
      * @param reason one of {@link #REJECT_REASON_NAMES}; only used when {@code op} is {@code rejected}, where {@code null}
      *               counts as {@code other} so the per-reason counters always sum to the {@code rejected} op counter
@@ -534,6 +554,20 @@ public final class DataSourceUsageAccumulator {
         return queryCpuNanos[componentIndex].sum();
     }
 
+    /**
+     * The CPU of the queries that ended with {@code outcomeIndex}, which for {@link #OUTCOME_SUCCESS} is {@link #queryCpuNanos(int)}.
+     *
+     * @param outcomeIndex one of the {@code OUTCOME_*} constants
+     * @param componentIndex one of the {@code CPU_*} constants
+     */
+    public long queryCpuNanos(int outcomeIndex, int componentIndex) {
+        checkOutcomeIndex(outcomeIndex);
+        checkCpuComponentIndex(componentIndex);
+        return outcomeIndex == OUTCOME_SUCCESS
+            ? queryCpuNanos[componentIndex].sum()
+            : unsuccessfulQueryCpuNanos[outcomeIndex][componentIndex].sum();
+    }
+
     /** @param kindIndex one of the {@code KIND_*} constants; @param opIndex one of the {@code OP_*} constants */
     public long configChanges(int kindIndex, int opIndex) {
         checkKindIndex(kindIndex);
@@ -619,6 +653,8 @@ public final class DataSourceUsageAccumulator {
             case "updated" -> OP_UPDATED;
             case "deleted" -> OP_DELETED;
             case "rejected" -> OP_REJECTED;
+            case "opened" -> OP_OPENED;
+            case "closed" -> OP_CLOSED;
             default -> throw new IllegalArgumentException("unexpected op: " + op);
         };
     }

@@ -15,12 +15,15 @@ import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
@@ -50,26 +53,42 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.codec.vectors.ESBaseKnnVectorsFormatTestCase;
+import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfFlushConfigSource;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.ESAcceptDocs.SliceAcceptDocs;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MAX_CENTROIDS_PER_PARENT_CLUSTER;
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MAX_VECTORS_PER_CLUSTER;
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MIN_CENTROIDS_PER_PARENT_CLUSTER;
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MIN_VECTORS_PER_CLUSTER;
 import static org.elasticsearch.test.ESTestCase.randomFrom;
+import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -112,7 +131,10 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     @Override
     protected Codec getCodec() {
         if (format == null) {
-            if (rarely()) {
+            if (random().nextInt(4) == 0) {
+                // the configuration the mapping uses by default, which mostly means 1 bit and no reduction at these sizes
+                format = ashDimsDerivedFormat();
+            } else if (rarely()) {
                 int vectorPerCluster = random().nextInt(2 * MIN_VECTORS_PER_CLUSTER, MAX_VECTORS_PER_CLUSTER);
                 format = new ESNextDiskASHVectorsFormat(
                     vectorPerCluster,
@@ -231,6 +253,395 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 }
             }
         }
+    }
+
+    /**
+     * With a dims-derived configuration the writer picks the bits and projected dimensions per field from the
+     * dimension it writes, on flush and on merge, and the reader scores with whatever the segment recorded.
+     */
+    public void testDimsDerivedConfigFollowsFieldDimension() throws IOException {
+        Codec ashCodec = TestUtil.alwaysKnnVectorsFormat(ashDimsDerivedFormat());
+        int[] fieldDims = { random().nextInt(64, 512), random().nextInt(512, 2049), 2049 };
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig iwc = newIndexWriterConfig();
+            iwc.setCodec(ashCodec);
+            try (IndexWriter w = new IndexWriter(dir, iwc)) {
+                int numDocs = random().nextInt(100, 200);
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    for (int f = 0; f < fieldDims.length; f++) {
+                        doc.add(new KnnFloatVectorField("f" + f, randomVector(fieldDims[f]), VectorSimilarityFunction.DOT_PRODUCT));
+                    }
+                    w.addDocument(doc);
+                    if (rarely()) {
+                        w.commit();
+                    }
+                }
+                w.commit();
+                assertDimsDerivedSegments(w, fieldDims);
+                w.forceMerge(1);
+                assertDimsDerivedSegments(w, fieldDims);
+            }
+        }
+    }
+
+    private void assertDimsDerivedSegments(IndexWriter w, int[] fieldDims) throws IOException {
+        try (IndexReader reader = DirectoryReader.open(w)) {
+            for (LeafReaderContext ctx : reader.leaves()) {
+                LeafReader leafReader = ctx.reader();
+                for (int f = 0; f < fieldDims.length; f++) {
+                    String field = "f" + f;
+                    int dims = fieldDims[f];
+                    var expected = IvfSegmentConfig.AshConfig.forDims(dims, null, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+                    ESNextDiskASHVectorsReader ashReader = ashReader(leafReader, field);
+                    FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
+                    assertEquals("bits for dims [" + dims + "]", expected.bitsPerDim(), ashReader.getBitsPerDimForTest(fieldInfo));
+                    assertEquals(
+                        "projected dims for dims [" + dims + "]",
+                        expected.projectedDims(dims),
+                        ashReader.getProjectionMatrix(fieldInfo).nDims()
+                    );
+                    TopDocs topDocs = leafReader.searchNearestVectors(
+                        field,
+                        randomVector(dims),
+                        10,
+                        AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                        Integer.MAX_VALUE
+                    );
+                    assertThat(topDocs.scoreDocs, arrayWithSize(Math.min(leafReader.maxDoc(), 10)));
+                }
+            }
+        }
+    }
+
+    /**
+     * Changing the bits of a field mixes segments written with different bits but the same projection shape. Each
+     * segment is read with the bits it recorded, and merging them writes the bits currently configured.
+     */
+    public void testMixedBitsSegments() throws IOException {
+        int dims = random().nextInt(512, 1024);
+        int oldBits = 2;
+        // not 8: scoring needs at least as many query bits as document bits, and the query bits are 4
+        int newBits = randomFrom(1, 3, 4);
+        try (Directory dir = newDirectory()) {
+            int docsPerWriter = random().nextInt(50, 100);
+            for (int bits : new int[] { oldBits, newBits }) {
+                IndexWriterConfig iwc = newIndexWriterConfig();
+                iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashDimsDerivedFormat(bits)));
+                iwc.setMergePolicy(NoMergePolicy.INSTANCE);
+                try (IndexWriter w = new IndexWriter(dir, iwc)) {
+                    for (int i = 0; i < docsPerWriter; i++) {
+                        Document doc = new Document();
+                        doc.add(new KnnFloatVectorField("f", randomVector(dims), VectorSimilarityFunction.DOT_PRODUCT));
+                        w.addDocument(doc);
+                    }
+                    w.commit();
+                }
+            }
+
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                Set<Integer> bitsSeen = new HashSet<>();
+                for (LeafReaderContext ctx : reader.leaves()) {
+                    LeafReader leafReader = ctx.reader();
+                    FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo("f");
+                    ESNextDiskASHVectorsReader ashReader = ashReader(leafReader, "f");
+                    bitsSeen.add(ashReader.getBitsPerDimForTest(fieldInfo));
+                    assertEquals(
+                        IvfSegmentConfig.AshConfig.forDims(dims, null, 4).projectedDims(dims),
+                        ashReader.getProjectionMatrix(fieldInfo).nDims()
+                    );
+                    TopDocs topDocs = leafReader.searchNearestVectors(
+                        "f",
+                        randomVector(dims),
+                        10,
+                        AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                        Integer.MAX_VALUE
+                    );
+                    assertThat(topDocs.scoreDocs, arrayWithSize(Math.min(leafReader.maxDoc(), 10)));
+                }
+                assertEquals(Set.of(oldBits, newBits), bitsSeen);
+            }
+
+            IndexWriterConfig iwc = newIndexWriterConfig();
+            iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashDimsDerivedFormat(newBits)));
+            try (IndexWriter w = new IndexWriter(dir, iwc)) {
+                w.forceMerge(1);
+                try (IndexReader reader = DirectoryReader.open(w)) {
+                    LeafReader leafReader = getOnlyLeafReader(reader);
+                    FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo("f");
+                    assertEquals(newBits, ashReader(leafReader, "f").getBitsPerDimForTest(fieldInfo));
+                    TopDocs topDocs = leafReader.searchNearestVectors(
+                        "f",
+                        randomVector(dims),
+                        10,
+                        AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                        Integer.MAX_VALUE
+                    );
+                    assertThat(topDocs.scoreDocs, arrayWithSize(10));
+                }
+            }
+        }
+    }
+
+    /**
+     * Each segment's projection matrix records an id of its own and the size of the sample it was learned from, which
+     * survive reading the segment back.
+     */
+    public void testProjectionMatrixRecordsIdentity() throws IOException {
+        int dims = 64;
+        // the configuration of ashTestFormat; segments are flushed, so they sample with the flush training factor
+        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
+        int nDims = config.projectedDims(dims);
+        int maxSample = config.flushTrainingFactor() * dims;
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig iwc = newIndexWriterConfig();
+            iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
+            iwc.setMergePolicy(NoMergePolicy.INSTANCE);
+            // one segment per commit
+            iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+            iwc.setRAMBufferSizeMB(256);
+            // at least twice as many vectors as projected dimensions, so that each projection is learned
+            int[] docsPerSegment = new int[] { randomIntBetween(2 * nDims, maxSample - 1), randomIntBetween(maxSample, 2 * maxSample) };
+            try (IndexWriter w = new IndexWriter(dir, iwc)) {
+                for (int docs : docsPerSegment) {
+                    for (int i = 0; i < docs; i++) {
+                        Document doc = new Document();
+                        doc.add(new KnnFloatVectorField("f", randomVector(dims), VectorSimilarityFunction.DOT_PRODUCT));
+                        w.addDocument(doc);
+                    }
+                    w.commit();
+                }
+            }
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                assertThat(reader.leaves(), hasSize(docsPerSegment.length));
+                Set<UUID> ids = new HashSet<>();
+                for (LeafReaderContext ctx : reader.leaves()) {
+                    LeafReader leafReader = ctx.reader();
+                    FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo("f");
+                    AshProjectionMatrix matrix = ashReader(leafReader, "f").getProjectionMatrix(fieldInfo);
+                    assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                    assertEquals(Math.min(maxSample, leafReader.maxDoc()), matrix.trainingSampleSize());
+                    ids.add(matrix.id());
+                }
+                assertEquals("every segment learned its own projection", docsPerSegment.length, ids.size());
+            }
+        }
+    }
+
+    /**
+     * A merge looks up each input segment's projection matrix with that segment's own field number, which can differ from
+     * the merged segment's: here {@code addIndexes} merges a segment that numbers the field differently. A warm start with
+     * too few vectors returns the inherited matrix unchanged, so the merged segment shows which matrix it inherited.
+     */
+    public void testMergeInheritsByFieldNameAcrossFieldNumbers() throws IOException {
+        int dims = 64;
+        int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(dims);
+        int docs = 2 * nDims + 10;
+        try (Directory source = newDirectory(); Directory target = newDirectory()) {
+            IndexWriterConfig sourceConfig = newIndexWriterConfig();
+            sourceConfig.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
+            sourceConfig.setMergePolicy(NoMergePolicy.INSTANCE);
+            // one segment
+            sourceConfig.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+            sourceConfig.setRAMBufferSizeMB(256);
+            try (IndexWriter w = new IndexWriter(source, sourceConfig)) {
+                for (int i = 0; i < docs; i++) {
+                    Document doc = new Document();
+                    // another ASH field of the same shape comes first, so it takes the field number the target gives "f": looked
+                    // up by the merged segment's field number, its learned matrix would be inherited instead of "f"'s
+                    doc.add(new KnnFloatVectorField("a", VectorTestUtils.randomFloatVector(dims), VectorSimilarityFunction.EUCLIDEAN));
+                    doc.add(new KnnFloatVectorField("f", VectorTestUtils.randomFloatVector(dims), VectorSimilarityFunction.EUCLIDEAN));
+                    doc.add(new StringField("id", Integer.toString(i), Field.Store.NO));
+                    w.addDocument(doc);
+                }
+                w.commit();
+                // fewer live vectors than the merge needs to refine the inherited matrix, so it inherits it unchanged
+                for (int i = 0; i < docs - (2 * nDims - 1); i++) {
+                    w.deleteDocuments(new Term("id", Integer.toString(i)));
+                }
+                w.commit();
+            }
+            IndexWriterConfig targetConfig = newIndexWriterConfig();
+            targetConfig.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
+            targetConfig.setMergePolicy(NoMergePolicy.INSTANCE);
+            try (DirectoryReader sourceReader = DirectoryReader.open(source); IndexWriter w = new IndexWriter(target, targetConfig)) {
+                assertThat(sourceReader.leaves(), hasSize(1));
+                LeafReader sourceLeaf = sourceReader.leaves().get(0).reader();
+                FieldInfo sourceField = sourceLeaf.getFieldInfos().fieldInfo("f");
+                AshProjectionMatrix sourceMatrix = ashReader(sourceLeaf, "f").getProjectionMatrix(sourceField);
+                assertThat(sourceMatrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+
+                Document doc = new Document();
+                doc.add(new KnnFloatVectorField("f", VectorTestUtils.randomFloatVector(dims), VectorSimilarityFunction.EUCLIDEAN));
+                w.addDocument(doc);
+                w.commit();
+                w.addIndexes((CodecReader) sourceLeaf);
+                w.commit();
+                try (DirectoryReader reader = DirectoryReader.open(w)) {
+                    LeafReader merged = reader.leaves()
+                        .stream()
+                        .map(LeafReaderContext::reader)
+                        .filter(r -> r.maxDoc() > 1)
+                        .findFirst()
+                        .orElseThrow();
+                    FieldInfo mergedField = merged.getFieldInfos().fieldInfo("f");
+                    assertThat("the field is numbered differently", mergedField.number, not(equalTo(sourceField.number)));
+                    assertThat(
+                        "the source numbers another ASH field as the target numbers this one",
+                        sourceLeaf.getFieldInfos().fieldInfo(mergedField.number).name,
+                        equalTo("a")
+                    );
+                    AshProjectionMatrix mergedMatrix = ashReader(merged, "f").getProjectionMatrix(mergedField);
+                    assertThat("inherited the source segment's matrix of the field", mergedMatrix.id(), equalTo(sourceMatrix.id()));
+                }
+            }
+        }
+    }
+
+    /**
+     * Segments with fewer than twice as many vectors as projected dimensions use the seeded random projection: they store
+     * only its seed, and share its id, and the query projection searches use, with every other such segment.
+     * <p>
+     * Searches project queries through a projection read back from the segment, which for a seeded segment is generated
+     * again from its seed. Documents are queried with their own vectors, and each must be among its query's top hits,
+     * which holds only if queries are projected as the documents were. A segment of at most as many documents as hits
+     * returns them all, so only larger segments count, and one seeded segment is made large enough that a wrong
+     * projection would pass by chance for all its queries with a probability of at most (10/40)^5, about 0.1%.
+     */
+    public void testSmallSegmentsShareTheSeededProjection() throws IOException {
+        int dims = 64;
+        int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(dims);
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig iwc = newIndexWriterConfig();
+            iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
+            iwc.setMergePolicy(NoMergePolicy.INSTANCE);
+            // one segment per commit
+            iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+            iwc.setRAMBufferSizeMB(256);
+            int hits = 10;
+            int queriesPerSegment = 5;
+            int checkedSeededSize = 4 * hits;
+            assertThat("a seeded segment can be large enough to check", 2 * nDims - 1, greaterThanOrEqualTo(checkedSeededSize));
+            int smallSegments = randomIntBetween(2, 4);
+            int[] docsPerSegment = new int[smallSegments + 1];
+            docsPerSegment[0] = randomIntBetween(checkedSeededSize, 2 * nDims - 1);
+            for (int s = 1; s < smallSegments; s++) {
+                docsPerSegment[s] = randomIntBetween(1, 2 * nDims - 1);
+            }
+            docsPerSegment[smallSegments] = randomIntBetween(2 * nDims, 4 * nDims);
+            List<float[][]> vectorsPerSegment = new ArrayList<>();
+            try (IndexWriter w = new IndexWriter(dir, iwc)) {
+                for (int docs : docsPerSegment) {
+                    float[][] vectors = new float[docs][];
+                    for (int i = 0; i < docs; i++) {
+                        vectors[i] = VectorTestUtils.randomFloatVector(dims);
+                        Document doc = new Document();
+                        doc.add(new KnnFloatVectorField("f", vectors[i], VectorSimilarityFunction.EUCLIDEAN));
+                        w.addDocument(doc);
+                    }
+                    vectorsPerSegment.add(vectors);
+                    w.commit();
+                }
+            }
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                assertThat(reader.leaves(), hasSize(docsPerSegment.length));
+                Set<UUID> seededIds = new HashSet<>();
+                for (LeafReaderContext ctx : reader.leaves()) {
+                    LeafReader leafReader = ctx.reader();
+                    AshProjectionMatrix matrix = ashReader(leafReader, "f").getProjectionMatrix(leafReader.getFieldInfos().fieldInfo("f"));
+                    boolean small = leafReader.maxDoc() < 2 * nDims;
+                    assertThat(
+                        "segment of " + leafReader.maxDoc() + " docs",
+                        matrix.kind(),
+                        equalTo(small ? AshProjectionMatrix.Kind.SEEDED : AshProjectionMatrix.Kind.LEARNED)
+                    );
+                    if (small) {
+                        seededIds.add(matrix.id());
+                    }
+                    // the segment's documents are its commit's, in order
+                    float[][] vectors = vectorsPerSegment.get(ctx.ord);
+                    assertThat(leafReader.maxDoc(), equalTo(vectors.length));
+                    List<Integer> targets = new ArrayList<>(IntStream.range(0, vectors.length).boxed().toList());
+                    Collections.shuffle(targets, random());
+                    for (int target : targets.subList(0, Math.min(queriesPerSegment, vectors.length))) {
+                        TopDocs topDocs = leafReader.searchNearestVectors(
+                            "f",
+                            vectors[target],
+                            hits,
+                            AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                            Integer.MAX_VALUE
+                        );
+                        if (vectors.length > hits) {
+                            assertThat(
+                                "a document is among the nearest hits of its own vector",
+                                Arrays.stream(topDocs.scoreDocs).mapToInt(scoreDoc -> scoreDoc.doc).boxed().toList(),
+                                hasItem(target)
+                            );
+                        } else {
+                            assertThat(
+                                "a segment of at most as many documents as hits returns them all",
+                                topDocs.scoreDocs.length,
+                                equalTo(vectors.length)
+                            );
+                        }
+                    }
+                }
+                assertThat("the small segments share the seeded projection", seededIds, hasSize(1));
+            }
+        }
+    }
+
+    /**
+     * Byte vectors are not ASH-encoded, but the writer still resolves the dims-derived configuration for them and
+     * records its bits, on flush and on merge.
+     */
+    public void testDimsDerivedConfigWithByteVectors() throws IOException {
+        Codec ashCodec = TestUtil.alwaysKnnVectorsFormat(ashDimsDerivedFormat());
+        int dims = randomFrom(random().nextInt(64, 512), random().nextInt(512, 2049), 2049);
+        var expected = IvfSegmentConfig.AshConfig.forDims(dims, null, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig iwc = newIndexWriterConfig();
+            iwc.setCodec(ashCodec);
+            try (IndexWriter w = new IndexWriter(dir, iwc)) {
+                int numDocs = random().nextInt(100, 200);
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    doc.add(new KnnByteVectorField("b", randomVector8(dims), VectorSimilarityFunction.EUCLIDEAN));
+                    w.addDocument(doc);
+                    if (rarely()) {
+                        w.commit();
+                    }
+                }
+                w.forceMerge(1);
+                try (IndexReader reader = DirectoryReader.open(w)) {
+                    LeafReader leafReader = getOnlyLeafReader(reader);
+                    FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo("b");
+                    ESNextDiskASHVectorsReader ashReader = ashReader(leafReader, "b");
+                    assertEquals(expected.bitsPerDim(), ashReader.getBitsPerDimForTest(fieldInfo));
+                    assertNull(ashReader.getProjectionMatrix(fieldInfo));
+                    ByteVectorValues values = leafReader.getByteVectorValues("b");
+                    assertEquals(numDocs, values.size());
+                    assertEquals(dims, values.dimension());
+                    TopDocs topDocs = leafReader.searchNearestVectors(
+                        "b",
+                        randomVector8(dims),
+                        10,
+                        AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                        Integer.MAX_VALUE
+                    );
+                    assertThat(topDocs.scoreDocs, arrayWithSize(Math.min(numDocs, 10)));
+                }
+            }
+        }
+    }
+
+    static ESNextDiskASHVectorsReader ashReader(LeafReader leafReader, String field) {
+        KnnVectorsReader vectorReader = ((CodecReader) leafReader).getVectorReader();
+        if (vectorReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+            vectorReader = fieldsReader.getFieldReader(field);
+        }
+        assertThat(vectorReader, instanceOf(ESNextDiskASHVectorsReader.class));
+        return (ESNextDiskASHVectorsReader) vectorReader;
     }
 
     /**
@@ -519,6 +930,28 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             MIN_VECTORS_PER_CLUSTER,
             ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
             null
+        );
+    }
+
+    private static ESNextDiskASHVectorsFormat ashDimsDerivedFormat() {
+        return ashDimsDerivedFormat(null);
+    }
+
+    private static ESNextDiskASHVectorsFormat ashDimsDerivedFormat(Integer bits) {
+        return new ESNextDiskASHVectorsFormat(
+            AshConfigResolver.dimsDerived(bits, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM),
+            MIN_VECTORS_PER_CLUSTER,
+            ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+            DenseVectorFieldMapper.ElementType.FLOAT,
+            false,
+            null,
+            1,
+            null,
+            -1,
+            null,
+            IvfFlushConfigSource.empty(),
+            IvfMergeConfigResolver.useCodecDefault(),
+            false
         );
     }
 

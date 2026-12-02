@@ -48,6 +48,7 @@ import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -536,7 +537,7 @@ public class TransportUpdateActionTests extends ESTestCase {
 
         final InFlightBulk bulk = update.awaitBulk();
         reachabilityChecker.ensureUnreachable();
-        completeBulk(bulk, DocWriteRequest.OpType.INDEX, new IndexResponse(SHARD_ID, "1", 0, 1, 2, false));
+        update.completeWithIndex(bulk);
 
         assertNull(update.awaitResponse().getGetResult());
     }
@@ -553,7 +554,7 @@ public class TransportUpdateActionTests extends ESTestCase {
 
         final InFlightBulk bulk = update.awaitBulk();
         reachabilityChecker.ensureUnreachable();
-        completeBulk(bulk, DocWriteRequest.OpType.INDEX, new IndexResponse(SHARD_ID, "1", 0, 1, 2, false));
+        update.completeWithIndex(bulk);
 
         assertThat(update.awaitResponse().getGetResult().internalSourceRef(), equalTo(document.toBytes(contentType)));
     }
@@ -573,7 +574,7 @@ public class TransportUpdateActionTests extends ESTestCase {
         reachabilityChecker.ensureUnreachable();
         final IndexRequest bulkItem = (IndexRequest) bulk.request().requests().get(0);
         bulkItem.source(sourceBytes(Map.of("rewritten_by_bulk", randomAlphaOfLength(8)), contentType), contentType);
-        completeBulk(bulk, DocWriteRequest.OpType.INDEX, new IndexResponse(SHARD_ID, "1", 0, 1, 2, false));
+        update.completeWithIndex(bulk);
 
         final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
         assertThat("the filter should leave something to compare", expected.isEmpty(), equalTo(false));
@@ -591,7 +592,7 @@ public class TransportUpdateActionTests extends ESTestCase {
 
         final InFlightBulk bulk = update.awaitBulk();
         reachabilityChecker.ensureUnreachable();
-        completeBulk(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(SHARD_ID, "1", 0, 1, 2, true));
+        update.completeWithDelete(bulk);
 
         assertNull(update.awaitResponse().getGetResult());
     }
@@ -603,12 +604,12 @@ public class TransportUpdateActionTests extends ESTestCase {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument();
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final UpdateRequest request = updateRequest().fetchSource(document.randomIncludes(), document.randomExcludes()).fetchSource(false);
+        final UpdateRequest request = filteredUpdateRequest(document).fetchSource(false);
         final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
 
         final InFlightBulk bulk = update.awaitBulk();
         reachabilityChecker.ensureUnreachable();
-        completeBulk(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(SHARD_ID, "1", 0, 1, 2, true));
+        update.completeWithDelete(bulk);
 
         assertNull(update.awaitResponse().getGetResult());
     }
@@ -627,7 +628,7 @@ public class TransportUpdateActionTests extends ESTestCase {
 
         final InFlightBulk bulk = update.awaitBulk();
         reachabilityChecker.ensureUnreachable();
-        completeBulk(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(SHARD_ID, "1", 0, 1, 2, true));
+        update.completeWithDelete(bulk);
 
         final GetResult getResult = update.awaitResponse().getGetResult();
         assertNotNull(getResult);
@@ -647,28 +648,36 @@ public class TransportUpdateActionTests extends ESTestCase {
 
         final InFlightBulk bulk = update.awaitBulk();
         reachabilityChecker.checkReachable();
-        completeBulk(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(SHARD_ID, "1", 0, 1, 2, true));
+        update.completeWithDelete(bulk);
 
         final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
         assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
         reachabilityChecker.ensureUnreachable();
     }
 
-    private static final ShardId SHARD_ID = new ShardId("index", "index_uuid", 0);
+    // None of the reachability tests depends on these, but the response has to carry them through from the bulk's reply.
+    private final ShardId shardId = new ShardId(randomIndexName(), randomUUID(), between(0, 10));
+    private final String docId = randomIdentifier();
 
     private static XContentType randomContentType() {
         return randomFrom(XContentType.JSON, XContentType.SMILE, XContentType.CBOR, XContentType.YAML);
     }
 
-    private static UpdateRequest updateRequest() {
-        final UpdateRequest request = new UpdateRequest(SHARD_ID.getIndexName(), "1");
-        request.shardId = SHARD_ID;
-        request.concreteIndex(SHARD_ID.getIndexName());
+    private UpdateRequest updateRequest() {
+        final UpdateRequest request = new UpdateRequest(shardId.getIndexName(), docId);
+        request.shardId = shardId;
+        request.concreteIndex(shardId.getIndexName());
         return request;
     }
 
-    private static UpdateRequest filteredUpdateRequest(SampleDocument document) {
-        return updateRequest().fetchSource(document.randomIncludes(), document.randomExcludes());
+    private UpdateRequest filteredUpdateRequest(SampleDocument document) {
+        // Includes only, excludes only or both. Each is a filtered _source and none changes what the tests expect.
+        final boolean withIncludes = randomBoolean();
+        final boolean withExcludes = withIncludes == false || randomBoolean();
+        return updateRequest().fetchSource(
+            withIncludes ? document.randomIncludes() : Strings.EMPTY_ARRAY,
+            withExcludes ? document.randomExcludes() : Strings.EMPTY_ARRAY
+        );
     }
 
     private static BytesReference sourceBytes(Map<String, Object> source, XContentType contentType) throws IOException {
@@ -682,11 +691,11 @@ public class TransportUpdateActionTests extends ESTestCase {
         return XContentHelper.convertToMap(source, true, contentType).v2();
     }
 
-    private static BytesReference expectedFilteredSource(UpdateRequest request, SampleDocument document, XContentType contentType) {
+    private BytesReference expectedFilteredSource(UpdateRequest request, SampleDocument document, XContentType contentType) {
         // Built from a new copy of the document so the test never holds the map the action is working on.
         return UpdateHelper.extractGetResult(
             request,
-            SHARD_ID.getIndexName(),
+            shardId.getIndexName(),
             MappingLookup.EMPTY,
             0,
             1,
@@ -697,9 +706,9 @@ public class TransportUpdateActionTests extends ESTestCase {
         ).internalSourceRef();
     }
 
-    private static UpdateHelper.Result updatedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
+    private UpdateHelper.Result updatedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
         try {
-            final IndexRequest indexRequest = new IndexRequest(SHARD_ID.getIndexName()).id("1")
+            final IndexRequest indexRequest = new IndexRequest(shardId.getIndexName()).id(docId)
                 .source(document.toBytes(contentType), contentType);
             return new UpdateHelper.Result(indexRequest, DocWriteResponse.Result.UPDATED, checker.register(document.build()), contentType);
         } catch (IOException e) {
@@ -707,8 +716,8 @@ public class TransportUpdateActionTests extends ESTestCase {
         }
     }
 
-    private static UpdateHelper.Result deletedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
-        final DeleteRequest deleteRequest = new DeleteRequest(SHARD_ID.getIndexName()).id("1");
+    private UpdateHelper.Result deletedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
+        final DeleteRequest deleteRequest = new DeleteRequest(shardId.getIndexName()).id(docId);
         return new UpdateHelper.Result(deleteRequest, DocWriteResponse.Result.DELETED, checker.register(document.build()), contentType);
     }
 
@@ -726,7 +735,7 @@ public class TransportUpdateActionTests extends ESTestCase {
 
         // A real IndexShard, IndexService and MapperService need a started node, so they're mocks that expose only the calls
         // TransportUpdateAction makes. The settings, metadata and mapping lookup they return are real.
-        final IndexMetadata indexMetadata = IndexMetadata.builder(SHARD_ID.getIndexName())
+        final IndexMetadata indexMetadata = IndexMetadata.builder(shardId.getIndexName())
             .settings(indexSettings(IndexVersion.current(), 1, 0))
             .build();
         final MapperService mapperService = mock(MapperService.class, withSettings().stubOnly());
@@ -738,11 +747,11 @@ public class TransportUpdateActionTests extends ESTestCase {
             return null;
         }).when(indexShard).ensureMutable(any(), anyBoolean(), any());
         final IndexService indexService = mock(IndexService.class, withSettings().stubOnly());
-        when(indexService.getShard(SHARD_ID.getId())).thenReturn(indexShard);
+        when(indexService.getShard(shardId.getId())).thenReturn(indexShard);
         when(indexService.getIndexSettings()).thenReturn(new IndexSettings(indexMetadata, Settings.EMPTY));
         when(indexService.getMetadata()).thenReturn(indexMetadata);
         final IndicesService indicesService = mock(IndicesService.class, withSettings().stubOnly());
-        when(indicesService.indexServiceSafe(SHARD_ID.getIndex())).thenReturn(indexService);
+        when(indicesService.indexServiceSafe(shardId.getIndex())).thenReturn(indexService);
 
         // The nested bulk is where the update is "in flight", so the client holds its listener until the test completes it. This is a
         // NodeClient subclass because a Mockito mock keeps the arguments of its last call, which would keep the listener, and the source
@@ -785,21 +794,49 @@ public class TransportUpdateActionTests extends ESTestCase {
         return inFlight;
     }
 
-    private static void completeBulk(InFlightBulk bulk, DocWriteRequest.OpType opType, DocWriteResponse itemResponse) {
-        // Clear the holder's reference so the test doesn't keep the listener, and the map it could reach, alive.
-        bulk.takeListener().onResponse(new BulkResponse(new BulkItemResponse[] { BulkItemResponse.success(0, opType, itemResponse) }, 0));
-    }
-
     private final class InFlightUpdate {
         private final PlainActionFuture<InFlightBulk> bulkStarted = new PlainActionFuture<>();
         private final PlainActionFuture<TransportResponse> response = new PlainActionFuture<>();
+        // The bulk's reply carries these, so awaitResponse can check the update response passes them on.
+        private final long seqNo = randomNonNegativeLong();
+        private final long primaryTerm = randomLongBetween(1, Long.MAX_VALUE);
+        private final long version = randomLongBetween(1, Long.MAX_VALUE);
 
         InFlightBulk awaitBulk() {
             return safeGet(bulkStarted);
         }
 
+        void completeWithIndex(InFlightBulk bulk) {
+            complete(bulk, DocWriteRequest.OpType.INDEX, new IndexResponse(shardId, docId, seqNo, primaryTerm, version, randomBoolean()));
+        }
+
+        void completeWithDelete(InFlightBulk bulk) {
+            complete(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(shardId, docId, seqNo, primaryTerm, version, randomBoolean()));
+        }
+
+        private void complete(InFlightBulk bulk, DocWriteRequest.OpType opType, DocWriteResponse itemResponse) {
+            // Clear the holder's reference so the test doesn't keep the listener, and the map it could reach, alive.
+            bulk.takeListener()
+                .onResponse(new BulkResponse(new BulkItemResponse[] { BulkItemResponse.success(0, opType, itemResponse) }, 0));
+        }
+
+        /** The update response, after checking that it and its get result, if any, carry what the bulk returned. */
         UpdateResponse awaitResponse() {
-            return (UpdateResponse) safeGet(response);
+            final UpdateResponse updateResponse = (UpdateResponse) safeGet(response);
+            assertThat(updateResponse.getShardId(), equalTo(shardId));
+            assertThat(updateResponse.getId(), equalTo(docId));
+            assertThat(updateResponse.getSeqNo(), equalTo(seqNo));
+            assertThat(updateResponse.getPrimaryTerm(), equalTo(primaryTerm));
+            assertThat(updateResponse.getVersion(), equalTo(version));
+            final GetResult getResult = updateResponse.getGetResult();
+            if (getResult != null) {
+                assertThat(getResult.getIndex(), equalTo(shardId.getIndexName()));
+                assertThat(getResult.getId(), equalTo(docId));
+                assertThat(getResult.getSeqNo(), equalTo(seqNo));
+                assertThat(getResult.getPrimaryTerm(), equalTo(primaryTerm));
+                assertThat(getResult.getVersion(), equalTo(version));
+            }
+            return updateResponse;
         }
     }
 

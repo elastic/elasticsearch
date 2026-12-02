@@ -93,8 +93,6 @@ public class InferenceQueryUtilsTests extends ESTestCase {
 
         double unitComponent = 1.0 / Math.sqrt(2.0);
         assertCombined.accept(new float[][] { { 1.0f, 0.0f }, { 0.0f, 1.0f } }, new double[] { unitComponent, unitComponent });
-        // A zero-magnitude mean cannot be normalized and is left as is
-        assertCombined.accept(new float[][] { { 1.0f, 0.0f }, { -1.0f, 0.0f } }, new double[] { 0.0, 0.0 });
     }
 
     public void testMultipleNonFloatResults_ReturnsError() {
@@ -123,6 +121,27 @@ public class InferenceQueryUtilsTests extends ESTestCase {
 
         assertError.accept(new GenericDenseEmbeddingByteResults(embeddings), GenericDenseEmbeddingByteResults.NAME);
         assertError.accept(new GenericDenseEmbeddingBitResults(embeddings), GenericDenseEmbeddingBitResults.NAME);
+    }
+
+    public void testZeroMagnitudeMean_ReturnsError() {
+        String inferenceId = randomAlphaOfLength(8);
+
+        InferenceResults result = InferenceQueryUtils.combineQueryEmbeddings(
+            floatResults(new float[] { 1.0f, 0.0f }, new float[] { -1.0f, 0.0f }),
+            randomSimilarity(),
+            inferenceId
+        );
+
+        Exception error = getError(result);
+        assertThat(error, instanceOf(IllegalArgumentException.class));
+        assertThat(
+            error.getMessage(),
+            equalTo(
+                "The 2 embeddings returned by inference ID ["
+                    + inferenceId
+                    + "] for a single query input cancel out to a zero vector and cannot be combined into a query vector"
+            )
+        );
     }
 
     public void testDifferingDimensions_ReturnsError() {

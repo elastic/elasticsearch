@@ -2909,9 +2909,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
         /**
          * Creates a once-guarded cleanup for the VBCC at {@code gen}, schedules the notification timeout, and returns the cleanup for
-         * the caller to release when the listener passed to {@link #sendNewUploadedCommitNotification} completes. When first invoked (either by
-         * the caller or by the scheduled timeout), the cleanup atomically removes the VBCC from {@link #recentlyUploadedVbccs} and
-         * closes it. Subsequent invocations are no-ops. Because the removal is a single
+         * the caller to release when the listener passed to {@link #sendNewUploadedCommitNotification} completes. When first invoked
+         * (either by the caller or by the scheduled timeout), the cleanup atomically removes the VBCC from
+         * {@link #recentlyUploadedVbccs} and closes it. Subsequent invocations are no-ops. Because the removal is a single
          * {@link java.util.concurrent.ConcurrentHashMap#remove} call, at most one thread ever closes the VBCC, even if the timeout,
          * the notification response, and {@link #close()} race.
          * <p>

@@ -239,9 +239,16 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     /**
      * Gets an existing {@link ExchangeSinkHandler} for the specified exchange id, or creates one if it doesn't exist.
      * This is useful when the sink handler may have been pre-registered (e.g., for test setup coordination).
+     * The caller owns the returned sink handler and must remove it with {@link #finishSinkHandler}.
      */
     public ExchangeSinkHandler getOrCreateSinkHandler(String exchangeId, int maxBufferSize) {
-        return sinks.computeIfAbsent(exchangeId, id -> new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier()));
+        return sinks.compute(exchangeId, (id, existing) -> {
+            ExchangeSinkHandler sinkHandler = existing != null
+                ? existing
+                : new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier());
+            sinkHandler.markOwned();
+            return sinkHandler;
+        });
     }
 
     /**
@@ -392,8 +399,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     // them can remove the sink.
                     rememberFetchCancelled(exchangeId);
                     sinkHandler.onFailure(new TaskCancelledException("request cancelled " + task.getReasonCancelled()));
-                    // Null failure: aborted above.
-                    finishSinkHandler(exchangeId, null);
+                    // An owned sink stays for its owner to remove, see ExchangeSinkHandler#markOwned. The abort above has finished
+                    // the sink already, so it is removed without a failure.
+                    sinks.computeIfPresent(
+                        exchangeId,
+                        (id, current) -> current == sinkHandler && current.isOwned() == false ? null : current
+                    );
                 });
                 // Remember the id before the fetch runs. fetchPageAsync(sourcesFinished) finishes the buffer and can
                 // remove the handler from a completion listener on this thread; a compute request arriving in that

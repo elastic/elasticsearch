@@ -41,6 +41,7 @@ public final class ExchangeSinkHandler {
     private final LongSupplier nowInMillis;
     private final AtomicLong lastUpdatedInMillis;
     private volatile Consumer<Page> onPageDiscarded = page -> {};
+    private volatile boolean owned;
 
     public ExchangeSinkHandler(int maxBufferSize, LongSupplier nowInMillis) {
         this.buffer = new ExchangeBuffer(maxBufferSize, page -> onPageDiscarded.accept(page));
@@ -191,6 +192,19 @@ public final class ExchangeSinkHandler {
      */
     boolean hasListeners() {
         return listeners.isEmpty() == false;
+    }
+
+    /**
+     * Marks that something on this node, such as a batch exchange, writes into this sink and removes it from the
+     * {@link ExchangeService} itself. A cancelled fetch leaves an owned sink registered: its owner may still write a page that the
+     * finished buffer keeps, and only the owner finishing the sink releases that page.
+     */
+    void markOwned() {
+        owned = true;
+    }
+
+    boolean isOwned() {
+        return owned;
     }
 
     private void onChanged() {

@@ -30,6 +30,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.EsqlRefCountingListener;
+import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
@@ -1327,6 +1328,61 @@ public class ExchangeServiceTests extends ESTestCase {
                     e.getCause(),
                     instanceOf(TaskCancelledException.class)
                 );
+                assertTrue(exchange1.isEmpty());
+            } finally {
+                node0.getTaskManager().unregister(parent);
+            }
+        }
+    }
+
+    /**
+     * A cancelled fetch leaves a sink that something on the node owns, as a batch exchange owns the sink it got from
+     * {@link ExchangeService#getOrCreateSinkHandler}, to its owner. The driver of the exchange can still write a page after the abort,
+     * and the finished buffer keeps a page that carries batch metadata: only the owner finishing the sink with the failure releases it.
+     */
+    public void testCancelledFetchLeavesOwnedSinkToItsOwner() throws Exception {
+        BlockFactory blockFactory = blockFactory();
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory);
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(farReaperSettings(), threadPool, ESQL_TEST_EXECUTOR, blockFactory);
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        try (exchange0; exchange1; node0; node1) {
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+            ExchangeSinkHandler sinkHandler = exchange1.getOrCreateSinkHandler("owned", randomExchangeBuffer());
+            ExchangeSink sink = sinkHandler.createExchangeSink(() -> {});
+
+            CancellableTask parent = (CancellableTask) node0.getTaskManager().register("transport", "test", new CancellableTestRequest());
+            try {
+                PlainActionFuture<Boolean> finished = new PlainActionFuture<>();
+                exchange0.newRemoteSink(parent, "owned", node0, connection).fetchPageAsync(false, finished.map(ExchangeResponse::finished));
+                assertBusy(() -> assertTrue(sinkHandler.hasListeners()));
+                // Cancellation listeners run in the order they were added, so this one runs once the fetch has handled the cancel.
+                CancellableTask fetchTask = node1.getTaskManager()
+                    .getCancellableTasks()
+                    .values()
+                    .stream()
+                    .filter(t -> t.getAction().equals(ExchangeService.EXCHANGE_ACTION_NAME))
+                    .findFirst()
+                    .orElseThrow();
+                PlainActionFuture<Void> fetchCancelled = new PlainActionFuture<>();
+                fetchTask.addListener(() -> fetchCancelled.onResponse(null));
+
+                node0.getTaskManager().cancelTaskAndDescendants(parent, "test", false, ActionListener.noop());
+                assertTrue(finished.get(10, TimeUnit.SECONDS));
+                fetchCancelled.get(10, TimeUnit.SECONDS);
+                assertThat("the sink is left to its owner", exchange1.sinkKeys(), equalTo(Set.of("owned")));
+
+                IntBlock block = blockFactory.newConstantIntBlockWith(1, 1);
+                sink.addPage(new Page(new BatchMetadata(1, 0, true), block));
+                sink.finish();
+                // what BidirectionalBatchExchangeServer#close does
+                sinkHandler.addCompletionListener(
+                    ActionListener.wrap(v -> exchange1.finishSinkHandler("owned", null), e -> exchange1.finishSinkHandler("owned", e))
+                );
+                assertTrue("the owner releases the page written after the abort", block.isReleased());
                 assertTrue(exchange1.isEmpty());
             } finally {
                 node0.getTaskManager().unregister(parent);

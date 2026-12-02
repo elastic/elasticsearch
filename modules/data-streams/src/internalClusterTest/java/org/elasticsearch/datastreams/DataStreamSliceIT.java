@@ -21,8 +21,8 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequestBuilder;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
-import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
@@ -129,7 +129,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         return search;
     }
 
-    private static Set<String> values(org.elasticsearch.action.search.SearchResponse response) {
+    private static Set<String> values(SearchResponse response) {
         Set<String> values = new HashSet<>();
         for (SearchHit hit : response.getHits().getHits()) {
             values.add((String) hit.getSourceAsMap().get("value"));
@@ -155,7 +155,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertThat(a.getResult(), equalTo(DocWriteResponse.Result.CREATED));
         assertThat(b.getResult(), equalTo(DocWriteResponse.Result.CREATED));
         assertThat("responses report the plain id", a.getId(), equalTo("1"));
-        assertThat(a.getIndex(), equalTo(DataStream.getDefaultBackingIndexName("slice-ds", 1)));
+        assertThat(a.getIndex(), equalTo(getDataStreamBackingIndexNames("slice-ds").get(0)));
         refresh("slice-ds");
 
         assertResponse(searchSlice("slice-ds", "a"), response -> {
@@ -165,7 +165,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         });
         assertResponse(searchSlice("slice-ds", "b"), response -> assertThat(values(response), equalTo(Set.of("vb"))));
         assertResponse(searchSlice("slice-ds", "a,b"), response -> assertThat(values(response), equalTo(Set.of("va", "vb"))));
-        assertResponse(searchSlice("slice-ds", SliceIndexing.SLICE_ALL), response -> assertHitCount(response, 2));
+        assertResponse(prepareSearch("slice-ds"), response -> assertHitCount(response, 2));
         assertResponse(searchSlice("slice-ds", "unused"), response -> assertHitCount(response, 0));
     }
 
@@ -232,20 +232,20 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         client().index(createRequest("slice-ds", "b", null, "gen1-b")).actionGet();
         rollover("slice-ds");
         DocWriteResponse gen2 = client().index(createRequest("slice-ds", "a", null, "gen2-a")).actionGet();
-        assertThat(gen2.getIndex(), equalTo(DataStream.getDefaultBackingIndexName("slice-ds", 2)));
+        assertThat(gen2.getIndex(), equalTo(getDataStreamBackingIndexNames("slice-ds").get(1)));
         client().index(createRequest("slice-ds", "c", null, "gen2-c")).actionGet();
         refresh("slice-ds");
 
         assertResponse(searchSlice("slice-ds", "a"), r -> assertThat(values(r), equalTo(Set.of("gen1-a", "gen2-a"))));
         assertResponse(searchSlice("slice-ds", "b"), r -> assertThat(values(r), equalTo(Set.of("gen1-b"))));
         assertResponse(searchSlice("slice-ds", "c"), r -> assertThat(values(r), equalTo(Set.of("gen2-c"))));
-        assertResponse(searchSlice("slice-ds", SliceIndexing.SLICE_ALL), r -> assertHitCount(r, 4));
+        assertResponse(prepareSearch("slice-ds"), r -> assertHitCount(r, 4));
     }
 
     /**
      * A data stream whose older backing index is slice-enabled and newer one is not (the template changed in between) is
      * searchable by slice: the backing index without slices holds no slice documents and is skipped, not an error. Its
-     * documents stay visible to an {@code _all} search. {@code allow_custom_routing} makes {@code _routing} required there, so
+     * documents stay visible to a search without a slice. {@code allow_custom_routing} makes {@code _routing} required there, so
      * its writes carry a plain routing value.
      */
     public void testSliceSearchSkipsBackingIndexWithoutSlices() throws Exception {
@@ -259,14 +259,14 @@ public class DataStreamSliceIT extends ESIntegTestCase {
             .source("{\"@timestamp\": \"2020-12-12\", \"value\": \"gen2-plain\"}", XContentType.JSON)
             .routing("plain");
         DocWriteResponse gen2 = client().index(plain).actionGet();
-        assertThat(gen2.getIndex(), equalTo(DataStream.getDefaultBackingIndexName("slice-ds", 2)));
+        assertThat(gen2.getIndex(), equalTo(getDataStreamBackingIndexNames("slice-ds").get(1)));
         refresh("slice-ds");
 
         assertResponse(searchSlice("slice-ds", "a"), r -> {
             assertNoFailures(r);
             assertThat(values(r), equalTo(Set.of("gen1-a")));
         });
-        assertResponse(searchSlice("slice-ds", SliceIndexing.SLICE_ALL), r -> {
+        assertResponse(prepareSearch("slice-ds"), r -> {
             assertNoFailures(r);
             assertThat(values(r), equalTo(Set.of("gen1-a", "gen2-plain")));
         });
@@ -282,15 +282,10 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         rollover("slice-ds");
         client().index(createRequest("slice-ds", "a", null, "gen2-a")).actionGet();
         refresh("slice-ds");
+        List<String> backingIndices = getDataStreamBackingIndexNames("slice-ds");
 
-        assertResponse(
-            searchSlice(DataStream.getDefaultBackingIndexName("slice-ds", 1), "a"),
-            r -> assertThat(values(r), equalTo(Set.of("gen1-a")))
-        );
-        assertResponse(
-            searchSlice(DataStream.getDefaultBackingIndexName("slice-ds", 2), "a"),
-            r -> assertThat(values(r), equalTo(Set.of("gen2-a")))
-        );
+        assertResponse(searchSlice(backingIndices.get(0), "a"), r -> assertThat(values(r), equalTo(Set.of("gen1-a"))));
+        assertResponse(searchSlice(backingIndices.get(1), "a"), r -> assertThat(values(r), equalTo(Set.of("gen2-a"))));
     }
 
     /**

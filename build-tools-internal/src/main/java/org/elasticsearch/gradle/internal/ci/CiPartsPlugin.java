@@ -41,9 +41,10 @@ import javax.inject.Inject;
  * <p>{@code checkPartN} depends on the subset of {@code check}'s dependencies that belongs to part N: the test
  * tasks assigned to N, and, when N is the project's home part, everything else {@code check} runs (precommit
  * and other non-test verification), except work that depends on test tasks, which runs in the parts of those
- * tests. Lifecycle tasks are flattened so that test tasks behind them (for example
- * an aggregate of several test tasks) are still placed individually. Because the selection is derived from
- * {@code check} itself, running every part runs exactly what {@code check} runs.
+ * tests. The project's lifecycle tasks are flattened so that test tasks behind them (for example an aggregate of
+ * several test tasks) are still placed individually; tasks of other projects or builds go to the home part as a
+ * whole. Because the selection is derived from {@code check} itself, running every part runs exactly what
+ * {@code check} runs. Test tasks the assignment does not list are logged once.
  *
  * <p>A test task the assignment splits into shards is the same Gradle task in every part that runs one of its
  * shards; when the build is asked for {@code checkPartN} tasks, the plugin narrows each split task to the shards
@@ -251,7 +252,7 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
             );
             t.dependsOn((Callable<List<Task>>) () -> {
                 List<Test> chained = new ArrayList<>();
-                List<Task> selected = tasksForPart(project, suite, assignment, extension, keys, part, chained);
+                List<Task> selected = tasksForPart(project, suite, service, extension, keys, part, chained);
                 if (requestedParts.contains(part)) {
                     skipChainedTests(chained, assignment, keys, requestedParts);
                     if (assignment.runFirst().isEmpty() == false) {
@@ -390,8 +391,8 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         }
     }
 
-    static List<Task> tasksForPart(Project project, Suite suite, CiPartAssignment assignment, CiPartsExtension extension, int part) {
-        return tasksForPart(project, suite, assignment, extension, Keys.NONE, part, new ArrayList<>());
+    static List<Task> tasksForPart(Project project, Suite suite, CiPartsBuildService service, CiPartsExtension extension, int part) {
+        return tasksForPart(project, suite, service, extension, Keys.NONE, part, new ArrayList<>());
     }
 
     /**
@@ -402,18 +403,19 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
     static List<Task> tasksForPart(
         Project project,
         Suite suite,
-        CiPartAssignment assignment,
+        CiPartsBuildService service,
         CiPartsExtension extension,
         Keys keys,
         int part,
         List<Test> chained
     ) {
+        CiPartAssignment assignment = service.assignment();
         boolean home = assignment.homePart(project.getPath()) == part;
         List<Task> selected = new ArrayList<>();
         // most projects have no bcUpgradeTest (or bwcTest); their part tasks are empty (but for assemble below)
         Task root = project.getTasks().findByName(suite.rootTaskName(keys.version()));
         if (root != null) {
-            Selection selection = new Selection(project, assignment, keys, part, home, suite.versioned(), selected, chained);
+            Selection selection = new Selection(project, service, keys, part, home, suite.versioned(), selected, chained);
             selection.select(root);
         }
         if (home && suite.assembles() && extension.getIncludeAssemble().get()) {
@@ -422,10 +424,14 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         return selected;
     }
 
-    /** One walk of a root task's dependencies, collecting the tasks of one part. */
+    /**
+     * One walk of a root task's dependencies, collecting the tasks of one part. A task of another project or build (the
+     * root project's {@code check} reaches tasks of included builds) goes to the home part as a whole, without looking
+     * into it: reading another project's task model breaks isolated projects, and Gradle still runs what it depends on.
+     */
     private record Selection(
         Project project,
-        CiPartAssignment assignment,
+        CiPartsBuildService service,
         Keys keys,
         int part,
         boolean home,
@@ -436,7 +442,7 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
     ) {
         Selection(
             Project project,
-            CiPartAssignment assignment,
+            CiPartsBuildService service,
             Keys keys,
             int part,
             boolean home,
@@ -444,16 +450,29 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
             List<Task> selected,
             List<Test> chained
         ) {
-            this(project, assignment, keys, part, home, followTestDependencies, selected, chained, new HashSet<>());
+            this(project, service, keys, part, home, followTestDependencies, selected, chained, new HashSet<>());
+        }
+
+        CiPartAssignment assignment() {
+            return service.assignment();
         }
 
         void select(Task task) {
             if (visited.add(task) == false) {
                 return;
             }
-            if (task instanceof Test) {
-                if (assignment.runsInPart(keys.key(task.getPath()), part)) {
+            CiPartAssignment assignment = assignment();
+            if (task.getProject() != project) {
+                if (home) {
                     selected.add(task);
+                }
+            } else if (task instanceof Test) {
+                String key = keys.key(task.getPath());
+                if (assignment.runsInPart(key, part)) {
+                    selected.add(task);
+                    if (assignment.places(key) == false) {
+                        service.reportUnassignedTestTask(task.getPath(), part);
+                    }
                 }
                 if (followTestDependencies) {
                     for (Task dependency : task.getTaskDependencies().getDependencies(task)) {
@@ -469,11 +488,12 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
                 }
             } else {
                 // work that needs test results (a coverage report, say) runs where those tests run; in the home part it
-                // would pull the whole test task in again. Only this project's tasks are inspected: the root project's
-                // check also reaches tasks of included builds, whose dependencies cannot be resolved from here.
-                List<? extends Task> tests = task.getProject() != project
-                    ? List.of()
-                    : task.getTaskDependencies().getDependencies(task).stream().filter(dependency -> dependency instanceof Test).toList();
+                // would pull the whole test task in again
+                List<? extends Task> tests = task.getTaskDependencies()
+                    .getDependencies(task)
+                    .stream()
+                    .filter(dependency -> dependency instanceof Test)
+                    .toList();
                 if (tests.isEmpty() ? home : tests.stream().anyMatch(test -> assignment.runsInPart(keys.key(test.getPath()), part))) {
                     selected.add(task);
                 }

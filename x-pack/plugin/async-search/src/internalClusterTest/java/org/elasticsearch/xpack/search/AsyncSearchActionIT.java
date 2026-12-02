@@ -717,7 +717,7 @@ public class AsyncSearchActionIT extends AsyncSearchIntegTestCase {
         updateClusterSettings(Settings.builder().put("search.max_async_search_response_size", limit + "b"));
         try {
             // Holds the shards, so the submit returns and stores the initial response before the search completes.
-            BlockingQueryBuilder.acquireQueryLatch(0);
+            BlockingQueryBuilder.QueryLatch queryLatch = BlockingQueryBuilder.acquireQueryLatch(0);
             SearchSourceBuilder source = new SearchSourceBuilder().query(new BlockingQueryBuilder(random().nextLong()))
                 .aggregation(AggregationBuilders.terms("terms").field("terms.keyword").size(numKeywords));
             SubmitAsyncSearchRequest request = new SubmitAsyncSearchRequest(source, indexName).setWaitForCompletionTimeout(TimeValue.ZERO)
@@ -731,7 +731,8 @@ public class AsyncSearchActionIT extends AsyncSearchIntegTestCase {
             } finally {
                 submitted.decRef();
             }
-            BlockingQueryBuilder.releaseQueryLatch();
+            // Unblocks the shards but keeps the latch, since shards that start late still read it. The test teardown clears it.
+            queryLatch.close();
             ensureTaskCompletion(id);
 
             // The store rejected the final response and saved a failure in its place, which the test framework checks is released.

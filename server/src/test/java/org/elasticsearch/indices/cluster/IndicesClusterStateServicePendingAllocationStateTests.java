@@ -72,6 +72,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -918,6 +919,63 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
     }
 
+    /// Regression check for the resend being dispatched outside the [IndicesClusterStateService#pendingAllocationStates]
+    /// monitor: blocks inside a resend for one shard's FailureReported ticket, and confirms a completely unrelated
+    /// shard's recovery can still complete (needing only that same monitor, briefly, for its own ticket) while the
+    /// resend is still in flight. If the resend ever moved back under the lock, this would time out instead of
+    /// completing promptly.
+    public void testFailureResendDoesNotBlockUnrelatedRecoveryCompletion() throws Exception {
+        ShardRouting shardA = applyInitializingPrimary();
+        ShardRouting shardB = applyAdditionalInitializingPrimary();
+        assertTrue(isInFlight(shardB));
+
+        indicesClusterStateService.handleRecoveryFailure(
+            shardA,
+            FAIL_SEND,
+            primaryTerm(shardA),
+            new Exception("already failed to master"),
+            currentInFlight(shardA)
+        );
+        assertTrue(isFailureReported(shardA));
+
+        final CountDownLatch resendStarted = new CountDownLatch(1);
+        final CountDownLatch releaseResend = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            resendStarted.countDown();
+            safeAwait(releaseResend);
+            return null;
+        }).when(shardStateAction).localShardFailed(any(), anyString(), any(), any(), any());
+
+        // Same allocation and primary term as before: reapplying it (via a no-op-but-distinct state, so shardB's
+        // routing isn't disturbed) makes evictOrResendFailure decide to resend shardA's failure again.
+        runInParallel();
+        Thread resendThread = new Thread(() -> applyState(ClusterState.builder(state).stateUUID(UUIDs.randomBase64UUID()).build()));
+        resendThread.start();
+        safeAwait(resendStarted);
+        try {
+            final CountDownLatch recoveryCompleted = new CountDownLatch(1);
+            Thread completeThread = new Thread(() -> {
+                indicesService.completeRecoveryViaListener();
+                recoveryCompleted.countDown();
+            });
+            completeThread.start();
+            try {
+                // We'll time out here if we can't grab the pendingAllocationStates monitor
+                safeAwait(recoveryCompleted);
+            } finally {
+                completeThread.join();
+            }
+
+            assertTrue(isAttemptConcluded(shardB));
+        } finally {
+            releaseResend.countDown();
+            resendThread.join();
+        }
+
+        // Once for the original FAIL_SEND report, once for the resend we just blocked-then-released.
+        verify(shardStateAction, times(2)).localShardFailed(eq(shardA), anyString(), any(), any(), any());
+    }
+
     public void testFailSilentAndBlockDoesNotNotifyMasterImmediately() {
         ShardRouting shardRouting = applyInitializingPrimary();
         indicesClusterStateService.handleRecoveryFailure(
@@ -1668,6 +1726,41 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
     private ShardRouting applyInitializingPrimary() {
         applyState(ClusterStateCreationUtils.state(randomIndexName(), true, ShardRoutingState.INITIALIZING));
         ShardRouting shardRouting = state.getRoutingNodes().node(state.nodes().getLocalNodeId()).iterator().next();
+        assertTrue(shardRouting.primary());
+        assertTrue(shardRouting.initializing());
+        assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));
+        return shardRouting;
+    }
+
+    /// Like [#applyInitializingPrimary], but adds a second, independent initializing primary (a fresh index) on top
+    /// of whatever this node is already tracking, instead of replacing the whole cluster state -- needed to hold two
+    /// shards' tickets alive at once. Builds the index directly with an explicit, unique UUID rather than going
+    /// through [ClusterStateCreationUtils#state], which always hardcodes the index UUID to "_na_" -- MockIndicesService
+    /// keys its indices map by UUID alone, so two such indices (even under different names) would collide and
+    /// silently replace one another.
+    private ShardRouting applyAdditionalInitializingPrimary() {
+        final Index index = new Index(randomIndexName(), randomUUID());
+        IndexMetadata indexMetadata = IndexMetadata.builder(index.getName())
+            .settings(indexSettings(IndexVersion.current(), index.getUUID(), 1, 0))
+            .build();
+        ShardId shardId = new ShardId(index, 0);
+        ShardRouting newShardRouting = TestShardRouting.newShardRouting(
+            shardId,
+            state.nodes().getLocalNodeId(),
+            true,
+            ShardRoutingState.INITIALIZING
+        );
+        IndexRoutingTable indexRoutingTable = IndexRoutingTable.builder(index).addShard(newShardRouting).build();
+
+        applyState(
+            ClusterState.builder(state)
+                .metadata(Metadata.builder(state.metadata()).put(indexMetadata, false))
+                .routingTable(RoutingTable.builder(state.routingTable()).add(indexRoutingTable).build())
+                .build()
+        );
+
+        ShardRouting shardRouting = state.getRoutingNodes().node(state.nodes().getLocalNodeId()).getByShardId(shardId);
+        assertNotNull(shardRouting);
         assertTrue(shardRouting.primary());
         assertTrue(shardRouting.initializing());
         assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));

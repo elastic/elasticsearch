@@ -37,13 +37,24 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
             "FROM logs-* | SORT value DESC | LIMIT 20",
             "FROM logs-* | WHERE id IN (FROM other-logs | LIMIT 3 | KEEP id)",
             "FROM logs-* // no user limit" }) {
-            assertThat(EsqlDataExtractorQueryUtils.buildOrderedQuery(query), equalTo(query + "\n| SORT ??timeField ASC\n| LIMIT 10000"));
+            assertThat(
+                EsqlDataExtractorQueryUtils.buildOrderedQuery(query, 10_000L),
+                equalTo(query + "\n| SORT ??timeField ASC\n| LIMIT 10000")
+            );
         }
+    }
+
+    public void testOrderedQueryShouldUseGivenRowLimit() {
+        assertThat(
+            EsqlDataExtractorQueryUtils.buildOrderedQuery("FROM logs", 2_000L),
+            equalTo("FROM logs\n| SORT ??timeField ASC\n| LIMIT 2000")
+        );
     }
 
     public void testInjectedCapShouldFollowTimeSortSoTheEarliestRowsSurviveTruncation() {
         String ordered = EsqlDataExtractorQueryUtils.buildOrderedQuery(
-            "FROM logs-* | STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 1h)"
+            "FROM logs-* | STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 1h)",
+            10_000L
         );
 
         int sortIdx = ordered.indexOf("| SORT ??timeField ASC");

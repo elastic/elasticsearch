@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -313,6 +314,27 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         );
     }
 
+    public void testNewExtractorShouldCarryTheCurrentEffectiveRowCap() {
+        AtomicReference<Settings> cluster = new AtomicReference<>(Settings.EMPTY);
+        EsqlRowCap rowCap = new EsqlRowCap(() -> Settings.EMPTY, cluster::get);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
+            client,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, null),
+            timingStatsReporter,
+            RAW_TIME_COLUMN,
+            null,
+            rowCap
+        );
+        assertThat(factory.esqlRowLimit(), equalTo(EsqlDataExtractor.INJECTED_ROW_LIMIT));
+        assertThat(((EsqlDataExtractor) factory.newExtractor(0L, 1_000L)).getContext().rowLimit(), equalTo(10_000L));
+
+        cluster.set(Settings.builder().put("esql.query.result_truncation_max_size", 2_000).build());
+
+        assertThat(factory.esqlRowLimit(), equalTo(2_000L));
+        assertThat(((EsqlDataExtractor) factory.newExtractor(0L, 1_000L)).getContext().rowLimit(), equalTo(2_000L));
+    }
+
     private EsqlDataExtractorFactory createFactory(StubRunner runner) {
         return createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null));
     }
@@ -335,6 +357,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             extraFilters,
+            EsqlRowCap.DEFAULT,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onFailure.get(), nullValue());
@@ -361,6 +384,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             null,
+            EsqlRowCap.DEFAULT,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onResponse.get(), nullValue());

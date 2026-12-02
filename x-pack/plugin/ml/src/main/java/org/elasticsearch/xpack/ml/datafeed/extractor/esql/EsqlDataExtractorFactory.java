@@ -28,8 +28,20 @@ public record EsqlDataExtractorFactory(
     Job job,
     DatafeedTimingStatsReporter timingStatsReporter,
     TimeColumn timeColumn,
-    @Nullable QueryBuilder extraFilters
+    @Nullable QueryBuilder extraFilters,
+    EsqlRowCap rowCap
 ) implements DataExtractorFactory {
+
+    public EsqlDataExtractorFactory(
+        Client client,
+        DatafeedConfig datafeed,
+        Job job,
+        DatafeedTimingStatsReporter timingStatsReporter,
+        TimeColumn timeColumn,
+        @Nullable QueryBuilder extraFilters
+    ) {
+        this(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters, EsqlRowCap.DEFAULT);
+    }
 
     /**
      * Runs the master's {@code DESCRIBE} checks again and keeps the time column it reports, for {@link #timeColumn}. The remote
@@ -43,7 +55,19 @@ public record EsqlDataExtractorFactory(
         @Nullable QueryBuilder extraFilters,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
-        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
+        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, EsqlRowCap.DEFAULT, factoryHandler);
+    }
+
+    public static void create(
+        Client client,
+        DatafeedConfig datafeed,
+        Job job,
+        DatafeedTimingStatsReporter timingStatsReporter,
+        @Nullable QueryBuilder extraFilters,
+        EsqlRowCap rowCap,
+        ActionListener<DataExtractorFactory> factoryHandler
+    ) {
+        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, rowCap, factoryHandler);
     }
 
     static void create(
@@ -53,6 +77,7 @@ public record EsqlDataExtractorFactory(
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
         @Nullable QueryBuilder extraFilters,
+        EsqlRowCap rowCap,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
         String timeField = job.getDataDescription().getTimeField();
@@ -74,7 +99,9 @@ public record EsqlDataExtractorFactory(
                     datafeed.getFrequency(),
                     datafeed.getId()
                 );
-                handler.onResponse(new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters));
+                handler.onResponse(
+                    new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters, rowCap)
+                );
             })
         );
     }
@@ -82,6 +109,11 @@ public record EsqlDataExtractorFactory(
     @Override
     public long timeBucketMillis() {
         return timeColumn.bucketMillis();
+    }
+
+    @Override
+    public long esqlRowLimit() {
+        return rowCap.effective();
     }
 
     @Override
@@ -95,7 +127,8 @@ public record EsqlDataExtractorFactory(
             datafeed.getHeaders(),
             EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
             datafeed.getProjectRouting(),
-            extraFilters
+            extraFilters,
+            rowCap.effective()
         );
         return new EsqlDataExtractor(client, ctx, timingStatsReporter);
     }

@@ -80,6 +80,11 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
     }
 
     @Override
+    public long esqlRowLimit() {
+        return dataExtractorFactory.esqlRowLimit();
+    }
+
+    @Override
     public long timeBucketMillis() {
         return dataExtractorFactory.timeBucketMillis();
     }

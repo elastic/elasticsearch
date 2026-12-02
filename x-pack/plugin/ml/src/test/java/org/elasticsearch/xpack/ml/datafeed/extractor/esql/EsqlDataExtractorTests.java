@@ -193,6 +193,15 @@ public class EsqlDataExtractorTests extends ESTestCase {
         result.get(10, TimeUnit.SECONDS);
     }
 
+    public void testInjectedLimitShouldBeTheContextRowLimit() throws IOException {
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp", null, 2_000L);
+        extractor.enqueueRow(List.of(column("timestamp", DATE), column("value", LONG)), isoAtEpochMillis(1500L), 42L);
+
+        extractor.next();
+
+        assertThat(extractor.capturedOrderedQuery, equalTo(DEFAULT_QUERY + "\n| SORT ??timeField ASC\n| LIMIT 2000"));
+    }
+
     public void testQueryWithoutUserSortOrLimitShouldInjectTimeSortAndCap() throws IOException {
         RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp");
         extractor.enqueueRow(List.of(column("timestamp", DATE), column("value", LONG)), isoAtEpochMillis(1500L), 42L);
@@ -819,15 +828,37 @@ public class EsqlDataExtractorTests extends ESTestCase {
     }
 
     private static EsqlDataExtractorContext context(long start, long end) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null, null);
+        return new EsqlDataExtractorContext(
+            JOB_ID,
+            DEFAULT_QUERY,
+            TIME_FIELD,
+            start,
+            end,
+            Map.of(),
+            null,
+            null,
+            null,
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
+        );
     }
 
     private static EsqlDataExtractorContext contextWithHeaders(long start, long end, Map<String, String> headers) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null, null);
+        return new EsqlDataExtractorContext(
+            JOB_ID,
+            DEFAULT_QUERY,
+            TIME_FIELD,
+            start,
+            end,
+            headers,
+            null,
+            null,
+            null,
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
+        );
     }
 
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField, String requiredSummaryCountField) {
-        return createExtractor(start, end, esqlQuery, timeField, requiredSummaryCountField, null);
+        return createExtractor(start, end, esqlQuery, timeField, requiredSummaryCountField, null, EsqlDataExtractor.INJECTED_ROW_LIMIT);
     }
 
     private RecordingSyncQuery createExtractor(
@@ -838,6 +869,37 @@ public class EsqlDataExtractorTests extends ESTestCase {
         String requiredSummaryCountField,
         QueryBuilder extraFilters
     ) {
+        return createExtractor(
+            start,
+            end,
+            esqlQuery,
+            timeField,
+            requiredSummaryCountField,
+            extraFilters,
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
+        );
+    }
+
+    private RecordingSyncQuery createExtractor(
+        long start,
+        long end,
+        String esqlQuery,
+        String timeField,
+        String requiredSummaryCountField,
+        long rowLimit
+    ) {
+        return createExtractor(start, end, esqlQuery, timeField, requiredSummaryCountField, null, rowLimit);
+    }
+
+    private RecordingSyncQuery createExtractor(
+        long start,
+        long end,
+        String esqlQuery,
+        String timeField,
+        String requiredSummaryCountField,
+        QueryBuilder extraFilters,
+        long rowLimit
+    ) {
         EsqlDataExtractorContext context = new EsqlDataExtractorContext(
             JOB_ID,
             esqlQuery,
@@ -847,7 +909,8 @@ public class EsqlDataExtractorTests extends ESTestCase {
             Collections.emptyMap(),
             requiredSummaryCountField,
             null,
-            extraFilters
+            extraFilters,
+            rowLimit
         );
         return new RecordingSyncQuery(client, context, timingStatsReporter);
     }

@@ -151,11 +151,27 @@ public class ChunkedDataExtractorEsqlSizingTests extends ESTestCase {
         assertThat(sizing.isTruncated(EsqlDataExtractor.INJECTED_ROW_LIMIT - 1), is(false));
     }
 
+    public void testRowCountAtEffectiveCapBelowInjectedLimitShouldCountAsTruncated() {
+        long cap = randomLongBetween(2L, EsqlDataExtractor.INJECTED_ROW_LIMIT - 1);
+        ChunkedDataExtractorEsqlSizing sizing = esqlSizing(cap);
+        assertThat(sizing.isTruncated(cap), is(true));
+        assertThat(sizing.isTruncated(cap - 1), is(false));
+    }
+
+    public void testTargetChunkDocsShouldFollowEffectiveCap() {
+        assertThat(esqlSizing(2_000L).targetChunkDocs(), equalTo(2_000L / ChunkedDataExtractorEsqlSizing.CHUNK_HEADROOM_FACTOR));
+        assertThat(esqlSizing().targetChunkDocs(), equalTo(ChunkedDataExtractorEsqlSizing.DEFAULT_ESQL_CHUNK_DOCS));
+    }
+
     private static OptionalLong truncated(ChunkedDataExtractorEsqlSizing sizing, long start, long end) {
         return sizing.onTruncated(start, end, false, new SearchInterval(start, end));
     }
 
     private static ChunkedDataExtractorEsqlSizing esqlSizing() {
+        return esqlSizing(EsqlDataExtractor.INJECTED_ROW_LIMIT);
+    }
+
+    private static ChunkedDataExtractorEsqlSizing esqlSizing(long rowLimit) {
         ChunkedDataExtractorContext.TimeAligner timeAligner = ChunkedDataExtractorFactory.newIntervalTimeAligner(TIME_BUCKET_MILLIS);
         ChunkedDataExtractorContext context = new ChunkedDataExtractorContext(
             "job",
@@ -169,6 +185,6 @@ public class ChunkedDataExtractorEsqlSizingTests extends ESTestCase {
             true,
             0L
         );
-        return new ChunkedDataExtractorEsqlSizing(context);
+        return new ChunkedDataExtractorEsqlSizing(context, () -> rowLimit);
     }
 }

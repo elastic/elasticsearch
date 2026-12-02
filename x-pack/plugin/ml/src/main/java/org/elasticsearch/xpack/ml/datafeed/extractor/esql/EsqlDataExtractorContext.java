@@ -15,7 +15,7 @@ import java.util.Map;
 /**
  * One extraction window of an ES|QL datafeed. {@code timeField} names both the time column of the query output and the source field
  * the request range filter targets; see {@link TimeColumn}. {@code extraFilters}, when not null, is required in addition to the
- * range by the request filter.
+ * range by the request filter. {@code rowLimit} is the row cap appended to the query, see {@link EsqlRowCap}.
  */
 record EsqlDataExtractorContext(
     String jobId,
@@ -26,5 +26,6 @@ record EsqlDataExtractorContext(
     Map<String, String> headers,
     @Nullable String requiredSummaryCountField,
     @Nullable String projectRouting,
-    @Nullable QueryBuilder extraFilters
+    @Nullable QueryBuilder extraFilters,
+    long rowLimit
 ) {}

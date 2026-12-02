@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.LongSupplier;
 
 /** ES|QL chunk shrink, regrow, and incomplete-interval state; touched only from the consuming thread. */
 final class ChunkedDataExtractorEsqlSizing {
@@ -23,8 +24,8 @@ final class ChunkedDataExtractorEsqlSizing {
     static final long CHUNK_HEADROOM_FACTOR = 2L;
 
     /**
-     * Target rows per initial ES|QL chunk when chunk span is auto. ES|QL has no scroll; oversized chunks truncate at
-     * {@link EsqlDataExtractor#INJECTED_ROW_LIMIT}.
+     * Target rows per initial ES|QL chunk when chunk span is auto and the row cap is the default. ES|QL has no scroll; oversized chunks
+     * truncate at the row cap. A lower cap lowers the target, see {@link #targetChunkDocs()}.
      */
     static final long DEFAULT_ESQL_CHUNK_DOCS = EsqlDataExtractor.INJECTED_ROW_LIMIT / CHUNK_HEADROOM_FACTOR;
 
@@ -35,13 +36,16 @@ final class ChunkedDataExtractorEsqlSizing {
     static final int MAX_ESQL_SHRINK_ATTEMPTS = 6;
 
     private final ChunkedDataExtractorContext.TimeAligner timeAligner;
+    private final LongSupplier rowLimit;
     private long initialChunkSpan;
     private int shrinkAttempts;
     @Nullable
     private SearchInterval incompleteSearchInterval;
 
-    ChunkedDataExtractorEsqlSizing(ChunkedDataExtractorContext context) {
+    /** {@code rowLimit} is the effective row cap, which a dynamic setting can change, so it is read at each use. */
+    ChunkedDataExtractorEsqlSizing(ChunkedDataExtractorContext context, LongSupplier rowLimit) {
         this.timeAligner = context.timeAligner();
+        this.rowLimit = rowLimit;
     }
 
     void captureInitialChunkSpan(long chunkSpan) {
@@ -49,7 +53,12 @@ final class ChunkedDataExtractorEsqlSizing {
     }
 
     boolean isTruncated(long rowCount) {
-        return rowCount >= EsqlDataExtractor.INJECTED_ROW_LIMIT;
+        return rowCount >= rowLimit.getAsLong();
+    }
+
+    /** Target rows per initial chunk: the row cap less {@link #CHUNK_HEADROOM_FACTOR} burst headroom. */
+    long targetChunkDocs() {
+        return Math.max(1L, rowLimit.getAsLong() / CHUNK_HEADROOM_FACTOR);
     }
 
     /** Returns the shrunk end to retry the chunk with, or empty after recording {@code interval} as incomplete. */
@@ -93,10 +102,11 @@ final class ChunkedDataExtractorEsqlSizing {
             // The shrunk retry already proved a larger span truncates; regrowing here would waste shrink retries on the next chunk.
             return chunkSpan;
         }
-        if (rowCount <= 0 || rowCount >= DEFAULT_ESQL_CHUNK_DOCS || initialChunkSpan <= 0) {
+        long targetDocs = targetChunkDocs();
+        if (rowCount <= 0 || rowCount >= targetDocs || initialChunkSpan <= 0) {
             return chunkSpan;
         }
-        long scaledSpan = (chunkSpan * DEFAULT_ESQL_CHUNK_DOCS) / rowCount;
+        long scaledSpan = (chunkSpan * targetDocs) / rowCount;
         return timeAligner.alignToCeil(Math.min(initialChunkSpan, scaledSpan));
     }
 

@@ -149,6 +149,7 @@ public class DatafeedJobTests extends ESTestCase {
     public void setup() throws Exception {
         auditor = mock(AnomalyDetectionAuditor.class);
         dataExtractorFactory = mock(DataExtractorFactory.class);
+        when(dataExtractorFactory.esqlRowLimit()).thenReturn(EsqlDataExtractor.INJECTED_ROW_LIMIT);
         dataExtractor = mock(DataExtractor.class);
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         timingStatsReporter = mock(DatafeedTimingStatsReporter.class);
@@ -871,6 +872,17 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
 
         assertThat(datafeedJob.lastEndTimeMs(), nullValue());
+    }
+
+    public void testEsqlTruncatedChunkShouldAuditTheEffectiveRowLimit() throws Exception {
+        when(dataExtractorFactory.esqlRowLimit()).thenReturn(2_000L);
+        when(dataExtractor.getEndTime()).thenReturn(1000L);
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        datafeedJob.runLookBack(0L, 1000L);
+
+        verify(auditor).warning(eq(jobId), argThat(message -> message.contains("reached its row limit of 2000 rows.")));
     }
 
     public void testEsqlTruncatedChunkShouldAuditWarningAndAdvancePastInterval() throws Exception {

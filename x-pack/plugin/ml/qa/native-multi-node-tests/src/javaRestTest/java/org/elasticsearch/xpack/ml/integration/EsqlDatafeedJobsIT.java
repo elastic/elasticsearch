@@ -13,6 +13,7 @@ import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.action.util.PageParams;
@@ -120,6 +121,36 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
             60,
             TimeUnit.SECONDS
         );
+    }
+
+    public void testEsqlDatafeedWithLoweredResultTruncationSettingShouldAuditIncompleteChunkAtThatCap() throws Exception {
+        String index = "esql-lowered-cap";
+        String jobId = "esql-lowered-cap-job";
+        String datafeedId = jobId + "-datafeed";
+        int loweredCap = 100;
+        createSourceIndex(index);
+        indexDocuments(index, 1, BASE_TIME + 1_000L);
+
+        Job.Builder job = createJob(jobId);
+        putJob(job);
+        putDatafeed(createDatafeed(datafeedId, jobId, "FROM " + index + " | KEEP event_time, value", ChunkingConfig.newManual(BUCKET_SPAN)));
+        openJob(jobId);
+        runLookback(datafeedId, jobId, BASE_TIME, FIRST_WINDOW_END, 1L);
+
+        updateClusterSettings(Settings.builder().put("esql.query.result_truncation_max_size", loweredCap));
+        try {
+            // One row more than the lowered cap, in a window that cannot shrink, so rows beyond the cap are lost.
+            indexDocuments(index, loweredCap + 1, FIRST_WINDOW_END + 1L);
+            openJob(jobId);
+            runLookback(datafeedId, jobId, FIRST_WINDOW_END, SECOND_WINDOW_END, loweredCap + 1L);
+            assertBusy(
+                () -> assertThat(fetchAllAuditMessages(jobId).toString(), containsString("reached its row limit of " + loweredCap + " rows")),
+                60,
+                TimeUnit.SECONDS
+            );
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.query.result_truncation_max_size"));
+        }
     }
 
     /**

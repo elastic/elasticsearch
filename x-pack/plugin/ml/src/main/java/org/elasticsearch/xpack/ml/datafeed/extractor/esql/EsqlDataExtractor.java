@@ -187,7 +187,7 @@ public class EsqlDataExtractor implements DataExtractor {
 
         QueryBuilder requestFilter = buildRequestFilter();
 
-        String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery());
+        String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery(), context.rowLimit());
 
         long startMs = client.threadPool().relativeTimeInMillis();
         try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, requestFilter, timeFieldParam())) {

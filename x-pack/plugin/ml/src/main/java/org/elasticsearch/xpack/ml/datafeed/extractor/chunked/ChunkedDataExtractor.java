@@ -58,7 +58,7 @@ public class ChunkedDataExtractor implements DataExtractor {
     ChunkedDataExtractor(DataExtractorFactory dataExtractorFactory, ChunkedDataExtractorContext context) {
         this.dataExtractorFactory = Objects.requireNonNull(dataExtractorFactory);
         this.context = Objects.requireNonNull(context);
-        this.esqlSizing = new ChunkedDataExtractorEsqlSizing(context);
+        this.esqlSizing = new ChunkedDataExtractorEsqlSizing(context, dataExtractorFactory::esqlRowLimit);
         this.currentStart = context.start();
         this.currentEnd = context.start();
         this.isCancelled = false;
@@ -142,10 +142,7 @@ public class ChunkedDataExtractor implements DataExtractor {
                     chunkSpan = context.end() - currentEnd;
                 } else {
                     // Same uniform-density heuristic as DSL below: totalHits over timeSpread, target DEFAULT_ESQL_CHUNK_DOCS rows.
-                    chunkSpan = Math.max(
-                        MIN_CHUNK_SPAN,
-                        ChunkedDataExtractorEsqlSizing.DEFAULT_ESQL_CHUNK_DOCS * timeSpread / dataSummary.totalHits()
-                    );
+                    chunkSpan = Math.max(MIN_CHUNK_SPAN, esqlSizing.targetChunkDocs() * timeSpread / dataSummary.totalHits());
                 }
             } else {
                 long timeSpread = dataSummary.latestTime() - dataSummary.earliestTime();

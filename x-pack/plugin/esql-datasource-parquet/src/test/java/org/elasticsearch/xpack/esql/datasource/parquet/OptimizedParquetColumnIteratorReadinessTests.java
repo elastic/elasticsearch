@@ -1405,11 +1405,10 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
     private static byte[] unsupportedListOfStructFile() throws IOException {
         MessageType schema = MessageTypeParser.parseMessageType("""
             message test {
-              optional group a (LIST) {
-                repeated group list {
-                  optional group element {
-                    optional binary key (UTF8);
-                  }
+              optional group a (MAP) {
+                repeated group key_value {
+                  required binary key (UTF8);
+                  optional binary value (UTF8);
                 }
               }
             }
@@ -1427,7 +1426,7 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
                 .build()
         ) {
             Group row = factory.newGroup();
-            row.addGroup("a").addGroup("list").addGroup("element").add("key", Binary.fromString("k"));
+            row.addGroup("a").addGroup("key_value").add("key", Binary.fromString("k"));
             writer.write(row);
         }
         return out.toByteArray();

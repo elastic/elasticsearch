@@ -269,6 +269,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -972,6 +973,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
+            plan = plan.transformUp(ExternalRelation.class, relation -> {
+                List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
+                return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+            });
             if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
                 return plan;
             }
@@ -1058,7 +1063,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 plan.source(),
                 tablePath,
                 metadata,
-                bindResult.schema(),
+                withNestedScope(plan.source(), bindResult.schema(), metadata.nestedCollections()),
                 resolvedSource.fileList(),
                 resolvedSource.schemaMap(),
                 plan.datasetName(),
@@ -1066,6 +1071,36 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 resolvedSource.declaredReadSpec()
             );
             return relation;
+        }
+
+        /**
+         * Appends the private nested schema of the source's collections of structures, as an indexed relation holds it for
+         * {@code NESTED_ANY}. The attributes are synthetic and {@link HideNestedScopeFields} removes them again.
+         */
+        private static List<Attribute> withNestedScope(Source source, List<Attribute> schema, Map<String, Map<String, DataType>> collections) {
+            if (collections.isEmpty()) {
+                return schema;
+            }
+            Map<String, EsField> roots = new TreeMap<>();
+            for (Map.Entry<String, Map<String, DataType>> collection : collections.entrySet()) {
+                String path = collection.getKey();
+                Map<String, EsField> children = new TreeMap<>();
+                for (Map.Entry<String, DataType> leaf : collection.getValue().entrySet()) {
+                    EsField read = new EsField(leaf.getKey(), leaf.getValue(), Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+                    children.put(
+                        leaf.getKey(),
+                        new NestedScopeField(leaf.getKey(), leaf.getValue(), Map.of(), path, NestedScopeField.Kind.VALUE, null, read)
+                    );
+                }
+                roots.put(
+                    path,
+                    new NestedScopeField(path, DataType.SOURCE, children, path, NestedScopeField.Kind.COLLECTION, null, null)
+                );
+            }
+            EsField namespace = new EsField(NestedScopeField.NAMESPACE, DataType.OBJECT, roots, false, EsField.TimeSeriesFieldType.NONE);
+            List<Attribute> output = new ArrayList<>(schema);
+            output.addAll(mappingAsAttributes(source, Map.of(NestedScopeField.NAMESPACE, namespace)));
+            return output;
         }
 
         /**
@@ -1926,6 +1961,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
             }
             String path = scope.path();
+            if (expand.child().anyMatch(ExternalRelation.class::isInstance)) {
+                throw nestedExpandError(target, "NESTED_EXPAND is not supported over a dataset");
+            }
             if (NestedRowChecks.fromLookupIndex(expand.child(), root.id())) {
                 throw nestedExpandError(
                     target,

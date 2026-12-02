@@ -46,6 +46,10 @@ public class ContextEngineUsageTransportAction extends XPackUsageFeatureTranspor
         ClusterState state,
         ActionListener<XPackUsageFeatureResponse> listener
     ) {
-        registryService.count(listener.map(count -> new XPackUsageFeatureResponse(new ContextEngineFeatureSetUsage(true, true, count))));
+        registryService.counts(
+            listener.map(
+                counts -> new XPackUsageFeatureResponse(new ContextEngineFeatureSetUsage(true, true, counts.user(), counts.managed()))
+            )
+        );
     }
 }

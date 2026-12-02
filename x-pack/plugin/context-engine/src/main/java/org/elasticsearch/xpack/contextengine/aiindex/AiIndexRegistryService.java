@@ -32,6 +32,8 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.ExecutorNames;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.bucket.SingleBucketAggregation;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.xcontent.ToXContent;
@@ -302,21 +304,29 @@ public class AiIndexRegistryService {
         });
     }
 
+    /** The number of records in the registry across all spaces, by whether they are managed. */
+    public record Counts(long user, long managed) {}
+
     /**
      * Counts the records in the registry across all spaces.
      */
-    public void count(ActionListener<Long> listener) {
-        final SearchSourceBuilder source = new SearchSourceBuilder().size(0).trackTotalHits(true);
+    public void counts(ActionListener<Counts> listener) {
+        final String managedField = AiIndexProperties.MANAGED_FIELD.getPreferredName();
+        final SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .trackTotalHits(true)
+            .aggregation(AggregationBuilders.filter(managedField, QueryBuilders.termQuery(managedField, true)));
         clientWithOrigin.search(new SearchRequest(AI_INDICES_ALIAS_NAME).source(source), new ActionListener<>() {
             @Override
             public void onResponse(SearchResponse searchResponse) {
-                listener.onResponse(searchResponse.getHits().getTotalHits().value());
+                final long total = searchResponse.getHits().getTotalHits().value();
+                final SingleBucketAggregation managed = searchResponse.getAggregations().get(managedField);
+                listener.onResponse(new Counts(total - managed.getDocCount(), managed.getDocCount()));
             }
 
             @Override
             public void onFailure(Exception e) {
                 if (e instanceof IndexNotFoundException) {
-                    listener.onResponse(0L);
+                    listener.onResponse(new Counts(0, 0));
                     return;
                 }
                 listener.onFailure(e);

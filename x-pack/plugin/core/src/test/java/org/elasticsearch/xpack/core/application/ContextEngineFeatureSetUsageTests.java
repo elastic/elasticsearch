@@ -22,27 +22,34 @@ public class ContextEngineFeatureSetUsageTests extends AbstractWireSerializingTe
 
     @Override
     protected ContextEngineFeatureSetUsage createTestInstance() {
-        return new ContextEngineFeatureSetUsage(randomBoolean(), randomBoolean(), randomNonNegativeLong());
+        return new ContextEngineFeatureSetUsage(
+            randomBoolean(),
+            randomBoolean(),
+            randomLongBetween(0, 10_000),
+            randomLongBetween(0, 10_000)
+        );
     }
 
     @Override
     protected ContextEngineFeatureSetUsage mutateInstance(ContextEngineFeatureSetUsage instance) {
-        return switch (between(0, 2)) {
-            case 0 -> new ContextEngineFeatureSetUsage(instance.available() == false, instance.enabled(), instance.aiIndicesCount());
-            case 1 -> new ContextEngineFeatureSetUsage(instance.available(), instance.enabled() == false, instance.aiIndicesCount());
-            case 2 -> new ContextEngineFeatureSetUsage(
-                instance.available(),
-                instance.enabled(),
-                randomValueOtherThan(instance.aiIndicesCount(), ContextEngineFeatureSetUsageTests::randomNonNegativeLong)
-            );
+        boolean available = instance.available();
+        boolean enabled = instance.enabled();
+        long userAiIndices = instance.userAiIndices();
+        long managedAiIndices = instance.managedAiIndices();
+        switch (between(0, 3)) {
+            case 0 -> available = available == false;
+            case 1 -> enabled = enabled == false;
+            case 2 -> userAiIndices++;
+            case 3 -> managedAiIndices++;
             default -> throw new AssertionError("unexpected branch");
-        };
+        }
+        return new ContextEngineFeatureSetUsage(available, enabled, userAiIndices, managedAiIndices);
     }
 
     public void testToXContent() {
         assertThat(
-            Strings.toString(new ContextEngineFeatureSetUsage(true, true, 12)),
-            equalTo("{\"available\":true,\"enabled\":true,\"ai_indices\":{\"count\":12}}")
+            Strings.toString(new ContextEngineFeatureSetUsage(true, true, 2, 10)),
+            equalTo("{\"available\":true,\"enabled\":true,\"ai_indices\":{\"count\":12,\"user\":2,\"managed\":10}}")
         );
     }
 }

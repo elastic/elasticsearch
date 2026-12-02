@@ -23,22 +23,26 @@ import java.util.Objects;
 public final class ContextEngineFeatureSetUsage extends XPackFeatureUsage {
     public static final TransportVersion CONTEXT_ENGINE_USAGE = TransportVersion.fromName("context_engine_usage");
 
-    private final long aiIndicesCount;
+    private final long userAiIndices;
+    private final long managedAiIndices;
 
     public ContextEngineFeatureSetUsage(StreamInput input) throws IOException {
         super(input);
-        aiIndicesCount = input.readVLong();
+        userAiIndices = input.readVLong();
+        managedAiIndices = input.readVLong();
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         super.writeTo(out);
-        out.writeVLong(aiIndicesCount);
+        out.writeVLong(userAiIndices);
+        out.writeVLong(managedAiIndices);
     }
 
-    public ContextEngineFeatureSetUsage(boolean available, boolean enabled, long aiIndicesCount) {
+    public ContextEngineFeatureSetUsage(boolean available, boolean enabled, long userAiIndices, long managedAiIndices) {
         super(XPackField.CONTEXT_ENGINE, available, enabled);
-        this.aiIndicesCount = aiIndicesCount;
+        this.userAiIndices = userAiIndices;
+        this.managedAiIndices = managedAiIndices;
     }
 
     @Override
@@ -46,21 +50,27 @@ public final class ContextEngineFeatureSetUsage extends XPackFeatureUsage {
         return CONTEXT_ENGINE_USAGE;
     }
 
-    public long aiIndicesCount() {
-        return aiIndicesCount;
+    public long userAiIndices() {
+        return userAiIndices;
+    }
+
+    public long managedAiIndices() {
+        return managedAiIndices;
     }
 
     @Override
     protected void innerXContent(XContentBuilder builder, Params params) throws IOException {
         super.innerXContent(builder, params);
         builder.startObject("ai_indices");
-        builder.field("count", aiIndicesCount);
+        builder.field("count", userAiIndices + managedAiIndices);
+        builder.field("user", userAiIndices);
+        builder.field("managed", managedAiIndices);
         builder.endObject();
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(available, enabled, aiIndicesCount);
+        return Objects.hash(available, enabled, userAiIndices, managedAiIndices);
     }
 
     @Override
@@ -74,6 +84,7 @@ public final class ContextEngineFeatureSetUsage extends XPackFeatureUsage {
         ContextEngineFeatureSetUsage other = (ContextEngineFeatureSetUsage) obj;
         return Objects.equals(available, other.available)
             && Objects.equals(enabled, other.enabled)
-            && Objects.equals(aiIndicesCount, other.aiIndicesCount);
+            && Objects.equals(userAiIndices, other.userAiIndices)
+            && Objects.equals(managedAiIndices, other.managedAiIndices);
     }
 }

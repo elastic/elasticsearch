@@ -162,6 +162,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.ResolvedInference;
+import org.elasticsearch.xpack.esql.into.IntoDestinations;
+import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TranslateTimeSeriesAggregate;
@@ -376,6 +378,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 Limiter.ONCE,
                 new BindNestedAny(),
                 new HideNestedScopeFields(),
+                new RejectCollisionsPolicyIntoDataStream(),
                 new ResolveDescribe(),
                 new DetermineUnmappedFieldsToKeep(),
                 new ResolveImplicitTimeSeriesIdentityGrouping(),
@@ -561,6 +564,32 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             throw new VerificationException(failures);
         }
         return plan;
+    }
+
+    /**
+     * Rejects a collisions policy other than {@code abort} on a data stream. {@code replace} cannot write there, as the bulk refuses
+     * any request but a create, and {@code keep} only sees an existing id in the index that the write goes to, which a rollover changes.
+     */
+    private static class RejectCollisionsPolicyIntoDataStream extends ParameterizedAnalyzerRule<Into, AnalyzerContext> {
+
+        public static final String MSG = "INTO collisions [{}] is not supported on data stream [{}]";
+
+        @Override
+        protected boolean skipResolved() {
+            return false;
+        }
+
+        @Override
+        protected LogicalPlan rule(Into into, AnalyzerContext context) {
+            Collisions collisions = into.options().collisions();
+            if (collisions == Collisions.ABORT || context.projectMetadata() == null) {
+                return into;
+            }
+            if (IntoDestinations.writesToDataStream(context.projectMetadata(), into.destination())) {
+                throw new VerificationException(List.of(Failure.fail(into, MSG, collisions.optionValue(), into.destination())));
+            }
+            return into;
+        }
     }
 
     /**

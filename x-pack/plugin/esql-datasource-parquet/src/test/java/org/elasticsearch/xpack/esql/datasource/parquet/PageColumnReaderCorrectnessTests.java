@@ -33,6 +33,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
@@ -49,6 +50,7 @@ import org.elasticsearch.compute.data.DirectBytesRefVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.operator.CloseableIterator;
@@ -304,6 +306,200 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             } finally {
                 result.close();
             }
+        }
+    }
+
+    /**
+     * A dictionary-encoded batch whose survivors are dense over the dictionary filters by ordinal
+     * and keeps the shared dictionary vector, so survivors are not copied as bytes and stay
+     * mergeable by {@link BlockChunks#concat}.
+     */
+    public void testFilterBlockDenseOrdinalKeepsDictionary() {
+        BytesRefVector dictionary = keywordDictionary("alpha", "beta", "gamma");
+        Block source = ordinalSourceWithNullAndMultivalue(dictionary);
+        int[] positions = new int[12];
+        positions[0] = 1;
+        for (int i = 1; i < positions.length; i++) {
+            positions[i] = i + 2;
+        }
+        Block result = PageColumnReader.filterBlock(source, positions, positions.length, blockFactory);
+        try {
+            assertTrue("filterBlock consumes the source", source.isReleased());
+            OrdinalBytesRefBlock filtered = ((BytesRefBlock) result).asOrdinals();
+            assertNotNull("dense survivors must stay ordinal", filtered);
+            assertSame(dictionary, filtered.getDictionaryVector());
+            assertFilteredValues(filtered, positions.length);
+        } finally {
+            result.close();
+        }
+        assertFalse("the test's own ref is still live", dictionary.isReleased());
+        dictionary.close();
+        assertTrue("every ref taken for the filtered block was released", dictionary.isReleased());
+    }
+
+    /**
+     * Survivors too sparse for the dictionary to pay off are copied into a regular block, so a
+     * small filtered page does not carry the whole chunk dictionary downstream.
+     */
+    public void testFilterBlockSparseOrdinalCopiesValues() {
+        BytesRefVector dictionary = keywordDictionary("alpha", "beta", "gamma");
+        Block source = ordinalSourceWithNullAndMultivalue(dictionary);
+        int[] positions = { 1, 3, 4 };
+        Block result = PageColumnReader.filterBlock(source, positions, positions.length, blockFactory);
+        try {
+            assertTrue("filterBlock consumes the source", source.isReleased());
+            assertNull("sparse survivors are copied", ((BytesRefBlock) result).asOrdinals());
+            assertFilteredValues((BytesRefBlock) result, positions.length);
+        } finally {
+            result.close();
+        }
+        dictionary.close();
+        assertTrue("no dictionary ref outlives the source", dictionary.isReleased());
+    }
+
+    /**
+     * The second density clause: at least ten survivors, but fewer than twice the dictionary size,
+     * so the survivors are copied rather than kept over the dictionary.
+     */
+    public void testFilterBlockOrdinalBelowTwiceDictionaryCopiesValues() {
+        BytesRefVector dictionary = keywordDictionary("a", "b", "c", "d", "e", "f", "g", "h");
+        int[] values = new int[16];
+        for (int p = 0; p < values.length; p++) {
+            values[p] = p % 8;
+        }
+        dictionary.incRef();
+        Block source = new OrdinalBytesRefBlock(blockFactory.newIntArrayVector(values, values.length).asBlock(), dictionary);
+        int[] positions = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+        Block result = PageColumnReader.filterBlock(source, positions, positions.length, blockFactory);
+        try {
+            assertNull("12 survivors over 8 entries is not dense: copy", ((BytesRefBlock) result).asOrdinals());
+            BytesRef scratch = new BytesRef();
+            for (int p = 0; p < positions.length; p++) {
+                assertEquals(new BytesRef(String.valueOf((char) ('a' + p % 8))), ((BytesRefBlock) result).getBytesRef(p, scratch));
+            }
+        } finally {
+            result.close();
+        }
+        dictionary.close();
+        assertTrue(dictionary.isReleased());
+    }
+
+    /**
+     * Dense survivors without nulls that all hold one value become a constant block, like a batch
+     * of one repeated value does in {@code buildOrdinalResult}; the constant holds no dictionary ref.
+     */
+    public void testFilterBlockOrdinalSingleSurvivingValueBecomesConstant() {
+        BytesRefVector dictionary = keywordDictionary("alpha", "beta", "gamma");
+        int[] values = new int[30];
+        for (int p = 0; p < values.length; p++) {
+            values[p] = p % 3;
+        }
+        dictionary.incRef();
+        Block source = new OrdinalBytesRefBlock(blockFactory.newIntArrayVector(values, values.length).asBlock(), dictionary);
+        int[] positions = new int[10];
+        for (int i = 0; i < positions.length; i++) {
+            positions[i] = i * 3 + 1;
+        }
+        Block result = PageColumnReader.filterBlock(source, positions, positions.length, blockFactory);
+        try {
+            assertTrue("filterBlock consumes the source", source.isReleased());
+            BytesRefBlock bytes = (BytesRefBlock) result;
+            assertNotNull("all survivors are beta: constant block", bytes.asVector());
+            assertTrue(bytes.asVector().isConstant());
+            assertEquals(positions.length, bytes.getPositionCount());
+            assertEquals(new BytesRef("beta"), bytes.getBytesRef(0, new BytesRef()));
+            dictionary.close();
+            assertTrue("the constant block holds no dictionary ref", dictionary.isReleased());
+            assertEquals("the constant owns a copy of the value", new BytesRef("beta"), bytes.getBytesRef(9, new BytesRef()));
+        } finally {
+            result.close();
+        }
+    }
+
+    /**
+     * Failure contract of the dictionary-keeping filter: a breaker trip while filtering the ordinals
+     * leaves the source with the caller and takes no dictionary ref.
+     */
+    public void testFilterBlockOrdinalBreakerTripLeavesSourceForCaller() {
+        ArmableBreaker breaker = new ArmableBreaker();
+        BlockFactory tripping = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        BytesRefVector dictionary = keywordDictionary("alpha", "beta", "gamma");
+        int[] values = new int[20];
+        for (int p = 0; p < values.length; p++) {
+            values[p] = p % 3;
+        }
+        dictionary.incRef();
+        Block source = new OrdinalBytesRefBlock(tripping.newIntArrayVector(values, values.length).asBlock(), dictionary);
+        int[] positions = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+        breaker.armed = true;
+        expectThrows(CircuitBreakingException.class, () -> PageColumnReader.filterBlock(source, positions, positions.length, tripping));
+        breaker.armed = false;
+        assertFalse("the caller still owns the source", source.isReleased());
+        source.close();
+        assertFalse("the test's own ref is still live", dictionary.isReleased());
+        dictionary.close();
+        assertTrue("the failed filter took no dictionary ref", dictionary.isReleased());
+    }
+
+    /** A breaker that trips every positive reservation while {@link #armed}. */
+    private static final class ArmableBreaker extends NoopCircuitBreaker {
+        boolean armed;
+
+        ArmableBreaker() {
+            super("armable");
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (armed && bytes > 0) {
+                throw new CircuitBreakingException("armed", bytes, 0, Durability.TRANSIENT);
+            }
+        }
+    }
+
+    /**
+     * Positions: 0 = gamma, 1 = null, 2 = alpha, 3 = [beta, gamma], then 12 single values cycling
+     * alpha/beta/gamma from position 4 on ({@code position % 3}).
+     */
+    private Block ordinalSourceWithNullAndMultivalue(BytesRefVector dictionary) {
+        IntBlock ordinals;
+        try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(16)) {
+            builder.appendInt(2);
+            builder.appendNull();
+            builder.appendInt(0);
+            builder.beginPositionEntry();
+            builder.appendInt(1);
+            builder.appendInt(2);
+            builder.endPositionEntry();
+            for (int p = 4; p < 16; p++) {
+                builder.appendInt(p % 3);
+            }
+            ordinals = builder.build();
+        }
+        dictionary.incRef();
+        return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    /** Checks a filter of {@link #ordinalSourceWithNullAndMultivalue} that kept positions 1, 3, 4, 5, .... */
+    private static void assertFilteredValues(BytesRefBlock filtered, int expectedPositions) {
+        String[] terms = { "alpha", "beta", "gamma" };
+        BytesRef scratch = new BytesRef();
+        assertEquals(expectedPositions, filtered.getPositionCount());
+        assertTrue(filtered.isNull(0));
+        assertEquals(2, filtered.getValueCount(1));
+        assertEquals(new BytesRef("beta"), filtered.getBytesRef(filtered.getFirstValueIndex(1), scratch));
+        assertEquals(new BytesRef("gamma"), filtered.getBytesRef(filtered.getFirstValueIndex(1) + 1, scratch));
+        for (int p = 2; p < expectedPositions; p++) {
+            assertEquals(new BytesRef(terms[(p + 2) % 3]), filtered.getBytesRef(filtered.getFirstValueIndex(p), scratch));
+        }
+    }
+
+    private BytesRefVector keywordDictionary(String... terms) {
+        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(terms.length)) {
+            for (String term : terms) {
+                builder.appendBytesRef(new BytesRef(term));
+            }
+            return builder.build();
         }
     }
 

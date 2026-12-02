@@ -88,9 +88,7 @@ public class StatelessCommitServiceTestUtils {
         protected SegmentsExtraInfos readSegmentsExtraInfos(ShardCommitState commitState, StatelessCommitRef reference) {
             var infos = super.readSegmentsExtraInfos(commitState, reference);
             // simulate legacy compound commits that lack a timestamp range by dropping it while keeping the merged segments infos
-            return hasTimestamps.get()
-                ? infos
-                : new SegmentsExtraInfos(null, infos.mergedSegmentFiles(), infos.mergedSegmentFilesSizeInBytes());
+            return hasTimestamps.get() ? infos : new SegmentsExtraInfos(null, infos.mergedSegmentSizesInBytes());
         }
 
         public void disableTimestamps() {

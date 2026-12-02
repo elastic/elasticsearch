@@ -10,30 +10,26 @@ package org.elasticsearch.xpack.stateless.engine;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 
-import java.util.Set;
+import java.util.Map;
 
 /// Information read from a subset of the segments of a commit.
 ///
 /// @param timestampFieldValueRange the range of the values of the timestamp field across the segments, or `null` if no segment
 ///                                 contributes any value (or if there is no timestamp field)
-/// @param mergedSegmentFiles the names of the files of the segments that were created by a merge, i.e. whose `source` diagnostic is
-///                           [org.apache.lucene.index.IndexWriter#SOURCE_MERGE]. These are all the files of such a segment, as returned
-///                           by [org.apache.lucene.index.SegmentCommitInfo#files()]: the files of the segment itself, and the generational
-///                           files (e.g. deletes) that apply to it.
-/// @param mergedSegmentFilesSizeInBytes the total size of the `mergedSegmentFiles`, as returned by
-///                                      [org.apache.lucene.index.SegmentCommitInfo#sizeInBytes()] for each of the merged segments
-public record SegmentsExtraInfos(
-    @Nullable TimestampFieldValueRange timestampFieldValueRange,
-    Set<String> mergedSegmentFiles,
-    long mergedSegmentFilesSizeInBytes
-) {
+/// @param mergedSegmentSizesInBytes the segments that were created by a merge, i.e. whose `source` diagnostic is
+///                                  [org.apache.lucene.index.IndexWriter#SOURCE_MERGE], keyed by segment name (the common prefix of all
+///                                  the segment's files, e.g. `_0`) and valued by the segment's total size in bytes, as returned by
+///                                  [org.apache.lucene.index.SegmentCommitInfo#sizeInBytes()]. The size accounts for all the files of the
+///                                  segment, as returned by [org.apache.lucene.index.SegmentCommitInfo#files()]: the files of the segment
+///                                  itself, and the generational files (e.g. deletes) that apply to it. Keeping the segments separate
+///                                  (rather than a flat set of files) lets callers distinguish one merged segment from another.
+public record SegmentsExtraInfos(@Nullable TimestampFieldValueRange timestampFieldValueRange, Map<String, Long> mergedSegmentSizesInBytes) {
 
-    public static final SegmentsExtraInfos EMPTY = new SegmentsExtraInfos(null, Set.of(), 0L);
+    public static final SegmentsExtraInfos EMPTY = new SegmentsExtraInfos(null, Map.of());
 
     public SegmentsExtraInfos {
-        assert mergedSegmentFilesSizeInBytes >= 0 : mergedSegmentFilesSizeInBytes;
-        assert mergedSegmentFiles.isEmpty() == false || mergedSegmentFilesSizeInBytes == 0L
-            : "no merged segment files but a size of [" + mergedSegmentFilesSizeInBytes + "]";
-        mergedSegmentFiles = Set.copyOf(mergedSegmentFiles);
+        assert mergedSegmentSizesInBytes.values().stream().allMatch(size -> size >= 0)
+            : "negative merged segment size in " + mergedSegmentSizesInBytes;
+        mergedSegmentSizesInBytes = Map.copyOf(mergedSegmentSizesInBytes);
     }
 }

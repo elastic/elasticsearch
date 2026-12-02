@@ -91,7 +91,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -286,15 +286,16 @@ public class IndexEngine extends InternalEngine {
 
     /**
      * Reads, from the underlying lucene directory {@code indexCommit#getDirectory}, the value range for the field with the date mapping
-     * type {@param timestampFieldMappedType} and the files, and their total size, of the segments that were created by a merge.
+     * type {@param timestampFieldMappedType} and the sizes, keyed by segment name, of the segments that were created by a merge.
      * It only considers a subset of the segments (i.e. {@param subsetSegmentNames}) among those reachable from the
      * {@code indexCommit#getSegmentsFileName} commit file.
      * Note that soft deletes, which are persisted in generational files, are not considered (unless all docs in a particular
      * segment are deleted, which un-references the segment internally).
      * The value range is {@code null} when {@param timestampFieldMappedType} is {@code null}.
-     * The files of the merged segments are only collected when the {@code merge_blobs} feature flag is enabled; otherwise no merged
-     * segment files are reported. When there is neither a timestamp field to read nor merged segments to collect (i.e. no timestamp
-     * field and the feature flag disabled), no file IO is performed.
+     *
+     * The merged segments are only collected when the {@code merge_blobs} feature flag is enabled; otherwise no merged segment is
+     * reported. When there is neither a timestamp field to read nor merged segments to collect (i.e. no timestamp field and the feature
+     * flag disabled), no file IO is performed.
      */
     public static SegmentsExtraInfos readSegmentsExtraInfos(
         IndexCommit indexCommit,
@@ -323,8 +324,7 @@ public class IndexEngine extends InternalEngine {
         long maxTimestampValue = Long.MIN_VALUE;
         boolean timestampExists = false;
 
-        long mergedSegmentFilesSizeInBytes = 0L;
-        final Set<String> mergedSegmentFiles = new HashSet<>();
+        final Map<String, Long> mergedSegmentSizesInBytes = collectMergedSegments ? new HashMap<>() : Map.of();
 
         final var segmentInfos = Lucene.readSegmentInfos(indexCommit);
         if (Assertions.ENABLED) {
@@ -353,8 +353,7 @@ public class IndexEngine extends InternalEngine {
             if (collectMergedSegments) {
                 var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
                 if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
-                    mergedSegmentFilesSizeInBytes += segmentCommitInfo.sizeInBytes();
-                    mergedSegmentFiles.addAll(segmentCommitInfo.files());
+                    mergedSegmentSizesInBytes.put(segmentCommitInfo.info.name, segmentCommitInfo.sizeInBytes());
                 }
             }
             if (timestampFieldMappedType == null) {
@@ -375,7 +374,7 @@ public class IndexEngine extends InternalEngine {
         final TimestampFieldValueRange timestampFieldValueRange = timestampExists && minTimestampValue <= maxTimestampValue
             ? toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType)
             : null;
-        return new SegmentsExtraInfos(timestampFieldValueRange, mergedSegmentFiles, mergedSegmentFilesSizeInBytes);
+        return new SegmentsExtraInfos(timestampFieldValueRange, mergedSegmentSizesInBytes);
     }
 
     /**

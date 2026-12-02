@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168461
+summary: Fix scored `AND`/`OR` failing when a side has no score for a row
+type: bug

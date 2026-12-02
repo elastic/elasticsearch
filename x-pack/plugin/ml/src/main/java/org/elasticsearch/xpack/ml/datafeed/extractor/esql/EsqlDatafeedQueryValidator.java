@@ -288,8 +288,7 @@ public class EsqlDatafeedQueryValidator {
             String alias = cluster.clusterAlias();
             for (String pattern : expression.split(",")) {
                 String trimmed = pattern.trim();
-                if (trimmed.isEmpty() || trimmed.startsWith("-")) {
-                    // An exclusion may belong to another FROM source, so the merged expression cannot be probed safely.
+                if (trimmed.isEmpty() || trimmed.equals("-")) {
                     logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. Unsupported pattern in [" + expression + "].");
                     return null;
                 }
@@ -301,9 +300,13 @@ public class EsqlDatafeedQueryValidator {
 
     /** One index pattern as a {@code FROM} source, with the cluster alias as a prefix and quotes when the pattern needs them. */
     private static String probeSource(String clusterAlias, String pattern) {
-        String source = clusterAlias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
-            ? pattern
-            : clusterAlias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + pattern;
+        // An exclusion keeps its leading minus in front of the cluster alias, as in -east:logs-old.
+        boolean exclusion = pattern.startsWith("-");
+        String name = exclusion ? pattern.substring(1) : pattern;
+        String qualified = clusterAlias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
+            ? name
+            : clusterAlias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + name;
+        String source = exclusion ? "-" + qualified : qualified;
         return PLAIN_INDEX_PATTERN.matcher(source).matches() ? source : "\"" + source.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 

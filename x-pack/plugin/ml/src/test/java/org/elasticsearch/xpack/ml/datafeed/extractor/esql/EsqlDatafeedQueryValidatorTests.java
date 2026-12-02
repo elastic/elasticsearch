@@ -1077,13 +1077,17 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
     }
 
-    public void testSourceProbeWithExclusionShouldBeSkipped() {
+    public void testSourceProbeKeepsExclusionsPerCluster() {
         ValidatorHarness harness = harness(row("step", "date")).withClusters(
-            new EsqlClusterInfo("", "logs-*,-logs-old", EsqlClusterInfo.Status.SUCCESSFUL)
+            new EsqlClusterInfo("", "logs-*,-logs-old", EsqlClusterInfo.Status.SUCCESSFUL),
+            new EsqlClusterInfo("east", "metrics-*,-metrics-old", EsqlClusterInfo.Status.SUCCESSFUL)
         ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
 
-        assertValidationSucceeds(harness, validation().timeField("step"));
-        assertThat(harness.capturedProbeQuery, nullValue());
+        assertValidationFails(harness, validation().timeField("step"));
+        assertThat(
+            harness.capturedProbeQuery,
+            equalTo(PROBE_SETTINGS + "FROM logs-*,-logs-old,east:metrics-*,-east:metrics-old\n| KEEP ??timeField\n| LIMIT 0")
+        );
     }
 
     public void testSourceProbeWithUninspectedClusterShouldBeSkipped() {

@@ -7,11 +7,12 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.WriteRequest.RefreshPolicy;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -25,7 +26,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 
-public class SaveEventActionRequestTests extends AbstractWireSerializingTestCase<SaveEventAction.Request> {
+public class SaveEventActionRequestTests extends AbstractBWCWireSerializationTestCase<SaveEventAction.Request> {
 
     @Override
     protected Writeable.Reader<SaveEventAction.Request> instanceReader() {
@@ -41,6 +42,11 @@ public class SaveEventActionRequestTests extends AbstractWireSerializingTestCase
             randomList(0, 3, () -> randomAlphaOfLengthBetween(1, 10)),
             randomList(1, 5, SaveEventActionRequestTests::randomEvent)
         ).refreshPolicy(randomFrom(RefreshPolicy.values()));
+    }
+
+    @Override
+    protected SaveEventAction.Request mutateInstanceForVersion(SaveEventAction.Request instance, TransportVersion version) {
+        return instance;
     }
 
     @Override

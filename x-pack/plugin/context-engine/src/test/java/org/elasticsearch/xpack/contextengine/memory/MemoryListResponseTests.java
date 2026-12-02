@@ -7,9 +7,10 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -19,7 +20,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 
-public class MemoryListResponseTests extends AbstractWireSerializingTestCase<MemoryListResponse> {
+public class MemoryListResponseTests extends AbstractBWCWireSerializationTestCase<MemoryListResponse> {
 
     @Override
     protected Writeable.Reader<MemoryListResponse> instanceReader() {
@@ -32,6 +33,11 @@ public class MemoryListResponseTests extends AbstractWireSerializingTestCase<Mem
             randomList(0, 5, () -> Map.<String, Object>of("id", randomAlphaOfLength(5), "seq", randomIntBetween(0, 100))),
             randomBoolean() ? Map.of("id", randomAlphaOfLength(5)) : null
         );
+    }
+
+    @Override
+    protected MemoryListResponse mutateInstanceForVersion(MemoryListResponse instance, TransportVersion version) {
+        return instance;
     }
 
     @Override

@@ -7,14 +7,15 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.support.WriteRequest.RefreshPolicy;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.io.IOException;
 import java.util.List;
@@ -25,7 +26,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 
-public class RememberActionRequestTests extends AbstractWireSerializingTestCase<RememberAction.Request> {
+public class RememberActionRequestTests extends AbstractBWCWireSerializationTestCase<RememberAction.Request> {
 
     @Override
     protected Writeable.Reader<RememberAction.Request> instanceReader() {
@@ -43,6 +44,11 @@ public class RememberActionRequestTests extends AbstractWireSerializingTestCase<
             randomAlphaOfLengthBetween(1, 50),
             randomMap(0, 3, () -> Tuple.tuple(randomAlphaOfLengthBetween(1, 10), randomAlphaOfLengthBetween(1, 10)))
         ).refreshPolicy(randomFrom(RefreshPolicy.values()));
+    }
+
+    @Override
+    protected RememberAction.Request mutateInstanceForVersion(RememberAction.Request instance, TransportVersion version) {
+        return instance;
     }
 
     @Override

@@ -7,9 +7,10 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -17,7 +18,7 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
 
-public class MemoryItemResultsResponseTests extends AbstractWireSerializingTestCase<ForgetAction.Response> {
+public class MemoryItemResultsResponseTests extends AbstractBWCWireSerializationTestCase<ForgetAction.Response> {
 
     @Override
     protected Writeable.Reader<ForgetAction.Response> instanceReader() {
@@ -27,6 +28,11 @@ public class MemoryItemResultsResponseTests extends AbstractWireSerializingTestC
     @Override
     protected ForgetAction.Response createTestInstance() {
         return new ForgetAction.Response(randomList(0, 5, MemoryItemResultsResponseTests::randomResult));
+    }
+
+    @Override
+    protected ForgetAction.Response mutateInstanceForVersion(ForgetAction.Response instance, TransportVersion version) {
+        return instance;
     }
 
     @Override

@@ -7,10 +7,11 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -21,7 +22,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
-public class RecallActionRequestTests extends AbstractWireSerializingTestCase<RecallAction.Request> {
+public class RecallActionRequestTests extends AbstractBWCWireSerializationTestCase<RecallAction.Request> {
 
     @Override
     protected Writeable.Reader<RecallAction.Request> instanceReader() {
@@ -38,6 +39,11 @@ public class RecallActionRequestTests extends AbstractWireSerializingTestCase<Re
             randomList(0, 3, () -> randomAlphaOfLengthBetween(1, 10)),
             randomBoolean() ? randomIntBetween(RecallAction.MIN_TOKEN_BUDGET, RecallAction.MAX_TOKEN_BUDGET) : null
         );
+    }
+
+    @Override
+    protected RecallAction.Request mutateInstanceForVersion(RecallAction.Request instance, TransportVersion version) {
+        return instance;
     }
 
     @Override

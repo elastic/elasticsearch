@@ -736,3 +736,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testFold {TestCase=<long unicode KEYWORDs>, <positive int>, desc, <long unicode TEXTs>}
   issue: https://github.com/elastic/elasticsearch/issues/168329
+- class: org.elasticsearch.xpack.esql.action.RandomizedTimeSeriesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testGaugeGroupByRandomAndRandomAgg
+  issue: https://github.com/elastic/elasticsearch/issues/168407

@@ -323,12 +323,15 @@ public class BatchModeRouterTests extends ESTestCase {
         ProjectMetadata project = project(index);
         EscfBatch aliasBatch = buildBatch(1);
         EscfBatch indexBatch = buildBatch(1);
+        // The row of the alias item is not in its batch, so its router rejects it.
+        IndexRequest outOfRange = rowRequest("myalias", aliasBatch, 5);
+        IndexRequest valid = rowRequest("myindex", indexBatch, 0);
         BulkRequest bulkRequest = new BulkRequest();
+        bulkRequest.add(outOfRange);
+        bulkRequest.add(valid);
         bulkRequest.setPreBuiltBatches(Map.of("myalias", aliasBatch, "myindex", indexBatch));
         BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
         try {
-            // The row of the alias item is not in its batch, so its router rejects it.
-            IndexRequest outOfRange = rowRequest("myalias", aliasBatch, 5);
             IndexAbstraction aliasAbstraction = project.getIndicesLookup().get("myalias");
             expectThrows(
                 IllegalArgumentException.class,
@@ -344,7 +347,6 @@ public class BatchModeRouterTests extends ESTestCase {
             );
 
             // Nothing was routed to the index through the alias, so an item of the other batch can write to it.
-            IndexRequest valid = rowRequest("myindex", indexBatch, 0);
             router.route(
                 new BulkItemRequest(1, valid),
                 valid,
@@ -788,6 +790,89 @@ public class BatchModeRouterTests extends ESTestCase {
         assertFalse(bulkRequest.hasPreBuiltBatches());
     }
 
+    /**
+     * Rows that no item holds are indistinguishable, once the bulk is routed, from the rows of the items that were dropped, so
+     * a producer that submits fewer items than the rows it attached would see them discarded without any item failing. The
+     * bulk is rejected instead, while all of its items are still there.
+     */
+    public void testRejectsRowsWithNoItem() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        // Every row but one has an item.
+        int rowWithoutItem = randomIntBetween(0, numDocs - 1);
+        for (int row = 0; row < numDocs; row++) {
+            if (row != rowWithoutItem) {
+                bulkRequest.add(rowRequest("myindex", batch, row));
+            }
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("items hold only " + (numDocs - 1) + " of them"));
+        assertThat(e.getMessage(), containsString("the first without one is row " + rowWithoutItem));
+        assertFalse("the bulk no longer holds the batch", bulkRequest.hasPreBuiltBatches());
+    }
+
+    /**
+     * An item that holds a row out of the range of its batch is rejected when it is routed, and its batch is not also checked
+     * for rows without an item. That must not hold for the other batches of the bulk.
+     */
+    public void testRowOutOfRangeDoesNotExemptOtherBatchesFromTheCoverageCheck() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch gapBatch = buildBatch(numDocs);
+        EscfBatch otherBatch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        // The items of this batch leave a row without an item...
+        int rowWithoutItem = randomIntBetween(0, numDocs - 1);
+        for (int row = 0; row < numDocs; row++) {
+            if (row != rowWithoutItem) {
+                bulkRequest.add(rowRequest("gapindex", gapBatch, row));
+            }
+        }
+        // ...while one of the other batch is out of its range, and the rest of its items cover its rows.
+        bulkRequest.add(rowRequest("otherindex", otherBatch, numDocs + randomIntBetween(0, 5)));
+        bulkRequest.setPreBuiltBatches(Map.of("gapindex", gapBatch, "otherindex", otherBatch));
+
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("[gapindex]"));
+    }
+
+    /** A batch that no item holds a row of is a batch whose rows are all without an item, whatever the other batches are. */
+    public void testRejectsBatchNoItemHoldsARowOf() throws IOException {
+        int numDocs = randomIntBetween(1, 20);
+        EscfBatch held = buildBatch(numDocs);
+        EscfBatch unheld = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("heldindex", held, row));
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("heldindex", held, "unheldindex", unheld));
+
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("[unheldindex] has " + numDocs + " rows but items hold only 0 of them"));
+        assertThat(e.getMessage(), containsString("the first without one is row 0"));
+    }
+
+    /** The gap of one of several batches is found, and the batch it is in is the one that is named. */
+    public void testRejectsGapInOneOfSeveralBatches() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch complete = buildBatch(numDocs);
+        EscfBatch withGap = buildBatch(numDocs);
+        int rowWithoutItem = randomIntBetween(0, numDocs - 1);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("completeindex", complete, row));
+            if (row != rowWithoutItem) {
+                bulkRequest.add(rowRequest("gapindex", withGap, row));
+            }
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("completeindex", complete, "gapindex", withGap));
+
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("[gapindex]"));
+        assertThat(e.getMessage(), containsString("the first without one is row " + rowWithoutItem));
+    }
+
     /** Where an item went, and the tsid it was routed by. */
     private record Routed(ShardId shard, BytesRef tsid) {}
 
@@ -847,14 +932,15 @@ public class BatchModeRouterTests extends ESTestCase {
 
     public void testRejectsRowBearingItemWithNoBatchForItsName() throws IOException {
         EscfBatch batch = buildBatch(1);
+        // Carries a row but targets a name with no batch — e.g. because something rewrote _index.
+        IndexRequest request = rowRequest("otherindex", batch, 0);
         BulkRequest bulkRequest = new BulkRequest();
+        bulkRequest.add(request);
         bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
         IndexMetadata other = plainMetadata("otherindex", 1);
         ProjectMetadata project = project(plainMetadata("myindex", 1), other);
         BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
 
-        // Carries a row but targets a name with no batch — e.g. because something rewrote _index.
-        IndexRequest request = rowRequest("otherindex", batch, 0);
         IndexAbstraction ia = project.getIndicesLookup().get(request.index());
         BulkItemRequest item = new BulkItemRequest(0, request);
         var e = expectThrows(
@@ -1180,7 +1266,9 @@ public class BatchModeRouterTests extends ESTestCase {
         ProjectMetadata project = project(md, other);
 
         BulkRequest bulkRequest = new BulkRequest();
+        IndexRequest rewritten = rowRequest("otherindex", batch, 1);
         bulkRequest.add(rowRequest("myindex", batch, 0));
+        bulkRequest.add(rewritten);
         bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
 
         BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
@@ -1190,7 +1278,6 @@ public class BatchModeRouterTests extends ESTestCase {
         Map<ShardId, List<BulkItemRequest>> requestsByShard = new HashMap<>();
         router.route(new BulkItemRequest(0, first), first, iaFirst, md.getIndex(), routing, project, requestsByShard);
 
-        IndexRequest rewritten = rowRequest("otherindex", batch, 1);
         IndexAbstraction iaOther = project.getIndicesLookup().get(rewritten.index());
         var e = expectThrows(
             IllegalArgumentException.class,

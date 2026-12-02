@@ -2163,6 +2163,8 @@ public class SharedBlobCacheWarmingService {
             private final long timestampMillis;
             private final ActionListener<Void> listener;
             private final Map<String, Object> bccSizeAttributes;
+            // pinned when the task is created, so that the task releases its slot and orders its fetches consistently
+            private final boolean orderFetchesByBlobOffset = orderWarmingTasksByBlobOffsetEnabled;
 
             WarmBlobByteRangeTask(
                 Type type,
@@ -2186,27 +2188,40 @@ public class SharedBlobCacheWarmingService {
             public void onResponse(Releasable releasable) {
                 runningBccBlobsMetric.add(1, bccSizeAttributes);
                 enqueuedBccBlobsMetric.add(-1, bccSizeAttributes);
-                var releasedListener = ActionListener.releaseAfter(ActionListener.runBefore(listener, () -> {
+                final var doneListener = ActionListener.runBefore(listener, () -> {
                     runningBccBlobsMetric.add(-1, bccSizeAttributes);
                     doneBccBlobsMetric.incrementBy(1, bccSizeAttributes);
-                }), releasable);
-                if (isCancelled()) {
-                    releasedListener.onResponse(null);
-                    return;
-                }
-                var cacheKey = new FileCacheKey(warmingRun.shardId(), bccBlob.primaryTerm(), bccBlob.blobName());
-                var cacheBlobReader = directory.getCacheBlobReaderForWarming(bccBlob);
-                fetchRange(cacheKey, cacheBlobReader, releasedListener.delegateResponse((l, e) -> {
-                    if (ExceptionsHelper.unwrap(e, ResourceAlreadyUploadedException.class) != null) {
-                        logger.debug(() -> "retrying " + bccBlob + " " + byteRangeToWarm + " from object store", e);
-                        // retrying runs on {@link StatelessPlugin#FILL_VIRTUAL_BATCHED_COMPOUND_COMMIT_CACHE_THREAD_POOL}
-                        // threads, but that is OK because fetchRange never blocks the calling thread. For search warming it may wait for
-                        // another caller's fill, but only by completing the listener later: no thread is held.
-                        fetchRange(cacheKey, cacheBlobReader, l);
-                    } else {
-                        l.onFailure(e);
+                });
+                // When the fetches are ordered by blob offset, the slot is held only while the fetches are submitted to the ordered
+                // runner, and not until the whole range is warmed. Otherwise, the blobs of newer recoveries would wait for a slot
+                // behind the blobs that are being warmed, and their early regions would never reach the ordered runner.
+                final var releasedListener = orderFetchesByBlobOffset
+                    ? doneListener
+                    : ActionListener.releaseAfter(doneListener, releasable);
+                try {
+                    if (isCancelled()) {
+                        releasedListener.onResponse(null);
+                        return;
                     }
-                }));
+                    var cacheKey = new FileCacheKey(warmingRun.shardId(), bccBlob.primaryTerm(), bccBlob.blobName());
+                    var cacheBlobReader = directory.getCacheBlobReaderForWarming(bccBlob);
+                    fetchRange(cacheKey, cacheBlobReader, releasedListener.delegateResponse((l, e) -> {
+                        if (ExceptionsHelper.unwrap(e, ResourceAlreadyUploadedException.class) != null) {
+                            logger.debug(() -> "retrying " + bccBlob + " " + byteRangeToWarm + " from object store", e);
+                            // retrying runs on {@link StatelessPlugin#FILL_VIRTUAL_BATCHED_COMPOUND_COMMIT_CACHE_THREAD_POOL}
+                            // threads, but that is OK because fetchRange never blocks the calling thread. For search warming it may wait
+                            // for another caller's fill, but only by completing the listener later: no thread is held.
+                            fetchRange(cacheKey, cacheBlobReader, l);
+                        } else {
+                            l.onFailure(e);
+                        }
+                    }));
+                } finally {
+                    // Otherwise, the slot is released by releasedListener, when the warming of the blob is done
+                    if (orderFetchesByBlobOffset) {
+                        releasable.close();
+                    }
+                }
             }
 
             private void fetchRange(FileCacheKey cacheKey, CacheBlobReader cacheBlobReader, ActionListener<Void> l) {
@@ -2226,7 +2241,7 @@ public class SharedBlobCacheWarmingService {
             }
 
             private Executor newFetchExecutor() {
-                if (orderWarmingTasksByBlobOffsetEnabled) {
+                if (orderFetchesByBlobOffset) {
                     // The ordered runner orders the fetches by the offset in the blob of their region, so the early regions of every file
                     // go before the later regions of the others: no per-file limit is needed.
                     return fetch -> {

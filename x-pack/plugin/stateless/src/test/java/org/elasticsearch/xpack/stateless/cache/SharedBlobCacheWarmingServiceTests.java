@@ -1159,6 +1159,137 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
+     * When the fetches are not ordered by blob offset, the task that warms the byte range of a blob holds its slot in the warming task
+     * runner until the whole range is warmed.
+     */
+    public void testWarmByteRangeTaskHoldsItsSlotUntilBlobIsWarmed() throws Exception {
+        runWarmByteRangeTaskWithBlockedReads(false);
+    }
+
+    /**
+     * When the fetches are ordered by blob offset, the task that warms the byte range of a blob releases its slot as soon as the fetches
+     * are submitted to the ordered runner, so that the blobs of newer recoveries do not wait for a slot behind the blobs that are being
+     * warmed, and their early regions are fetched first.
+     */
+    public void testWarmByteRangeTaskReleasesItsSlotWhenFetchesAreSubmittedIfOrderedByBlobOffset() throws Exception {
+        runWarmByteRangeTaskWithBlockedReads(true);
+    }
+
+    /**
+     * Runs the task that warms a blob while the reads of the blob are blocked, and checks that the task has released its slot only if the
+     * fetches are ordered by blob offset. The slot must be released in any case once the warming is done.
+     */
+    private void runWarmByteRangeTaskWithBlockedReads(boolean orderByBlobOffset) throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long generation = 1L;
+        final String blobName = BccBlob.blobNameFromGeneration(generation);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        // the reads are blocked until the test has checked whether the slot was released
+        final var readsMayProceed = new CountDownLatch(1);
+
+        try (var fakeNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected Settings nodeSettings() {
+                return Settings.builder()
+                    .put(super.nodeSettings())
+                    .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), orderByBlobOffset)
+                    .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(8))
+                    .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
+                    .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
+                    .build();
+            }
+
+            @Override
+            public BlobContainer wrapBlobContainer(BlobPath path, BlobContainer innerContainer) {
+                return new FilterBlobContainer(innerContainer) {
+                    @Override
+                    protected BlobContainer wrapChild(BlobContainer child) {
+                        return child;
+                    }
+
+                    @Override
+                    public InputStream readBlob(OperationPurpose purpose, String name, long position, long length) throws IOException {
+                        if (name.equals(blobName)) {
+                            safeAwait(readsMayProceed);
+                        }
+                        return super.readBlob(purpose, name, position, length);
+                    }
+                };
+            }
+
+            @Override
+            protected SharedBlobCacheWarmingService createSharedBlobCacheWarmingService(
+                StatelessSharedBlobCacheService cacheService,
+                ThreadPool threadPool,
+                TelemetryProvider telemetryProvider,
+                ClusterSettings clusterSettings,
+                WarmingRatioProvider warmingRatioProvider,
+                SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
+            ) {
+                return new SharedBlobCacheWarmingService(
+                    cacheService,
+                    threadPool,
+                    telemetryProvider,
+                    clusterSettings,
+                    searchRecoveryTimeoutCalculationService
+                ) {
+                    @Override
+                    protected void scheduleWarmingTask(AbstractWarmingTask warmTask) {
+                        // captured instead of scheduled, so that the test runs the task and sees when it releases its slot
+                        capturedTasks.add(warmTask);
+                    }
+                };
+            }
+        }) {
+            final long blobSize = 5 * regionSizeInBytes;
+            final byte[] data = new byte[Math.toIntExact(blobSize)];
+            random().nextBytes(data);
+            fakeNode.getShardContainer()
+                .writeBlobAtomic(OperationPurpose.INDICES, blobName, new ByteArrayInputStream(data), blobSize, true);
+            // Mark the blob as uploaded so the cache-blob-reader routes reads through the object store.
+            BlobStoreCacheDirectoryTestUtils.updateLatestUploadedBcc(
+                fakeNode.searchDirectory,
+                new PrimaryTermAndGeneration(primaryTerm, generation)
+            );
+
+            final var indexShard = mock(IndexShard.class);
+            when(indexShard.store()).thenReturn(fakeNode.searchStore);
+            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+
+            final PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
+            fakeNode.warmingService.warmBlobOffsets(
+                indexShard,
+                fakeNode.searchDirectory,
+                Map.of(
+                    new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, generation)),
+                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
+                ),
+                warmFuture
+            );
+
+            final var task = capturedTasks.poll();
+            assertThat("expected the task that warms the blob to be scheduled", task, notNullValue());
+            final var slotReleased = new CountDownLatch(1);
+            task.onResponse(slotReleased::countDown);
+
+            assertThat("the warming is not done while the reads are blocked", warmFuture.isDone(), is(false));
+            assertThat(
+                orderByBlobOffset
+                    ? "the slot must be released once the fetches are submitted"
+                    : "the slot must be held until the whole range is warmed",
+                slotReleased.getCount() == 0,
+                equalTo(orderByBlobOffset)
+            );
+
+            readsMayProceed.countDown();
+            safeGet(warmFuture);
+            // the slot is released after the listener of the task is completed, so wait for it
+            safeAwait(slotReleased);
+        }
+    }
+
+    /**
      * Verifies that the store ref acquired at the start of warmCache is released as soon as all warming tasks are
      * enqueued, not held until the tasks complete. This matters because a queued-but-not-yet-run task must not
      * prevent shard closure: after a search-recovery timeout the shard may need to close and re-assign while

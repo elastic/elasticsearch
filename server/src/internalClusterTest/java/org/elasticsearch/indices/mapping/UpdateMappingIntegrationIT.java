@@ -63,10 +63,10 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
             .setSettings(indexSettings(1, 0).put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), Long.MAX_VALUE))
             .get();
         clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForEvents(Priority.LANGUID).setWaitForGreenStatus().get();
-        updateClusterSettings(
-            Settings.builder().put(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMinutes(5))
-        );
         try {
+            updateClusterSettings(
+                Settings.builder().put(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMinutes(5))
+            );
             int recCount = randomIntBetween(20, 100);
             List<IndexRequestBuilder> indexRequests = new ArrayList<>();
             for (int rec = 0; rec < recCount; rec++) {

@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DatafeedFieldConflictDiagnostics;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DatafeedFieldConflictTracker;
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
@@ -55,6 +56,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -715,7 +717,7 @@ class DatafeedJob {
                         long now = currentTimeSupplier.get();
                         if (lastIncompleteChunkAuditMs < 0 || now - lastIncompleteChunkAuditMs >= INCOMPLETE_CHUNK_AUDIT_INTERVAL_MS) {
                             lastIncompleteChunkAuditMs = now;
-                            notifyIncompleteEsqlChunk(incompleteSearchInterval.get());
+                            notifyIncompleteEsqlChunk(incompleteSearchInterval.get(), dataExtractor.getIncompleteBucketIntervalMillis());
                         } else {
                             LOGGER.debug("[{}] ES|QL chunk still incomplete for {}", jobId, incompleteSearchInterval.get());
                         }
@@ -737,11 +739,16 @@ class DatafeedJob {
      * Audits an extraction that ended on a chunk truncated at the row limit. The window has been posted and flushed and
      * lastEndTimeMs has moved past it, so the rows beyond the limit are never extracted again. The user must be told.
      */
-    private void notifyIncompleteEsqlChunk(SearchInterval interval) {
+    private void notifyIncompleteEsqlChunk(SearchInterval interval, OptionalLong bucketIntervalMillis) {
+        String template = bucketIntervalMillis.isPresent()
+            ? Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK_AGGREGATED
+            : Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK_RAW;
         String message = Messages.getMessage(
-            Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK,
+            template,
             Instant.ofEpochMilli(interval.startMs()),
-            Instant.ofEpochMilli(interval.endMs())
+            Instant.ofEpochMilli(interval.endMs()),
+            EsqlDataExtractor.INJECTED_ROW_LIMIT,
+            bucketIntervalMillis.isPresent() ? TimeValue.timeValueMillis(bucketIntervalMillis.getAsLong()) : ""
         );
         LOGGER.warn("[{}] {}", jobId, message);
         auditor.warning(jobId, message);

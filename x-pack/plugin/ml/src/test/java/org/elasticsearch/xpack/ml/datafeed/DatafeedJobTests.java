@@ -61,6 +61,7 @@ import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.utils.persistence.ResultsPersisterService;
@@ -82,6 +83,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
@@ -872,6 +874,24 @@ public class DatafeedJobTests extends ESTestCase {
         assertThat(datafeedJob.lastEndTimeMs(), nullValue());
     }
 
+    public void testEsqlTruncatedAggregatedChunkShouldAuditWarningNamingBucketInterval() throws Exception {
+        when(dataExtractor.getEndTime()).thenReturn(1000L);
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+        when(dataExtractor.getIncompleteBucketIntervalMillis()).thenReturn(OptionalLong.of(TimeValue.timeValueHours(1).millis()));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        datafeedJob.runLookBack(0L, 1000L);
+
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
+            + "reached its row limit of "
+            + EsqlDataExtractor.INJECTED_ROW_LIMIT
+            + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
+            + "The rows beyond the limit are not retried. "
+            + "To cover the window, use a larger BUCKET interval than [1h], reduce the BY keys, "
+            + "or add a WHERE filter so that each time interval returns fewer rows.";
+        verify(auditor).warning(jobId, expectedMessage);
+    }
+
     public void testEsqlTruncatedChunkShouldAuditWarningAndAdvancePastInterval() throws Exception {
         when(dataExtractor.getEndTime()).thenReturn(1000L);
         when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
@@ -890,11 +910,13 @@ public class DatafeedJobTests extends ESTestCase {
             mockLog.assertAllExpectationsMatched();
         }
 
-        String expectedMessage =
-            "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk reached its row limit. "
-                + "Rows beyond the limit were not retrieved and will not be extracted again. "
-                + "Use a smaller grouping interval in esql_query. "
-                + "Aggregate the data or add a filter to reduce the number of rows per chunk.";
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
+            + "reached its row limit of "
+            + EsqlDataExtractor.INJECTED_ROW_LIMIT
+            + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
+            + "The rows beyond the limit are not retried. "
+            + "To cover the window, filter the query with a WHERE clause or aggregate it with "
+            + "STATS ... BY BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }

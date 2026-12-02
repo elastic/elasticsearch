@@ -130,11 +130,16 @@ public final class Messages {
     public static final String DATAFEED_ESQL_UPDATE_UPGRADE_IN_PROGRESS =
         "Cannot update datafeed [{0}] while a cluster upgrade is in progress ({1}); "
             + "wait for the cluster to finish upgrading and try again.";
-    public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
-        "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit. "
-            + "Rows beyond the limit were not retrieved and will not be extracted again. "
-            + "Use a smaller grouping interval in esql_query. "
-            + "Aggregate the data or add a filter to reduce the number of rows per chunk.";
+    private static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD =
+        "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit of {2,number,#} rows. "
+            + "The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
+            + "The rows beyond the limit are not retried. ";
+    public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_RAW = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
+        + "To cover the window, filter the query with a WHERE clause or aggregate it with "
+        + "STATS ... BY BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
+    public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_AGGREGATED = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
+        + "To cover the window, use a larger BUCKET interval than [{3}], reduce the BY keys, "
+        + "or add a WHERE filter so that each time interval returns fewer rows.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled; grouping-interval alignment and truncation detection "
             + "depend on it; do not set chunking_config.mode to off";

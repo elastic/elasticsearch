@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 168373
-summary: Cast filtered Parquet columns only for surviving rows
+summary: "Cast filtered Parquet columns only for surviving rows; fail_fast no longer fails on bad values in filtered-out rows"
 type: enhancement

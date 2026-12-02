@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.wildcard.mapper;
 import org.apache.lucene.util.Accountable;
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
-import org.elasticsearch.common.cache.RemovalNotification;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
@@ -86,10 +85,7 @@ public final class WildcardAutomatonCache {
     private final Cache<Object, Entry> entries;
     private final long maxBytes;
     private final long maxEntryBytes;
-    private final LongAdder hits = new LongAdder();
-    private final LongAdder misses = new LongAdder();
     private final LongAdder tooLarge = new LongAdder();
-    private final LongAdder evictions = new LongAdder();
 
     private WildcardAutomatonCache() {
         this.maxBytes = 0;
@@ -107,18 +103,11 @@ public final class WildcardAutomatonCache {
         this.maxEntryBytes = maxEntryBytes;
         CacheBuilder<Object, Entry> builder = CacheBuilder.<Object, Entry>builder()
             .setMaximumWeight(maxBytes)
-            .weigher((key, entry) -> entry.bytes)
-            .removalListener(this::onRemoval);
+            .weigher((key, entry) -> entry.bytes);
         if (expireAfterAccess.nanos() > 0) {
             builder.setExpireAfterAccess(expireAfterAccess);
         }
         this.entries = builder.build();
-    }
-
-    private void onRemoval(RemovalNotification<Object, Entry> notification) {
-        if (notification.getRemovalReason() == RemovalNotification.RemovalReason.EVICTED) {
-            evictions.increment();
-        }
     }
 
     public static List<Setting<?>> settings() {
@@ -161,10 +150,8 @@ public final class WildcardAutomatonCache {
         }
         Entry entry = entries.get(key);
         if (entry != null) {
-            hits.increment();
             return (V) entry.value;
         }
-        misses.increment();
         V value = builder.get();
         insert(key, value);
         return value;
@@ -188,7 +175,7 @@ public final class WildcardAutomatonCache {
     }
 
     long hits() {
-        return hits.sum();
+        return entries == null ? 0 : entries.stats().getHits();
     }
 
     long tooLargeRejections() {
@@ -196,7 +183,7 @@ public final class WildcardAutomatonCache {
     }
 
     long evictions() {
-        return evictions.sum();
+        return entries == null ? 0 : entries.stats().getEvictions();
     }
 
     long maxBytes() {
@@ -207,15 +194,16 @@ public final class WildcardAutomatonCache {
         if (entries == null || logger.isDebugEnabled() == false) {
             return;
         }
+        Cache.Stats stats = entries.stats();
         logger.debug(
             "wildcard automaton cache: entries [{}] bytes [{}/{}] hits [{}] misses [{}] not cached (too large) [{}] evicted [{}]",
             entries.count(),
             entries.weight(),
             maxBytes,
-            hits.sum(),
-            misses.sum(),
+            stats.getHits(),
+            stats.getMisses(),
             tooLarge.sum(),
-            evictions.sum()
+            stats.getEvictions()
         );
     }
 }

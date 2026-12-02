@@ -79,10 +79,14 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
     public void testDatasetQuery() throws Exception {
         Path dir = createTempDir();
         Files.writeString(dir.resolve("data.csv"), "emp_no:integer\n1\n2\n");
-        String dataset = registerDataset("logged_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+        String uri = dir.resolve("data.csv").toUri().toString();
+        registerDataset("logged_ds_b", uri, Map.of("format", "csv"));
+        registerDataset("logged_ds_a", uri, Map.of("format", "csv"));
 
-        LogEvent event = run(dataset);
-        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining(dataset));
+        LogEvent event = loggedEvent("logged_ds_b, logged_ds_a");
+        assertThat((String[]) getMessageField(event, QueryLogging.QUERY_FIELD_INDICES), emptyArray());
+        // sorted, and the data source both datasets share is logged once
+        assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining("logged_ds_a", "logged_ds_b"));
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("test_ds"));
         assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), notNullValue());
         assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), notNullValue());
@@ -91,12 +95,12 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
     public void testIndexQuery() {
         client().prepareIndex("logged_index").setSource("emp_no", 1).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
 
-        LogEvent event = run("logged_index");
+        LogEvent event = loggedEvent("logged_index");
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), emptyArray());
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), emptyArray());
     }
 
-    private LogEvent run(String source) {
+    private LogEvent loggedEvent(String source) {
         try (var ignored = run(syncEsqlQueryRequest("FROM " + source + " | LIMIT 10"), TIMEOUT)) {
             return appender.getLastEventAndReset();
         }

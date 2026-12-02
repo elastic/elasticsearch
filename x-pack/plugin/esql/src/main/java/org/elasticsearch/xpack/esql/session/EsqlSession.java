@@ -22,7 +22,6 @@ import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
@@ -1504,17 +1503,15 @@ public class EsqlSession {
     }
 
     /**
-     * Records the datasets the plan reads, and their data sources, for the query log. A dataset deleted since it was resolved
-     * is recorded without its data source.
+     * Records the datasets the plan reads, and their data sources, for the query log. The datasets were resolved from the same
+     * project metadata, so each is found in it.
      */
-    static void recordDatasets(LogicalPlan plan, @Nullable ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
+    static void recordDatasets(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(ExternalRelation.class, relation -> {
             String name = relation.datasetName();
-            if (name == null) {
-                return;
+            if (name != null) {
+                executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
             }
-            Dataset dataset = projectMetadata == null ? null : DatasetMetadata.get(projectMetadata).get(name);
-            executionInfo.addDataset(name, dataset == null ? null : dataset.dataSource().getName());
         });
     }
 

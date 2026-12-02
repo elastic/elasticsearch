@@ -406,10 +406,23 @@ public class GeoShapeWithDocValuesFieldTypeTests extends FieldTypeTestCase {
     public void testFetchVectorTileFromSourceWhenDocValuesAreTooCoarse() {
         final MappedFieldType fieldType = docValuesVectorTileFieldType();
         final SearchExecutionContext context = searchExecutionContext(NestedLookup.EMPTY);
-        // At extent 4096 a doc-values step spans more than a pixel from zoom 21
-        assertThat(fieldType.valueFetcher(context, "mvt(20/0/0@4096)").storedFieldsSpec(), equalTo(StoredFieldsSpec.NO_REQUIREMENTS));
-        assertThat(fieldType.valueFetcher(context, "mvt(21/0/0@4096)").storedFieldsSpec().requiresSource(), equalTo(true));
-        assertThat(fieldType.valueFetcher(context, "mvt(20/0/0@8192)").storedFieldsSpec().requiresSource(), equalTo(true));
+        // At extent 4096 a longitude step spans more than a pixel from zoom 21
+        assertFetchesFromDocValues(fieldType, context, "mvt(20/0/524288@4096)", true);
+        assertFetchesFromDocValues(fieldType, context, "mvt(21/0/1048576@4096)", false);
+        assertFetchesFromDocValues(fieldType, context, "mvt(20/0/524288@8192)", false);
+        // Close to the poles Mercator stretches a latitude step over more than a pixel from zoom 18
+        assertFetchesFromDocValues(fieldType, context, "mvt(17/0/0@4096)", true);
+        assertFetchesFromDocValues(fieldType, context, "mvt(18/0/0@4096)", false);
+        assertFetchesFromDocValues(fieldType, context, "mvt(20/0/0@4096)", false);
+    }
+
+    private static void assertFetchesFromDocValues(
+        MappedFieldType fieldType,
+        SearchExecutionContext context,
+        String format,
+        boolean fromDocValues
+    ) {
+        assertThat(format, fieldType.valueFetcher(context, format).storedFieldsSpec().requiresSource(), equalTo(fromDocValues == false));
     }
 
     public void testFetchVectorTileFromSourceWhenNested() {

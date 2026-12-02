@@ -382,8 +382,9 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
         }
 
         /**
-         * Doc values quantize longitudes to steps of 360 / 2^32 degrees, which are finer than a pixel as long as
-         * {@code 2^zoom * extent <= 2^32}. Latitude steps are half as wide, which absorbs the Mercator stretching up to 60 degrees.
+         * Doc values quantize longitudes to steps of 360 / 2^32 degrees, which span {@code 2^zoom * extent / 2^32} pixels.
+         * Latitudes are quantized to steps half as wide, but Mercator stretches them by {@code 1 / cos(lat)}, so they are
+         * bounded at the latitude closest to the pole that the tile, including its buffer, renders.
          */
         private static boolean docValuesHavePixelPrecision(String format) {
             final int start = format.indexOf('(');
@@ -392,7 +393,20 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 return false;
             }
             final int[] params = SimpleVectorTileFormatter.parse(format.substring(start + 1, format.length() - 1));
-            return ((long) params[3] << params[0]) <= (1L << 32);
+            final int z = params[0];
+            final int y = params[2];
+            final int extent = params[3];
+            final double buffer = (double) params[4] / extent;
+            final double tiles = 1L << z;
+            final double maxLat = Math.max(Math.abs(tileYToLat(y - buffer, tiles)), Math.abs(tileYToLat(y + 1 + buffer, tiles)));
+            final double lonStepPixels = tiles * extent / (1L << 32);
+            final double latStepPixels = lonStepPixels / (2 * Math.cos(Math.toRadians(maxLat)));
+            return Math.max(lonStepPixels, latStepPixels) <= 1;
+        }
+
+        private static double tileYToLat(double tileY, double tiles) {
+            final double clamped = Math.min(Math.max(tileY, 0), tiles);
+            return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * clamped / tiles))));
         }
 
         private ValueFetcher docValuesValueFetcher(Function<List<Geometry>, List<Object>> formatter) {

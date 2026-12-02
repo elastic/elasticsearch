@@ -879,7 +879,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return;
         }
         grantedIo = null;
-        if (closed.get() || ticketAbandoned.get()) {
+        if (closed.get() || ticketAbandoned.get() || exhausted) {
             discardUnusedGrant(granted);
             signalReady();
             return;
@@ -933,6 +933,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             failReady(e);
         }
+    }
+
+    /**
+     * Ends the scan once LIMIT is filled. No further row group can add rows, so a granted ticket must
+     * not start its GET, and a still-pending ticket must be cancelled so its reservation is released
+     * rather than held until {@link #close()}. Marking the ticket abandoned is what the ticket and
+     * prefetch cancellation predicates observe.
+     */
+    // Visible for testing: a pending or granted ticket cannot be staged deterministically through tryAdvance().
+    void endScanAtLimit() {
+        exhausted = true;
+        ticketAbandoned.set(true);
+        pendingTicket = null;
+        dropGrantedIo();
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        if (watermark != null) {
+            watermark.nodeByteBudget().wakeWaiters();
+        }
+        setPhase(ReadinessPhase.DONE);
+        releaseHeldIo();
+        signalReady();
     }
 
     private void publishGrantedIo(GrantedIo granted) {
@@ -1174,7 +1195,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private void failReady(Exception e) {
         dropGrantedIo();
         closePhase2Pending();
-        if (closed.get()) {
+        if (closed.get() || ticketAbandoned.get()) {
+            // A ticket abandoned by close() or by LIMIT EOF is cancelled on purpose; that is not a read failure.
             signalReady();
             return;
         }
@@ -1252,11 +1274,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         if (budgetExhausted()) {
-            // LIMIT is filled: end the scan now rather than opening a group no row can come from.
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            consumeGrantedIo();
-            releaseHeldIo();
+            endScanAtLimit();
             return null;
         }
         consumeGrantedIo();
@@ -1866,9 +1884,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return false;
         }
         if (budgetExhausted()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScanAtLimit();
             return false;
         }
         // Serve rows already materialized for the current row group before consulting the

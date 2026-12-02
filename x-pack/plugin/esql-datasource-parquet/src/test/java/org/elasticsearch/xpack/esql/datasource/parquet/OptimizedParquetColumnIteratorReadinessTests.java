@@ -1075,10 +1075,91 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
             assertTrue("LIMIT is filled: ready without the gated group-1 GET", iter.waitForReady().isDone());
             assertNull(iter.tryAdvance());
             assertTrue(iter.isExhausted());
+            assertEquals("the gate must still be closed", 1, allowGroup1.getCount());
+            // The scan ended at LIMIT: the gated group-1 prefetch is cancelled and its reservation returned
+            // now, while the iterator is still open and the GET is still parked, not only at close().
+            assertBusy(() -> {
+                assertEquals(0, watermark.used());
+                assertEquals(0, watermark.waiterCount());
+            }, 5, TimeUnit.SECONDS);
         } finally {
             allowGroup1.countDown();
         }
         assertLedgerClear(watermark);
+    }
+
+    /**
+     * A ticket still waiting for an admission slot when LIMIT ends the scan is abandoned: its waiter leaves
+     * the queue immediately, and when the slot frees the ticket is not granted and no GET starts.
+     */
+    public void testLimitEofAbandonsPendingTicket() throws Exception {
+        byte[] parquet = smallFile();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1);
+        AtomicInteger dataReads = new AtomicInteger();
+        NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+        try (CloseableIterator<Page> iter = open(countingDataReads(parquet, dataReads), watermark)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertEquals(ReadinessPhase.OPEN_PENDING, opci.readinessPhase());
+            assertBusy(() -> assertEquals("the first group's ticket is queued", 1, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            opci.endScanAtLimit();
+            assertBusy(() -> assertEquals("EOF abandons the pending ticket", 0, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            releaseOvershoot(watermark, blocker);
+            blocker = null;
+            assertEquals(0, watermark.used());
+            assertEquals("an abandoned ticket must not start a GET", 0, dataReads.get());
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
+        } finally {
+            if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * A ticket already granted but not yet consumed when LIMIT ends the scan is dropped: its reservation is
+     * returned while the iterator is still open, and consuming it must not start a GET for a group no row
+     * can come from.
+     */
+    public void testLimitEofDropsGrantedTicketWithoutStartingIo() throws Exception {
+        byte[] parquet = smallFile();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1);
+        AtomicInteger dataReads = new AtomicInteger();
+        NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+        try (CloseableIterator<Page> iter = open(countingDataReads(parquet, dataReads), watermark)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertBusy(() -> assertEquals(1, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            releaseOvershoot(watermark, blocker);
+            blocker = null;
+            // Granted but nothing has consumed it: only tryAdvance()/hasNext() start the GET.
+            assertBusy(() -> assertTrue("ticket must be granted", watermark.used() > 0), 5, TimeUnit.SECONDS);
+            opci.endScanAtLimit();
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
+            assertBusy(
+                () -> assertEquals("the granted reservation is returned while still open", 0, watermark.used()),
+                5,
+                TimeUnit.SECONDS
+            );
+            assertEquals("a dropped grant must not start a GET", 0, dataReads.get());
+        } finally {
+            if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * Storage that counts every async read. The footer is read synchronously at open, so after open any
+     * count is a row-group GET started by the iterator.
+     */
+    private ImmediateAsyncStorage countingDataReads(byte[] parquet, AtomicInteger dataReads) {
+        return new GatedOnDemandStorage(parquet, asyncIo, new AtomicBoolean(true), new CountDownLatch(0), pos -> {
+            dataReads.incrementAndGet();
+            return false;
+        });
     }
 
     public void testNoMatchReleasesGroupReservation() throws Exception {

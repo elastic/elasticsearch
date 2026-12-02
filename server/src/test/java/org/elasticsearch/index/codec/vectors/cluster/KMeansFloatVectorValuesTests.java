@@ -15,23 +15,22 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
+import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues.ABORT_CHECK_INTERVAL;
+import static org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues.ABORT_CHECK_INTERVAL;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
- * Covers the abort check polled by the off-heap {@link KMeansFloatVectorValues}: every merge-time clustering and
- * quantization loop reads its vectors through it, so the poll cadence and propagation here are what let a merge
- * react to an abort.
+ * Covers the abort check polled by {@link KMeansFloatVectorValues}: every merge-time clustering and quantization loop
+ * reads its vectors through it, off heap for the raw vectors and centroids and on heap for byte centroids widened to
+ * floats, so the poll cadence and propagation here are what let a merge react to an abort.
  */
 public class KMeansFloatVectorValuesTests extends ESTestCase {
 
@@ -108,56 +107,38 @@ public class KMeansFloatVectorValuesTests extends ESTestCase {
         }
     }
 
-    public void testWithoutAbortCheckNothingIsPolled() throws IOException {
-        int dims = randomIntBetween(1, 32);
-        int numVectors = randomIntBetween(1, 2_000);
-        try (Directory dir = newDirectory()) {
-            writeRandomVectors(dir, numVectors, dims);
-            try (IndexInput in = dir.openInput(FILE, IOContext.DEFAULT)) {
-                KMeansFloatVectorValues values = randomBoolean()
-                    ? KMeansFloatVectorValues.build(in, null, numVectors, dims)
-                    : KMeansFloatVectorValues.build(in, null, numVectors, dims, IOContext.DEFAULT, null);
-                for (int ord = 0; ord < numVectors; ord++) {
-                    assertEquals(dims, values.vectorValue(ord).length);
-                }
-            }
-            dir.deleteFile(FILE);
-        }
-    }
-
-    public void testOnHeapNeverPolls() throws IOException {
+    public void testOnHeapPollsEveryInterval() throws IOException {
         int dims = randomIntBetween(1, 32);
         List<float[]> vectors = new ArrayList<>();
         for (int i = 0; i < randomIntBetween(1, 3_000); i++) {
-            vectors.add(randomVector(dims));
+            vectors.add(VectorTestUtils.randomFloatVector(dims));
         }
-        // on-heap values never read a file, so there is nothing to abort; the build overloads take no check
-        KMeansFloatVectorValues values = KMeansFloatVectorValues.build(vectors, null, dims);
+        AtomicInteger polls = new AtomicInteger();
+        KMeansFloatVectorValues values = KMeansFloatVectorValues.build(vectors, null, dims, polls::incrementAndGet);
         for (int ord = 0; ord < vectors.size(); ord++) {
             assertSame(vectors.get(ord), values.vectorValue(ord));
         }
+        assertThat(polls.get(), equalTo(expectedPolls(vectors.size())));
+
+        ClusteringFloatVectorValues copy = values.copy();
+        for (int ord = 0; ord < vectors.size(); ord++) {
+            copy.vectorValue(ord);
+        }
+        assertThat("a copy polls on its own reads", polls.get(), equalTo(2 * expectedPolls(vectors.size())));
     }
 
-    /** The first read polls, then every {@link KMeansFloatVectorValues#ABORT_CHECK_INTERVAL} reads after it. */
+    /** The first read polls, then every {@link ClusteringVectorValues#ABORT_CHECK_INTERVAL} reads after it. */
     static int expectedPolls(int reads) {
         return (reads - 1) / ABORT_CHECK_INTERVAL + 1;
     }
 
     private static void writeRandomVectors(Directory dir, int numVectors, int dims) throws IOException {
         try (IndexOutput out = dir.createOutput(FILE, IOContext.DEFAULT)) {
-            ByteBuffer buffer = ByteBuffer.allocate(dims * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
             for (int i = 0; i < numVectors; i++) {
-                buffer.asFloatBuffer().put(randomVector(dims));
-                out.writeBytes(buffer.array(), buffer.array().length);
+                for (float value : VectorTestUtils.randomFloatVector(dims)) {
+                    out.writeInt(Float.floatToIntBits(value));
+                }
             }
         }
-    }
-
-    private static float[] randomVector(int dims) {
-        float[] vector = new float[dims];
-        for (int d = 0; d < dims; d++) {
-            vector[d] = randomFloat();
-        }
-        return vector;
     }
 }

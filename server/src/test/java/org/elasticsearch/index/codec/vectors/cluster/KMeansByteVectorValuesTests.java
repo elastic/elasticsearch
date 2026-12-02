@@ -15,6 +15,7 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
+import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -80,27 +81,10 @@ public class KMeansByteVectorValuesTests extends ESTestCase {
         }
     }
 
-    public void testWithoutAbortCheckNothingIsPolled() throws IOException {
-        int dims = randomIntBetween(1, 32);
-        int numVectors = randomIntBetween(1, 2_000);
-        try (Directory dir = newDirectory()) {
-            writeRandomVectors(dir, numVectors, dims);
-            try (IndexInput in = dir.openInput(FILE, IOContext.DEFAULT)) {
-                KMeansByteVectorValues values = randomBoolean()
-                    ? KMeansByteVectorValues.build(in, null, numVectors, dims)
-                    : KMeansByteVectorValues.build(in, null, numVectors, dims, null);
-                for (int ord = 0; ord < numVectors; ord++) {
-                    assertEquals(dims, values.vectorValue(ord).length);
-                }
-            }
-            dir.deleteFile(FILE);
-        }
-    }
-
     private static void writeRandomVectors(Directory dir, int numVectors, int dims) throws IOException {
         try (IndexOutput out = dir.createOutput(FILE, IOContext.DEFAULT)) {
             for (int i = 0; i < numVectors; i++) {
-                out.writeBytes(randomByteArrayOfLength(dims), dims);
+                out.writeBytes(VectorTestUtils.randomByteVector(dims), dims);
             }
         }
     }

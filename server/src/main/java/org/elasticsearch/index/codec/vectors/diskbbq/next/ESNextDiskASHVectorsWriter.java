@@ -29,7 +29,6 @@ import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsListWriter;
@@ -747,7 +746,6 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         private final float[] scratch;
         private final KMeansResult<float[]> clusters;
         private final CentroidSlices centroidSlices;
-        @Nullable
         private final IORunnable abortCheck;
         private int currOrd = -1;
 
@@ -757,7 +755,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             FieldInfo info,
             KMeansResult<float[]> clusters,
             CentroidSlices centroidSlices,
-            @Nullable IORunnable abortCheck
+            IORunnable abortCheck
         ) {
             this.centroidsInput = centroidsInput;
             this.numCentroids = numCentroids;

@@ -947,7 +947,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
 
         final KnnVectorValues.DocIndexIterator iterator = mergedVectorValues.iterator();
         for (int docV = iterator.nextDoc(); docV != NO_MORE_DOCS; docV = iterator.nextDoc()) {
-            if (numVectors % KMeansFloatVectorValues.ABORT_CHECK_INTERVAL == 0) {
+            if (numVectors % ClusteringVectorValues.ABORT_CHECK_INTERVAL == 0) {
                 mergeState.checkAborted();
             }
             numVectors++;

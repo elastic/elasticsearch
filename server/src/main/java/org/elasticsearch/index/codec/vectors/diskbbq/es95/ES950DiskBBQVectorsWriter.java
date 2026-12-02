@@ -27,7 +27,6 @@ import org.apache.lucene.util.IORunnable;
 import org.apache.lucene.util.hnsw.IntToIntFunction;
 import org.apache.lucene.util.packed.PackedInts;
 import org.apache.lucene.util.packed.PackedLongValues;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
@@ -790,7 +789,6 @@ public class ES950DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         private final float[] scratch;
         private final KMeansResult<float[]> clusters;
         private final CentroidSlices centroidSlices;
-        @Nullable
         private final IORunnable abortCheck;
         private int currOrd = -1;
 
@@ -800,7 +798,7 @@ public class ES950DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             FieldInfo info,
             KMeansResult<float[]> clusters,
             CentroidSlices centroidSlices,
-            @Nullable IORunnable abortCheck
+            IORunnable abortCheck
         ) {
             this.centroidsInput = centroidsInput;
             this.numCentroids = numCentroids;

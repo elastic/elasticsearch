@@ -21,7 +21,7 @@ import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.IORunnable;
-import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationUtils;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.ErrorModel;
@@ -440,20 +440,20 @@ public class IvfAutoCalibration {
         int totalNumVectors,
         CalibrationMode mode
     ) throws IOException {
-        return calibrate(floatVectorValues, similarityFunction, totalNumVectors, mode, null);
+        return calibrate(floatVectorValues, similarityFunction, totalNumVectors, mode, ClusteringVectorValues.NO_ABORT_CHECK);
     }
 
     /**
      * Like {@link #calibrate(FloatVectorValues, VectorSimilarityFunction, int, CalibrationMode)} but provides
-     * {@code abortCheck} to poll, when not {@code null}, before each error model fit of the candidate sweep so that a
-     * merge can be abandoned part-way through calibration.
+     * {@code abortCheck} to poll before each error model fit of the candidate sweep so that a merge can be abandoned
+     * part-way through calibration.
      */
     protected IvfSegmentConfig calibrate(
         FloatVectorValues floatVectorValues,
         VectorSimilarityFunction similarityFunction,
         int totalNumVectors,
         CalibrationMode mode,
-        @Nullable IORunnable abortCheck
+        IORunnable abortCheck
     ) throws IOException {
         CalibrationSource calibrationSource = prepareCalibration(floatVectorValues, similarityFunction, totalNumVectors);
         logger.debug("Calibrating quantization parameters");
@@ -528,7 +528,7 @@ public class IvfAutoCalibration {
         CalibrationSource calibrationSource,
         VectorSimilarityFunction similarityFunction,
         CalibrationMode mode,
-        @Nullable IORunnable abortCheck
+        IORunnable abortCheck
     ) throws IOException {
         ManifoldModel.ManifoldParams manifold = ManifoldModel.estimateManifoldParameters(calibrationSource);
 
@@ -554,12 +554,6 @@ public class IvfAutoCalibration {
         };
     }
 
-    private static void checkAbort(@Nullable IORunnable abortCheck) throws IOException {
-        if (abortCheck != null) {
-            abortCheck.run();
-        }
-    }
-
     /**
      * Sweeps (encoding, rerank) candidates using <em>real</em> corpus residuals: a single k-means clustering
      * of a {@code ErrorModel#REAL_RESIDUAL_SAMPLE}-vector sample provides the actual per-cluster residuals,
@@ -573,7 +567,7 @@ public class IvfAutoCalibration {
         int numVectors,
         ManifoldModel.ManifoldParams manifold,
         CalibrationSource calibrationSource,
-        @Nullable IORunnable abortCheck
+        IORunnable abortCheck
     ) throws IOException {
         double invDim = manifold.invDim();
         ErrorModel.RealResidualState state = new ErrorModel.RealResidualState(calibrationSource);
@@ -623,7 +617,7 @@ public class IvfAutoCalibration {
         ManifoldModel.ManifoldParams manifold,
         ErrorScalingFit scalingFit,
         CalibrationSource calibrationSource,
-        @Nullable IORunnable abortCheck
+        IORunnable abortCheck
     ) throws IOException {
         // Error models depend only on (qbits, dbits, precondition), not on rerank depth, so cache across the sweep.
         Map<EncKey, QuantizationErrorStdModel> errorModelCache = new HashMap<>();
@@ -661,7 +655,7 @@ public class IvfAutoCalibration {
         VectorSimilarityFunction similarityFunction,
         int numVectors,
         ManifoldModel.ManifoldParams manifold,
-        @Nullable IORunnable abortCheck,
+        IORunnable abortCheck,
         ErrorStdProvider errorStdProvider
     ) throws IOException {
         double alpha = manifold.alpha();
@@ -679,7 +673,7 @@ public class IvfAutoCalibration {
             float oversample = (float) sweep.rerankDepth();
 
             for (boolean precondition : preconditionValues) {
-                checkAbort(abortCheck);
+                abortCheck.run();
                 double errorStd = errorStdProvider.errorStd(candidate, precondition);
                 double expected = ExpectedRecall.expectedRecallAtK(similarityFunction, numVectors, alpha, invDim, errorStd, k, rerankVal);
 

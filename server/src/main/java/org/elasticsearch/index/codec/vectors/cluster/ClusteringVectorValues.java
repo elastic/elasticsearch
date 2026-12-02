@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.codec.vectors.cluster;
 
+import org.apache.lucene.util.IORunnable;
+
 import java.io.IOException;
 
 /**
@@ -23,6 +25,16 @@ import java.io.IOException;
  * @param <V> the array type for vectors and centroids ({@code float[]} or {@code byte[]})
  */
 public interface ClusteringVectorValues<V> {
+
+    /**
+     * How many off-heap vector reads happen between two polls of the abort check.
+     */
+    int ABORT_CHECK_INTERVAL = 1024;
+
+    /**
+     * Abort check for values read outside a merge, such as by a reader at search time, where there is nothing to abort.
+     */
+    IORunnable NO_ABORT_CHECK = () -> {};
 
     /**
      * Returns the vector at the given ordinal.

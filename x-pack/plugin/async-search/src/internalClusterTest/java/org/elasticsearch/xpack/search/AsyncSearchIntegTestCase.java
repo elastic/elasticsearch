@@ -20,6 +20,8 @@ import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
@@ -35,6 +37,7 @@ import org.elasticsearch.search.query.ThrowingQueryBuilder;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.ContextParser;
@@ -125,8 +128,16 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
     }
 
     protected void pauseMaintenanceService() {
-        for (AsyncTaskMaintenanceService service : internalCluster().getDataNodeInstances(AsyncTaskMaintenanceService.class)) {
-            service.pause();
+        for (String nodeName : internalCluster().getNodeNames()) {
+            ClusterService clusterService = internalCluster().getInstance(ClusterService.class, nodeName);
+            if (clusterService.localNode().canContainData() == false) {
+                continue;
+            }
+            AsyncTaskMaintenanceService service = internalCluster().getInstance(AsyncTaskMaintenanceService.class, nodeName);
+            ESTestCase.<Void>safeAwait(
+                listener -> clusterService.getClusterApplierService()
+                    .runOnApplierThread("pause async task maintenance", Priority.IMMEDIATE, state -> service.pause(), listener)
+            );
         }
     }
 

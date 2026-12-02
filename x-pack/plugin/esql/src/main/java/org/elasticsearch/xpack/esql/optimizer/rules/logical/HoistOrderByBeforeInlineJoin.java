@@ -19,6 +19,9 @@ import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.SortPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -32,6 +35,10 @@ import static org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryName
  * Specifically, if it's preceded by a {@link Limit}, it will be merged into a {@link org.elasticsearch.xpack.esql.plan.logical.TopN} later
  * in the "cleanup" optimization stage.
  * <p>
+ * The same holds for an {@code INNER JOIN} on a subquery ({@link SubqueryJoin}). A {@link Limit} after it is never copied below it, since
+ * the join drops the left rows that match nothing. The hash join it is replaced with keeps the order of its left side, so sorting after
+ * the join gives the order that sorting before it would.
+ * <p>
  * See also {@link PruneRedundantOrderBy}.
  */
 public final class HoistOrderByBeforeInlineJoin extends OptimizerRules.OptimizerRule<LogicalPlan>
@@ -40,12 +47,16 @@ public final class HoistOrderByBeforeInlineJoin extends OptimizerRules.Optimizer
 
     @Override
     protected LogicalPlan rule(LogicalPlan plan) {
-        return plan.transformUp(InlineJoin.class, HoistOrderByBeforeInlineJoin::hoistOrderByBeforeInlineJoin);
+        return plan.transformUp(Join.class, join -> hoistsPast(join) ? hoistOrderByBeforeJoin(join) : join);
     }
 
-    private static LogicalPlan hoistOrderByBeforeInlineJoin(InlineJoin inlineJoin) {
+    private static boolean hoistsPast(Join join) {
+        return join instanceof InlineJoin || (join instanceof SubqueryJoin && join.config().type() == JoinTypes.INNER);
+    }
+
+    private static LogicalPlan hoistOrderByBeforeJoin(Join join) {
         Holder<OrderBy> orderByHolder = new Holder<>();
-        inlineJoin.forEachDownMayReturnEarly((node, breakEarly) -> {
+        join.left().forEachDownMayReturnEarly((node, breakEarly) -> {
             if (node instanceof OrderBy orderBy) {
                 orderByHolder.set(orderBy);
                 breakEarly.set(true);
@@ -55,19 +66,19 @@ public final class HoistOrderByBeforeInlineJoin extends OptimizerRules.Optimizer
         });
 
         OrderBy orderBy = orderByHolder.get();
-        return orderBy == null ? inlineJoin : hoistOrderByBeforeInlineJoin(inlineJoin, orderBy);
+        return orderBy == null ? join : hoistOrderByBeforeJoin(join, orderBy);
     }
 
-    private static LogicalPlan hoistOrderByBeforeInlineJoin(InlineJoin inlineJoin, OrderBy orderBy) {
+    private static LogicalPlan hoistOrderByBeforeJoin(Join join, OrderBy orderBy) {
         List<Alias> evalAliases = new ArrayList<>();
         AttributeMap.Builder<Attribute> orderByAttrMapBuilder = AttributeMap.builder();
-        // Collect all attributes referenced by the OrderBy that are no longer present in the InlineJoin input; i.e., that have been
+        // Collect all attributes referenced by the OrderBy that are no longer present in the join input; i.e., that have been
         // dropped or overwritten before it.
         for (var order : orderBy.order()) {
             var orderExpression = order.child();
             var orderAttribute = Expressions.attribute(orderExpression); // TODO: can it be something else than an attribute?
-            // attribute got dropped or overwritten before the InlineJoin, or _by_ it
-            if (inlineJoin.inputSet().contains(orderAttribute) == false || inlineJoin.outputSet().contains(orderAttribute) == false) {
+            // attribute got dropped or overwritten before the join, or _by_ it
+            if (join.inputSet().contains(orderAttribute) == false || join.outputSet().contains(orderAttribute) == false) {
                 var orderAlias = new Alias(orderBy.source(), locallyUniqueTemporaryName(orderAttribute.name()), orderExpression);
                 evalAliases.add(orderAlias);
                 orderByAttrMapBuilder.put(orderAttribute, Expressions.attribute(orderAlias));
@@ -75,8 +86,8 @@ public final class HoistOrderByBeforeInlineJoin extends OptimizerRules.Optimizer
         }
 
         return evalAliases.isEmpty()
-            ? orderBy.replaceChild(inlineJoin.transformUp(OrderBy.class, ob -> ob == orderBy ? orderBy.child() : ob))
-            : hoistRewritingMidProjections(inlineJoin, orderBy, evalAliases, orderByAttrMapBuilder.build());
+            ? orderBy.replaceChild(join.transformUp(OrderBy.class, ob -> ob == orderBy ? orderBy.child() : ob))
+            : hoistRewritingMidProjections(join, orderBy, evalAliases, orderByAttrMapBuilder.build());
     }
 
     /**
@@ -85,16 +96,16 @@ public final class HoistOrderByBeforeInlineJoin extends OptimizerRules.Optimizer
      * that drops the temporary attributes.
      */
     private static LogicalPlan hoistRewritingMidProjections(
-        InlineJoin inlineJoin,
+        Join join,
         OrderBy orderBy,
         List<Alias> evalAliases,
         AttributeMap<Attribute> attrToTempAliasMap
     ) {
         var eval = new Eval(orderBy.source(), orderBy.child(), evalAliases);
-        var newInlineJoin = inlineJoin.transformUp(OrderBy.class, ob -> ob == orderBy ? eval : ob);
-        var newOrderBy = orderBy.replaceChild(rewriteMidProjections(newInlineJoin, eval, attrToTempAliasMap));
+        var newJoin = join.transformUp(OrderBy.class, ob -> ob == orderBy ? eval : ob);
+        var newOrderBy = orderBy.replaceChild(rewriteMidProjections(newJoin, eval, attrToTempAliasMap));
         newOrderBy = (OrderBy) newOrderBy.transformExpressionsOnly(Attribute.class, a -> attrToTempAliasMap.resolve(a, a));
-        return new Project(orderBy.source(), newOrderBy, inlineJoin.output());
+        return new Project(orderBy.source(), newOrderBy, join.output());
     }
 
     private static LogicalPlan rewriteMidProjections(LogicalPlan plan, Eval eval, AttributeMap<Attribute> attrToTempAliasMap) {

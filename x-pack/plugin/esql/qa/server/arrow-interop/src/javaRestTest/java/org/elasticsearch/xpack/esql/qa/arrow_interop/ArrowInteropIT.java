@@ -64,6 +64,8 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * <li>{@code mapping.json} and {@code bulk.ndjson} define the {@value #INDEX} index that most tests query. It has one
  * column per type under test, and three documents: a first one with values, a second one with only nulls, and a last one
  * with other values;</li>
+ * <li>{@code mv_mapping.json} and {@code mv_bulk.ndjson} define the {@code arrow-interop-mv} index of the multivalued fields: a
+ * document with several values, one with none, and one with a single value;</li>
  * <li>{@code expected/<scenario>.json} is the array of columns that clients must decode for a scenario.</li>
  * </ul>
  */
@@ -179,12 +181,17 @@ public class ArrowInteropIT extends ESRestTestCase {
 
     @Before
     public void initIndex() throws IOException {
-        Request request = new Request("PUT", "/" + INDEX);
-        request.setJsonEntity(resource("mapping.json"));
+        indexResources(INDEX, "mapping.json", "bulk.ndjson");
+    }
+
+    /** Creates an index with the mapping of a resource, and loads the documents of another one. */
+    private void indexResources(String index, String mapping, String bulk) throws IOException {
+        Request request = new Request("PUT", "/" + index);
+        request.setJsonEntity(resource(mapping));
         assertOK(client().performRequest(request));
 
-        request = new Request("POST", "/_bulk?index=" + INDEX + "&refresh=true");
-        request.setJsonEntity(resource("bulk.ndjson"));
+        request = new Request("POST", "/_bulk?index=" + index + "&refresh=true");
+        request.setJsonEntity(resource(bulk));
         assertBulkSuccess(client().performRequest(request));
     }
 
@@ -262,6 +269,31 @@ public class ArrowInteropIT extends ESRestTestCase {
         );
     }
 
+    /**
+     * A column that is multivalued for some rows is a list for all of them: a single value is a list of one value, and a missing
+     * value is a null list. This holds for all the types that can have several values. The type of the elements, and not of the
+     * list, has the extension type of the geometries (GeoArrow), and the elements can't be null. Values are in the order that
+     * Elasticsearch returns them, which is not the order of the documents.
+     * <p>
+     * Histograms, T-Digests and aggregate metrics can't be indexed with several values, so they are never lists.
+     */
+    public void testMultivalues() throws IOException {
+        indexResources("arrow-interop-mv", "mv_mapping.json", "mv_bulk.ndjson");
+        String query = "FROM arrow-interop-mv | SORT i | KEEP int, lng, dbl, bool, dt, dn, ul, ip, v, tx, kw, gp, gs, cp, cs, dr, dbr";
+        assertColumns(query, "multivalues");
+        // With a row per batch the lists of a batch have no nulls, or are only nulls
+        assertColumns(query, expectedColumns("multivalues"), Set.of(), pageSize(1), List.of(1, 1, 1));
+    }
+
+    /** Geo grids of several points are lists too, including the geotile, a list of structs. */
+    public void testMultivalueGeoGrids() throws IOException {
+        indexResources("arrow-interop-mv", "mv_mapping.json", "mv_bulk.ndjson");
+        assertColumns(
+            "FROM arrow-interop-mv | SORT i | EVAL gh = ST_GEOHASH(gp, 4), gx = ST_GEOHEX(gp, 3), gt = ST_GEOTILE(gp, 3) | KEEP gh, gx, gt",
+            "multivalue_geo_grids"
+        );
+    }
+
     /** Fields that ES|QL can't handle are reported as the {@code null} type, as is a literal {@code null}. */
     public void testNullAndUnsupported() throws IOException {
         assertColumns("FROM arrow-interop | SORT i | KEEP bin | EVAL n = null", "null_and_unsupported");
@@ -269,13 +301,7 @@ public class ArrowInteropIT extends ESRestTestCase {
 
     /** Counters have the type of their underlying number, and time series IDs are binary. */
     public void testTimeSeries() throws IOException {
-        Request request = new Request("PUT", "/arrow-interop-ts");
-        request.setJsonEntity(resource("time_series_mapping.json"));
-        assertOK(client().performRequest(request));
-
-        request = new Request("POST", "/_bulk?index=arrow-interop-ts&refresh=true");
-        request.setJsonEntity(resource("time_series_bulk.ndjson"));
-        assertBulkSuccess(client().performRequest(request));
+        indexResources("arrow-interop-ts", "time_series_mapping.json", "time_series_bulk.ndjson");
 
         // The _tsid is a hash that is an implementation detail: only check that every series has a distinct, non-empty one
         String query = "TS arrow-interop-ts METADATA _tsid | SORT host | KEEP ci, cl, cd, _tsid";

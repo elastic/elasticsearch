@@ -119,7 +119,7 @@ a single table of expected values for all languages:
 | `columns[].metadata` | Custom metadata of the field (`{}` if none), as a string to string object. Includes `elastic:type`, the exact ES|QL type, and for extension types the `ARROW:extension:name` and `ARROW:extension:metadata` keys. |
 | `columns[].values`   | The values of the field for all rows of all batches, concatenated. A null is `null`. |
 | `columns[].children` | Only for nested types (lists and structs): the child fields, each with `name`, `type`, `nullable`, `metadata`, and its own `children` if it is nested. It shows what `type` doesn't: whether the children are nullable (the element of a list is not), and their metadata. The element of a list is named `$data$`. |
-| `columns[].rawValues` | Only for timestamps of microsecond or nanosecond unit: the exact integers of that unit (as strings when outside of the safe integer range), as `values` is truncated to milliseconds. |
+| `columns[].rawValues` | Only for timestamps, or lists of timestamps, of microsecond or nanosecond unit: the exact integers of that unit (as strings when outside of the safe integer range), as `values` is truncated to milliseconds. |
 
 Lists are JSON arrays, structs are JSON objects keyed by field name, and dictionary-encoded values are
 decoded.

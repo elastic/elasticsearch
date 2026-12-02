@@ -7,7 +7,8 @@
 // Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
 //
 // Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
-// "rawValues" if it is a timestamp with a microsecond or nanosecond unit (the exact integers of that unit, which "values" truncates).
+// "rawValues" if it is a timestamp, or a list of timestamps, with a microsecond or nanosecond unit (the exact integers of that unit, which
+// "values" truncates).
 // "nullCount" is the number of nulls that the stream declares, summed over the batches: it is the stream's claim, to be compared to
 // the nulls actually found in "values". The offsets and child lengths of each batch are also checked (apache-arrow doesn't validate
 // them), and the client fails if they aren't consistent. Unlike pyarrow, it doesn't check UTF-8.
@@ -103,18 +104,36 @@ function describeChild(field) {
 }
 
 function hasRawValues(t) {
-  return t.typeId === Type.Timestamp && (t.unit === TimeUnit.MICROSECOND || t.unit === TimeUnit.NANOSECOND);
+  const type = t.typeId === Type.List ? t.children[0].type : t;
+  return type.typeId === Type.Timestamp && (type.unit === TimeUnit.MICROSECOND || type.unit === TimeUnit.NANOSECOND);
 }
 
-/** The exact integers of a timestamp column, in its unit, as the vector getter loses the sub-millisecond part. */
+/** A function that returns the exact integer of the timestamp at an index of some data, as the vector getter loses the sub-millisecond part. */
+function timestampReader(data) {
+  // A DataView doesn't require the buffer to be aligned
+  const view = new DataView(data.values.buffer, data.values.byteOffset, data.values.byteLength);
+  return (i) => view.getBigInt64(8 * (data.offset + i), true);
+}
+
+/** The exact integers of a column of timestamps, or of lists of timestamps (that can't have nulls). */
 function rawTimestamps(vector) {
   const result = [];
   let index = 0;
   for (const data of vector.data) {
-    // A DataView doesn't require the buffer to be aligned
-    const view = new DataView(data.values.buffer, data.values.byteOffset, data.values.byteLength);
+    const isList = data.type.typeId === Type.List;
+    const read = timestampReader(isList ? data.children[0] : data);
     for (let i = 0; i < data.length; i++, index++) {
-      result.push(vector.get(index) === null ? null : view.getBigInt64(8 * (data.offset + i), true));
+      if (vector.get(index) === null) {
+        result.push(null);
+      } else if (isList) {
+        const values = [];
+        for (let j = data.valueOffsets[i]; j < data.valueOffsets[i + 1]; j++) {
+          values.push(read(j));
+        }
+        result.push(values);
+      } else {
+        result.push(read(i));
+      }
     }
   }
   return result;

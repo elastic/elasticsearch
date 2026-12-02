@@ -8,7 +8,8 @@ Inputs (environment): ARROW_URL, ARROW_BODY (JSON request body).
 Output: {"batches": [row counts], "columns": [{"name", "type", "nullable", "nullCount", "metadata", "values", ...}]}
 
 Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
-"rawValues" if it is a timestamp with a microsecond or nanosecond unit (the exact integers of that unit, which "values" truncates).
+"rawValues" if it is a timestamp, or a list of timestamps, with a microsecond or nanosecond unit (the exact integers of that unit, which
+"values" truncates).
 "nullCount" is the number of nulls that the stream declares, summed over the batches: it is the stream's claim, to be compared to
 the nulls actually found in "values". Each batch is also fully validated (offsets, UTF-8, child lengths), and the client fails if it isn't valid.
 
@@ -122,7 +123,18 @@ def describe_child(field):
 
 
 def has_raw_values(t):
+    if pa.types.is_list(t):
+        t = t.value_type
     return pa.types.is_timestamp(t) and t.unit in ("us", "ns")
+
+
+def raw_value(scalar):
+    """The exact integer of a timestamp, or the exact integers of a list of timestamps."""
+    if not scalar.is_valid:
+        return None
+    if pa.types.is_list(scalar.type):
+        return [raw_value(v) for v in scalar.values]
+    return number(scalar.value)
 
 
 def to_millis(value, unit):
@@ -201,7 +213,7 @@ def main():
                 values[i].extend(convert(column[row]) for row in range(len(column)))
                 null_counts[i] += column.null_count
                 if has_raw_values(schema.field(i).type):
-                    raw_values[i].extend(number(s.value) if s.is_valid else None for s in column)
+                    raw_values[i].extend(raw_value(s) for s in column)
 
     columns = []
     for i, field in enumerate(schema):

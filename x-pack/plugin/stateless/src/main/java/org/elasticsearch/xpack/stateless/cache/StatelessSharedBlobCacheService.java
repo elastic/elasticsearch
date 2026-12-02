@@ -300,7 +300,6 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                     Math.toIntExact(regionRangeEnd - regionRangeStart),
                     byteRange.end() - regionRangeStart
                 );
-                final long regionBlobOffset = regionRangeStart;
                 fetchRange(
                     cacheKey,
                     region,
@@ -318,7 +317,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                             threadPools
                         )
                     ),
-                    task -> fetchExecutor.execute(new RegionFetchTask(regionBlobOffset, task)),
+                    task -> fetchExecutor.execute(new RegionFetchTask(regionRangeStart, task)),
                     force,
                     timestampMillis,
                     awaitPendingFill,
@@ -328,9 +327,8 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         }
     }
 
-    /// A task that fetches a part of a cache region, that tells the offset in its blob of the region it is for. The executors that are
-    /// given to [#fetchRange] can use it to order the fetches of different blobs, see
-    /// [SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING]. Executors that do not need it just run it.
+    /// Every task that [#fetchRange] submits to its executor: a fetch of a part of a cache region, tagged with the offset in its blob of
+    /// that region, so that the executor can order the fetches by it. Executors that do not need the offset just run it.
     static final class RegionFetchTask implements Runnable {
         private final long blobOffset;
         private final Runnable delegate;

@@ -2210,18 +2210,6 @@ public class SharedBlobCacheWarmingService {
             }
 
             private void fetchRange(FileCacheKey cacheKey, CacheBlobReader cacheBlobReader, ActionListener<Void> l) {
-                final Executor fetchExecutor;
-                if (orderWarmingTasksByBlobOffsetEnabled) {
-                    fetchExecutor = new BlobOffsetOrderedFetchExecutor(type);
-                } else {
-                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
-                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
-                    fetchExecutor = new ThrottledTaskRunner(
-                        "warm-byte-range-per-file",
-                        warmByteRangePerFileConcurrency,
-                        warmByteRangeThrottledTaskRunner.asExecutor()
-                    ).asExecutor();
-                }
                 cacheService.fetchRange(
                     cacheKey,
                     byteRangeToWarm,
@@ -2229,12 +2217,35 @@ public class SharedBlobCacheWarmingService {
                     WarmBlobByteRangeTask.this,
                     writeBuffer::get,
                     totalBytesCopied::addAndGet,
-                    fetchExecutor,
+                    newFetchExecutor(),
                     true,
                     timestampMillis,
                     awaitPendingFills,
                     l
                 );
+            }
+
+            private Executor newFetchExecutor() {
+                if (orderWarmingTasksByBlobOffsetEnabled) {
+                    // The ordered runner orders the fetches by the offset in the blob of their region, so the early regions of every file
+                    // go before the later regions of the others: no per-file limit is needed.
+                    return fetch -> {
+                        // StatelessSharedBlobCacheService#fetchRange submits only RegionFetchTasks to its executor
+                        assert fetch instanceof StatelessSharedBlobCacheService.RegionFetchTask : fetch;
+                        final var regionFetch = (StatelessSharedBlobCacheService.RegionFetchTask) fetch;
+                        orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
+                            new WarmByteRangeFetch(type, regionFetch.blobOffset(), warmByteRangeFetchNumber.getAndIncrement(), fetch)
+                        );
+                    };
+                } else {
+                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
+                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
+                    return new ThrottledTaskRunner(
+                        "warm-byte-range-per-file",
+                        warmByteRangePerFileConcurrency,
+                        warmByteRangeThrottledTaskRunner.asExecutor()
+                    ).asExecutor();
+                }
             }
 
             @Override
@@ -2250,27 +2261,6 @@ public class SharedBlobCacheWarmingService {
 
         protected boolean isCancelled() {
             return isStoreClosing.get();
-        }
-    }
-
-    /// The executor of the fetches of a blob when [#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING] is enabled. Every fetch goes to the
-    /// ordered runner, ordered by the offset in the blob of its region, so the early regions of every file go before the later regions of
-    /// the others. This keeps a file from delaying the early regions of the others, so no per-file limit is needed.
-    private final class BlobOffsetOrderedFetchExecutor implements Executor {
-        private final Type type;
-
-        BlobOffsetOrderedFetchExecutor(Type type) {
-            this.type = type;
-        }
-
-        @Override
-        public void execute(Runnable fetch) {
-            final long blobOffset = fetch instanceof StatelessSharedBlobCacheService.RegionFetchTask regionFetch
-                ? regionFetch.blobOffset()
-                : 0L;
-            orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
-                new WarmByteRangeFetch(type, blobOffset, warmByteRangeFetchNumber.getAndIncrement(), fetch)
-            );
         }
     }
 

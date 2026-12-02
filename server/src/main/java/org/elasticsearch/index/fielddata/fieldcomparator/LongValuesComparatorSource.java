@@ -389,8 +389,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
             BytesRef last = rawHostNameValueAt(reader, maxDoc - 1);
             return first != null && first.equals(last);
         }
-        // host.name has no doc values at all in this segment (e.g. the field is absent). Any other type, such as a numeric field, can
-        // group the segment by host, and this method cannot read it.
+        // No doc values means host.name is absent, so it groups nothing. A type not handled above, such as numeric, cannot be optimized.
         FieldInfo info = reader.getFieldInfos().fieldInfo("host.name");
         return info == null || info.getDocValuesType() == DocValuesType.NONE;
     }

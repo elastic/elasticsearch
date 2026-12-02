@@ -3398,6 +3398,23 @@ result:double | _timeseries:keyword
 472.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
 ;
 
+// A result column may take any name, one like a label container's too: the partition is a key of its own, not found by name.
+topk_without_value_named_like_a_label_container
+required_capability: promql_command_v0
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" `_timeseries$cluster$pod`=(topk without (cluster, pod) (1, last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP `_timeseries$cluster$pod`, _timeseries
+| SORT _timeseries;
+
+_timeseries$cluster$pod:double | _timeseries:keyword
+409.0                          | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"
+908.0                          | "{""cluster"":""qa"",""pod"":""two""}"
+472.0                          | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
 bottomk_without_partitions_by_the_rest
 required_capability: promql_command_v0
 required_capability: promql_bottomk

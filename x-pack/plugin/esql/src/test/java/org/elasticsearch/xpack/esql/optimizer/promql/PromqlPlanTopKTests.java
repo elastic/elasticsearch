@@ -196,6 +196,20 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
         assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
     }
 
+    /**
+     * A result column may take any name, one like a label container's too: the partition a {@code topk without} ranks within
+     * is a key of its own name, so the ranking still orders by the value and partitions by the labels without {@code pod}.
+     */
+    public void testTopkWithoutRanksAValueNamedLikeALabelContainer() {
+        assumeTrue("topk without requires the label container functions", containerFunctions());
+        LogicalPlan plan = planPromql("PROMQL index=k8s step=1h `_timeseries$pod`=(topk without (pod) (1, network.cost))", false);
+        var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
+        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
+        assertThat(as(topNBy.order().getFirst().child(), Attribute.class).name(), equalTo("_timeseries$pod"));
+        assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
+        assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem("_timeseries$pod"));
+    }
+
     /** The labels the partition key of the plan's {@code topk} leaves out of the label container it derives from. */
     private static List<String> partitionLeavesOut(LogicalPlan plan) {
         Alias partition = plan.collect(Eval.class)

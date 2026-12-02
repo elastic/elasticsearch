@@ -350,8 +350,8 @@ c
 null
 ;
 
-// Above the union the name is read from the value of [attributes]. The subquery over the unmapped index has no such value, so
-// what it has under the name in _source is not read: the map in scope answers, and load is not asked.
+// A union answers a name as a FROM over two indices does, each branch for itself: the index with the map answers with its key,
+// and for the subquery without the map the name is unmapped, so load reads it from _source
 keyUnderLoadNotNamedBySubquery
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -367,7 +367,7 @@ FROM flattened_paths_mapped, (FROM flattened_paths_unmapped)
 attributes.host:keyword
 a
 c
-null
+d
 ;
 
 keyInSubqueryUnderLoadAll

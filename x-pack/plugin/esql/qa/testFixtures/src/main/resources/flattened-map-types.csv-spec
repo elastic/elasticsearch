@@ -324,8 +324,8 @@ id:keyword | x:keyword
 k1         | k
 ;
 
-// Above the FORK the name is read from the value of [attributes]. The unmapped index has no such value, so what it has under
-// the name in _source is not read: the map in scope answers, and load is not asked.
+// A FORK answers a name as the FROM under it does: the name reaches the index in each branch, where the index with the map
+// answers with its key and the unmapped index from _source. A FORK that changes nothing changes no result.
 forkCarriesChildren
 required_capability: map_value_reads
 required_capability: fork_v9
@@ -341,7 +341,7 @@ warningRegex:Field \[attributes\] is unmapped in some indices and has no implici
 
 id:keyword | host:keyword
 f1         | a
-u1         | null
+u1         | d
 ;
 
 // Above the FORK the name is read from the value of [attributes], which both branches have

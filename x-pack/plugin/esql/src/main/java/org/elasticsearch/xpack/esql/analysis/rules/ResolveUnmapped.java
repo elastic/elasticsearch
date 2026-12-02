@@ -241,12 +241,11 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         }
 
         // A name under a map-like column of the input is a child of that map, and is neither loaded nor nullified
-        LogicalPlan withChildren = readFromMapsInScope(plan, unresolved, context);
+        BiConsumer<BranchIdentity, String> observedFills = observedOnly(plan, onViewNullFill);
+        LogicalPlan withChildren = readFromMapsInScope(plan, unresolved, load, observedFills, context);
         LogicalPlan transformed = withChildren;
         if (unresolved.isEmpty() == false) {
-            transformed = load
-                ? load(withChildren, unresolved, observedOnly(plan, onViewNullFill), context)
-                : nullify(withChildren, unresolved, context);
+            transformed = load ? load(withChildren, unresolved, observedFills, context) : nullify(withChildren, unresolved, context);
         }
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
@@ -486,18 +485,31 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             unresolved.add(uas.getFirst());
             allUnresolved.addAll(uas);
         }
-        LogicalPlan transformed = readFromMapsInScope(plan, unresolved, context);
+        LogicalPlan transformed = readFromMapsInScope(plan, unresolved, null, (identity, fieldName) -> {}, context);
         return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
     }
 
     /**
      * Takes out of {@code unresolved} every name that is under a map-like column of the input of {@code plan}: it is a child of that
-     * map, see {@code MapLike}, whatever a source has under the name and whatever {@code unmapped_fields} is. Where the map is a
-     * field of an index that {@code plan} reads, the index gets a column for the child, which is the same value and can be pushed
-     * down. Every other child is left for {@link ResolveMapValueReads} to read from the value of the map, and so is one whose
-     * column does not reach {@code plan}.
+     * map, see {@code MapLike}, whatever a source has under the name and whatever {@code unmapped_fields} is.
+     * <ul>
+     *   <li>Where the map is a field of an index that {@code plan} reads, the index gets a column for the child, which is the same
+     *   value and can be pushed down.</li>
+     *   <li>Where the map is a column of a union or a {@code FORK}, each branch answers the name for itself, see
+     *   {@link #answerInBranches}.</li>
+     *   <li>Every other child is left for {@link ResolveMapValueReads} to read from the value of the map, and so is one whose
+     *   column does not reach {@code plan}.</li>
+     * </ul>
+     *
+     * @param load how a branch without the map answers: {@code null} in the default mode, else whether the mode loads
      */
-    private static LogicalPlan readFromMapsInScope(LogicalPlan plan, Set<UnresolvedAttribute> unresolved, AnalyzerContext context) {
+    private static LogicalPlan readFromMapsInScope(
+        LogicalPlan plan,
+        Set<UnresolvedAttribute> unresolved,
+        @Nullable Boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
         if (mapChildren(context) == false) {
             return plan;
         }
@@ -509,29 +521,94 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (scope == null) {
             return plan;
         }
-        Map<String, Attribute> maps = new HashMap<>();
+        Map<UnresolvedAttribute, Attribute> maps = new LinkedHashMap<>();
         unresolved.removeIf(ua -> {
             Attribute map = ResolveMapValueReads.mapColumn(ua, scope);
             if (map != null) {
-                maps.put(ua.name(), map);
+                maps.put(ua, map);
             }
             return map != null;
         });
-        if (maps.isEmpty()) {
-            return plan;
+        LogicalPlan transformed = plan;
+        for (Map.Entry<UnresolvedAttribute, Attribute> entry : maps.entrySet()) {
+            transformed = answerAtSource(transformed, entry.getKey(), entry.getValue(), load, onViewNullFill, context);
         }
-        return ViewUtils.transformUpOutsideViews(plan, p -> {
-            if (p instanceof EsRelation esr) {
-                Set<String> names = new HashSet<>();
-                maps.forEach((name, map) -> {
-                    if (esr.outputSet().contains(map)) {
-                        names.add(name);
-                    }
-                });
-                return names.isEmpty() ? esr : withChildren(esr, names, context);
-            }
-            return p;
+        return transformed;
+    }
+
+    /**
+     * Gives the source of the map-like column {@code map} in {@code plan} a column for its child {@code name}: the index that
+     * {@code map} is a field of, or the branches of the union or {@code FORK} that it is a column of. Returns {@code plan} when
+     * {@code map} is neither, or when the source already has the column.
+     */
+    private static LogicalPlan answerAtSource(
+        LogicalPlan plan,
+        UnresolvedAttribute name,
+        Attribute map,
+        @Nullable Boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
+        return ViewUtils.transformUpOutsideViews(plan, p -> switch (p) {
+            case EsRelation esr when esr.outputSet().contains(map) -> withChildren(esr, Set.of(name.name()), context);
+            case MergePlan merge when merge.outputSet().contains(map) -> answerInBranches(merge, name, load, onViewNullFill, context);
+            default -> p;
         });
+    }
+
+    /**
+     * A union and a {@code FORK} answer a name as a {@code FROM} over several indices does: each branch for itself, against its own
+     * output, and the answers are merged. So a row has the same under a name whether its index is one of a pattern or is read in a
+     * branch.
+     * <ul>
+     *   <li>A branch with a map-like column that the name is a child of answers with that child: from its index or its own branches
+     *   where the map comes from there and the column gets through, else with a read from the value atop the branch.</li>
+     *   <li>For a branch without such a map the name is unmapped: it is loaded or nullified there as {@code unmapped_fields} says,
+     *   and in the default mode the branch has nulls.</li>
+     *   <li>A view branch answers from its output only. Nothing reaches into it.</li>
+     * </ul>
+     * The merge gets the column once {@code ResolveRefs} sees it in a branch.
+     */
+    private static LogicalPlan answerInBranches(
+        MergePlan merge,
+        UnresolvedAttribute name,
+        @Nullable Boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
+        List<LogicalPlan> branches = merge.children();
+        List<LogicalPlan> newBranches = new ArrayList<>(branches.size());
+        boolean changed = false;
+        Set<UnresolvedAttribute> names = Set.of(name);
+        for (int i = 0; i < branches.size(); i++) {
+            LogicalPlan branch = branches.get(i);
+            LogicalPlan answered = branch;
+            if (branch.resolved() && branch.outputSet().names().contains(name.name()) == false) {
+                Attribute map = ResolveMapValueReads.mapColumn(name, branch.output());
+                boolean view = ViewUtils.isViewBody(merge, i);
+                if (map != null) {
+                    if (view == false && branchCanSurfaceLoadedField(branch, name.name())) {
+                        answered = answerAtSource(branch, name, map, load, onViewNullFill, context);
+                    }
+                    if (answered == branch) {
+                        Expression read = ResolveMapValueReads.valueRead(name, branch.output());
+                        answered = new Eval(branch.source(), branch, List.of(new Alias(name.source(), name.name(), read)));
+                    }
+                } else if (load != null) {
+                    if (view) {
+                        BranchIdentity identity = ((BranchPlan) merge).branchIdentity(i);
+                        answered = nullFillViewOutput(identity, branch, names, load, onViewNullFill, context);
+                    } else if (load) {
+                        answered = nullFillViewBoundaries(loadIntoSources(branch, names, context), names, true, onViewNullFill, context);
+                    } else {
+                        answered = nullify(branch, new LinkedHashSet<>(names), context);
+                    }
+                }
+            }
+            changed |= answered != branch;
+            newBranches.add(answered);
+        }
+        return changed ? merge.replaceChildren(newBranches) : merge;
     }
 
     /**

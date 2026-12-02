@@ -9,8 +9,6 @@
 
 package org.elasticsearch.index.codec.tsdb;
 
-import com.carrotsearch.randomizedtesting.annotations.Listeners;
-
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
@@ -58,7 +56,6 @@ import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.index.mapper.blockloader.docvalues.CustomBinaryDocValuesReader;
 import org.elasticsearch.lucene.queries.SortedNumericDocValuesRangeQuery;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.runner.RunWith;
 
@@ -107,7 +104,6 @@ import static org.hamcrest.Matchers.instanceOf;
  * }
  * }</pre>
  */
-@Listeners(ReproduceInfoPrinter.class)
 @LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesFormatTestCase {

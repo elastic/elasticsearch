@@ -189,6 +189,21 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(onRelease.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".time_zone"), is("Europe/Paris"));
     }
 
+    /** The activity log follows the same rule as the legacy one: no snapshot-only setting, not even its default, on a release build. */
+    public void testActivityLogSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+        String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
+
+        ESLogMessage onSnapshot = new ESLogMessage();
+        EsqlLogProducer.addSettingsFields(onSnapshot, RESOLVED_SETTINGS, true);
+        assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
+
+        ESLogMessage onRelease = new ESLogMessage();
+        EsqlLogProducer.addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
+        assertThat(onRelease.getData(), not(hasKey(field)));
+        // the settings that exist on every build are still logged
+        assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));
+    }
+
     public void testPrioritiesOnSuccess() {
         EsqlQueryLog queryLog = new EsqlQueryLog(settings, mockLogFieldProvider());
         assertWarnings(EsqlQueryLog.DEPRECATION_MESSAGE);

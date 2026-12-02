@@ -226,13 +226,10 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         for (DataPointGroupingContext.DataPointGroup group : groups) {
             groupsByTarget.computeIfAbsent(group.targetIndex().index(), target -> new ArrayList<>()).add(group);
         }
-        // A bulk must not carry two batches that write to the same backing index, as the batches of a data stream alias and of
-        // the data stream it points to would.
-        Set<String> dataStreamNames = new HashSet<>();
         for (Map.Entry<String, List<DataPointGroupingContext.DataPointGroup>> entry : groupsByTarget.entrySet()) {
             DataStream dataStream = resolveDataStream(projectMetadata, entry.getKey());
             // Data stream not yet initialised → fall back to doc-mode so the first export creates it.
-            if (dataStream == null || dataStreamNames.add(dataStream.getName()) == false) {
+            if (dataStream == null) {
                 return false;
             }
             // Bulk rejects pre-built batches when an ingest pipeline applies, so leave the request to doc-mode to run the pipelines.

@@ -335,6 +335,54 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertSingleMetricDocument("metrics-bar.otel-default", "bar.otel", "bar-scope", "bar_gauge", 3.0);
     }
 
+    /**
+     * OTLP requests require their target to be a data stream, so of an export routed both to a data stream and to an alias of
+     * that data stream only the data point routed to the alias is rejected.
+     */
+    public void testDataPointsRoutedToDataStreamAndItsAlias() throws Exception {
+        assertOK(client().performRequest(new Request("PUT", "_data_stream/metrics-generic.otel-default")));
+        Request alias = new Request("POST", "_aliases");
+        alias.setJsonEntity("""
+            {
+              "actions": [{ "add": { "index": "metrics-generic.otel-default", "alias": "metrics-generic-alias" } }]
+            }""");
+        assertOK(client().performRequest(alias));
+
+        long now = Clock.getDefault().now();
+        Request request = new Request("POST", otlpEndpointPath());
+        request.setEntity(
+            new ByteArrayEntity(
+                marshalMetrics(
+                    List.of(
+                        createDoubleGauge(TEST_RESOURCE, Attributes.empty(), "direct_gauge", 1.0, "By", now),
+                        createDoubleGauge(
+                            TEST_RESOURCE,
+                            Attributes.of(stringKey("elasticsearch.index"), "metrics-generic-alias"),
+                            "alias_gauge",
+                            2.0,
+                            "By",
+                            now
+                        )
+                    )
+                ),
+                ContentType.create("application/x-protobuf")
+            )
+        );
+        var response = client().performRequest(request);
+        assertOK(response);
+        ExportMetricsServiceResponse otlpResponse = ExportMetricsServiceResponse.parseFrom(responseAsBytes(response).array());
+        assertThat(otlpResponse.toString(), otlpResponse.getPartialSuccess().getRejectedDataPoints(), equalTo(1L));
+        assertThat(
+            otlpResponse.getPartialSuccess().getErrorMessage(),
+            containsString("[require_data_stream] request flag is [true] and [metrics-generic-alias] is not a data stream")
+        );
+
+        refreshMetricsIndices();
+        ObjectPath search = search("metrics-generic.otel-default");
+        assertThat(search.toString(), search.evaluate("hits.total.value"), equalTo(1));
+        assertThat(ObjectPath.<Number>evaluate(search.evaluate("hits.hits.0._source"), "metrics.direct_gauge").doubleValue(), equalTo(1.0));
+    }
+
     private void assertSingleMetricDocument(String dataStream, String dataset, String scopeName, String metricName, double value)
         throws IOException {
         ObjectPath search = search(dataStream);

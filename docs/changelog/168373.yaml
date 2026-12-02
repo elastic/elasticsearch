@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168373
+summary: Cast filtered Parquet columns only for surviving rows
+type: enhancement

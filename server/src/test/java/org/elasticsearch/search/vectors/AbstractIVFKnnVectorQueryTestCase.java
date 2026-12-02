@@ -95,6 +95,7 @@ import static com.carrotsearch.randomizedtesting.RandomizedTest.randomIntBetween
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 
 /** Test cases for {@link AbstractIVFKnnVectorQuery} objects. */
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public abstract class AbstractIVFKnnVectorQueryTestCase extends LuceneTestCase {
     // handle quantization noise

@@ -1112,8 +1112,14 @@ public abstract class AbstractFunctionTestCase extends ESTestCase {
         return registerDriverContext(driverContext(breakers));
     }
 
+    /**
+     * Each call creates its own breaker, so the limit applies per context rather than per test, and memory outside
+     * {@link BigArrays} and blocks is not counted. Keeping it at half the default 512mb test heap still makes a runaway
+     * context fail with a breaker exception of its own, rather than an {@link OutOfMemoryError} that also fails every
+     * other test in the JVM.
+     */
     public static DriverContext driverContext(List<CircuitBreaker> breakers) {
-        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(512)).withCircuitBreaking();
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(256)).withCircuitBreaking();
         breakers.add(bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST));
         return new DriverContext(bigArrays, BlockFactory.builder(bigArrays).build(), null);
     }

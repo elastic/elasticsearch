@@ -15,6 +15,7 @@ import org.apache.lucene.codecs.lucene90.Lucene90StoredFieldsFormat;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.tests.codecs.asserting.AssertingCodec;
 import org.apache.lucene.tests.index.BaseStoredFieldsFormatTestCase;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.index.codec.tsdb.TSDBSyntheticIdPostingsFormatTests;
 import org.elasticsearch.index.mapper.IdFieldMapper;
@@ -24,6 +25,7 @@ import org.junit.runner.RunWith;
 import static org.elasticsearch.index.codec.tsdb.TSDBSyntheticIdPostingsFormatTests.runTestWithRandomDocs;
 import static org.hamcrest.Matchers.equalTo;
 
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class TSDBStoredFieldsFormatTests extends BaseStoredFieldsFormatTestCase {
 

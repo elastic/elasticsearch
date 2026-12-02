@@ -21,6 +21,7 @@ import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.util.List;
@@ -80,18 +81,22 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
 
     private final ProjectResolver projectResolver;
 
+    private final StreamMetrics streamMetrics;
+
     public RestEsqlStreamQueryAction(
         EsqlCapabilities capabilities,
         BooleanSupplier batchIndexingSupported,
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        StreamMetrics streamMetrics
     ) {
         this.capabilities = capabilities;
         this.batchIndexingSupported = batchIndexingSupported;
         this.escfBulkService = escfBulkService;
         this.breaker = breaker;
         this.projectResolver = projectResolver;
+        this.streamMetrics = streamMetrics;
     }
 
     @Override
@@ -119,7 +124,16 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         if (store != StreamOptions.Store.NONE && batchIndexingSupported.getAsBoolean() == false) {
             throw new IllegalArgumentException("[store] set to [" + store + "] requires batch indexing");
         }
-        return streamingChannelConsumer(parsed.request(), parsed.options(), request, client, escfBulkService, breaker, projectResolver);
+        return streamingChannelConsumer(
+            parsed.request(),
+            parsed.options(),
+            request,
+            client,
+            escfBulkService,
+            breaker,
+            projectResolver,
+            streamMetrics
+        );
     }
 
     static RestChannelConsumer streamingChannelConsumer(
@@ -129,7 +143,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         NodeClient client,
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        StreamMetrics streamMetrics
     ) {
         if (esqlRequest.columnar()) {
             throw new IllegalArgumentException("[columnar] cannot be used with [POST /_query/stream]");
@@ -153,7 +168,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 projectResolver.getProjectId(),
                 escfBulkService,
                 breaker,
-                options
+                options,
+                streamMetrics
             );
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
                 esqlRequest,

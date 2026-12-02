@@ -386,8 +386,11 @@ public class NumberFieldMapper extends FieldMapper {
                 assert indexed.get() : "[index_terms] requires [index] to be true";
                 return IndexType.terms(indexed.get(), docValuesParameters.get().enabled());
             }
-            // Binary doc values can't carry a doc values skipper; the ColumNAR codec keeps a skip index of its own.
-            if (indexed.get() == false && docValuesParameters.get().enabled() && diskFormat != DocValuesDiskFormat.BINARY) {
+            if (indexed.get() == false && docValuesParameters.get().enabled()) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    // Binary doc values can't carry a doc values skipper; the ColumNAR codec keeps a skip index of its own.
+                    return IndexType.columnSkipIndex();
+                }
                 if (useTimeSeriesDocValuesSkippers(indexSettings, dimension.get())) {
                     return IndexType.skippers();
                 }

@@ -108,9 +108,6 @@ You can use the following settings to control the rebalancing of shards across t
     :::
 
 
-`cluster.routing.allocation.desired_balance.start_shards_inline`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether the desired balance computation simulates each shard relocation as soon as it is decided, so that it can go on to its next decision straight away. Defaults to `true`. Set it to `false` to make at most one shard relocation, or one batch of assignments of unassigned shards, at a time, which makes a computation that has to move many shards, for example when a node is drained, take much longer. This affects only the background computation.
-
 ## Shard balancing heuristics settings [shards-rebalancing-heuristics]
 
 Rebalancing works by computing a *weight* for each node based on its allocation of shards, and then moving shards between nodes to reduce the weight of the heavier nodes and increase the weight of the lighter ones. The cluster is balanced when there is no possible shard movement that can bring the weight of any node closer to the weight of any other node by more than a configurable threshold.

@@ -2008,7 +2008,10 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
 
     public void testLoggingOfComputeCallsAndIterationsSinceConvergence() {
         final var clusterSettings = new ClusterSettings(
-            Settings.builder().put(DesiredBalanceComputer.PROGRESS_LOG_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(5L)).build(),
+            Settings.builder()
+                .put(DesiredBalanceComputer.PROGRESS_LOG_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(5L))
+                .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
+                .build(),
             ClusterSettings.BUILT_IN_CLUSTER_SETTINGS
         );
         final var timeInMillis = new AtomicLong(-1L);
@@ -2691,7 +2694,10 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
             new BalancedShardsAllocator(),
             // Force the DesiredBalanceComputer#compute() method to return early after any newly created shard assignment, removing the
             // small grace period to try to finish computation.
-            Settings.builder().put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s").build()
+            Settings.builder()
+                .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s")
+                .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
+                .build()
         );
         var clusterState = createInitialClusterState(4, 4, 3);
         var index = clusterState.metadata().getProject().index(TEST_INDEX).getIndex();

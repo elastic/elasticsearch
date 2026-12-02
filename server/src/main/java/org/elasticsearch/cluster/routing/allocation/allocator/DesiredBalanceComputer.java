@@ -94,11 +94,14 @@ public class DesiredBalanceComputer {
      * next decision within the same call, and a long drain takes far fewer iterations. When {@code false} the allocator stops at its first
      * change, which the computer then starts before it calls the allocator again, so every iteration makes at most one relocation, or one
      * batch of assignments of unassigned shards.
+     * <p>
+     * This is a temporary, undocumented switch for operators, to be removed once starting shards inline has run in production. It
+     * defaults to {@code false} so that it can be rolled out gradually, and the default is to become {@code true} before it is removed.
      */
     public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
         "cluster.routing.allocation.desired_balance.start_shards_inline",
-        true,
-        Setting.Property.Dynamic,
+        false,
+        Setting.Property.OperatorDynamic,
         Setting.Property.NodeScope
     );
 

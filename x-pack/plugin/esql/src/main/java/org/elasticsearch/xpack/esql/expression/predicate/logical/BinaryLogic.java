@@ -127,7 +127,8 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
     @Override
     public ExpressionEvaluator.Factory toScorer(ToScorer toScorer) {
-        // Map the sides once for all drivers: mapping a full-text function builds its query
+        // Map the sides once for all drivers. Mapping a full-text function analyzes or compiles its query, and the
+        // factory of a pushed-down one caches the query it builds for each shard.
         ExpressionEvaluator.Factory leftScorer = toScorer.toScorer(left());
         ExpressionEvaluator.Factory rightScorer = toScorer.toScorer(right());
         return context -> new BinaryLogicScorer(context, leftScorer.get(context), rightScorer.get(context));

@@ -380,6 +380,11 @@ public class DesiredBalanceComputer {
         if (startShardsInline) {
             routingAllocation.setSimulatedShardStarter(new SimulatedShardStarter() {
                 @Override
+                public boolean startsShardsInline() {
+                    return true;
+                }
+
+                @Override
                 public boolean shouldContinue() {
                     // The conditions on which the computation loop below ends an iteration early, which it can only check between calls
                     // of the allocator, and so would not meet while one call makes many moves: newer input to yield to, and the time

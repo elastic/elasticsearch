@@ -25,7 +25,7 @@ public final class IndexType {
     /**
      * An IndexType with no index structures or doc values
      */
-    public static final IndexType NONE = new IndexType(false, false, false, false, false, false);
+    public static final IndexType NONE = new IndexType(false, false, false, false, false, false, false);
 
     private final boolean hasTerms;
     private final boolean hasPoints;
@@ -33,6 +33,7 @@ public final class IndexType {
     private final boolean hasVectors;
     private final boolean hasDocValues;
     private final boolean hasDocValuesSkipper;
+    private final boolean hasColumnSkipIndex;
 
     private IndexType(
         boolean hasTerms,
@@ -40,7 +41,8 @@ public final class IndexType {
         boolean hasPointsMetadata,
         boolean hasVectors,
         boolean hasDocValues,
-        boolean hasDocValuesSkipper
+        boolean hasDocValuesSkipper,
+        boolean hasColumnSkipIndex
     ) {
         this.hasTerms = hasTerms;
         this.hasPoints = hasPoints;
@@ -48,6 +50,7 @@ public final class IndexType {
         this.hasVectors = hasVectors;
         this.hasDocValues = hasDocValues;
         this.hasDocValuesSkipper = hasDocValuesSkipper;
+        this.hasColumnSkipIndex = hasColumnSkipIndex;
     }
 
     /**
@@ -93,6 +96,13 @@ public final class IndexType {
     }
 
     /**
+     * @return {@code true} if this IndexType has a doc values skipper or the skip index of a ColumNAR column
+     */
+    public boolean hasSkipIndex() {
+        return hasDocValuesSkipper || hasColumnSkipIndex;
+    }
+
+    /**
      * @return {@code true} if this IndexType has doc values but no index
      */
     public boolean hasOnlyDocValues() {
@@ -110,7 +120,7 @@ public final class IndexType {
      * @return {@code true} if this IndexType has index structures that support sort-based early termination
      */
     public boolean supportsSortShortcuts() {
-        return hasTerms || hasPoints || hasDocValuesSkipper;
+        return hasTerms || hasPoints || hasSkipIndex();
     }
 
     /**
@@ -120,7 +130,7 @@ public final class IndexType {
         if (isIndexed == false && hasDocValues == false) {
             return NONE;
         }
-        return new IndexType(isIndexed, false, false, false, hasDocValues, false);
+        return new IndexType(isIndexed, false, false, false, hasDocValues, false, false);
     }
 
     /**
@@ -146,7 +156,14 @@ public final class IndexType {
      * @return an IndexType with docValuesSkippers
      */
     public static IndexType skippers() {
-        return new IndexType(false, false, false, false, true, true);
+        return new IndexType(false, false, false, false, true, true, false);
+    }
+
+    /**
+     * @return an IndexType with doc values in a ColumNAR column that has a skip index
+     */
+    public static IndexType columnSkipIndex() {
+        return new IndexType(false, false, false, false, true, false, true);
     }
 
     /**
@@ -156,7 +173,7 @@ public final class IndexType {
         if (isIndexed == false && hasDocValues == false) {
             return IndexType.NONE;
         }
-        return new IndexType(false, isIndexed, isIndexed, false, hasDocValues, false);
+        return new IndexType(false, isIndexed, isIndexed, false, hasDocValues, false, false);
     }
 
     /**
@@ -168,21 +185,21 @@ public final class IndexType {
         if (hasDocValues == false) {
             return NONE;
         }
-        return new IndexType(false, false, true, false, true, false);
+        return new IndexType(false, false, true, false, true, false, false);
     }
 
     /**
      * @return an IndexType with doc values but no index
      */
     public static IndexType docValuesOnly() {
-        return new IndexType(false, false, false, false, true, false);
+        return new IndexType(false, false, false, false, true, false, false);
     }
 
     /**
      * @return an IndexType with a vector index
      */
     public static IndexType vectors() {
-        return new IndexType(false, false, false, true, false, false);
+        return new IndexType(false, false, false, true, false, false, false);
     }
 
     @Override
@@ -200,6 +217,8 @@ public final class IndexType {
             + hasDocValues
             + ", hasDocValuesSkipper="
             + hasDocValuesSkipper
+            + ", hasColumnSkipIndex="
+            + hasColumnSkipIndex
             + '}';
     }
 
@@ -211,13 +230,14 @@ public final class IndexType {
                 && hasPointsMetadata == indexType.hasPointsMetadata
                 && hasVectors == indexType.hasVectors
                 && hasDocValues == indexType.hasDocValues
-                && hasDocValuesSkipper == indexType.hasDocValuesSkipper;
+                && hasDocValuesSkipper == indexType.hasDocValuesSkipper
+                && hasColumnSkipIndex == indexType.hasColumnSkipIndex;
         }
         return false;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(hasTerms, hasPoints, hasPointsMetadata, hasVectors, hasDocValues, hasDocValuesSkipper);
+        return Objects.hash(hasTerms, hasPoints, hasPointsMetadata, hasVectors, hasDocValues, hasDocValuesSkipper, hasColumnSkipIndex);
     }
 }

@@ -161,23 +161,23 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, ToXContent.Params params) throws IOException {
         builder.startObject();
-        innerToXContent(builder);
+        innerToXContent(builder, params);
         builder.endObject();
         return builder;
     }
 
-    private void innerToXContent(XContentBuilder builder) throws IOException {
+    private void innerToXContent(XContentBuilder builder, ToXContent.Params params) throws IOException {
         builder.field(FIELD_FIELD.getPreferredName(), field);
         if (maxConcurrentGroupRequests > 0) {
             builder.field(MAX_CONCURRENT_GROUP_REQUESTS_FIELD.getPreferredName(), maxConcurrentGroupRequests);
         }
         if (innerHits.isEmpty() == false) {
             if (innerHits.size() == 1) {
-                builder.field(INNER_HITS_FIELD.getPreferredName(), innerHits.get(0));
+                builder.field(INNER_HITS_FIELD.getPreferredName(), innerHits.get(0), params);
             } else {
                 builder.startArray(INNER_HITS_FIELD.getPreferredName());
                 for (InnerHitBuilder innerHit : innerHits) {
-                    innerHit.toXContent(builder, ToXContent.EMPTY_PARAMS);
+                    innerHit.toXContent(builder, params);
                 }
                 builder.endArray();
             }

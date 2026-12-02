@@ -550,11 +550,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/160613
-- class: org.elasticsearch.test.apmintegration.OTelMetricsBufferSurvivesRestartIT
-  tasks:
-  - :test:external-modules:test-apm-integration:javaRestTest
-  method: testPreExistingBufferFilesDrainAfterRestart
-  issue: https://github.com/elastic/elasticsearch/issues/161602
 - class: org.elasticsearch.xpack.downsample.DownsampleActionSingleNodeTests
   tasks:
   - :x-pack:plugin:downsample:test
@@ -686,3 +681,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testCompactInvalidMappedFieldIsAtLeastTenTimesSmallerThanLegacy
   issue: https://github.com/elastic/elasticsearch/issues/168219
+- class: org.elasticsearch.xpack.esql.action.RandomizedTimeSeriesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testGaugeGroupByRandomAndRandomAgg
+  issue: https://github.com/elastic/elasticsearch/issues/168407

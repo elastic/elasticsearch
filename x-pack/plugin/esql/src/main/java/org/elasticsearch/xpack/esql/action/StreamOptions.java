@@ -68,10 +68,18 @@ record StreamOptions(Store store, long maxRows, long maxBytes) {
      * of a response is always written, whatever {@code max_bytes} is, so a response with a byte limit always makes progress.
      */
     boolean reached(long rows, long bytes) {
-        if (hasRowLimit() && rows >= maxRows) {
+        if (rowLimitReached(rows)) {
             return true;
         }
         return hasByteLimit() && rows > 0 && bytes >= maxBytes;
+    }
+
+    /**
+     * Whether {@code rows} rows fill {@code max_rows}. When {@link #reached} is true, this tells which limit it was: the row
+     * limit if this is true, otherwise the byte limit. If both are reached, it is the row limit.
+     */
+    boolean rowLimitReached(long rows) {
+        return hasRowLimit() && rows >= maxRows;
     }
 
     /** Collects the raw body values while parsing, then validates them together in {@link #build()}. */

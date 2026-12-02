@@ -6982,7 +6982,7 @@ FROM change_point_mapped
 | WHERE k >= 12 AND k <= 13
 | SORT k
 ;
-warningRegex:The query has a column named \[_unmapped_fields\], so the unmapped fields are not returned in a column of that name; rename that column to get them
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
 warningRegex:Column name \[_unmapped_fields\] starts with \[_\], which is reserved for internal columns
 
 k:long | v:long | _unmapped_fields:keyword | cp:double
@@ -7743,7 +7743,7 @@ FROM partial_mapping_sample_data
 | SORT @timestamp
 | LIMIT 3
 ;
-warningRegex:The query has a column named \[_unmapped_fields\], so the unmapped fields are not returned in a column of that name; rename that column to get them
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
 warningRegex:Column name \[_unmapped_fields\] starts with \[_\], which is reserved for internal columns
 
 @timestamp:datetime      | _unmapped_fields:keyword
@@ -7764,7 +7764,7 @@ FROM partial_mapping_sample_data
 | SORT @timestamp
 | LIMIT 3
 ;
-warningRegex:The query has a column named \[_unmapped_fields\], so the unmapped fields are not returned in a column of that name; rename that column to get them
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
 warningRegex:Column name \[_unmapped_fields\] starts with \[_\], which is reserved for internal columns
 
 @timestamp:datetime      | _unmapped_fields:keyword
@@ -7788,8 +7788,8 @@ FROM partial_mapping_sample_data
 | SORT @timestamp
 | LIMIT 3
 ;
-warningRegex:Line 6:3: \[FILLNULL\] the fill value could not be applied to the following fields, which were left unchanged: \[@timestamp\]
-warningRegex:The query has a column named \[_unmapped_fields\], so the unmapped fields are not returned in a column of that name; rename that column to get them
+warning:Line 6:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [@timestamp]
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
 warningRegex:Column name \[_unmapped_fields\] starts with \[_\], which is reserved for internal columns
 
 @timestamp:datetime      | _unmapped_fields:keyword
@@ -7813,7 +7813,7 @@ FROM partial_mapping_sample_data
 | SORT @timestamp
 | LIMIT 3
 ;
-warningRegex:The query has a column named \[_unmapped_fields\], so the unmapped fields are not returned in a column of that name; rename that column to get them
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
 warningRegex:Column name \[_unmapped_fields\] starts with \[_\], which is reserved for internal columns
 
 @timestamp:datetime      | _unmapped_fields:keyword

@@ -73,7 +73,8 @@ public interface SimulatedShardStarter {
     /**
      * Called for each shard the allocator has just initialized, as a new copy or as the target of a relocation. An implementation may start
      * it and update the simulated {@link org.elasticsearch.cluster.ClusterInfo} on the {@link RoutingAllocation} to reflect it. The
-     * allocator treats a different routing as one that was started, and so as a change that is already applied.
+     * allocator treats a different routing as one that was started, and so as a change that is already applied. A different routing is
+     * returned if and only if {@link #startsShardsInline()}.
      *
      * @param initializingShard the new copy or relocation target, in state INITIALIZING
      * @return the started shard routing, or {@code initializingShard} itself if it is left in flight

@@ -300,13 +300,10 @@ public class EsqlDatafeedQueryValidator {
 
     /** One index pattern as a {@code FROM} source, with the cluster alias as a prefix and quotes when the pattern needs them. */
     private static String probeSource(String clusterAlias, String pattern) {
-        // An exclusion keeps its leading minus in front of the cluster alias, as in -east:logs-old.
-        boolean exclusion = pattern.startsWith("-");
-        String name = exclusion ? pattern.substring(1) : pattern;
-        String qualified = clusterAlias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
-            ? name
-            : clusterAlias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + name;
-        String source = exclusion ? "-" + qualified : qualified;
+        // An exclusion stays inside its cluster, as in east:-logs-old. A leading minus before the alias would drop the whole cluster.
+        String source = clusterAlias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
+            ? pattern
+            : clusterAlias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + pattern;
         return PLAIN_INDEX_PATTERN.matcher(source).matches() ? source : "\"" + source.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 

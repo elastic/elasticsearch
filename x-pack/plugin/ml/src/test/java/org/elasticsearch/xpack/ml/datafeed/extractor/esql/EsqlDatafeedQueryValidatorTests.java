@@ -1086,7 +1086,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertValidationFails(harness, validation().timeField("step"));
         assertThat(
             harness.capturedProbeQuery,
-            equalTo(PROBE_SETTINGS + "FROM logs-*,-logs-old,east:metrics-*,-east:metrics-old\n| KEEP ??timeField\n| LIMIT 0")
+            equalTo(PROBE_SETTINGS + "FROM logs-*,-logs-old,east:metrics-*,east:-metrics-old\n| KEEP ??timeField\n| LIMIT 0")
         );
     }
 

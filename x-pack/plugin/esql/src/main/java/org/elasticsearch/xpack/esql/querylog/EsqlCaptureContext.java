@@ -220,14 +220,14 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 return new String[] { index };
             }
         }
-        if (response == null) {
-            return null;
-        }
         if (indexNames != null) {
             return indexNames;
         }
-        indexNames = response.getExecutionInfo()
-            .getClusters()
+        EsqlExecutionInfo info = executionInfo().orElse(null);
+        if (info == null) {
+            return null;
+        }
+        indexNames = info.getClusters()
             .values()
             .stream()
             .flatMap(

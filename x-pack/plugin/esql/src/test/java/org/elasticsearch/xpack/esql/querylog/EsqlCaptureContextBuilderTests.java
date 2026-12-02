@@ -29,6 +29,7 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
     /** The log of a query that failed has what it did before it failed. */
     public void testBuildWithExceptionProducesFailureContext() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.initCluster("", "local", "orders");
         executionInfo.addDataset("sales", "s3_main");
         executionInfo.addFailedWork(
             new DriverCompletionInfo(
@@ -51,13 +52,14 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
         );
         EsqlCaptureContextBuilder builder = new EsqlCaptureContextBuilder(
             new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
-            syncEsqlQueryRequest("FROM sales | LIMIT 1"),
+            syncEsqlQueryRequest("FROM orders, sales | LIMIT 1"),
             executionInfo
         );
 
         EsqlCaptureContext context = builder.build(new RuntimeException("query failed"));
 
         assertFalse(context.isSuccess());
+        assertThat(context.getIndices(), arrayContaining("orders"));
         assertThat(context.getQueryProfile().orElseThrow(), sameInstance(executionInfo.queryProfile()));
         assertThat(context.getDatasets(), arrayContaining("sales"));
         assertThat(context.getDataSources(), arrayContaining("s3_main"));

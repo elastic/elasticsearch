@@ -119,17 +119,19 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
         }
     }
 
-    /** A dataset query that fails in planning still logs the dataset it named. */
+    /** A query over an index and a dataset that fails in planning still logs the index and the dataset it named. */
     public void testFailedDatasetQuery() throws Exception {
         Path dir = createTempDir();
         Files.writeString(dir.resolve("data.csv"), "emp_no:integer\n1\n2\n");
         registerDataset("failed_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+        client().prepareIndex("failed_index").setSource("emp_no", 1).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
 
         expectThrows(
             VerificationException.class,
-            () -> run(syncEsqlQueryRequest("FROM failed_ds | STATS c = COUNT(no_such_field)"), TIMEOUT)
+            () -> run(syncEsqlQueryRequest("FROM failed_index, failed_ds | STATS c = COUNT(no_such_field)"), TIMEOUT)
         );
         LogEvent event = appender.getLastEventAndReset();
+        assertThat((String[]) getMessageField(event, QueryLogging.QUERY_FIELD_INDICES), arrayContaining("failed_index"));
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining("failed_ds"));
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("test_ds"));
     }

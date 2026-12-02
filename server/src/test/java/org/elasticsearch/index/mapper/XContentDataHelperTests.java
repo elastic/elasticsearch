@@ -331,6 +331,22 @@ public class XContentDataHelperTests extends ESTestCase {
         assertThat("once for each of the objects", made[0], equalTo(2));
     }
 
+    /**
+     * An array is parsed, so that it is flattened and filtered, even when it holds only scalars: the configuration is made for it.
+     */
+    public void testWriteMergedMakesTheParserConfigurationForAnArrayOfScalars() throws IOException {
+        List<Object> array = List.of(randomAlphaOfLength(5), randomAlphaOfLength(5));
+        String scalar = randomAlphaOfLength(5);
+        int[] made = new int[1];
+        // The array is flattened into the values of the field, as the field has two parts.
+        Map<String, Object> written = writeMergedWithSupplier(() -> {
+            made[0]++;
+            return XContentParserConfiguration.EMPTY;
+        }, array, scalar);
+        assertEquals(List.of(array.get(0), array.get(1), scalar), written.get("foo"));
+        assertThat(made[0], equalTo(1));
+    }
+
     private Map<String, Object> writeMergedWithSupplier(Supplier<XContentParserConfiguration> parserConfig, Object first, Object second)
         throws IOException {
         var xContentType = randomFrom(XContentType.values());

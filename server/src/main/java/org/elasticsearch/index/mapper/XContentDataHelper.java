@@ -209,9 +209,11 @@ public final class XContentDataHelper {
 
     /**
      * Like {@link #writeMerged(XContentParserConfiguration, XContentBuilder, String, List)}, but takes the configuration from a supplier
-     * that is only called for a part that is an object, as a plain value is written as it is. A configuration that filters can be costly
-     * to make, so the caller can avoid making it when there is no object to filter. The supplier should return the same configuration
-     * every time, as it is called once for each part that is an object.
+     * that is only called for a part that is encoded as an object or an array, which is parsed, so that a filter applies and an array is
+     * flattened into the result. Only a part that is a single scalar is written as it is, without it. This includes an array of
+     * scalars, so a field with several values does not avoid the configuration. A configuration that filters can be costly to make, so
+     * the caller can avoid making it when there is nothing to parse. The supplier should return the same configuration every time, as it
+     * is called once for each part that is parsed.
      */
     static void writeMerged(
         Supplier<XContentParserConfiguration> parserConfig,

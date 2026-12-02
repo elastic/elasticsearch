@@ -17,6 +17,8 @@ import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
@@ -260,6 +262,92 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
         var request = syncEsqlQueryRequest("FROM " + dataset + " | STATS " + statsClause);
         request.profile(true);
         return run(request);
+    }
+
+    /**
+     * Covering range on {@code id} (required, no nulls) lets MATCH fire once {@code value_count} is
+     * harvested, so MIN/MAX/COUNT fold from footer stats with no source scan.
+     */
+    public void testCoveringRangeFilterFoldsMinMaxCount() throws Exception {
+        int totalRows = 300;
+        Path parquetFile = writeParquetFile(totalRows, 100);
+        try {
+            String dataset = registerDataset("covering_range", StoragePath.fileUri(parquetFile), Map.of());
+            String stats = "STATS mn = MIN(id), mx = MAX(id), c = COUNT(*)";
+            assertCoveringMinMaxCount(dataset, stats, QueryBuilders.rangeQuery("id").gte(-1).lte(1000), null, 0L, 299L, 300L, true);
+            assertCoveringMinMaxCount(dataset, stats, null, "WHERE mv_in_range(id, -1::long, 1000::long) | ", 0L, 299L, 300L, true);
+        } finally {
+            Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    /**
+     * A range that straddles a row group stays AMBIGUOUS on that split. Stage 1 does not hybrid-fold
+     * MATCH splits from metadata while scanning the rest.
+     */
+    public void testStraddlingRangeFilterDoesNotHybridFold() throws Exception {
+        int totalRows = 300;
+        Path parquetFile = writeParquetFile(totalRows, 50);
+        try {
+            String dataset = registerDataset("straddle_range", StoragePath.fileUri(parquetFile), Map.of());
+            String stats = "STATS mn = MIN(id), mx = MAX(id), c = COUNT(*)";
+            assertCoveringMinMaxCount(dataset, stats, QueryBuilders.rangeQuery("id").gte(50).lte(150), null, 50L, 150L, 101L, false);
+        } finally {
+            Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    /**
+     * Covering range on a column with nulls: {@code matchableColumn} refuses MATCH, so the query
+     * still scans even though min/max contain the predicate.
+     */
+    public void testCoveringRangeOnNullableColumnStillScans() throws Exception {
+        int totalRows = 200;
+        int rareNonNull = 4;
+        Path parquetFile = writeNullableParquetFile(totalRows, rareNonNull);
+        try {
+            String dataset = registerDataset("nullable_covering", StoragePath.fileUri(parquetFile), Map.of());
+            String stats = "STATS mn = MIN(rare), mx = MAX(rare), c = COUNT(*)";
+            assertCoveringMinMaxCount(dataset, stats, QueryBuilders.rangeQuery("rare").gte(-1).lte(100), null, 0.0, 3.0, 4L, false);
+            assertCoveringMinMaxCount(dataset, stats, null, "WHERE mv_in_range(rare, -1::double, 100::double) | ", 0.0, 3.0, 4L, false);
+        } finally {
+            Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    private void assertCoveringMinMaxCount(
+        String dataset,
+        String statsClause,
+        QueryBuilder requestFilter,
+        String wherePrefix,
+        Object expectedMin,
+        Object expectedMax,
+        long expectedCount,
+        boolean expectFold
+    ) {
+        String prefix = wherePrefix == null ? "" : wherePrefix;
+        var request = syncEsqlQueryRequest("FROM " + dataset + " | " + prefix + statsClause);
+        request.profile(true);
+        if (requestFilter != null) {
+            request.filter(requestFilter);
+        }
+        try (var response = run(request)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(1));
+            assertThat(asNumber(rows.get(0).get(0)), equalTo(asNumber(expectedMin)));
+            assertThat(asNumber(rows.get(0).get(1)), equalTo(asNumber(expectedMax)));
+            assertThat(((Number) rows.get(0).get(2)).longValue(), equalTo(expectedCount));
+            if (expectFold) {
+                assertThat(response.documentsFound(), equalTo(0L));
+                assertPushdownFired(response);
+            } else {
+                assertPushdownBypassed(response);
+            }
+        }
+    }
+
+    private static Number asNumber(Object value) {
+        return (Number) value;
     }
 
     /**

@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -713,6 +714,52 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(1000L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
     }
 
+    /**
+     * Request-filter shape: {@code FilterExec(mv_in_range)} stays as a RECHECK remainder while the
+     * same expression is in {@code pushedExpressions}. Covering splits with
+     * {@code valueCount == rowCount} fold COUNT/MIN/MAX. Without {@code value_count} the classifier
+     * stays AMBIGUOUS — today's Parquet footer — and the aggregate is not replaced.
+     */
+    public void testMinMaxCountFoldsThroughRecheckPushedMvInRange() {
+        SplitStats split1 = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats split2 = buildSplitStatsWithMinMax("age", 60, 80, 500L, 0L);
+        Expression filter = new MvInRange(Source.EMPTY, AGE, of(20), of(90));
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
+            "opaque-recheck-range",
+            List.of(filter)
+        );
+        var agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(1), IntBlock.class).getInt(0));
+        assertEquals(1000L, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
+
+    public void testMinMaxCountDoesNotFoldMvInRangeWithoutValueCount() {
+        SplitStats split1 = buildSplitStatsWithMinMaxNoValueCount("age", 30, 50, 500L, 0L);
+        SplitStats split2 = buildSplitStatsWithMinMaxNoValueCount("age", 60, 80, 500L, 0L);
+        Expression filter = new MvInRange(Source.EMPTY, AGE, of(20), of(90));
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
+            "opaque-recheck-range",
+            List.of(filter)
+        );
+        var agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+
+        as(applyRule(agg), AggregateExec.class);
+    }
+
     public void testCountFoldsThroughMixedRecheckWithRewrittenPushedBound() {
         // #1950 headline: FilterExec keeps mixed i < 5.5; pushed side is rewritten i <= 5.
         // Classifier rewrites the FilterExec condition — MATCH only via conversion.
@@ -929,6 +976,17 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         return builder.build();
     }
 
+    /** Same as {@link #buildSplitStatsWithMinMax} but omits {@code value_count} — today's Parquet footer. */
+    private static SplitStats buildSplitStatsWithMinMaxNoValueCount(String colName, Object min, Object max, long rowCount, long nullCount) {
+        SplitStats.Builder builder = new SplitStats.Builder();
+        builder.rowCount(rowCount);
+        int col = builder.addColumn(colName);
+        builder.nullCount(col, nullCount);
+        builder.min(col, min);
+        builder.max(col, max);
+        return builder.build();
+    }
+
     private static SplitStats buildSplitStats(Long rowCount, String colName, Long nullCount, Long sizeBytes) {
         SplitStats.Builder builder = new SplitStats.Builder();
         if (rowCount != null) {
@@ -1002,6 +1060,10 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
                 }
                 // Only direct field comparisons — Abs(age) > 0 is EsqlBinaryComparison but must stay NO.
                 if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof ReferenceAttribute) {
+                    return Pushability.RECHECK;
+                }
+                // Request-filter ranges become mv_in_range; real Parquet RECHECKs that too.
+                if (expr instanceof MvInRange) {
                     return Pushability.RECHECK;
                 }
                 return Pushability.NO;

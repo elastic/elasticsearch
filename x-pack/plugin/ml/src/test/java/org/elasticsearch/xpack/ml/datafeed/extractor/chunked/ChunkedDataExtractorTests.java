@@ -28,7 +28,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -1314,27 +1313,6 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         extractor.next();
 
         assertThat(extractor.getIncompleteSearchInterval(), equalTo(Optional.of(new SearchInterval(0L, 1_000L))));
-    }
-
-    public void testEsqlIncompleteBucketIntervalShouldBeTheDescribeIntervalForAggregatedQuery() throws IOException {
-        when(dataExtractorFactory.timeBucketMillis()).thenReturn(1_000L);
-        ChunkedDataExtractor extractor = new ChunkedDataExtractor(dataExtractorFactory, createEsqlContext(0L, 1_000L));
-        when(dataExtractorFactory.newExtractor(0L, 1_000L)).thenReturn(
-            new StubSubExtractor(new SearchInterval(0L, 1_000L), new DataSummary(0L, 0L, 10_000L)),
-            new StubSubExtractor(new SearchInterval(0L, 1_000L), 10_000L, mock(InputStream.class))
-        );
-
-        extractor.next();
-
-        assertThat(extractor.getIncompleteSearchInterval(), equalTo(Optional.of(new SearchInterval(0L, 1_000L))));
-        assertThat(extractor.getIncompleteBucketIntervalMillis(), equalTo(OptionalLong.of(1_000L)));
-    }
-
-    public void testEsqlIncompleteBucketIntervalShouldBeEmptyForRawQuery() {
-        when(dataExtractorFactory.timeBucketMillis()).thenReturn(0L);
-        ChunkedDataExtractor extractor = new ChunkedDataExtractor(dataExtractorFactory, createRawEsqlContext(0L, 1_000L));
-
-        assertThat(extractor.getIncompleteBucketIntervalMillis(), equalTo(OptionalLong.empty()));
     }
 
     private void stubSummary(long start, long end, DataSummary summary) {

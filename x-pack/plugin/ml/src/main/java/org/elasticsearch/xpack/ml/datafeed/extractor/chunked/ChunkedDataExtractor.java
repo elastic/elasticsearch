@@ -338,12 +338,6 @@ public class ChunkedDataExtractor implements DataExtractor {
         return esqlSizing.incompleteInterval();
     }
 
-    @Override
-    public OptionalLong getIncompleteBucketIntervalMillis() {
-        long bucketMillis = dataExtractorFactory.timeBucketMillis();
-        return bucketMillis > 0 ? OptionalLong.of(bucketMillis) : OptionalLong.empty();
-    }
-
     ChunkedDataExtractorContext getContext() {
         return context;
     }

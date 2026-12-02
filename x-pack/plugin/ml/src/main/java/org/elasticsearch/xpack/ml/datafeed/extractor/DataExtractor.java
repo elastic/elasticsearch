@@ -14,7 +14,6 @@ import java.io.InputStream;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 
 public interface DataExtractor {
 
@@ -94,13 +93,5 @@ public interface DataExtractor {
      */
     default Optional<SearchInterval> getIncompleteSearchInterval() {
         return Optional.empty();
-    }
-
-    /**
-     * Time bucket interval of an aggregated ES|QL query, for advice that goes with {@link #getIncompleteSearchInterval()}.
-     * Empty for a raw ES|QL query and for datafeeds that do not use ES|QL.
-     */
-    default OptionalLong getIncompleteBucketIntervalMillis() {
-        return OptionalLong.empty();
     }
 }

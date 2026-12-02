@@ -83,7 +83,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
@@ -100,7 +99,6 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
-import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeastOnce;
@@ -875,37 +873,6 @@ public class DatafeedJobTests extends ESTestCase {
         assertThat(datafeedJob.lastEndTimeMs(), nullValue());
     }
 
-    public void testEsqlTruncatedAggregatedChunkShouldAuditWarningNamingBucketInterval() throws Exception {
-        when(dataExtractor.getEndTime()).thenReturn(1000L);
-        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
-        when(dataExtractor.getIncompleteBucketIntervalMillis()).thenReturn(OptionalLong.of(TimeValue.timeValueHours(1).millis()));
-
-        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
-        datafeedJob.runLookBack(0L, 1000L);
-
-        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
-            + "reached its row limit of "
-            + EsqlDataExtractor.INJECTED_ROW_LIMIT
-            + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
-            + "The rows beyond the limit are not retried. "
-            + "To avoid this in later windows, recreate the datafeed with a query that returns fewer rows for each time interval. "
-            + "Add a WHERE filter, reduce the BY keys if the query has any, "
-            + "or use a time bucket larger than [1h]. The new bucket must divide the job bucket_span and the datafeed frequency. "
-            + "If it does not, change bucket_span or frequency.";
-        verify(auditor).warning(jobId, expectedMessage);
-    }
-
-    public void testEsqlTruncatedAggregatedChunkShouldAuditBucketIntervalWithoutRounding() throws Exception {
-        when(dataExtractor.getEndTime()).thenReturn(1000L);
-        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
-        when(dataExtractor.getIncompleteBucketIntervalMillis()).thenReturn(OptionalLong.of(TimeValue.timeValueSeconds(75).millis()));
-
-        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
-        datafeedJob.runLookBack(0L, 1000L);
-
-        verify(auditor).warning(eq(jobId), contains("larger than [75s]. The new bucket must divide"));
-    }
-
     public void testEsqlTruncatedChunkShouldAuditWarningAndAdvancePastInterval() throws Exception {
         when(dataExtractor.getEndTime()).thenReturn(1000L);
         when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
@@ -929,8 +896,10 @@ public class DatafeedJobTests extends ESTestCase {
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
             + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
             + "The rows beyond the limit are not retried. "
-            + "To avoid this in later windows, recreate the datafeed with a query that filters with a WHERE clause or aggregates with "
-            + "STATS ... BY <time field> = BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
+            + "To avoid this in later windows, recreate the datafeed with a different query. "
+            + "Add a WHERE filter to reduce the rows per chunk. "
+            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
+            + "If the query returns raw rows, aggregate it with STATS ... BY <time field> = BUCKET(<time field>, <interval>).";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }

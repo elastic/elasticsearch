@@ -56,10 +56,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
@@ -718,7 +716,7 @@ class DatafeedJob {
                         long now = currentTimeSupplier.get();
                         if (lastIncompleteChunkAuditMs < 0 || now - lastIncompleteChunkAuditMs >= INCOMPLETE_CHUNK_AUDIT_INTERVAL_MS) {
                             lastIncompleteChunkAuditMs = now;
-                            notifyIncompleteEsqlChunk(incompleteSearchInterval.get(), dataExtractor.getIncompleteBucketIntervalMillis());
+                            notifyIncompleteEsqlChunk(incompleteSearchInterval.get());
                         } else {
                             LOGGER.debug("[{}] ES|QL chunk still incomplete for {}", jobId, incompleteSearchInterval.get());
                         }
@@ -740,33 +738,15 @@ class DatafeedJob {
      * Audits an extraction that ended on a chunk truncated at the row limit. The window has been posted and flushed and
      * lastEndTimeMs has moved past it, so the rows beyond the limit are never extracted again. The user must be told.
      */
-    private void notifyIncompleteEsqlChunk(SearchInterval interval, OptionalLong bucketIntervalMillis) {
-        String template = bucketIntervalMillis.isPresent()
-            ? Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK_AGGREGATED
-            : Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK_RAW;
+    private void notifyIncompleteEsqlChunk(SearchInterval interval) {
         String message = Messages.getMessage(
-            template,
+            Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK,
             Instant.ofEpochMilli(interval.startMs()),
             Instant.ofEpochMilli(interval.endMs()),
-            EsqlDataExtractor.INJECTED_ROW_LIMIT,
-            bucketIntervalMillis.isPresent() ? exactInterval(bucketIntervalMillis.getAsLong()) : ""
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
         );
         LOGGER.warn("[{}] {}", jobId, message);
         auditor.warning(jobId, message);
-    }
-
-    /** Uses the largest unit that divides the interval exactly, because {@link TimeValue#toString()} rounds, for example 75s to 1.2m. */
-    private static String exactInterval(long millis) {
-        if (millis % TimeUnit.DAYS.toMillis(1) == 0) {
-            return millis / TimeUnit.DAYS.toMillis(1) + "d";
-        } else if (millis % TimeUnit.HOURS.toMillis(1) == 0) {
-            return millis / TimeUnit.HOURS.toMillis(1) + "h";
-        } else if (millis % TimeUnit.MINUTES.toMillis(1) == 0) {
-            return millis / TimeUnit.MINUTES.toMillis(1) + "m";
-        } else if (millis % TimeUnit.SECONDS.toMillis(1) == 0) {
-            return millis / TimeUnit.SECONDS.toMillis(1) + "s";
-        }
-        return millis + "ms";
     }
 
     private void cancelActiveExtractor() {

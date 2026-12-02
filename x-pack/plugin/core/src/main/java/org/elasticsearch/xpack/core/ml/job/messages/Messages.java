@@ -130,18 +130,14 @@ public final class Messages {
     public static final String DATAFEED_ESQL_UPDATE_UPGRADE_IN_PROGRESS =
         "Cannot update datafeed [{0}] while a cluster upgrade is in progress ({1}); "
             + "wait for the cluster to finish upgrading and try again.";
-    private static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD =
+    public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
         "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit of {2,number,#} rows. "
             + "The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
-            + "The rows beyond the limit are not retried. ";
-    public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_RAW = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
-        + "To avoid this in later windows, recreate the datafeed with a query that filters with a WHERE clause or aggregates with "
-        + "STATS ... BY <time field> = BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
-    public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_AGGREGATED = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
-        + "To avoid this in later windows, recreate the datafeed with a query that returns fewer rows for each time interval. "
-        + "Add a WHERE filter, reduce the BY keys if the query has any, "
-        + "or use a time bucket larger than [{3}]. The new bucket must divide the job bucket_span and the datafeed frequency. "
-        + "If it does not, change bucket_span or frequency.";
+            + "The rows beyond the limit are not retried. "
+            + "To avoid this in later windows, recreate the datafeed with a different query. "
+            + "Add a WHERE filter to reduce the rows per chunk. "
+            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
+            + "If the query returns raw rows, aggregate it with STATS ... BY <time field> = BUCKET(<time field>, <interval>).";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
             + "depend on it, so do not set chunking_config.mode to off.";

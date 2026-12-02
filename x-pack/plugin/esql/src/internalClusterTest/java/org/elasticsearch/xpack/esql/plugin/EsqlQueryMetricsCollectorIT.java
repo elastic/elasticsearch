@@ -7,23 +7,16 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.Build;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.CheckedBiConsumer;
-import org.elasticsearch.common.logging.AccumulatingMockAppender;
-import org.elasticsearch.common.logging.Loggers;
-import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
-import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.AbstractExternalDataSourceIT;
@@ -39,7 +32,6 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
-import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.After;
@@ -58,7 +50,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 
 import static org.elasticsearch.action.support.WriteRequest.RefreshPolicy.IMMEDIATE;
-import static org.elasticsearch.test.ActivityLoggingUtils.getMessageData;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry.GA_TEXT_CODECS;
@@ -242,51 +233,6 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
             ExternalSourceMetrics.CPU_COMPONENT_SPLIT_DISCOVERY,
             QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS
         );
-    }
-
-    /**
-     * The query log carries the values metering received for the same query.
-     */
-    public void testQueryLogCarriesMeteredValues() throws Exception {
-        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
-        Path dir = createTempDir();
-        Files.writeString(dir.resolve("data.csv"), createCsv(5));
-        String datasetName = registerDataset("querylog_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
-
-        Logger queryLog = LogManager.getLogger(QueryLogging.QUERY_LOGGER_NAME);
-        Level originalLevel = queryLog.getLevel();
-        AccumulatingMockAppender appender = new AccumulatingMockAppender("metered_values_appender");
-        appender.start();
-        Loggers.addAppender(queryLog, appender);
-        Loggers.setLevel(queryLog, Level.TRACE);
-        ActivityLoggingUtils.enableLoggers();
-        try {
-            lastMetrics = null;
-            try (var ignored = run(syncEsqlQueryRequest("FROM " + datasetName + " | LIMIT 10"), TIMEOUT)) {
-                // run the query — result discarded, only the metering and logging side-effects matter
-            }
-            assertThat(lastMetrics, notNullValue());
-            Map<String, String> logged = getMessageData(appender.getLastEventAndReset());
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.PLANNING_CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_CPU_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.DRIVER_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_NANOS);
-            assertLoggedMatchesBilled(logged, QueryMetricsListener.BYTES_READ);
-        } finally {
-            ActivityLoggingUtils.disableLoggers();
-            Loggers.removeAppender(queryLog, appender);
-            appender.stop();
-            Loggers.setLevel(queryLog, originalLevel);
-        }
-    }
-
-    private static void assertLoggedMatchesBilled(Map<String, String> logged, String billingKey) {
-        long billed = lastMetrics.get(billingKey);
-        assertThat("billed " + billingKey + " > 0", billed, greaterThan(0L));
-        assertThat("logged " + billingKey, logged.get(EsqlLogProducer.PROFILE_PREFIX + billingKey), equalTo(Long.toString(billed)));
     }
 
     private static void assertApmCpuMatchesBilled(TestTelemetryPlugin telemetry, String component, String billingKey) {

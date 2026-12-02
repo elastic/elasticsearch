@@ -68,7 +68,7 @@ public final class Messages {
     private static final String DATAFEED_ESQL_EMITTED_TIME_FAILED = "Job [{0}] ES|QL extraction failed for emitted time field [{1}].";
     private static final String DATAFEED_ESQL_EMITTED_TIME_WINDOW = "Source window is [{2,number,#}, {3,number,#}).";
     private static final String DATAFEED_ESQL_EMITTED_TIME_ALIGNMENT =
-        "Check grouping alignment so emitted timestamps fall within the queried source range.";
+        "Check the bucket alignment of the time column so emitted timestamps fall within the queried source range.";
     public static final String DATAFEED_ESQL_EMITTED_TIME_NULL = DATAFEED_ESQL_EMITTED_TIME_FAILED
         + " "
         + "The value is null. "
@@ -141,8 +141,8 @@ public final class Messages {
         + "To cover the window, use a larger BUCKET interval than [{3}], reduce the BY keys, "
         + "or add a WHERE filter so that each time interval returns fewer rows.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
-        "ES|QL datafeeds require chunking to remain enabled; grouping-interval alignment and truncation detection "
-            + "depend on it; do not set chunking_config.mode to off";
+        "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
+            + "depend on it, so do not set chunking_config.mode to off";
 
     public static final String DATAFEED_DOES_NOT_SUPPORT_JOB_WITH_LATENCY = "A job configured with datafeed cannot support latency";
     public static final String DATAFEED_NOT_FOUND = "No datafeed with id [{0}] exists";

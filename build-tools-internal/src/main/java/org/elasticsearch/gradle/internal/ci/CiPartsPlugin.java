@@ -20,6 +20,7 @@ import org.gradle.api.tasks.testing.Test;
 import org.gradle.language.base.plugins.LifecycleBasePlugin;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -202,7 +203,10 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         CiPartAssignment assignment = service.assignment();
         Map<String, Set<Integer>> requested = requestedPartsByVersion(suite, taskNames);
         if (requested.isEmpty() == false && assignment.runFirst().isEmpty() == false) {
-            service.registerTasks(project.getPath(), project.getTasks());
+            // once every project is configured, each reports which of its own run-first tasks exist, for every requested
+            // BWC version; part tasks resolve their dependencies, and so order their tests, only after that
+            List<Keys> keys = requested.keySet().stream().map(version -> version.isEmpty() ? Keys.NONE : new Keys(version)).toList();
+            project.getGradle().projectsEvaluated(gradle -> service.recordRunFirstTasks(existingRunFirstTasks(project, assignment, keys)));
         }
         if (suite.versioned()) {
             Pattern partTask = Pattern.compile("^v(" + VERSION_REGEX + ")#" + suite.taskPrefix() + "(\\d+)$");
@@ -264,6 +268,17 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         });
     }
 
+    /** The run-first test tasks of {@code project} that exist, as paths, for each of the requested BWC versions. */
+    static List<String> existingRunFirstTasks(Project project, CiPartAssignment assignment, Collection<Keys> keys) {
+        Set<String> names = project.getTasks().getNames();
+        String prefix = project.getPath().equals(":") ? ":" : project.getPath() + ":";
+        return keys.stream()
+            .flatMap(k -> assignment.runFirst().stream().map(k::path))
+            .filter(taskPath -> taskPath.startsWith(prefix) && names.contains(taskPath.substring(prefix.length())))
+            .distinct()
+            .toList();
+    }
+
     /** The run-first test tasks that run (some shards) in {@code part}, longest first, as task paths. */
     static List<String> runFirstInPart(CiPartAssignment assignment, Keys keys, int part) {
         return assignment.runFirst().stream().filter(key -> assignment.runsInPart(key, part)).map(keys::path).toList();
@@ -271,8 +286,9 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
 
     /**
      * Makes each test task of {@code selected} (one project's share of a part) run after the part's run-first tasks
-     * that are longer than it: all of them for a task that is not run-first itself. Run-first tasks that do not exist
-     * (for example ones removed since the assignment was generated) are skipped, and so are selected tasks of other
+     * that are longer than it: all of them for a task that is not run-first itself. The ordering names run-first tasks
+     * by path, so no other project's task model is read; run-first tasks that no project reported as existing (for
+     * example ones removed since the assignment was generated) are skipped, and so are selected tasks of other
      * projects or builds (the root project's {@code check} reaches tasks of included builds, which have already run
      * by now and whose ordering can no longer change); their own project orders them.
      *
@@ -290,20 +306,14 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         List<String> runFirst,
         CiPartsBuildService service
     ) {
-        List<TaskProvider<Task>> longTasks = new ArrayList<>();
-        List<String> longPaths = new ArrayList<>();
-        for (String taskPath : runFirst) {
-            service.findTask(taskPath).ifPresent(provider -> {
-                longTasks.add(provider);
-                longPaths.add(taskPath);
-            });
-        }
+        Set<String> existing = service.runFirstTasks();
+        List<String> longPaths = runFirst.stream().filter(existing::contains).toList();
         for (Task task : selected) {
             if (task.getProject() != project || (task instanceof Test) == false || chained.contains(task)) {
                 continue;
             }
             int index = longPaths.indexOf(task.getPath());
-            List<TaskProvider<Task>> before = index < 0 ? longTasks : longTasks.subList(0, index);
+            List<String> before = index < 0 ? longPaths : longPaths.subList(0, index);
             if (before.isEmpty() == false) {
                 task.shouldRunAfter(List.copyOf(before));
             }

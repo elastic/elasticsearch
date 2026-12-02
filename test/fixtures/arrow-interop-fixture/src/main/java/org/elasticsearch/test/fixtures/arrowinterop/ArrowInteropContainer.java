@@ -20,6 +20,7 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Map;
 
 /**
@@ -95,6 +96,18 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
      */
     private static final String PORT_RELAY_IMAGE = "testcontainers/sshd:1.3.0";
 
+    /** How long {@link #exposeHostPort} waits for the relay to accept SSH connections, checked between attempts. */
+    private static final Duration RELAY_READY_TIMEOUT = Duration.ofSeconds(60);
+
+    /** Pause between two attempts to connect to the relay. */
+    private static final long RELAY_RETRY_DELAY_MILLIS = 500;
+
+    /**
+     * Port of the relay used by the first attempt to connect to it, see {@link #awaitRelay}. Each attempt uses the next port.
+     * The relay is a container of its own, so these ports are not used by anything.
+     */
+    private static final int RELAY_PROBE_PORT = 50_000;
+
     /** A client that doesn't terminate in this time is killed, and its {@link #fetch} fails. */
     private static final int CLIENT_TIMEOUT_SECONDS = 120;
 
@@ -122,9 +135,61 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
      * Makes a port of the Docker host reachable from the containers that start after this call, as {@link #HOST_ADDRESS} and that
      * port. Testcontainers relays it through a helper container, so that the service doesn't have to listen on a non-loopback
      * interface and be reachable from the network.
+     * <p>
+     * Waits for the relay to be ready, for at most {@link #RELAY_READY_TIMEOUT}, see {@link #awaitRelay}.
      */
     public static void exposeHostPort(int port) {
+        awaitRelay(port);
         Testcontainers.exposeHostPorts(port);
+    }
+
+    /**
+     * Establishes the connection from Testcontainers to its relay, retrying until it works.
+     * <p>
+     * Testcontainers starts the relay (an {@code sshd} container) when the first port is exposed, and connects to it right away.
+     * It considers the container started as soon as its SSH port accepts connections, but Docker accepts them before {@code sshd}
+     * runs: connecting can then fail with {@code Premature connection close}, intermittently.
+     * <p>
+     * Retrying to expose the same port is not an option, as Testcontainers records a port as exposed <em>before</em> it connects,
+     * and then silently does nothing for it: the port would never be relayed. So the connection is established with ports that nothing
+     * uses, one per attempt. Testcontainers starts a new relay container for each failed attempt, and leaves the failed ones to be
+     * removed when the JVM exits. Once the connection exists, exposing the actual port can't fail that way.
+     * <p>
+     * Only connection failures are retried: other failures (such as the relay container not starting) can't be fixed by waiting.
+     *
+     * @param port the port that will be exposed, which is never used for an attempt
+     * @throws IllegalStateException if the relay is not ready in {@link #RELAY_READY_TIMEOUT}, with the last failure as its cause
+     */
+    private static void awaitRelay(int port) {
+        long deadline = System.nanoTime() + RELAY_READY_TIMEOUT.toNanos();
+        for (int attempt = 0;; attempt++) {
+            int probePort = RELAY_PROBE_PORT + attempt;
+            if (probePort == port) {
+                continue;
+            }
+            try {
+                Testcontainers.exposeHostPorts(Map.of(probePort, probePort));
+                return;
+            } catch (Exception e) {
+                // Testcontainers throws the IOException of the connection as is, without declaring it
+                if (e instanceof IOException == false) {
+                    throw e;
+                }
+                if (System.nanoTime() - deadline > 0) {
+                    throw new IllegalStateException(
+                        "The port relay did not accept connections in " + RELAY_READY_TIMEOUT.toSeconds() + " seconds",
+                        e
+                    );
+                }
+                LOGGER.warn("The port relay is not ready (attempt {}), retrying: {}", attempt + 1, e.getMessage());
+                try {
+                    Thread.sleep(RELAY_RETRY_DELAY_MILLIS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted while waiting for the port relay", interrupted);
+                }
+            }
+        }
     }
 
     public Language language() {

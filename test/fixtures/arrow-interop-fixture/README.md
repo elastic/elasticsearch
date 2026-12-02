@@ -62,6 +62,9 @@ String json = pythonClient.fetch(url, "{\"query\": \"FROM my-index | LIMIT 10\"}
   (`ArrowInteropContainer.HOST_ADDRESS`). The test must call `ArrowInteropContainer.exposeHostPort(port)` once the node
   is started and *before* the containers start (e.g. with a `RuleChain`): Testcontainers then relays the port, so
   the node can keep listening on the loopback interface only. This needs the `testcontainers/sshd` image.
+  `exposeHostPort` waits, for at most a minute, until the relay accepts connections: Docker accepts connections to
+  the relay's `sshd` before it runs, so Testcontainers' first attempt to connect can fail intermittently, which it doesn't retry.
+  Failed attempts are logged as warnings, and each starts a relay container that is removed when the JVM exits.
 * Network access to Docker Hub, PyPI and the npm registry is needed to build the images, unless they are
   already in the Docker image store (see below).
 

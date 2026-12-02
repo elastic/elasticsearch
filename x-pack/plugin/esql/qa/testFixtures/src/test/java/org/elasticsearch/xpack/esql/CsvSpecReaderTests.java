@@ -375,6 +375,23 @@ public class CsvSpecReaderTests extends ESTestCase {
         return parseWithWarnings("warning: Column [x] is missing", "warningRegex:Line \\d+:\\d+: Column \\[y\\] is missing");
     }
 
+    // expectedWarningsHavePositions() tests
+
+    public void testWarningsHavePositionsWhenExact() {
+        assertTrue(parseWithWarnings("warning:Line 3:52: Column [x] is missing").expectedWarningsHavePositions());
+        assertTrue(parseWithWarnings("warning:Column [x] is missing").expectedWarningsHavePositions());
+    }
+
+    public void testWarningsHavePositionsWhenRegexSpellsOutAPosition() {
+        assertTrue(parseWithWarnings("warningRegex:Line 3:52: Column \\[x\\] is missing").expectedWarningsHavePositions());
+    }
+
+    public void testWarningsHaveNoPositionsWhenRegexHasNone() {
+        assertFalse(parseWithWarnings("warningRegex:Line \\d+:\\d+: Column \\[x\\] is missing").expectedWarningsHavePositions());
+        assertFalse(parseWithWarnings("warningRegex:Column \\[x\\] is missing").expectedWarningsHavePositions());
+        assertFalse(parseWithWarnings().expectedWarningsHavePositions());
+    }
+
     // makeWarningsOptional() tests
 
     public void testMakeWarningsOptionalConvertsExactStringsToPatterns() {

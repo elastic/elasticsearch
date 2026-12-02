@@ -259,6 +259,40 @@ public class OrcFormatReaderTests extends ESTestCase {
         assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
     }
 
+    /**
+     * A string column's per-stripe size is its decoded bytes (the summed value lengths), not its bytes on disk, which ORC's
+     * encoding and compression can shrink to a fraction of what a reader copies into blocks.
+     */
+    public void testStripeStatisticsPublishDecodedStringBytes() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("tag", TypeDescription.createString());
+        int rows = 500;
+        byte[] value = "abcdefghij".repeat(10).getBytes(StandardCharsets.UTF_8);
+        byte[] orcData = createSingleStripeOrcFile(
+            schema,
+            rows,
+            (batch, row, slot) -> ((BytesColumnVector) batch.cols[0]).setVal(slot, value)
+        );
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+
+        Map<String, Object> stripeStats = reader.discoverSplitRanges(createStorageObject(orcData)).getFirst().statistics();
+        assertEquals((long) rows * value.length, ((Number) stripeStats.get("_stats.columns.tag.size_bytes")).longValue());
+    }
+
+    /** A string column of empty values has a real decoded size of zero, so it is published as measured. */
+    public void testStripeStatisticsPublishZeroDecodedBytesForEmptyStrings() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("tag", TypeDescription.createString());
+        byte[] empty = new byte[0];
+        byte[] orcData = createSingleStripeOrcFile(
+            schema,
+            50,
+            (batch, row, slot) -> ((BytesColumnVector) batch.cols[0]).setVal(slot, empty)
+        );
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+
+        Map<String, Object> stripeStats = reader.discoverSplitRanges(createStorageObject(orcData)).getFirst().statistics();
+        assertEquals(0L, ((Number) stripeStats.get("_stats.columns.tag.size_bytes")).longValue());
+    }
+
     /** Nested types count their own vector and their children's: a struct has no value slot, a list has offsets and lengths. */
     public void testRowBatchEstimateForNestedTypes() {
         TypeDescription nested = TypeDescription.createStruct()

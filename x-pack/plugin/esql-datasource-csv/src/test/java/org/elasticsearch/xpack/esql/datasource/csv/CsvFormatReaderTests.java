@@ -986,6 +986,53 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * The unused part of the last chunk reservation is returned before the page's blocks are allocated: with a limit just
+     * above the read-time peak, a batch whose scratch and blocks fit together is not rejected for the slack.
+     */
+    public void testBatchScratchSlackReturnedBeforeBlocksAreAllocated() throws Exception {
+        String csv = paddedCsv(5, -1);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(5).build();
+
+        // Probe with no limit: the peak while reading, and the bytes held by the delivered page's blocks.
+        LabelTrackingBreaker probe = new LabelTrackingBreaker();
+        long[] blocksBytes = new long[1];
+        CsvFormatReader probeReader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(probe).build())
+            .withDirectBlockEnabled(false);
+        try (CloseableIterator<Page> it = probeReader.read(createStorageObject(csv), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                blocksBytes[0] = Math.max(blocksBytes[0], probe.getUsed());
+                page.releaseBlocks();
+            }
+        }
+        assertThat(blocksBytes[0], Matchers.greaterThan(0L));
+        // Reading reserves one 32 KiB chunk; the limit leaves room for the blocks only if that chunk's slack is returned.
+        long limit = probe.peakUsed.get() + blocksBytes[0] / 2;
+
+        LabelTrackingBreaker limited = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (getUsed() + bytes > limit) {
+                    throw new CircuitBreakingException("over limit", bytes, limit, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build())
+            .withDirectBlockEnabled(false);
+        int read = 0;
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(csv), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                read += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(5, read);
+        assertEquals(0, limited.getUsed());
+    }
+
+    /**
      * The direct path's reused keyword buffers are charged as they grow, and released when the iterator closes.
      */
     public void testDirectRetainedKeywordBuffersChargedAndReleasedOnClose() throws Exception {

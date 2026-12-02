@@ -23,6 +23,7 @@ import org.apache.hadoop.hive.ql.io.sarg.PredicateLeaf;
 import org.apache.hadoop.hive.ql.io.sarg.SearchArgument;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.apache.orc.BinaryColumnStatistics;
 import org.apache.orc.BooleanColumnStatistics;
 import org.apache.orc.ColumnStatistics;
 import org.apache.orc.DoubleColumnStatistics;
@@ -547,7 +548,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long nullCount = rowCount - totalValues;
         Object minVal = extractOrcMin(cs);
         Object maxVal = extractOrcMax(cs);
-        long bytesOnDisk = cs.getBytesOnDisk();
+        long decodedBytes = decodedColumnBytes(cs);
 
         out.put(dottedPath, new SourceStatistics.ColumnStatistics() {
             @Override
@@ -572,9 +573,27 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
             @Override
             public OptionalLong sizeInBytes() {
-                return bytesOnDisk > 0 ? OptionalLong.of(bytesOnDisk) : OptionalLong.empty();
+                return decodedBytes >= 0 ? OptionalLong.of(decodedBytes) : OptionalLong.empty();
             }
         });
+    }
+
+    /**
+     * The column's bytes once decoded where ORC records them, rather than its bytes on disk: ORC compresses and encodes
+     * strings (dictionary, run-length), so the on-disk size can be a small fraction of the values a reader copies into
+     * blocks. Strings and binaries have their summed lengths (zero is a real size for empty or all-null values); other types
+     * fall back to the on-disk size, which the planner only uses as a floor for a fixed-width type, and {@code -1} when
+     * ORC recorded none.
+     */
+    static long decodedColumnBytes(ColumnStatistics cs) {
+        if (cs instanceof StringColumnStatistics strings) {
+            return strings.getSum();
+        }
+        if (cs instanceof BinaryColumnStatistics binaries) {
+            return binaries.getSum();
+        }
+        long bytesOnDisk = cs.getBytesOnDisk();
+        return bytesOnDisk > 0 ? bytesOnDisk : -1L;
     }
 
     private static Object extractOrcMin(ColumnStatistics cs) {
@@ -720,8 +739,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             long totalValues = cs.getNumberOfValues();
             long nullCount = stripe.getNumberOfRows() - totalValues;
             map.put(SourceStatisticsSerializer.columnNullCountKey(colName), nullCount);
-            if (cs.getBytesOnDisk() > 0) {
-                map.put(SourceStatisticsSerializer.columnSizeBytesKey(colName), cs.getBytesOnDisk());
+            long columnSizeBytes = decodedColumnBytes(cs);
+            if (columnSizeBytes >= 0) {
+                map.put(SourceStatisticsSerializer.columnSizeBytesKey(colName), columnSizeBytes);
             }
             Object minVal = extractOrcMin(cs);
             Object maxVal = extractOrcMax(cs);

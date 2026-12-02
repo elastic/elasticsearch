@@ -818,6 +818,35 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
     }
 
+    /** A column needing the sample fallback does not discard the wider columns already measured: the sample is a floor. */
+    public void testExternalReaderRowBytesSampleFloorKeepsMeasuredColumns() {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
+        builder.addColumn("wide", 0, null, null, 80_000);
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "wide", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "unmeasured", DataType.KEYWORD)
+        );
+        // 800 bytes measured, a 100-byte sample row: 800, not 100.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 1_000, 10), equalTo(800L));
+        // A sample row wider than the measured columns raises it.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 50_000, 10), equalTo(5_000L));
+        // With no sample the unmeasured column leaves the width unknown.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 0, 0), nullValue());
+    }
+
+    /** A split with rows but no size for a column does not count as measuring it: the column gets the sample fallback. */
+    public void testExternalReaderRowBytesColumnMissingFromOneSplitUsesSample() {
+        SplitStats.Builder narrow = new SplitStats.Builder().rowCount(100);
+        narrow.addColumn("message", 0, null, null, 10_000);
+        SplitStats rowCountOnly = new SplitStats.Builder().rowCount(100).build();
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        List<SplitStats> stats = List.of(narrow.build(), rowCountOnly);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 500_000, 100), equalTo(5_000L));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), nullValue());
+        // Every split measuring it keeps the measured width.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(narrow.build()), Map.of(), 500_000, 100), equalTo(100L));
+    }
+
     /** A variable-width column counts its widest per-split width. */
     public void testExternalReaderRowBytesTakesWidestSplit() {
         SplitStats.Builder narrow = new SplitStats.Builder().rowCount(1000);

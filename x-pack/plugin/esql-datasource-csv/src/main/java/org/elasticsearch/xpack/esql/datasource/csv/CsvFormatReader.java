@@ -5305,6 +5305,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                             return null;
                         }
                         rowStartBytes = trackOffsets ? toLongArray(lineStartBytes) : null;
+                        trimScratchSlack();
                         page = convertLinesToPage(lines);
                     } finally {
                         releaseScratch();
@@ -5410,6 +5411,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         }
 
                         rowStartBytes = trackOffsets ? toLongArray(rowStartBytesList) : null;
+                        trimScratchSlack();
                         page = convertRowsToPage(rows);
                     } finally {
                         releaseScratch();
@@ -5445,6 +5447,18 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
                 }
                 batchScratchBytes += reserve;
+            }
+        }
+
+        /**
+         * Returns the unused part of the last chunk reservation before the batch is converted into blocks, so the slack is
+         * not held (and cannot make the blocks' own reservation fail) while the output is allocated.
+         */
+        private void trimScratchSlack() {
+            long slack = batchScratchBytes - batchScratchUsed;
+            if (slack > 0) {
+                blockFactory.breaker().addWithoutBreaking(-slack);
+                batchScratchBytes = batchScratchUsed;
             }
         }
 

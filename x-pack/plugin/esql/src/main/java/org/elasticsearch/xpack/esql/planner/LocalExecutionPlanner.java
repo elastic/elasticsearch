@@ -3170,8 +3170,10 @@ public class LocalExecutionPlanner {
         int schemaColumns
     ) {
         long width = 0;
+        boolean needsSampleFloor = false;
         for (Attribute column : columns) {
-            long columnBytes = widestColumnBytesPerRow(column.name(), stats, renames);
+            ColumnWidth measured = widestColumnBytesPerRow(column.name(), stats, renames);
+            long columnBytes = measured.widest();
             if (FIXED_WIDTH_TYPES.contains(column.dataType())) {
                 if (columnBytes >= 0 || sampleBytes <= 0 || sampleRows <= 0) {
                     width += Math.max(column.dataType().estimatedSize(), columnBytes);
@@ -3185,19 +3187,33 @@ public class LocalExecutionPlanner {
             }
             if (columnBytes >= 0) {
                 width += columnBytes;
-            } else if (sampleBytes > 0 && sampleRows > 0) {
-                return Math.ceilDiv(sampleBytes, sampleRows);
-            } else {
+            }
+            // A column no split measures, or only some do, needs the sample as well: it floors the width, so it never
+            // lowers what the measured columns and splits show.
+            if (columnBytes < 0 || measured.complete() == false) {
+                needsSampleFloor = true;
+            }
+        }
+        if (needsSampleFloor) {
+            if (sampleBytes <= 0 || sampleRows <= 0) {
                 return null;
             }
+            return Math.max(width, Math.ceilDiv(sampleBytes, sampleRows));
         }
         return width;
     }
 
-    /** The widest per-row size of {@code name} over {@code stats}, or {@code -1} when none of them knows it. */
-    private static long widestColumnBytesPerRow(String name, List<? extends SplitStats> stats, Map<String, String> renames) {
+    /** A column's widest per-row size over the splits that measure it, and whether every split with rows measures it. */
+    private record ColumnWidth(long widest, boolean complete) {}
+
+    /**
+     * The widest per-row size of {@code name} over {@code stats} ({@code -1} when none of them knows it), and whether every
+     * split that has rows reports it.
+     */
+    private static ColumnWidth widestColumnBytesPerRow(String name, List<? extends SplitStats> stats, Map<String, String> renames) {
         String physical = renames.getOrDefault(name, name);
         long widest = -1;
+        boolean complete = true;
         for (SplitStats splitStats : stats) {
             long rowCount = splitStats.rowCount();
             if (rowCount <= 0) {
@@ -3209,9 +3225,11 @@ public class LocalExecutionPlanner {
             }
             if (bytes >= 0) {
                 widest = Math.max(widest, Math.ceilDiv(bytes, rowCount));
+            } else {
+                complete = false;
             }
         }
-        return widest;
+        return new ColumnWidth(widest, complete);
     }
 
     private static long longValue(@Nullable Map<String, Object> map, String key) {

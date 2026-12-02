@@ -889,6 +889,7 @@ public class EsqlSession {
         // The time range of a WHERE ahead of METRICS_INFO and TS_INFO, which is read from the plan before it is analyzed
         final QueryTimeRangeExtractor.TimeRange infoCommandsTimeRange = MetricsInfoTimeRangeRewriter.queryTimeRange(
             plan,
+            flags.metricsInfoMaxTimeRange(),
             finalConfiguration,
             functionRegistry
         );

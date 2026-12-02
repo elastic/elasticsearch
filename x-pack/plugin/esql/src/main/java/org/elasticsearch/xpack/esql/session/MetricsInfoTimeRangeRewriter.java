@@ -51,8 +51,19 @@ final class MetricsInfoTimeRangeRewriter {
      * <p>
      * The range is read from the parsed plan, see {@link QueryTimeRangeExtractor}, which is why it is not found while capping
      * the analyzed plan. A query with more than one of these commands gets the range that covers what each of them asks for.
+     * <p>
+     * The range is only of use to {@link #capTimeRange}, so the plan is not looked at when {@code maxTimeRange} leaves the
+     * cap off.
      */
-    static TimeRange queryTimeRange(LogicalPlan parsed, Configuration configuration, EsqlFunctionRegistry functionRegistry) {
+    static TimeRange queryTimeRange(
+        LogicalPlan parsed,
+        TimeValue maxTimeRange,
+        Configuration configuration,
+        EsqlFunctionRegistry functionRegistry
+    ) {
+        if (isCapped(maxTimeRange) == false) {
+            return TimeRange.UNBOUNDED;
+        }
         TimeRange covering = null;
         for (LogicalPlan info : parsed.collect(MetricsInfoTimeRangeRewriter::isInfoCommand)) {
             // Only what sits below the command filters the data that it reads
@@ -79,10 +90,14 @@ final class MetricsInfoTimeRangeRewriter {
         TimeRange queryTimeRange,
         Instant now
     ) {
-        if (maxTimeRange.millis() <= 0 || plan.anyMatch(MetricsInfoTimeRangeRewriter::isInfoCommand) == false) {
+        if (isCapped(maxTimeRange) == false || plan.anyMatch(MetricsInfoTimeRangeRewriter::isInfoCommand) == false) {
             return plan;
         }
         return capTimeRange(plan, maxTimeRange, queryTimeRange.intersect(requestedRange(requestFilter, now)), now);
+    }
+
+    private static boolean isCapped(TimeValue maxTimeRange) {
+        return maxTimeRange.millis() > 0;
     }
 
     private static boolean isInfoCommand(LogicalPlan plan) {

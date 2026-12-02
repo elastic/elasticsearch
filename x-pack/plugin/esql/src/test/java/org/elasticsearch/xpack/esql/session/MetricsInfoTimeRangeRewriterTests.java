@@ -33,6 +33,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     private static final Instant NOW = Instant.parse("2026-10-29T12:00:00Z");
@@ -53,6 +54,12 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
             LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
             assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, TimeValue.MINUS_ONE, WIDE_RANGE, TimeRange.UNBOUNDED, NOW));
             assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, TimeValue.ZERO, WIDE_RANGE, TimeRange.UNBOUNDED, NOW));
+
+            // No cap has no use for the time range of the query, which is then not read from it
+            String query = "TS k8s | WHERE @timestamp >= \"2024-05-10T00:00:00Z\" AND @timestamp <= \"2024-05-10T05:00:00Z\" | " + command;
+            assertThat(queryTimeRange(query, TimeValue.MINUS_ONE), equalTo(TimeRange.UNBOUNDED));
+            assertThat(queryTimeRange(query, TimeValue.ZERO), equalTo(TimeRange.UNBOUNDED));
+            assertThat(queryTimeRange(query, CAP), not(equalTo(TimeRange.UNBOUNDED)));
         }
     }
 
@@ -400,7 +407,16 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
      * The time range that the query asks for with a {@code WHERE}, which the session reads from the parsed plan.
      */
     private static TimeRange queryTimeRange(String query) {
-        return MetricsInfoTimeRangeRewriter.queryTimeRange(TEST_PARSER.parseQuery(query), TEST_CFG, new EsqlFunctionRegistry());
+        return queryTimeRange(query, CAP);
+    }
+
+    private static TimeRange queryTimeRange(String query, TimeValue maxTimeRange) {
+        return MetricsInfoTimeRangeRewriter.queryTimeRange(
+            TEST_PARSER.parseQuery(query),
+            maxTimeRange,
+            TEST_CFG,
+            new EsqlFunctionRegistry()
+        );
     }
 
     private static LogicalPlan cap(LogicalPlan analyzed, String query, QueryBuilder requestFilter) {

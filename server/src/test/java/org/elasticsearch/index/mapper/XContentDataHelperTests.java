@@ -351,7 +351,8 @@ public class XContentDataHelperTests extends ESTestCase {
 
     /**
      * Whether a part is parsed depends on how it was stored, not on what it holds: a single scalar that a mapper stored as XContent, as
-     * {@link XContentDataHelper#encodeXContentBuilder} does for a value that it keeps whole, is parsed, so the configuration is made for it.
+     * {@link XContentDataHelper#encodeXContentBuilder} does for a value that it keeps whole, is parsed, so the configuration is made
+     * for it.
      */
     public void testWriteMergedMakesTheParserConfigurationForAScalarStoredAsXContent() throws IOException {
         String scalar = randomAlphaOfLength(5);

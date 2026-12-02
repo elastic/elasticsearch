@@ -116,23 +116,13 @@ public final class SumIntAggregatorFunction implements AggregatorFunction {
     if (vVector.getClass() == IntArrayVector.class) {
       IntArrayVector specialized = (IntArrayVector) vVector;
       state.seen(true);
-      for (int valuesPosition = 0; valuesPosition < specialized.getPositionCount(); valuesPosition++) {
-        int vValue = specialized.getInt(valuesPosition);
-        state.longValue(SumIntAggregator.combine(state.longValue(), vValue));
-      }
+      state.longValue(SumIntAggregator.combineBulk(state.longValue(), specialized));
       return;
     }
     if (vVector.getClass() == IntArrowBufVector.class) {
       IntArrowBufVector specialized = (IntArrowBufVector) vVector;
-      MemorySegment bulkSegment = specialized.valuesSegment();
-      int bulkCount = specialized.getPositionCount();
-      long bulkAcc = state.longValue();
-      for (int p = 0; p < bulkCount; p++) {
-        int vValue = bulkSegment.getAtIndex(ValueLayout.JAVA_INT_UNALIGNED, p);
-        bulkAcc = SumIntAggregator.combine(bulkAcc, vValue);
-      }
-      state.longValue(bulkAcc);
       state.seen(true);
+      state.longValue(SumIntAggregator.combineBulk(state.longValue(), specialized.valuesSegment(), specialized.getPositionCount()));
       return;
     }
     if (vVector.getClass() == Int16ArrowBufVector.class) {

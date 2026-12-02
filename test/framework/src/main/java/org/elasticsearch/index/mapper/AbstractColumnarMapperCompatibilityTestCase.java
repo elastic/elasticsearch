@@ -382,7 +382,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             + scenario.name()
                             + "]: ShardBatchMapper.resolveMappers refused this mapping and schema, so production would fall back to the "
                             + "row path for it; test data must only include batches the batch path accepts. "
-                            + describeRefusal(mappingLookup, indexSettings, escfBatch.schema())
+                            + describeRefusal(mappingLookup, indexSettings, escfBatch)
                     );
                 }
                 // Drive every metadata mapper through its columnar hooks, mirroring the preParse-all / postParse-all ordering of the
@@ -663,7 +663,8 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
      * Best-effort explanation of why {@code resolveMappers} refused a batch, which it reports only at DEBUG level: names the metadata
      * mappers, field mappers and unresolved leaves that block the batch path. Empty-handed, it points at the debug log instead.
      */
-    private static String describeRefusal(MappingLookup mappingLookup, IndexSettings indexSettings, SourceSchema schema) {
+    private static String describeRefusal(MappingLookup mappingLookup, IndexSettings indexSettings, EscfBatch batch) {
+        final SourceSchema schema = batch.schema();
         final List<String> causes = new ArrayList<>();
         for (MetadataFieldMapper m : mappingLookup.getMapping().getSortedMetadataMappers()) {
             if (m.supportsColumnarMetadataParse(indexSettings) == false) {
@@ -672,6 +673,10 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         }
         final Map<FieldMapper, Set<String>> groupKeys = new LinkedHashMap<>();
         for (int c = 0; c < schema.leafCount(); c++) {
+            // resolveMappers does not look at a column without values, so it is not a cause.
+            if (batch.column(c).hasPresentDoc() == false) {
+                continue;
+            }
             final String path = schema.getFullPath(c);
             final Mapper mapper = mappingLookup.getMapper(path);
             if (mapper instanceof FieldMapper fm) {

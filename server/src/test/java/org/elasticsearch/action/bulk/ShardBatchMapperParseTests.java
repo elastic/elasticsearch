@@ -1193,6 +1193,42 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
         }
     }
 
+    public void testRequiredFieldOnlyInDocsOfOtherShardIsIgnoredInEachChunk() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean", "nullability": false, "on_failure": "ignore" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(2, 6)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", true, "g", "other"))) {
+                final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+                    batch,
+                    shard.mapperService().mappingLookup(),
+                    shard.indexSettings()
+                );
+                assertNotNull("the batch must resolve", resolution);
+                final FieldMapper[] absent = resolution.absentRequiredFields();
+                assertEquals(1, absent.length);
+                assertEquals("f", absent[0].fullPath());
+
+                final int split = randomIntBetween(1, items.length - 1);
+                assertEquals(Collections.nCopies(split, Set.of("f")), ignoredFieldsPerDoc(mapChunk(shard, items, batch, 0, split)));
+                assertEquals(
+                    Collections.nCopies(items.length - split, Set.of("f")),
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, split, items.length))
+                );
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
     public void testGroupKeysOnlyInDocsOfOtherShardStayColumnar() throws IOException {
         final String mapping = """
             {

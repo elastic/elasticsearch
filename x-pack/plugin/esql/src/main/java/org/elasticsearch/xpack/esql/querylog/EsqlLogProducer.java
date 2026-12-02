@@ -7,15 +7,18 @@
 
 package org.elasticsearch.xpack.esql.querylog;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.Map;
@@ -39,9 +42,13 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
     public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.to";
 
     @Override
-    public Optional<ESLogMessage> produce(EsqlCaptureContext context, ActionLoggingFields additionalFields) {
+    public Optional<ESLogMessage> produce(
+        EsqlCaptureContext context,
+        ActionLoggingFields additionalFields,
+        ToXContent.Params formatParams
+    ) {
         ESLogMessage msg = produceCommon(context, QueryLogging.ES_QUERY_FIELDS_PREFIX, additionalFields);
-        msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery())
+        msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams))
             .field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
         context.getRequestedTimeRange().ifPresent(range -> {
@@ -61,19 +68,12 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                 }
             }
         });
-        context.getResolvedSettings().ifPresent(settings -> {
-            for (QuerySettingDef<?> def : QuerySettings.all()) {
-                Object value = def.get(settings);
-                if (value != null) {
-                    msg.field(SETTINGS_PREFIX + def.name(), value.toString());
-                }
-            }
-        });
+        context.getResolvedSettings().ifPresent(settings -> addSettingsFields(msg, settings, Build.current().isSnapshot()));
         var viewSettings = ViewQuerySettings.logValues(context.getViewSettings());
         if (viewSettings.isEmpty() == false) {
             msg.field(VIEW_SETTINGS_FIELD, viewSettings);
         }
-        context.getFilter().ifPresent(filter -> msg.field(QueryLogging.QUERY_FIELD_FILTER, filter));
+        context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.QUERY_FIELD_FILTER, filter));
 
         var namedParams = context.namedParams();
         if (namedParams.isEmpty()) {
@@ -113,5 +113,21 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                 .forEach((status, count) -> msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + status, count));
         }
         return Optional.of(msg);
+    }
+
+    /**
+     * @param isSnapshot whether this is a snapshot build: a snapshot-only setting doesn't exist on a release build, so its default
+     *                   is not logged there
+     */
+    static void addSettingsFields(ESLogMessage msg, ResolvedSettings settings, boolean isSnapshot) {
+        for (QuerySettingDef<?> def : QuerySettings.all()) {
+            if (def.snapshotOnly() && isSnapshot == false) {
+                continue;
+            }
+            Object value = def.get(settings);
+            if (value != null) {
+                msg.field(SETTINGS_PREFIX + def.name(), value.toString());
+            }
+        }
     }
 }

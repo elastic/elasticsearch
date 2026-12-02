@@ -16,6 +16,7 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.gpu.CuVSGPUSupport;
@@ -35,6 +36,7 @@ import static org.elasticsearch.gpu.codec.ES92GpuHnswVectorsFormat.DEFAULT_MAX_C
  * Requires a GPU — skipped on non-GPU nodes.
  */
 @RunWith(ESRandomizedRunner.class)
+@LuceneTestCase.SuppressReproduceLine
 public class ES92GpuHnswMixedPathTests extends BaseKnnVectorsFormatTestCase {
 
     static {

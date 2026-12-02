@@ -204,61 +204,6 @@ public class SearchExecutionContext extends QueryRewriteContext {
             client,
             searcher,
             nowInMillis,
-            clusterAlias,
-            indexNameMatcher,
-            allowExpensiveQueries,
-            valuesSourceRegistry,
-            runtimeMappings,
-            requestSize,
-            mapperMetrics,
-            shardSearchStats,
-            null
-        );
-    }
-
-    /**
-     * @param circuitBreaker the breaker that {@link #addCircuitBreakerMemory} charges, or {@code null} to account for nothing
-     */
-    public SearchExecutionContext(
-        int shardId,
-        int shardRequestIndex,
-        IndexSettings indexSettings,
-        BitsetFilterCache bitsetFilterCache,
-        BiFunction<MappedFieldType, FieldDataContext, IndexFieldData<?>> indexFieldDataLookup,
-        MapperService mapperService,
-        MappingLookup mappingLookup,
-        SimilarityService similarityService,
-        ScriptCompiler scriptService,
-        XContentParserConfiguration parserConfiguration,
-        NamedWriteableRegistry namedWriteableRegistry,
-        Client client,
-        IndexSearcher searcher,
-        LongSupplier nowInMillis,
-        String clusterAlias,
-        Predicate<String> indexNameMatcher,
-        BooleanSupplier allowExpensiveQueries,
-        ValuesSourceRegistry valuesSourceRegistry,
-        Map<String, Object> runtimeMappings,
-        Integer requestSize,
-        MapperMetrics mapperMetrics,
-        ShardSearchStats shardSearchStats,
-        @Nullable CircuitBreaker circuitBreaker
-    ) {
-        this(
-            shardId,
-            shardRequestIndex,
-            indexSettings,
-            bitsetFilterCache,
-            indexFieldDataLookup,
-            mapperService,
-            mappingLookup,
-            similarityService,
-            scriptService,
-            parserConfiguration,
-            namedWriteableRegistry,
-            client,
-            searcher,
-            nowInMillis,
             indexNameMatcher,
             clusterAlias,
             new Index(
@@ -271,7 +216,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
             requestSize,
             mapperMetrics,
             shardSearchStats,
-            circuitBreaker
+            null
         );
     }
 

@@ -72,8 +72,8 @@ public final class RuntimeSearch {
     /**
      * Budget in bytes for the automata that {@link #prebuildFuzzyAutomata} keeps for one compiled query. The filter
      * and the score evaluator of a {@code match} each compile their own query, so each has its own budget. The
-     * automata live as long as the query runs and are only charged to the circuit breaker once the query's first
-     * evaluator is created, so the budget is small relative to the heap. It still fits 32 distinct 20-character
+     * automata live as long as the query runs and are only charged to the circuit breaker once an evaluator of the
+     * query evaluates its first page, so the budget is small relative to the heap. It still fits 32 distinct 20-character
      * terms at {@code fuzziness: AUTO} (two edits, about 360 KB of automata each) with room to spare.
      */
     static final long PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES = ByteSizeValue.ofMb(16).getBytes();
@@ -231,10 +231,7 @@ public final class RuntimeSearch {
      * prebuilt, see {@link #prebuildFuzzyAutomata}.
      */
     static CompiledQuery compileQuery(org.elasticsearch.xpack.esql.core.querydsl.query.Query query, NamedAnalyzer namedAnalyzer) {
-        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.createRecordingQueryMemory(
-            List.of(CONTENT_FIELD),
-            namedAnalyzer
-        );
+        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.create(List.of(CONTENT_FIELD), namedAnalyzer);
         Query luceneQuery;
         try {
             luceneQuery = query.toQueryBuilder().toQuery(context);
@@ -249,8 +246,9 @@ public final class RuntimeSearch {
      * A compiled Lucene query and the bytes to charge the circuit breaker for holding it.
      *
      * @param ramBytes what building the query charged the {@link RuntimeSearchExecutionContext}, which is what
-     *                 {@code _search} charges for the same query, plus the bytes by which prebuilt fuzzy automata
-     *                 exceed the estimate included in that charge
+     *                 {@code _search} charges for the same query on an index of unknown segment count, plus the bytes
+     *                 by which prebuilt fuzzy automata exceed the estimate included in that charge. It is at least the
+     *                 {@link PrebuiltFuzzyQuery#ramBytesUsed} of the query's prebuilt clauses.
      */
     record CompiledQuery(Query query, long ramBytes) {}
 

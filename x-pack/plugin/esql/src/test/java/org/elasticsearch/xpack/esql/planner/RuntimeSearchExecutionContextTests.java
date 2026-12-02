@@ -17,7 +17,6 @@ import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
-import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.analysis.AnalyzerScope;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
@@ -53,18 +52,12 @@ public class RuntimeSearchExecutionContextTests extends ESTestCase {
     }
 
     /**
-     * A recording context has no request breaker to charge, so it records what building a query charges for its caller
-     * to account for. The other contexts record nothing.
+     * The context has no request breaker to charge, so it records what building a query charges for its caller to
+     * account for.
      */
     public void testRecordsQueryConstructionMemory() throws IOException {
-        RuntimeSearchExecutionContext plain = RuntimeSearchExecutionContext.create(TITLE_BODY);
-        new MatchQueryBuilder("title", "brwon").fuzziness(Fuzziness.ONE).toQuery(plain);
-        assertEquals(0, plain.getQueryConstructionMemoryUsed());
-
-        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.createRecordingQueryMemory(
-            TITLE_BODY,
-            Lucene.STANDARD_ANALYZER
-        );
+        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.create(TITLE_BODY);
+        assertNull(context.getCircuitBreaker());
         assertEquals(0, context.getQueryConstructionMemoryUsed());
 
         FuzzyQuery fuzzy = asInstanceOf(
@@ -72,6 +65,9 @@ public class RuntimeSearchExecutionContextTests extends ESTestCase {
             new MatchQueryBuilder("title", "brwon").fuzziness(Fuzziness.ONE).toQuery(context)
         );
         assertEquals(FuzzyQueries.estimateBytes(fuzzy), context.getQueryConstructionMemoryUsed());
+
+        context.releaseQueryConstructionMemory();
+        assertEquals(0, context.getQueryConstructionMemoryUsed());
     }
 
     public void testMatchBuildsTermsOnSyntheticField() {

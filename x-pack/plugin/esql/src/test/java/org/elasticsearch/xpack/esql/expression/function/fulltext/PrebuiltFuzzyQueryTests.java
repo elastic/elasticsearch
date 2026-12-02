@@ -58,6 +58,7 @@ import java.util.stream.Collectors;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -297,6 +298,37 @@ public class PrebuiltFuzzyQueryTests extends ESTestCase {
         List<FuzzyQuery> leaves = fuzzyLeaves(compiled);
         assertEquals(2, leaves.size());
         assertThat(leaves, everyItem(instanceOf(PrebuiltFuzzyQuery.class)));
+    }
+
+    /**
+     * The bytes {@link RuntimeSearch#compileQuery} reports for the circuit breaker cover the automata the compiled
+     * query holds, whatever the terms, the prefix and the number of repeated words.
+     */
+    public void testCompiledQueryBytesCoverPrebuiltAutomata() {
+        for (int i = 0; i < 20; i++) {
+            List<String> words = new ArrayList<>(randomList(1, 6, () -> randomWord(ASCII_ALPHABET, between(3, 40))));
+            if (randomBoolean()) {
+                words.add(words.get(0));
+            }
+            Map<String, Object> options = new HashMap<>();
+            options.put("fuzziness", randomFrom("1", "2", "AUTO"));
+            if (randomBoolean()) {
+                options.put("prefix_length", between(1, 3));
+            }
+            RuntimeSearch.CompiledQuery compiled = RuntimeSearch.compileQuery(
+                new MatchQuery(Source.EMPTY, RuntimeSearch.CONTENT_FIELD, String.join(" ", words), options),
+                Lucene.STANDARD_ANALYZER
+            );
+            Set<FuzzyQuery> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
+            distinct.addAll(fuzzyLeaves(compiled.query()));
+            long held = 0;
+            for (FuzzyQuery fuzzy : distinct) {
+                if (fuzzy instanceof PrebuiltFuzzyQuery prebuilt) {
+                    held += prebuilt.ramBytesUsed();
+                }
+            }
+            assertThat(words.toString(), compiled.ramBytes(), greaterThanOrEqualTo(held));
+        }
     }
 
     /**

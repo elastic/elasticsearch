@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.planner;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -38,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
@@ -50,10 +50,10 @@ import java.util.stream.Collectors;
  * match-none query rather than failing; implicit HIGHLIGHT queries borrowed from an upstream WHERE use this. Direct
  * {@link #getFieldType} lookups return {@code null} for unmapped names, as required by the base contract.
  *
- * <p>No request breaker exists where these contexts are created. A context from {@link #createRecordingQueryMemory}
- * records the bytes that building a query charges instead: {@link #getQueryConstructionMemoryUsed} returns them, and
- * the caller that keeps the query charges a real breaker for as long as it holds the query. The other contexts account
- * for nothing.
+ * <p>No request breaker exists where these contexts are created, and {@link #getCircuitBreaker} returns {@code null}.
+ * The context records the bytes that building a query charges through {@link #addCircuitBreakerMemory} instead:
+ * {@link #getQueryConstructionMemoryUsed} returns them, and a caller that keeps the query charges a real breaker for as
+ * long as it holds the query.
  */
 public final class RuntimeSearchExecutionContext extends SearchExecutionContext {
 
@@ -71,6 +71,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
     private final Map<String, MappedFieldType> fields;
     private final IndexAnalyzers indexAnalyzers;
     private final boolean lenientFields;
+    private final AtomicLong queryConstructionMemory = new AtomicLong();
 
     public static RuntimeSearchExecutionContext create(List<String> fieldNames) {
         return create(fieldNames, Lucene.STANDARD_ANALYZER);
@@ -78,19 +79,6 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
 
     public static RuntimeSearchExecutionContext create(List<String> fieldNames, NamedAnalyzer searchAnalyzer) {
         return create(fieldNames, searchAnalyzer, false);
-    }
-
-    /**
-     * Like {@link #create(List, NamedAnalyzer)}, and {@link #getQueryConstructionMemoryUsed} returns the bytes that
-     * building queries with the context charged. A context with a breaker builds regexp and wildcard clauses as
-     * different query classes, which is why recording is not the default.
-     */
-    public static RuntimeSearchExecutionContext createRecordingQueryMemory(List<String> fieldNames, NamedAnalyzer searchAnalyzer) {
-        Map<String, NamedAnalyzer> fieldAnalyzers = new LinkedHashMap<>();
-        for (String name : fieldNames) {
-            fieldAnalyzers.put(name, searchAnalyzer);
-        }
-        return create(fieldAnalyzers, Map.of(), false, true);
     }
 
     /**
@@ -121,15 +109,6 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         Map<String, NamedAnalyzer> extraAnalyzers,
         boolean lenientFields
     ) {
-        return create(fieldAnalyzers, extraAnalyzers, lenientFields, false);
-    }
-
-    private static RuntimeSearchExecutionContext create(
-        Map<String, NamedAnalyzer> fieldAnalyzers,
-        Map<String, NamedAnalyzer> extraAnalyzers,
-        boolean lenientFields,
-        boolean recordQueryMemory
-    ) {
         Map<String, MappedFieldType> fields = new LinkedHashMap<>();
         Map<String, NamedAnalyzer> analyzers = new LinkedHashMap<>();
         fieldAnalyzers.forEach((name, analyzer) -> {
@@ -143,7 +122,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         if (fieldAnalyzers.isEmpty() == false) {
             analyzers.putIfAbsent(DEFAULT_ANALYZER_KEY, fieldAnalyzers.values().iterator().next());
         }
-        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields, recordQueryMemory);
+        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields);
     }
 
     private static IndexSettings syntheticIndexSettings() {
@@ -158,12 +137,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         return new IndexSettings(meta, Settings.EMPTY);
     }
 
-    private RuntimeSearchExecutionContext(
-        Map<String, MappedFieldType> fields,
-        IndexAnalyzers indexAnalyzers,
-        boolean lenientFields,
-        boolean recordQueryMemory
-    ) {
+    private RuntimeSearchExecutionContext(Map<String, MappedFieldType> fields, IndexAnalyzers indexAnalyzers, boolean lenientFields) {
         super(
             0,                              // shardId
             0,                              // shardRequestIndex
@@ -186,13 +160,37 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
             Map.of(),                       // runtimeMappings
             null,                           // requestSize
             MapperMetrics.NOOP,
-            SHARD_SEARCH_STATS,
-            // never trips; with a breaker present, the context records what addCircuitBreakerMemory is given
-            recordQueryMemory ? new NoopCircuitBreaker("esql_runtime_search") : null
+            SHARD_SEARCH_STATS
         );
         this.fields = fields;
         this.indexAnalyzers = indexAnalyzers;
         this.lenientFields = lenientFields;
+    }
+
+    @Override
+    public void addCircuitBreakerMemory(long bytes, String label) {
+        addCircuitBreakerMemory(bytes, 0L, label);
+    }
+
+    @Override
+    public void addCircuitBreakerMemory(long bytes, long heldBreakerBytes, String label) {
+        queryConstructionMemory.addAndGet(bytes - Math.max(heldBreakerBytes, 0L));
+    }
+
+    @Override
+    public long getQueryConstructionMemoryUsed() {
+        return queryConstructionMemory.get();
+    }
+
+    @Override
+    public void releaseQueryConstructionMemory(long bytes, String label) {
+        queryConstructionMemory.addAndGet(-bytes);
+    }
+
+    @Override
+    public void releaseQueryConstructionMemory() {
+        clearQueryConstructionState();
+        queryConstructionMemory.set(0);
     }
 
     @Override

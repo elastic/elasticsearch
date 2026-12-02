@@ -23,8 +23,8 @@ import java.util.EnumSet;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 
 /**
- * Captures the analyzed and logically optimized plans of {@code LEFT OUTER JOIN} on a subquery. The optimized plan has the
- * {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with.
+ * Captures the analyzed and logically optimized plans of {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery. The optimized
+ * plan has the {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with.
  */
 public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase {
 
@@ -367,5 +367,83 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      */
     public void testJoinBelowInlineStatsSendsOnlyColumnsReadAfterIt() {
         runGoldenTest(JOIN_LANGUAGES + "| INLINE STATS c = COUNT(*) BY language_name | KEEP emp_no, c", STAGES);
+    }
+
+    // -- INNER JOIN --
+
+    public void testInnerJoinIsReplacedWithInnerHashJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """, STAGES);
+    }
+
+    /**
+     * A left row that a filter rejects can't be in the join's output, so the filter is pushed below the join, as for
+     * {@code LEFT OUTER JOIN}.
+     */
+    public void testFilterOnLeftColumnIsPushedBelowInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE emp_no > 10
+            """, STAGES);
+    }
+
+    /**
+     * Pushed below the join, a full-text function on a left column reaches the data nodes.
+     */
+    public void testFullTextFunctionOnLeftColumnIsPushedBelowInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(first_name, "Anna")
+            """, STAGES);
+    }
+
+    /**
+     * Unlike for {@code LEFT OUTER JOIN}, a {@code LIMIT} after the join is not copied to the left side: the join drops the left
+     * rows without a match, so the first rows of the left side may not be enough.
+     */
+    public void testLimitIsNotPushedBelowInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * Since the {@code LIMIT} is not copied below the join, a {@code SORT} before the join would stay unbounded. It is moved above the
+     * join, as for {@code INLINE STATS}, and becomes a {@code TopN} with the {@code LIMIT}.
+     */
+    public void testSortBeforeInnerJoinIsMovedAboveIt() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | SORT emp_no
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * The subquery's {@code language_name} replaces the left one that the {@code SORT} reads, so the sort moves above the join on a
+     * copy of the left column, which is dropped after it.
+     */
+    public void testSortOnColumnShadowedBySubqueryIsMovedAboveInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages, language_name = first_name
+            | SORT language_name
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            | LIMIT 10
+            """, STAGES);
     }
 }

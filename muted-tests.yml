@@ -706,3 +706,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testSurrogateHasFilter {TestCase=<-1.7976931348623157E308 doubles>, <positive int>, asc, <short alpha KEYWORDs>}
   issue: https://github.com/elastic/elasticsearch/issues/168299
+- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFold {TestCase=<long unicode TEXTs>, <positive int>, desc, <long unicode KEYWORDs>}
+  issue: https://github.com/elastic/elasticsearch/issues/168301

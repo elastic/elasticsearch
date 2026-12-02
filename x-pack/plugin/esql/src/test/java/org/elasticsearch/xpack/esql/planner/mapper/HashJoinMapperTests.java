@@ -94,6 +94,20 @@ public class HashJoinMapperTests extends ESTestCase {
         assertThat(join.addedFields().stream().anyMatch(a -> a.name().startsWith(JOIN_MARKER_PREFIX)), equalTo(true));
     }
 
+    public void testInnerJoinFiltersOnMarker() {
+        HashJoin hashJoin = hashJoin(HashJoin.Kind.ESQL_INNER_JOIN, new long[] { 10, 20 }, new long[] { 100, 200 });
+        PhysicalPlan physical = new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));
+
+        ProjectExec project = as(physical, ProjectExec.class);
+        FilterExec matched = as(project.child(), FilterExec.class);
+        IsNotNull isNotNull = as(matched.condition(), IsNotNull.class);
+        HashJoinExec join = as(matched.child(), HashJoinExec.class);
+        Attribute marker = as(isNotNull.field(), Attribute.class);
+        assertThat(marker.name(), startsWith(JOIN_MARKER_PREFIX));
+        assertThat(join.addedFields(), hasItem(sameInstance(marker)));
+        assertThat(join.repeatedKeys(), equalTo(true));
+    }
+
     public void testMapsRepeatedKeysToHashJoinExec() {
         HashJoin template = hashJoin(HashJoin.Kind.PROMQL_MANY_TO_ONE, new long[] { 10, 10 }, new long[] { 100, 200 });
         // An INNER PromQL join filters out the probe rows that matched nothing.

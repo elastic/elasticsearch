@@ -21,8 +21,7 @@ import java.util.TreeSet;
  * Persistent record of the shards whose downsampling has completed successfully.
  * <p>
  * The persistent task of a shard is removed from the cluster state when it completes, so afterwards nothing distinguishes a completed
- * shard from one that never ran. Without this record a later downsample request for the same target index would downsample the shard
- * again.
+ * shard from one that never ran.
  */
 final class DownsampleCompletedShards {
 

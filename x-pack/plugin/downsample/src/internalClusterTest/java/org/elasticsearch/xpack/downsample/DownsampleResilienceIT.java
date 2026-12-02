@@ -212,9 +212,8 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
     }
 
     /**
-     * A start request that was already in flight when a shard completed lands after the shard completed, for instance when a
-     * coordinator read the cluster state just before the shard completed. Every shard but one has completed, and the start request
-     * is sent for one of the completed shards.
+     * A start request that missed that the shard completed will send  request to start a completed shard. For instance when a
+     * coordinator read the cluster state just before the shard completed.
      * Expected: the new task completes right away without downsampling the shard again, and the downsample index is still complete.
      */
     public void testStartRequestAfterShardCompleted() throws Exception {

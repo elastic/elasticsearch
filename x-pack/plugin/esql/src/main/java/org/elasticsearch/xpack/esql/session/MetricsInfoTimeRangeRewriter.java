@@ -109,9 +109,13 @@ final class MetricsInfoTimeRangeRewriter {
     /**
      * Reads {@code [max(t1, t2 - cap), t2]} of a requested range {@code [t1, t2]}. A range with no end is taken to end now, and
      * one with no start to go back further than the cap.
+     * <p>
+     * So is a range that ends later than now, such as this week or {@code now+2h}: the cap is counted back from now, and
+     * the range still ends where it was asked to. Counted back from an end that is days ahead, the cap would only leave time
+     * that has no data yet.
      */
     private static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, TimeRange requested, Instant now) {
-        long end = requested.to() == null ? now.toEpochMilli() : requested.to();
+        long end = requested.to() == null ? now.toEpochMilli() : Math.min(requested.to(), now.toEpochMilli());
         long fromMillis = end > maxTimeRange.millis() ? end - maxTimeRange.millis() : 0;
         if (requested.from() != null && fromMillis <= requested.from()) {
             return plan;

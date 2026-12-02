@@ -90,13 +90,13 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     }
 
     /**
-     * The range query rounds {@code lte} up, so {@code "lte": "2026-10-29"} ends at the end of that day. Reading it as the start of the
+     * The range query rounds {@code lte} up, so {@code "lte": "2026-10-28"} ends at the end of that day. Reading it as the start of the
      * day would make the range look empty, and so within the cap, although it covers a whole day.
      */
     public void testDateOnlyUpperBoundEndsAtTheEndOfTheDay() {
         LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
-        QueryBuilder requested = QueryBuilders.rangeQuery("@timestamp").gte("2026-10-29").lte("2026-10-29");
-        Instant endOfDay = Instant.parse("2026-10-29T23:59:59.999Z");
+        QueryBuilder requested = QueryBuilders.rangeQuery("@timestamp").gte("2026-10-28").lte("2026-10-28");
+        Instant endOfDay = Instant.parse("2026-10-28T23:59:59.999Z");
         assertLimitedFrom(
             endOfDay.minus(1, ChronoUnit.HOURS),
             MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, TimeRange.UNBOUNDED, NOW)
@@ -110,11 +110,11 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     public void testRangeWithTimeZone() {
         LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
         QueryBuilder requested = QueryBuilders.rangeQuery("@timestamp")
-            .gte("2026-10-28T00:00:00")
-            .lte("2026-10-29T22:00:00")
+            .gte("2026-10-27T00:00:00")
+            .lte("2026-10-28T22:00:00")
             .timeZone("+01:00");
-        // the range ends with the second that starts at 2026-10-29T21:00:00Z
-        Instant from = Instant.parse("2026-10-29T20:00:00.999Z");
+        // the range ends with the second that starts at 2026-10-28T21:00:00Z
+        Instant from = Instant.parse("2026-10-28T20:00:00.999Z");
         assertLimitedFrom(from, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, TimeRange.UNBOUNDED, NOW));
         assertWarnings(WARNING);
 
@@ -156,6 +156,48 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
             .filter(range(Instant.parse("2024-05-10T00:00:00Z"), Instant.parse("2024-05-10T00:30:00Z")))
             .filter(QueryBuilders.rangeQuery("@timestamp").lte("10/05/2024").timeZone("+01:00"));
         assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, withUnreadableClause, TimeRange.UNBOUNDED, NOW));
+    }
+
+    /**
+     * A start that is later than the end by more than that is no range to go by. The filter either matches nothing, or its
+     * dates are in a format of the mapping and were misread: here the end is a {@code basic_date}, read as milliseconds.
+     * Taking the range to be empty, and so within the cap, would leave a month uncapped.
+     */
+    public void testRequestFilterWithStartAfterEndIsNoRange() {
+        LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
+        QueryBuilder misread = QueryBuilders.rangeQuery("@timestamp").gte("2026-10-01").lte("20261029");
+        assertLimitedFrom(
+            NOW.minus(1, ChronoUnit.HOURS),
+            MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, misread, TimeRange.UNBOUNDED, NOW)
+        );
+        assertWarnings(WARNING);
+    }
+
+    /**
+     * The cap of a range that ends later than now is counted back from now. Counted back from the end of a week that has
+     * days to go, or from {@code now+2h}, it would leave only time that has no data yet.
+     */
+    public void testRangeThatEndsLaterThanNowIsCappedFromNow() {
+        Instant anHourAgo = NOW.minus(1, ChronoUnit.HOURS);
+        for (String command : INFO_COMMANDS) {
+            LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
+            QueryBuilder thisWeek = range(NOW.minus(3, ChronoUnit.DAYS), NOW.plus(4, ChronoUnit.DAYS));
+            assertLimitedFrom(anHourAgo, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, thisWeek, TimeRange.UNBOUNDED, NOW));
+            assertWarnings(WARNING);
+
+            QueryBuilder aheadOfNow = QueryBuilders.rangeQuery("@timestamp").gte("now-1d").lte("now+2h");
+            assertLimitedFrom(anHourAgo, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, aheadOfNow, TimeRange.UNBOUNDED, NOW));
+            assertWarnings(WARNING);
+
+            // A range within the cap before now is kept, however far ahead it ends
+            QueryBuilder recent = range(NOW.minus(30, ChronoUnit.MINUTES), NOW.plus(4, ChronoUnit.DAYS));
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, recent, TimeRange.UNBOUNDED, NOW));
+        }
+
+        String query = "TS k8s | WHERE @timestamp >= \"2026-10-26T00:00:00Z\" AND @timestamp <= \"2026-11-02T00:00:00Z\" | METRICS_INFO";
+        LogicalPlan plan = analyze(k8s(), query);
+        assertLimitedFrom(anHourAgo, cap(plan, query, null));
+        assertWarnings(WARNING);
     }
 
     /**

@@ -17,6 +17,7 @@ import org.elasticsearch.index.query.RangeQueryBuilder;
 
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.core.expression.MetadataAttribute.TIMESTAMP_FIELD;
@@ -72,9 +73,10 @@ public final class QueryDslTimestampBoundsExtractor {
      * set, rather than no bounds at all.
      * <p>
      * For the same reason this keeps what it can read. A clause whose dates cannot be parsed, such as dates in a format that
-     * only the mapping of the field knows, is left out, and the other clauses still count. The bounds are also returned when
-     * the start is after the end: the two may still be the same value at the resolution of the field, and if they are not,
-     * the filter matches nothing whatever the caller makes of them.
+     * only the mapping of the field knows, is left out, and the other clauses still count. A start that is after the end
+     * only counts as such from the next millisecond on: within a millisecond the two are the same value for a {@code date}
+     * field. There are no bounds if it is later than that, as for {@link TimestampBounds}. The filter then either matches
+     * nothing or was misread, as dates in a format of the mapping can be.
      */
     @Nullable
     public static OpenTimestampBounds extractOpenTimestampBounds(
@@ -248,8 +250,11 @@ public final class QueryDslTimestampBoundsExtractor {
 
         @Nullable
         OpenTimestampBounds buildOpen() {
-            // Unlike build(), neither a clause that could not be read nor a start after the end discards the bounds
+            // Unlike build(), a clause that could not be read does not discard the bounds of the others
             if (start == null && end == null) {
+                return null;
+            }
+            if (start != null && end != null && start.truncatedTo(ChronoUnit.MILLIS).isAfter(end.truncatedTo(ChronoUnit.MILLIS))) {
                 return null;
             }
             return new OpenTimestampBounds(start, end);

@@ -292,14 +292,20 @@ public class QueryDslTimestampBoundsExtractorTests extends ESTestCase {
             nullValue()
         );
 
-        // A start after the end is returned as it is, for the caller to compare at the resolution of the field
+        // A start after the end is no bounds, unless the two are within the millisecond that a date field holds them as
         var inverted = new BoolQueryBuilder().filter(new RangeQueryBuilder("@timestamp").gte(end.toEpochMilli()))
             .filter(new RangeQueryBuilder("@timestamp").lte(start.toEpochMilli()));
-        assertThat(
-            QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY),
-            equalTo(new OpenTimestampBounds(end, start))
+        assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY), nullValue());
+        var sameMillisecond = new RangeQueryBuilder("@timestamp").gte("2025-01-01T00:00:00.000900Z").lte("2025-01-01T00:00:00.000100Z");
+        assertThat(QueryDslTimestampBoundsExtractor.extractTimestampBounds(sameMillisecond, now, BoundSemantics.RANGE_QUERY), nullValue());
+        OpenTimestampBounds bounds = QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(
+            sameMillisecond,
+            now,
+            BoundSemantics.RANGE_QUERY
         );
-        assertThat(QueryDslTimestampBoundsExtractor.extractTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY), nullValue());
+        assertThat(bounds, notNullValue());
+        assertThat(bounds.start(), equalTo(Instant.parse("2025-01-01T00:00:00.000900Z")));
+        assertThat(bounds.end().toEpochMilli(), equalTo(start.toEpochMilli()));
     }
 
     /**

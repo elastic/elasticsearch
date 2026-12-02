@@ -30,6 +30,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
+import org.elasticsearch.columnar.predicatecache.BlockCachingTwoPhase;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.StringColumnSource;
@@ -124,7 +125,11 @@ public final class ColumnarStringAutomatonQuery extends Query implements Account
                         if (values instanceof StringColumnSource columnar) {
                             assert columnar.singleValued() == singleValued : "framing of [" + field + "] differs between query and column";
                             final StringColumnReader column = columnar.reader();
-                            return column.match(value -> automaton.run(value.bytes, value.offset, value.length));
+                            return BlockCachingTwoPhase.wrap(
+                                columnar.predicateCache(),
+                                ColumnarStringAutomatonQuery.this,
+                                column.match(value -> automaton.run(value.bytes, value.offset, value.length))
+                            );
                         }
 
                         // An overlay rather than the column, as an updated field is: the values are read one

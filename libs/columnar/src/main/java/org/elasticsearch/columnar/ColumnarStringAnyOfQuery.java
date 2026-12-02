@@ -26,6 +26,7 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.predicatecache.BlockCachingTwoPhase;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnSource;
 
@@ -99,7 +100,11 @@ public final class ColumnarStringAnyOfQuery extends Query {
                         }
                         if (values instanceof StringColumnSource columnar) {
                             assert columnar.singleValued() == singleValued : "framing of [" + field + "] differs between query and column";
-                            return columnar.reader().matchAnyOf(terms, membership);
+                            return BlockCachingTwoPhase.wrap(
+                                columnar.predicateCache(),
+                                ColumnarStringAnyOfQuery.this,
+                                columnar.reader().matchAnyOf(terms, membership)
+                            );
                         }
                         return fallbackIterator(values);
                     }

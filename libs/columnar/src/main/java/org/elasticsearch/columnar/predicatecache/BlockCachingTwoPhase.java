@@ -1,0 +1,240 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.columnar.predicatecache;
+
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.TwoPhaseIterator;
+import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.core.Nullable;
+
+import java.io.IOException;
+
+/**
+ * Runs a column's match iterator through a segment's {@link BlockPredicateCache}. Blocks the cache knows hold no
+ * match are skipped, blocks it knows are all matches are emitted without reading a value, and every other block
+ * is read by the iterator it wraps, while what that read decides is recorded for the next query.
+ *
+ * <p>It stays two-phase. The approximation walks candidates as the wrapped one does, and {@link #matches()} is
+ * still the only place a value is compared, so a query led by another filter pays for no more documents than it
+ * did. Nothing is read to fill the cache: a block is recorded only from documents the query decided on its own
+ * account, so a query that stops early leaves the rest of the entry unknown.
+ *
+ * <p>The cache can only ever be wrong by being stale, and a segment does not change, so it never is. A state read
+ * stale-low (a block another search has since decided) costs a read, never a wrong answer.
+ */
+public final class BlockCachingTwoPhase extends TwoPhaseIterator {
+
+    /**
+     * {@code matches} served through the cache of its segment, or {@code matches} itself when there is no cache.
+     *
+     * @param key what stands for the query in the cache; see {@link BlockPredicateCache}
+     */
+    public static DocIdSetIterator wrap(@Nullable BlockPredicateCache cache, Object key, DocIdSetIterator matches) {
+        if (cache == null) {
+            return matches;
+        }
+        final BlockStates states = cache.states(key);
+        if (states.blockCount() == 0) {
+            return matches;
+        }
+        TwoPhaseIterator inner = TwoPhaseIterator.unwrap(matches);
+        if (inner == null) {
+            inner = new EveryCandidate(matches);
+        }
+        return TwoPhaseIterator.asDocIdSetIterator(new BlockCachingTwoPhase(inner, states, new BlockRecorder(states)));
+    }
+
+    /** A plain iterator as two-phase: every document it finds is a match. */
+    private static final class EveryCandidate extends TwoPhaseIterator {
+        EveryCandidate(DocIdSetIterator iterator) {
+            super(iterator);
+        }
+
+        @Override
+        public boolean matches() {
+            return true;
+        }
+
+        @Override
+        public float matchCost() {
+            return 0f;
+        }
+
+        @Override
+        public void intoBitSet(int upTo, FixedBitSet bitSet, int offset) throws IOException {
+            approximation.intoBitSet(upTo, bitSet, offset);
+        }
+    }
+
+    private final TwoPhaseIterator inner;
+    private final DocIdSetIterator innerApproximation;
+    private final BlockStates states;
+    private final BlockRecorder recorder;
+    private final Approximation approximation;
+    private final int shift;
+    private final int maxDoc;
+
+    private BlockCachingTwoPhase(TwoPhaseIterator inner, BlockStates states, BlockRecorder recorder) {
+        this(inner, states, recorder, new Approximation(inner.approximation(), states, recorder));
+    }
+
+    private BlockCachingTwoPhase(TwoPhaseIterator inner, BlockStates states, BlockRecorder recorder, Approximation approximation) {
+        super(approximation);
+        this.inner = inner;
+        this.innerApproximation = inner.approximation();
+        this.states = states;
+        this.recorder = recorder;
+        this.approximation = approximation;
+        this.shift = states.shift();
+        this.maxDoc = states.maxDoc();
+    }
+
+    @Override
+    public boolean matches() throws IOException {
+        final int doc = approximation.docID();
+        if (states.get(doc >>> shift) == BlockStates.ALL) {
+            return true;
+        }
+        // Not a block it can skip over, so the wrapped iterator is on this document.
+        assert innerApproximation.docID() == doc;
+        final boolean matched = inner.matches();
+        recorder.evaluated(doc, doc + 1, matched ? 1 : 0);
+        return matched;
+    }
+
+    @Override
+    public float matchCost() {
+        return inner.matchCost();
+    }
+
+    @Override
+    public int docIDRunEnd() throws IOException {
+        final int doc = approximation.docID();
+        if (states.get(doc >>> shift) == BlockStates.ALL) {
+            return states.blockEnd(doc >>> shift);
+        }
+        return inner.docIDRunEnd();
+    }
+
+    @Override
+    public void intoBitSet(int upTo, FixedBitSet bitSet, int offset) throws IOException {
+        upTo = Math.min(upTo, maxDoc);
+        int doc = approximation.docID();
+        while (doc < upTo) {
+            final int block = doc >>> shift;
+            final int segmentEnd = Math.min(states.blockEnd(block), upTo);
+            switch (states.get(block)) {
+                case BlockStates.ALL -> bitSet.set(doc - offset, segmentEnd - offset);
+                case BlockStates.UNKNOWN, BlockStates.MIXED -> readBlock(doc, segmentEnd, bitSet, offset);
+                // Another search may have decided the block since this one stopped on a candidate in it.
+                case BlockStates.NONE -> {
+                }
+                default -> throw new AssertionError("unknown block state");
+            }
+            doc = approximation.advance(segmentEnd);
+        }
+    }
+
+    /** Has the wrapped iterator fill {@code [doc, segmentEnd)} and records what it found. */
+    private void readBlock(int doc, int segmentEnd, FixedBitSet bitSet, int offset) throws IOException {
+        // A count is only the answer for this query if nothing else had set a bit there already.
+        final boolean clean = bitSet.nextSetBit(doc - offset, segmentEnd - offset) == DocIdSetIterator.NO_MORE_DOCS;
+        inner.intoBitSet(segmentEnd, bitSet, offset);
+        if (clean) {
+            recorder.evaluated(doc, segmentEnd, bitSet.cardinality(doc - offset, segmentEnd - offset));
+            // It stopped on the first candidate at or after segmentEnd; none between was one.
+            final int next = innerApproximation.docID();
+            recorder.evaluated(segmentEnd, next == DocIdSetIterator.NO_MORE_DOCS ? maxDoc : next, 0);
+        }
+    }
+
+    /** Candidates: every document of an all-match block, and those of the wrapped iterator elsewhere. */
+    private static final class Approximation extends DocIdSetIterator {
+        private final DocIdSetIterator in;
+        private final BlockStates states;
+        private final BlockRecorder recorder;
+        private final int shift;
+        private final int maxDoc;
+        private int doc = -1;
+
+        Approximation(DocIdSetIterator in, BlockStates states, BlockRecorder recorder) {
+            this.in = in;
+            this.states = states;
+            this.recorder = recorder;
+            this.shift = states.shift();
+            this.maxDoc = states.maxDoc();
+        }
+
+        @Override
+        public int docID() {
+            return doc;
+        }
+
+        @Override
+        public int nextDoc() throws IOException {
+            return advance(doc + 1);
+        }
+
+        @Override
+        public int advance(int target) throws IOException {
+            int at = target;
+            while (true) {
+                if (at >= maxDoc) {
+                    return doc = NO_MORE_DOCS;
+                }
+                final int block = at >>> shift;
+                final byte state = states.get(block);
+                if (state == BlockStates.NONE) {
+                    at = states.blockEnd(block);
+                    continue;
+                }
+                if (state == BlockStates.ALL) {
+                    return doc = at;
+                }
+                int candidate = in.docID();
+                if (candidate < at) {
+                    candidate = in.advance(at);
+                    // Everything the wrapped iterator passed over was not one of its candidates, so was decided.
+                    recorder.evaluated(at, candidate == NO_MORE_DOCS ? maxDoc : candidate, 0);
+                }
+                // The wrapped iterator knows nothing of a block that is all matches, and may have stepped over one.
+                final int limit = candidate == NO_MORE_DOCS ? maxDoc : candidate;
+                final int allStart = states.anyAll() ? firstAllBlockStart(block + 1, limit) : -1;
+                if (allStart >= 0) {
+                    return doc = allStart;
+                }
+                if (candidate == NO_MORE_DOCS) {
+                    return doc = NO_MORE_DOCS;
+                }
+                final int candidateBlock = candidate >>> shift;
+                if (states.get(candidateBlock) == BlockStates.NONE) {
+                    at = states.blockEnd(candidateBlock);
+                    continue;
+                }
+                return doc = candidate;
+            }
+        }
+
+        /** The start of the first all-match block that begins before {@code limit}, from {@code firstBlock} on, or -1. */
+        private int firstAllBlockStart(int firstBlock, int limit) {
+            for (int b = firstBlock; b < states.blockCount() && states.blockStart(b) < limit; b++) {
+                if (states.get(b) == BlockStates.ALL) {
+                    return states.blockStart(b);
+                }
+            }
+            return -1;
+        }
+
+        @Override
+        public long cost() {
+            return in.cost();
+        }
+    }
+}

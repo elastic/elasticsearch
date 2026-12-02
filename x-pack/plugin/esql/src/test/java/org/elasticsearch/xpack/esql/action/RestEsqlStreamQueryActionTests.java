@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -27,6 +26,7 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
 
@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -64,7 +65,19 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
     }
 
     private static RestEsqlStreamQueryAction handlerOn(ClusterService clusterService) {
-        return new RestEsqlStreamQueryAction(new EsqlCapabilities.Builder(false).build(), null, null, null, clusterService);
+        return handlerOn(clusterService, () -> true);
+    }
+
+    private static RestEsqlStreamQueryAction handlerOn(ClusterService clusterService, BooleanSupplier batchIndexingSupported) {
+        return new RestEsqlStreamQueryAction(
+            new EsqlCapabilities.Builder(false).build(),
+            batchIndexingSupported,
+            null,
+            null,
+            null,
+            clusterService,
+            StreamMetrics.NOOP
+        );
     }
 
     @After
@@ -92,7 +105,17 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         esqlRequest.columnar(true);
         expectThrows(IllegalArgumentException.class, containsString("columnar"), () -> {
             RestRequest request = requestWithParams(Map.of());
-            RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, null, request, null, null, null, null);
+            RestEsqlStreamQueryAction.streamingChannelConsumer(
+                esqlRequest,
+                StreamOptions.NONE,
+                null,
+                request,
+                null,
+                null,
+                null,
+                null,
+                StreamMetrics.NOOP
+            );
         });
     }
 
@@ -100,7 +123,17 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         EsqlQueryRequest esqlRequest = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         expectThrows(IllegalArgumentException.class, allOf(containsString("ndjson"), containsString("csv")), () -> {
             RestRequest request = requestWithParams(Map.of("format", "csv"));
-            RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, null, request, null, null, null, null);
+            RestEsqlStreamQueryAction.streamingChannelConsumer(
+                esqlRequest,
+                StreamOptions.NONE,
+                null,
+                request,
+                null,
+                null,
+                null,
+                null,
+                StreamMetrics.NOOP
+            );
         });
     }
 
@@ -126,7 +159,17 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         EsqlQueryRequest esqlRequest = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         Map<String, String> params = Map.of("allow_partial_results", "" + allowPartial);
         RestRequest request = requestWithParams(params);
-        RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, null, request, null, null, null, null);
+        RestEsqlStreamQueryAction.streamingChannelConsumer(
+            esqlRequest,
+            StreamOptions.NONE,
+            null,
+            request,
+            null,
+            null,
+            null,
+            null,
+            StreamMetrics.NOOP
+        );
         assertThat(esqlRequest.allowPartialResults(), equalTo(allowPartial));
     }
 
@@ -254,26 +297,22 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
 
     public void testStoreIsRejectedWhenBatchIndexingIsNotSupported() {
         assumeTrue("the stored modes need the feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
-        Settings disabled = Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false).build();
-        try (ClusterService clusterService = clusterServiceWith(disabled)) {
-            RestEsqlStreamQueryAction unsupported = handlerOn(clusterService);
-            StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
-            RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withContent(
-                new BytesArray("{\"query\": \"FROM idx\", \"store\": \"" + store + "\"}"),
-                XContentType.JSON
-            ).build();
+        RestEsqlStreamQueryAction unsupported = handlerOn(clusterService, () -> false);
+        StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
+        RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withContent(
+            new BytesArray("{\"query\": \"FROM idx\", \"store\": \"" + store + "\"}"),
+            XContentType.JSON
+        ).build();
 
-            expectThrows(
-                IllegalArgumentException.class,
-                equalTo("[store] set to [" + store + "] requires batch indexing"),
-                () -> unsupported.handleRequest(request, new FakeRestChannel(request, true), null)
-            );
-        }
+        expectThrows(
+            IllegalArgumentException.class,
+            equalTo("[store] set to [" + store + "] requires batch indexing"),
+            () -> unsupported.handleRequest(request, new FakeRestChannel(request, true), null)
+        );
     }
 
     public void testKeepAliveAboveTheMaximumIsRejected() throws IOException {
         assumeTrue("the stored modes need the feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
-        assumeTrue("the stored modes need batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder().put(RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING.getKey(), "2h").build();
         try (ClusterService configured = clusterServiceWith(settings)) {
             RestEsqlStreamQueryAction bounded = handlerOn(configured);
@@ -290,7 +329,6 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
 
     public void testKeepAliveIsNotLimitedByDefault() throws IOException {
         assumeTrue("the stored modes need the feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
-        assumeTrue("the stored modes need batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
         StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
         assertNotNull(handler.prepareRequest(storedRequest(store, "30d"), null));
     }

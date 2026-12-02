@@ -8,9 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
-import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
-import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -27,6 +25,7 @@ import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.util.Iterator;
@@ -34,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.rest.RestRequest.Method.POST;
 import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_FORMAT;
@@ -134,28 +134,35 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
     }
 
     private final EsqlCapabilities capabilities;
+
+    private final BooleanSupplier batchIndexingSupported;
+
     private final EscfBulkService escfBulkService;
-    private final BatchIndexingEnabled batchIndexingEnabled;
+
     private final CircuitBreaker breaker;
+
     private final ProjectResolver projectResolver;
-    private final ClusterService clusterService;
 
     private volatile TimeValue defaultKeepAlive;
     private volatile TimeValue maxKeepAlive;
 
+    private final StreamMetrics streamMetrics;
+
     public RestEsqlStreamQueryAction(
         EsqlCapabilities capabilities,
+        BooleanSupplier batchIndexingSupported,
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
         ProjectResolver projectResolver,
-        ClusterService clusterService
+        ClusterService clusterService,
+        StreamMetrics streamMetrics
     ) {
         this.capabilities = capabilities;
+        this.batchIndexingSupported = batchIndexingSupported;
         this.escfBulkService = escfBulkService;
-        this.batchIndexingEnabled = new BatchIndexingEnabled(clusterService.getClusterSettings());
         this.breaker = breaker;
         this.projectResolver = projectResolver;
-        this.clusterService = clusterService;
+        this.streamMetrics = streamMetrics;
         clusterService.getClusterSettings().initializeAndWatch(STREAM_DEFAULT_KEEP_ALIVE_SETTING, v -> defaultKeepAlive = v);
         clusterService.getClusterSettings().initializeAndWatch(STREAM_MAX_KEEP_ALIVE_SETTING, v -> maxKeepAlive = v);
     }
@@ -182,8 +189,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
             parsed = RequestXContent.parseStream(parser);
         }
         StreamOptions.Store store = parsed.options().store();
-        if (store != StreamOptions.Store.NONE
-            && ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService) == false) {
+        if (store != StreamOptions.Store.NONE && batchIndexingSupported.getAsBoolean() == false) {
             throw new IllegalArgumentException("[store] set to [" + store + "] requires batch indexing");
         }
         if (store == StreamOptions.Store.NONE && parsed.request().keepAlive() != null) {
@@ -198,7 +204,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
             client,
             escfBulkService,
             breaker,
-            projectResolver
+            projectResolver,
+            streamMetrics
         );
     }
 
@@ -220,7 +227,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         NodeClient client,
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        StreamMetrics streamMetrics
     ) {
         if (esqlRequest.columnar()) {
             throw new IllegalArgumentException("[columnar] cannot be used with [POST /_query/stream]");
@@ -245,7 +253,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 escfBulkService,
                 breaker,
                 options,
-                keepAlive
+                keepAlive,
+                streamMetrics
             );
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
                 esqlRequest,

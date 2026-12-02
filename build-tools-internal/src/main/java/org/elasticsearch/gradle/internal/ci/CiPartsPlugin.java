@@ -14,7 +14,6 @@ import org.gradle.api.Project;
 import org.gradle.api.Task;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.provider.ProviderFactory;
-import org.gradle.api.tasks.TaskProvider;
 import org.gradle.api.tasks.testing.Test;
 import org.gradle.language.base.plugins.LifecycleBasePlugin;
 
@@ -153,7 +152,9 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         Set<Integer> requestedParts = requestedParts(suite, taskNames);
         boolean orderLongestFirst = requestedParts.isEmpty() == false && assignment.runFirst().isEmpty() == false;
         if (orderLongestFirst) {
-            service.registerTasks(project.getPath(), project.getTasks());
+            // once every project is configured, each reports which of its own run-first tasks exist; part tasks resolve
+            // their dependencies, and so order their tests, only after that
+            project.getGradle().projectsEvaluated(gradle -> service.recordRunFirstTasks(existingRunFirstTasks(project, assignment)));
         }
         for (int part = 1; part <= assignment.parts(); part++) {
             int thisPart = part;
@@ -177,6 +178,16 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         }
     }
 
+    /** The run-first test tasks of {@code project} that exist, as paths. */
+    static List<String> existingRunFirstTasks(Project project, CiPartAssignment assignment) {
+        Set<String> names = project.getTasks().getNames();
+        String prefix = project.getPath().equals(":") ? ":" : project.getPath() + ":";
+        return assignment.runFirst()
+            .stream()
+            .filter(taskPath -> taskPath.startsWith(prefix) && names.contains(taskPath.substring(prefix.length())))
+            .toList();
+    }
+
     /** The run-first test tasks that run (some shards) in {@code part}, longest first. */
     static List<String> runFirstInPart(CiPartAssignment assignment, int part) {
         return assignment.runFirst().stream().filter(taskPath -> assignment.runsInPart(taskPath, part)).toList();
@@ -184,8 +195,9 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
 
     /**
      * Makes each test task of {@code selected} (one project's share of a part) run after the part's run-first tasks
-     * that are longer than it: all of them for a task that is not run-first itself. Run-first tasks that do not exist
-     * (for example ones removed since the assignment was generated) are skipped, and so are selected tasks of other
+     * that are longer than it: all of them for a task that is not run-first itself. The ordering names run-first tasks
+     * by path, so no other project's task model is read; run-first tasks that no project reported as existing (for
+     * example ones removed since the assignment was generated) are skipped, and so are selected tasks of other
      * projects or builds (the root project's {@code check} reaches tasks of included builds, which have already run
      * by now and whose ordering can no longer change); their own project orders them.
      *
@@ -195,20 +207,14 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
      * calculation failed instead with a {@code NoSuchElementException}.
      */
     static void orderLongestFirst(Project project, List<Task> selected, List<String> runFirst, CiPartsBuildService service) {
-        List<TaskProvider<Task>> longTasks = new ArrayList<>();
-        List<String> longPaths = new ArrayList<>();
-        for (String taskPath : runFirst) {
-            service.findTask(taskPath).ifPresent(provider -> {
-                longTasks.add(provider);
-                longPaths.add(taskPath);
-            });
-        }
+        Set<String> existing = service.runFirstTasks();
+        List<String> longPaths = runFirst.stream().filter(existing::contains).toList();
         for (Task task : selected) {
             if (task.getProject() != project || (task instanceof Test) == false) {
                 continue;
             }
             int index = longPaths.indexOf(task.getPath());
-            List<TaskProvider<Task>> before = index < 0 ? longTasks : longTasks.subList(0, index);
+            List<String> before = index < 0 ? longPaths : longPaths.subList(0, index);
             if (before.isEmpty() == false) {
                 task.shouldRunAfter(List.copyOf(before));
             }

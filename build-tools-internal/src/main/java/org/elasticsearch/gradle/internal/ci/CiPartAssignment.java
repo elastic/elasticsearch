@@ -118,6 +118,11 @@ public record CiPartAssignment(
         return projects.getOrDefault(projectPath, defaultPart(projectPath));
     }
 
+    /** Whether the assignment places test task {@code taskPath}, rather than leaving it to the hash-based default. */
+    public boolean places(String taskPath) {
+        return tests.containsKey(taskPath) || splits.containsKey(taskPath);
+    }
+
     /** The split of {@code taskPath}, or {@code null} when it runs as a whole. */
     public Split split(String taskPath) {
         return splits.get(taskPath);

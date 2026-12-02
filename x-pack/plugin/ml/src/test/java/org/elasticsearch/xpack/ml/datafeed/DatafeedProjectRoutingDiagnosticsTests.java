@@ -88,7 +88,8 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
                 "Cannot start datafeed [my-datafeed]. A project named in the query or the indices does not match the search scope ("
                     + CAUSE_TEXT
                     + "). Link the missing project in Elastic Cloud project settings, "
-                    + "correct the project name in the query or the indices, or correct the project routing in the query."
+                    + "correct the project name in the query or the indices, "
+                    + "or for an ES|QL datafeed correct the project routing in the query."
             )
         );
         assertThat(enriched.getMessage(), not(containsString("unspecified")));
@@ -146,7 +147,8 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
                     + "the search scope ("
                     + CAUSE_TEXT
                     + "). Link the missing project in Elastic Cloud project settings, "
-                    + "correct the project name in the query or the indices, or correct the project routing in the query."
+                    + "correct the project name in the query or the indices, "
+                    + "or for an ES|QL datafeed correct the project routing in the query."
             )
         );
     }

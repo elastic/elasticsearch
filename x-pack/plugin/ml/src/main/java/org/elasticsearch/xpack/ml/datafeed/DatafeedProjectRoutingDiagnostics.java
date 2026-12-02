@@ -72,7 +72,8 @@ public final class DatafeedProjectRoutingDiagnostics {
                 .append(cause.getMessage())
                 .append(
                     "). Link the missing project in Elastic Cloud project settings, "
-                        + "correct the project name in the query or the indices, or correct the project routing in the query."
+                        + "correct the project name in the query or the indices, "
+                        + "or for an ES|QL datafeed correct the project routing in the query."
                 );
         } else {
             message.append("project_routing [").append(projectRouting).append("] matched no linked project");

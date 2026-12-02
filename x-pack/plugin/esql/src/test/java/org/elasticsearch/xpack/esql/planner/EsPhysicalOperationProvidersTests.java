@@ -107,6 +107,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.stream.IntStream;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
@@ -731,17 +732,17 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
             TopNResult result = runAscTimestampTopN(mapperService, searcher, DataPartitioning.DOC, taskConcurrency, limit);
             assertThat("the segment is split", result.totalSlices(), greaterThan(1));
-            // The index is sorted by descending timestamp, so the oldest documents are the last ones
-            Set<Integer> oldest = new HashSet<>();
-            for (int doc = numDocs - limit; doc < numDocs; doc++) {
-                oldest.add(doc);
-            }
-            assertThat(result.docs(), equalTo(oldest));
+            // The index is sorted by descending timestamp, so the oldest documents are the last ones. One operator takes every
+            // slice, with one collector. If an earlier range collected the tail too, the collector would hold the tail twice, so
+            // the rows are compared without removing duplicates.
+            List<Integer> oldest = IntStream.range(numDocs - limit, numDocs).boxed().toList();
+            assertThat(result.rows(), equalTo(limit));
+            assertThat(result.docs().stream().sorted().toList(), equalTo(oldest));
             assertThat(docsRead.size(), lessThanOrEqualTo(limit + 1));
         });
     }
 
-    private record TopNResult(int rows, Set<Integer> docs, int totalSlices) {}
+    private record TopNResult(int rows, List<Integer> docs, int totalSlices) {}
 
     /** Runs the source that ES|QL plans for {@code SORT @timestamp ASC | LIMIT limit} with no filter, to the end. */
     private TopNResult runAscTimestampTopN(
@@ -783,7 +784,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
         DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
         int rows = 0;
-        Set<Integer> docs = new HashSet<>();
+        List<Integer> docs = new ArrayList<>();
         int totalSlices;
         try (SourceOperator operator = factory.get(driverContext)) {
             while (operator.isFinished() == false) {

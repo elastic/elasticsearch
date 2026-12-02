@@ -33,6 +33,7 @@ import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
@@ -300,7 +301,10 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertThat(sliceEnabled(getDataStreamBackingIndexNames("slice-ds-new").get(0)), equalTo("true"));
     }
 
-    /** Settings and mapping updates use the plain stream's slice setting after its template enables slices. */
+    /**
+     * Settings and mapping updates use the plain stream's slice setting after its template enables slices. The mapping adds a
+     * field name that only slice-enabled indices reserve, so both updates fail if either validates with the template's setting.
+     */
     public void testDataStreamUpdatesUseInheritedSliceSetting() throws Exception {
         putTemplate("slice-ds*", false, false);
         createDataStream("slice-ds");
@@ -308,10 +312,13 @@ public class DataStreamSliceIT extends ESIntegTestCase {
 
         var mappingsResponse = client().execute(
             UpdateDataStreamMappingsAction.INSTANCE,
-            new UpdateDataStreamMappingsAction.Request(CompressedXContent.fromJSON("""
-                { "properties": { "extra": { "type": "keyword" } } }"""), false, TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).indices(
-                "slice-ds"
-            )
+            new UpdateDataStreamMappingsAction.Request(
+                CompressedXContent.fromJSON(Strings.format("""
+                    { "runtime": { "%s": { "type": "keyword" } } }""", SliceIndexing.SLICE_HASH_FIELD_NAME)),
+                false,
+                TEST_REQUEST_TIMEOUT,
+                TEST_REQUEST_TIMEOUT
+            ).indices("slice-ds")
         ).actionGet().getDataStreamMappingsResponses().getFirst();
         assertTrue(mappingsResponse.dataStreamErrorMessage(), mappingsResponse.dataStreamSucceeded());
 

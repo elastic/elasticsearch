@@ -43,12 +43,16 @@ Parameter encodings match the [{{prom}} HTTP API](https://prometheus.io/docs/pro
 
 For `GET` requests, send parameters in the query string.
 
-{applies_to}`stack: preview 9.5+` {applies_to}`serverless: preview` For endpoints that support `POST`, send parameters in an `application/x-www-form-urlencoded` request body. Do not repeat a parameter in both the URL and the form body.
+{applies_to}`stack: preview 9.5+` {applies_to}`serverless: preview` For endpoints that support `POST`, send parameters in an `application/x-www-form-urlencoded` request body.
+Do not repeat a parameter in both the URL and the form body.
+{{es}} accepts form-encoded `POST` requests only when all of the following conditions are met:
 
-:::{note}
-:applies_to: { "stack": "preview 9.5+", "serverless": "preview" }
-Form-encoded `POST` requests are accepted only when [security](/reference/elasticsearch/configuration-reference/security-settings.md) is enabled, [`xpack.security.http.ssl.enabled`](/reference/elasticsearch/configuration-reference/security-settings.md) is `true` on the {{es}} HTTP interface, and the request is authenticated (not anonymous). The check uses the {{es}} HTTP TLS setting, so deployments that terminate TLS before {{es}} and expose plain HTTP to the node must use `GET` with query-string parameters instead. Unauthenticated or plain-HTTP `POST` requests with `application/x-www-form-urlencoded` bodies return HTTP `406 Not Acceptable`.
-:::
+- [Security](/reference/elasticsearch/configuration-reference/security-settings.md) is enabled.
+- [`xpack.security.http.ssl.enabled`](/reference/elasticsearch/configuration-reference/security-settings.md) is `true` on the {{es}} HTTP interface.
+- The request is authenticated (not anonymous).
+
+Unauthenticated or plain-HTTP `POST` requests with `application/x-www-form-urlencoded` bodies return HTTP `406 Not Acceptable`.
+The check uses the {{es}} HTTP TLS setting, so deployments that terminate TLS before {{es}} and expose plain HTTP to the node must use `GET` with query-string parameters instead.
 
 ## Response format [promql-http-api-response]
 

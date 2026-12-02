@@ -10,7 +10,8 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
-import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 
 import java.time.ZoneId;
 import java.util.List;
@@ -59,13 +60,16 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
      * <p>{@code originHeaders} are the security headers of the user who started the query, made safe to be stored in an index.
      * They are stored with the stream, so that a later request for it can be checked against its creator. They are empty when
      * security is off, and for a result stream that is not the one of a query a user started, which has no creator.</p>
+     *
+     * <p>{@code streamId} is the id of the stream, which the task of the query holds. The stream is stored under it, if it is
+     * stored. It is {@code null} for a result stream that has no task of a query and is not stored.</p>
      */
     public record ResultStream(
         List<ColumnInfoImpl> columns,
         PageStreamPublisher publisher,
         boolean[] nullColumns,
         ZoneId zoneId,
-        TaskId taskId,
+        @Nullable StreamId streamId,
         BooleanSupplier isPartial,
         Supplier<Set<String>> completedWarnings,
         Map<String, String> originHeaders

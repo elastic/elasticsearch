@@ -117,7 +117,8 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
         boolean interceptedCcsRequest
     ) {
         this.originalQuery = Objects.requireNonNull(originalQuery, "original query must not be null");
-        this.inferenceResultsMap = inferenceResultsMap;
+        // Map.copyOf returns the same instance when the map is already immutable
+        this.inferenceResultsMap = inferenceResultsMap != null ? Map.copyOf(inferenceResultsMap) : null;
         this.inferenceInfoFuture = inferenceInfoFuture;
         this.interceptedCcsRequest = interceptedCcsRequest;
     }

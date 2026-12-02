@@ -212,8 +212,8 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
         this.query = other.query;
         this.boost = other.boost;
         this.queryName = other.queryName;
-        // No need to copy the map here since this is only called internally. We can safely assume that the caller will not modify the map.
-        this.inferenceResultsMap = inferenceResultsMap;
+        // Map.copyOf returns the same instance when the map is already immutable
+        this.inferenceResultsMap = inferenceResultsMap != null ? Map.copyOf(inferenceResultsMap) : null;
         this.inferenceInfoFuture = inferenceInfoFuture;
         this.lenient = other.lenient;
         this.ccsRequest = ccsRequest;

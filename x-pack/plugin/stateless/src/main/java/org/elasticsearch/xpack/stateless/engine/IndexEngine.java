@@ -1003,6 +1003,10 @@ public class IndexEngine extends InternalEngine {
         waitForCommitDurability(genToWaitFor, listener);
     }
 
+    public void notifySearchShardsOfUploadedCommit(long generation, ActionListener<Void> listener) {
+        statelessCommitService.notifySearchShardsOfUploadedCommit(shardId, generation, listener);
+    }
+
     @Override
     protected void waitForCommitDurability(long generation, ActionListener<Void> listener) {
         try {

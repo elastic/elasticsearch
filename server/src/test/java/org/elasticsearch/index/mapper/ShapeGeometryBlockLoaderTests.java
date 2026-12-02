@@ -114,10 +114,16 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
                 if (geometry != null) {
                     CentroidCalculator centroid = new CentroidCalculator();
                     centroid.add(geometry);
+                    Geometry normalized = INDEXER.normalize(geometry);
                     doc.add(
                         new BinaryDocValuesField(
                             FIELD,
-                            GeometryDocValueWriter.write(INDEXER.indexShape(geometry), CoordinateEncoder.GEO, centroid, List.of(geometry))
+                            GeometryDocValueWriter.write(
+                                INDEXER.getIndexableFields(normalized),
+                                CoordinateEncoder.GEO,
+                                centroid,
+                                List.of(normalized)
+                            )
                         )
                     );
                 }

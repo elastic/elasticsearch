@@ -207,7 +207,7 @@ public class StSimplify extends SpatialDocValuesFunction implements AnyNullIsNul
 
     /**
      * Fuses this function into the loading of a {@code geo_shape} or {@code cartesian_shape} field whose doc values can
-     * reconstruct the original geometry, so the geometry is converted straight from the doc values into JTS and only
+     * reconstruct the indexed geometry, so the geometry is converted straight from the doc values into JTS and only
      * the simplified result is written as WKB. See {@link BlockLoaderExpression} for the general mechanism. A tolerance
      * that is not a non-negative constant number keeps using the evaluator so that it reports the error. Like the
      * evaluator on doc-values input, the input coordinates are those of the doc values, already on the Lucene grid.

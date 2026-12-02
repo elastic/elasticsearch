@@ -374,7 +374,7 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
             // Grid cells are computed from the indexed triangle tree in the doc values, whatever the extract preference asks for
-            // the shape itself. Geometry transforms need doc values that can reconstruct the original geometry.
+            // the shape itself. Geometry transforms need doc values that can reconstruct the indexed geometry.
             if (hasDocValues() == false) {
                 return false;
             }

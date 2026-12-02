@@ -78,7 +78,7 @@ public abstract class SpatialDocValuesFunction extends EsqlScalarFunction {
     /**
      * Returns the {@code geo_shape} or {@code cartesian_shape} field that a function transforming {@code geometry} can be
      * fused into loading, or {@code null} if {@code geometry} is not such a field or its doc values cannot reconstruct
-     * the original geometry. See {@link org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression}.
+     * the indexed geometry. See {@link org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression}.
      */
     @Nullable
     protected static FieldAttribute fusableShapeField(Expression geometry, SearchStats stats) {

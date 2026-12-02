@@ -349,7 +349,7 @@ FROM logs-*
 
 The spatial types `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` are maintained at source precision in the original documents, but indexed at reduced precision by Lucene for performance. Reading spatial values from doc values is fast and usually precise enough. Returning the original spatial field preserves source precision, but requires reading from `_source`, which is slower. To prioritize performance, drop original spatial fields from the result unless the query consumer needs the exact original value.
 
-{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` This also applies to `geo_shape` and `cartesian_shape` fields in indices created on 9.7 or later, whose doc values can reconstruct the original geometry at index precision. In older indices, only the `ST_EXTENT_AGG` and `ST_CENTROID_AGG` aggregations read shapes from doc values.
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` This also applies to `geo_shape` and `cartesian_shape` fields in indices created on 9.7 or later, whose doc values can reconstruct the geometry as indexed, at index precision. In older indices, only the `ST_EXTENT_AGG` and `ST_CENTROID_AGG` aggregations read shapes from doc values.
 
 To learn more, refer to [Spatial precision](/reference/query-languages/esql/limitations.md#esql-limitations-spatial-precision).
 

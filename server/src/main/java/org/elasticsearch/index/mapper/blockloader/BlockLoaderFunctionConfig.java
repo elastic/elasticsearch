@@ -167,7 +167,7 @@ public interface BlockLoaderFunctionConfig {
      * Configuration for loading {@code geo_shape} or {@code shape} doc values as a geometry transformed by a function
      * such as {@code ST_SIMPLIFY} or {@code ST_BUFFER}, so the geometry is never read from {@code _source} nor
      * materialised as WKB before being transformed. Only supported by fields whose doc values can reconstruct the
-     * original geometry. The {@code options} are a canonical description of any further arguments of the function, such
+     * indexed geometry. The {@code options} are a canonical description of any further arguments of the function, such
      * as the buffer style, or empty if it has none. Equality deliberately ignores the transformers: they are fully
      * determined by the function, parameter and options.
      */

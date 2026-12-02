@@ -41,7 +41,7 @@ import static org.hamcrest.Matchers.containsString;
 
 /**
  * Unit tests for the {@code tryPushToFieldLoading} of {@link StSimplify}, {@link StSimplifyPreserveTopology} and
- * {@link StBuffer}, which fuse the function into loading shape doc values that can reconstruct the original geometry.
+ * {@link StBuffer}, which fuse the function into loading shape doc values that can reconstruct the indexed geometry.
  */
 public class GeometryTransformPushdownTests extends ESTestCase {
 

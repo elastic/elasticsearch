@@ -216,7 +216,7 @@ public class StSimplifyPreserveTopology extends SpatialDocValuesFunction impleme
     }
 
     /**
-     * Fuses this function into the loading of shape doc values that can reconstruct the original geometry, exactly
+     * Fuses this function into the loading of shape doc values that can reconstruct the indexed geometry, exactly
      * like {@link StSimplify#tryPushToFieldLoading}.
      */
     @Override

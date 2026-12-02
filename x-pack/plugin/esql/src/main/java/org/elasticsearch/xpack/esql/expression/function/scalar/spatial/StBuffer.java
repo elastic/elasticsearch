@@ -391,7 +391,7 @@ public class StBuffer extends SpatialDocValuesFunction implements OptionalArgume
     }
 
     /**
-     * Fuses this function into the loading of shape doc values that can reconstruct the original geometry, like
+     * Fuses this function into the loading of shape doc values that can reconstruct the indexed geometry, like
      * {@link StSimplify#tryPushToFieldLoading}. Distances that are not constant numbers, and invalid options, keep using
      * the evaluator so that it reports the error. The options are part of the fused configuration, so buffers of the
      * same field with different styles are loaded separately.

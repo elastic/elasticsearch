@@ -112,9 +112,18 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             for (int i = 0; i < batchSize; i++) {
                 batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
             }
+            final long sizeBefore = hash.size();
             hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
-            try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
-                addInput.add(offset, groupIds);
+            if (hash.size() - sizeBefore == batchSize) {
+                // every key is new, so the ids are consecutive and in order: let the aggregators add a range
+                final int first = Math.toIntExact(sizeBefore);
+                try (var groupIds = blockFactory.newIntRangeVector(first, first + batchSize)) {
+                    addInput.add(offset, groupIds);
+                }
+            } else {
+                try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
+                    addInput.add(offset, groupIds);
+                }
             }
             offset += batchSize;
         }
@@ -550,7 +559,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public long estimatedBytesForPartitioning() {
-        return (long) numKeys() * (Long.BYTES * 2);
+        return (long) numKeys() * (seenBlocks ? Long.BYTES * 2 : Long.BYTES + Integer.BYTES);
     }
 
     @Override
@@ -576,8 +585,16 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     @Override
+    public void allowAppendOnly() {
+        if (hash instanceof LongLongSwissHash swiss) {
+            swiss.allowAppendOnly();
+        }
+    }
+
+    @Override
     public void clear() {
         hash.clear();
+        seenBlocks = false;
     }
 
     private record PartitionedHashKeysWithSeenBlocks(PartitionedHashKeys delegate, boolean seenBlocks) implements PartitionedHashKeys {
@@ -600,7 +617,8 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         if (hash instanceof LongLongSwissHash swiss) {
-            return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
+            var keyType = seenBlocks ? LongLongSwissHash.PartitionKeyType.LONG_LONG : LongLongSwissHash.PartitionKeyType.LONG_INT;
+            return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter, keyType), seenBlocks);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
     }

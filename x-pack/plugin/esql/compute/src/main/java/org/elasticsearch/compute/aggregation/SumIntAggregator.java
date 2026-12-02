@@ -13,6 +13,7 @@ import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
+import org.elasticsearch.compute.data.IntRangeVector;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.core.Releasables;
 
@@ -89,6 +90,11 @@ class SumIntAggregator {
 
             @Override
             public void add(int positionOffset, IntVector groupIds) {
+                if (groupIds instanceof IntRangeVector range) {
+                    // consecutive group ids: one pass over the pages of the state
+                    state.addExactRange(range.startInclusive(), values, positionOffset, range.getPositionCount());
+                    return;
+                }
                 delegate.add(positionOffset, groupIds);
             }
 

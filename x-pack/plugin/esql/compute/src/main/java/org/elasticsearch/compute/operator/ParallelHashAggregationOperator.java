@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.operator.exchange.ExchangeBuffer;
@@ -480,6 +481,10 @@ public final class ParallelHashAggregationOperator implements Operator {
                 try {
                     if (partitionKeysThreshold < Integer.MAX_VALUE) {
                         op.blockHash.ensureCapacity(partitionKeysThreshold);
+                    }
+                    if (op.blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
+                        // everything a worker collects is split into partitions and combined
+                        partitionedBlockHash.allowAppendOnly();
                     }
                     initialized = true;
                 } finally {

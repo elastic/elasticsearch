@@ -110,10 +110,18 @@ $else$
     }
 
     $type$ get(int groupId) {
+$if(long)$
+        if (carPages != null) {
+            leaveRangeOnly();
+        }
+$endif$
         return pages[groupId >>> PAGE_SHIFT][groupId & PAGE_MASK];
     }
 
     void set(int groupId, $type$ value) {
+$if(long)$
+        leaveRangeOnly();
+$endif$
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -138,6 +146,7 @@ $if(double)$
 $endif$
 $if(long)$
     void addExact(int groupId, $type$ value) {
+        leaveRangeOnly();
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -146,9 +155,115 @@ $if(long)$
         page[index] = Math.addExact(page[index], value);
         trackGroupId(groupId);
     }
+
+    /**
+     * While {@link #rangeOnly} is set, the groups {@code [0, rangeEnd)} were each written exactly once, by
+     * {@link #addExactRange}, and {@link #rangeBits} holds the bits their values use. A partition splitter can then
+     * choose its packing without scanning the values.
+     */
+    private boolean rangeOnly = true;
+    private int rangeEnd;
+    private long rangeBits;
+
+    private static final int CAR_SHIFT = 14;
+    private static final int CAR_SIZE = 1 << CAR_SHIFT;
+    private static final int CAR_MASK = CAR_SIZE - 1;
+    /**
+     * While {@link #rangeOnly} is set the appended values are kept here, in arrival order, and not in {@link #pages}:
+     * a value is the whole state of its group, and a partition splitter reads them in order.
+     */
+    private int[][] carPages;
+    private long carBytes;
+
+    private void appendToCar(IntVector values, int offset, int length) {
+        final int end = rangeEnd + length;
+        final int pagesNeeded = (end + CAR_MASK) >>> CAR_SHIFT;
+        int[][] car = carPages;
+        final int pagesBefore = car == null ? 0 : (rangeEnd + CAR_MASK) >>> CAR_SHIFT;
+        if (car == null || car.length < pagesNeeded) {
+            car = carPages = car == null ? new int[Math.max(8, pagesNeeded)][] : Arrays.copyOf(car, Math.max(pagesNeeded, car.length * 2));
+        }
+        for (int p = pagesBefore; p < pagesNeeded; p++) {
+            final long bytes = (long) CAR_SIZE * Integer.BYTES;
+            reserveBytes(bytes);
+            carBytes += bytes;
+            car[p] = new int[CAR_SIZE];
+        }
+        long bits = rangeBits;
+        int id = rangeEnd;
+        int position = offset;
+        while (id < end) {
+            final int[] page = car[id >>> CAR_SHIFT];
+            final int index = id & CAR_MASK;
+            final int n = Math.min(end - id, CAR_SIZE - index);
+            for (int i = 0; i < n; i++) {
+                final int v = values.getInt(position + i);
+                page[index + i] = v;
+                bits |= v ^ (v >> (Integer.SIZE - 1));
+            }
+            id += n;
+            position += n;
+        }
+        rangeBits = bits;
+        rangeEnd = end;
+    }
+
+    /** Ends the append-only state, moving the appended values into the pages. */
+    private void leaveRangeOnly() {
+        if (rangeOnly == false) {
+            return;
+        }
+        rangeOnly = false;
+        final int[][] car = carPages;
+        if (car == null) {
+            return;
+        }
+        carPages = null;
+        final int end = rangeEnd;
+        ensureCapacity(end);
+        for (int id = 0; id < end; id++) {
+            pages[id >>> PAGE_SHIFT][id & PAGE_MASK] += car[id >>> CAR_SHIFT][id & CAR_MASK];
+        }
+        releaseBytes(carBytes);
+        carBytes = 0;
+    }
+
+    /**
+     * Adds {@code length} values, starting at {@code offset}, to a run of consecutive group ids starting at {@code firstGroupId}.
+     */
+    void addExactRange(int firstGroupId, IntVector values, int offset, int length) {
+        if (length == 0) {
+            return;
+        }
+        if (rangeOnly && init == 0 && firstGroupId == rangeEnd) {
+            appendToCar(values, offset, length);
+            trackGroupIds(firstGroupId, firstGroupId + length);
+            return;
+        }
+        leaveRangeOnly();
+        ensureCapacity(firstGroupId + length);
+        int groupId = firstGroupId;
+        int valuesPosition = offset;
+        int remaining = length;
+        while (remaining > 0) {
+            final long[] page = pages[groupId >>> PAGE_SHIFT];
+            final int index = groupId & PAGE_MASK;
+            final int n = Math.min(remaining, page.length - index);
+            for (int i = 0; i < n; i++) {
+                page[index + i] = Math.addExact(page[index + i], values.getInt(valuesPosition + i));
+            }
+            groupId += n;
+            valuesPosition += n;
+            remaining -= n;
+        }
+        trackGroupIds(firstGroupId, firstGroupId + length);
+    }
 $endif$
 
     void min(int groupId, $type$ value) {
+$if(long)$
+        leaveRangeOnly();
+$endif$
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -165,6 +280,9 @@ $endif$
     }
 
     void max(int groupId, $type$ value) {
+$if(long)$
+        leaveRangeOnly();
+$endif$
         if (groupId >= capacity) {
             grow(groupId + 1);
         }
@@ -181,6 +299,9 @@ $endif$
     }
 
     Block toValuesBlock(org.elasticsearch.compute.data.IntVector selected, DriverContext driverContext) {
+$if(long)$
+        leaveRangeOnly();
+$endif$
         if (false == trackingGroupIds()) {
             try (var builder = driverContext.blockFactory().new$Type$VectorFixedBuilder(selected.getPositionCount())) {
                 for (int i = 0; i < selected.getPositionCount(); i++) {
@@ -285,6 +406,9 @@ $endif$
         org.elasticsearch.compute.operator.DriverContext driverContext
     ) {
         assert blocks.length >= offset + 2;
+$if(long)$
+        leaveRangeOnly();
+$endif$
         boolean allHaveValue = true;
         try (
             var valuesBuilder = driverContext.blockFactory().new$Type$VectorFixedBuilder(selected.getPositionCount());
@@ -346,8 +470,17 @@ $endif$
         private final long baseBytes;
         private final $type$[][] values;
         private final boolean[][] seen;
+$if(long)$
+        private final int packShift;
+
+        private $Type$PartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen, int packShift) {
+            assert packShift == 0 || trackSeen == false;
+            this.packShift = packShift;
+            partitionSize = packedLength(partitionSize, packShift);
+$else$
 
         private $Type$PartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
+$endif$
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);
             long pageBytes = bytesUsedByPartitionPage(partitionSize) + (trackSeen ? bytesUsedBySeenPage(partitionSize) : 0);
             breaker.addEstimateBytesAndMaybeBreak(baseBytes + NUM_PARTITIONS * pageBytes, LABEL);
@@ -397,12 +530,97 @@ $endif$
 
         private $Type$PartitionSplitter(CircuitBreaker partitionBreaker) {
             this.partitionBreaker = partitionBreaker;
+$if(long)$
+            final boolean trackSeen = trackingGroupIds();
+            if (trackSeen) {
+                leaveRangeOnly();
+            }
+            int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(Math.max(capacity, rangeEnd), NUM_PARTITIONS)), $BYTES$);
+$else$
             int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), $BYTES$);
+$endif$
+$if(long)$
+            partitionedState = new $Type$PartitionedState(partitionBreaker, partitionSize, trackSeen, trackSeen ? 0 : packShift());
+$else$
             partitionedState = new $Type$PartitionedState(partitionBreaker, partitionSize, trackingGroupIds());
+$endif$
         }
 
+$if(long)$
+        private int packShift() {
+            long bits = 0;
+            if (rangeOnly && init == 0) {
+                // every value was appended once: the bits were tracked while appending
+                bits = rangeBits;
+            } else {
+                final int numPages = Math.max(1, capacity >>> PAGE_SHIFT);
+                for (int p = 0; p < numPages; p++) {
+                    for (long value : pages[p]) {
+                        bits |= value ^ (value >> (Long.SIZE - 1));
+                    }
+                }
+            }
+            if (bits >>> (Short.SIZE - 1) == 0) {
+                return 2;
+            }
+            if (bits >>> (Integer.SIZE - 1) == 0) {
+                return 1;
+            }
+            return 0;
+        }
+
+        private void splitPacked(int firstId, short[] shiftedIds, int[] batchPartitionCounts, int[] partitionOffsets) {
+            final int packShift = partitionedState.packShift;
+            final int valueBits = Long.SIZE >> packShift;
+            final int indexMask = (1 << packShift) - 1;
+            final long valueMask = (1L << valueBits) - 1;
+            final int[][] car = carPages;
+            if (car != null) {
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    final int count = batchPartitionCounts[p];
+                    if (count == 0) {
+                        continue;
+                    }
+                    final int offset = partitionOffsets[p];
+                    ensurePartitionCapacity(p, packedLength(offset + count, packShift));
+                    final long[] packed = partitionedState.values[p];
+                    final int base = p * PARTITION_WRITE_BATCH;
+                    for (int i = 0; i < count; i++) {
+                        final int id = firstId + shiftedIds[base + i];
+                        final int index = offset + i;
+                        final long value = car[id >>> CAR_SHIFT][id & CAR_MASK];
+                        packed[index >>> packShift] |= (value & valueMask) << ((index & indexMask) * valueBits);
+                    }
+                }
+                return;
+            }
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int count = batchPartitionCounts[p];
+                if (count == 0) {
+                    continue;
+                }
+                final int offset = partitionOffsets[p];
+                ensurePartitionCapacity(p, packedLength(offset + count, packShift));
+                final long[] packed = partitionedState.values[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < count; i++) {
+                    final int id = firstId + shiftedIds[base + i];
+                    assert id < capacity : id + ">=" + capacity;
+                    final int index = offset + i;
+                    packed[index >>> packShift] |= (get(id) & valueMask) << ((index & indexMask) * valueBits);
+                }
+            }
+        }
+
+$endif$
         @Override
         public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+$if(long)$
+            if (partitionedState.packShift != 0) {
+                splitPacked(firstId, shiftedIds, batchPartitionCounts, partitionOffsets);
+                return;
+            }
+$endif$
             if (partitionedState.seen == null) {
                 splitWithAllValues(firstId, shiftedIds, batchSize, batchPartitionCounts, partitionOffsets);
                 return;
@@ -481,10 +699,48 @@ $endif$
         return new $Type$PartitionSplitter(breaker);
     }
 
+$if(long)$
+    private static int packedLength(int length, int packShift) {
+        return (length + (1 << packShift) - 1) >>> packShift;
+    }
+
+    private long[] unpackedValues;
+
+    private long[] unpack(long[] packed, int packShift) {
+        final int length = packed.length << packShift;
+        if (unpackedValues == null || unpackedValues.length < length) {
+            final int newLength = ArrayUtil.oversize(length, Long.BYTES);
+            reserveBytes(bytesUsedByPage(newLength));
+            if (unpackedValues != null) {
+                releaseBytes(bytesUsedByPage(unpackedValues.length));
+            }
+            unpackedValues = new long[newLength];
+        }
+        final long[] values = unpackedValues;
+        final int valueBits = Long.SIZE >> packShift;
+        final int valuesPerLong = 1 << packShift;
+        final int signShift = Long.SIZE - valueBits;
+        for (int w = 0, i = 0; w < packed.length; w++) {
+            final long word = packed[w];
+            for (int v = 0; v < valuesPerLong; v++, i++) {
+                values[i] = word << (signShift - v * valueBits) >> signShift;
+            }
+        }
+        return values;
+    }
+
+    $type$[] partitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
+        final $Type$PartitionedState state = ($Type$PartitionedState) source;
+        final long[] values = state.values[partition];
+        return state.packShift == 0 ? values : unpack(values, state.packShift);
+    }
+
+$else$
     $type$[] partitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
         return (($Type$PartitionedState) source).values[partition];
     }
 
+$endif$
     boolean[] partitionSeen(GroupingAggregatorFunction.PartitionedState source, int partition) {
         final boolean[][] seen = (($Type$PartitionedState) source).seen;
         return seen == null ? null : seen[partition];
@@ -492,6 +748,9 @@ $endif$
 
     void appendPartition($type$[] src, int firstId, int length) {
         final int end = firstId + length;
+$if(long)$
+        leaveRangeOnly();
+$endif$
         assert end <= capacity : end + " > " + capacity;
 $if(boolean)$
         for (int id = firstId, i = 0; id < end; id++, i++) {

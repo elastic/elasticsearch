@@ -83,6 +83,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
 import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
@@ -1322,7 +1323,8 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
             FieldPermissions.buildPermittedFieldsAutomaton(new String[] { "*" }, new String[] { "k", "obj.hidden" })
         );
         List<Map<String, Object>> sources = unmappedFieldsSources(filter);
-        assertThat(sources.get(0), equalTo(Map.of("name", "a", "visible", "v", "obj.shown", "s", "arr", Arrays.asList("1", null, "3"))));
+        List<String> arr = UNMAPPED_DROPS_NULLS ? List.of("1", "3") : Arrays.asList("1", null, "3");
+        assertThat(sources.get(0), equalTo(Map.of("name", "a", "visible", "v", "obj.shown", "s", "arr", arr)));
         assertThat(sources.get(1), equalTo(Map.of("name", "b")));
         assertThat(sources.get(2), equalTo(Map.of("visible", "w")));
     }
@@ -1353,7 +1355,8 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
                 // the synthetic source loader skips the slots of the other fields as it decodes them
                 assertThat(slots, instanceOf(KeyFilteredSlots.class));
                 assertThat(slots.nextDoc(), equalTo(0));
-                assertThat(slotKeys(slots.binaryValue(), 6), equalTo(List.of("visible", "obj.hidden", "obj.shown", "arr", "arr", "arr")));
+                List<String> firstDocKeys = firstUnmappedDocGrantedSlotKeys();
+                assertThat(slotKeys(slots.binaryValue(), firstDocKeys.size()), equalTo(firstDocKeys));
                 assertThat(slots.nextDoc(), equalTo(2));
                 assertThat(slotKeys(slots.binaryValue(), 1), equalTo(List.of("visible")));
                 assertThat(slots.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
@@ -1364,7 +1367,7 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
                 assertThat(counts.longValue(), equalTo(1L));
                 counts = leaf.getNumericDocValues(keyed + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX);
                 assertTrue(counts.advanceExact(0));
-                assertThat(counts.longValue(), equalTo(6L));
+                assertThat(counts.longValue(), equalTo((long) firstDocKeys.size()));
                 assertFalse(counts.advanceExact(1));
             }
         }
@@ -1468,7 +1471,7 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
                 LeafReader leaf = getOnlyLeafReader(reader);
                 NumericDocValues granted = leaf.getNumericDocValues(counts);
                 assertThat(granted.nextDoc(), equalTo(0));
-                assertThat(granted.longValue(), equalTo(6L));
+                assertThat(granted.longValue(), equalTo((long) firstUnmappedDocGrantedSlotKeys().size()));
                 assertThat(granted.nextDoc(), equalTo(2));
                 assertThat(granted.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
                 assertNull(leaf.getDocValuesSkipper(counts));
@@ -1566,6 +1569,16 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
             keys.add(reader.key());
         }
         return keys;
+    }
+
+    /** Whether the index {@link #unmappedFieldsMapper} creates drops the null of {@code arr} rather than keeping a slot for it. */
+    private static final boolean UNMAPPED_DROPS_NULLS = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, IndexVersion.current());
+
+    /** The keys of the granted slots of the first document of {@link #indexUnmappedFields}, in the order they are stored. */
+    private static List<String> firstUnmappedDocGrantedSlotKeys() {
+        return UNMAPPED_DROPS_NULLS
+            ? List.of("visible", "obj.hidden", "obj.shown", "arr", "arr")
+            : List.of("visible", "obj.hidden", "obj.shown", "arr", "arr", "arr");
     }
 
     /** Three documents: unmapped fields of every shape, only the hidden field {@code k}, and only the field {@code visible}. */

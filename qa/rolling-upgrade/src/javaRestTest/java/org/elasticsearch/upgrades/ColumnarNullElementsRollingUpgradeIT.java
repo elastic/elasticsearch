@@ -30,7 +30,8 @@ import static org.hamcrest.Matchers.not;
  * upgrade, and an index created by the upgraded cluster drops them.
  *
  * <p>The new behaviour is only asserted on a fully upgraded cluster: an index created while an older node is still in the cluster gets
- * the older index version, and with it the older semantics.
+ * the older index version, and with it the older semantics. An old cluster that already drops nulls creates its index with the new
+ * behaviour, which the upgrade does not change either.
  */
 public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgradeTestCase {
 
@@ -52,6 +53,12 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
           }
         }""";
 
+    /**
+     * Whether the old cluster already dropped nulls when it created {@link #OLD_INDEX}. It does when it is a build with this change and
+     * the feature flag on, such as an upgrade from the current version or from a snapshot of a branch the change was backported to.
+     */
+    private static boolean oldClusterDropsNulls;
+
     public ColumnarNullElementsRollingUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
         super(upgradedNodes);
     }
@@ -62,13 +69,14 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
                 "the old cluster does not support columnar index modes",
                 clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_index_modes")).orElse(false)
             );
+            oldClusterDropsNulls = clusterDropsNulls();
             createIndexWithNullElements(OLD_INDEX);
             return;
         }
         assumeTrue("the old cluster did not support columnar index modes", indexExists(OLD_INDEX));
 
         ensureGreen(OLD_INDEX);
-        assertKeepsNullElements(OLD_INDEX, "1", "2");
+        assertOldIndex("1", "2");
         if (isUpgradedCluster() == false) {
             return;
         }
@@ -76,12 +84,12 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         // The index was created by the old cluster, so the upgrade does not change what it does with a null, for the documents
         // written after it as much as for the ones before, and a merge does not either.
         indexDocs(OLD_INDEX, "3", "4");
-        assertKeepsNullElements(OLD_INDEX, "1", "2", "3", "4");
+        assertOldIndex("1", "2", "3", "4");
         forceMerge(OLD_INDEX);
-        assertKeepsNullElements(OLD_INDEX, "1", "2", "3", "4");
+        assertOldIndex("1", "2", "3", "4");
 
         // Dropping nulls is behind a feature flag, which a release build leaves off.
-        if (clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(false) == false) {
+        if (clusterDropsNulls() == false) {
             return;
         }
         createIndexWithNullElements(NEW_INDEX);
@@ -89,8 +97,24 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         assertDropsNullElements(NEW_INDEX, "1", "2");
         forceMerge(NEW_INDEX);
         assertDropsNullElements(NEW_INDEX, "1", "2");
-        assertThat("documents with a value on the new index", existsCount(NEW_INDEX, "kwd"), equalTo(2));
-        assertThat("documents with a value on the new index", existsCount(NEW_INDEX, "lng"), equalTo(2));
+        // One of the two documents holds a value, the other holds only nulls.
+        assertThat("documents with a value on the new index", existsCount(NEW_INDEX, "kwd"), equalTo(1));
+        assertThat("documents with a value on the new index", existsCount(NEW_INDEX, "lng"), equalTo(1));
+    }
+
+    private static boolean clusterDropsNulls() throws IOException {
+        return clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(false);
+    }
+
+    /** Asserts the documents of {@link #OLD_INDEX} with whichever behaviour the cluster that created it had. */
+    private static void assertOldIndex(String... ids) throws IOException {
+        if (oldClusterDropsNulls) {
+            for (int i = 0; i < ids.length; i += 2) {
+                assertDropsNullElements(OLD_INDEX, ids[i], ids[i + 1]);
+            }
+        } else {
+            assertKeepsNullElements(OLD_INDEX, ids);
+        }
     }
 
     private static void createIndexWithNullElements(String index) throws IOException {

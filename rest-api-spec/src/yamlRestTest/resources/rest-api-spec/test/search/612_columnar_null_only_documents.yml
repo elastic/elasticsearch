@@ -170,7 +170,8 @@ exists hits, size 0 total and count agree on a keyword field after a merge:
         index: test
         metric: segments
 
-  - match: { _all.primaries.segments.count: 2 }
+  # The setup can write more than one segment of its own, depending on the cluster; what matters is that there is a merge to make.
+  - gte: { _all.primaries.segments.count: 2 }
 
   - do:
       indices.forcemerge:

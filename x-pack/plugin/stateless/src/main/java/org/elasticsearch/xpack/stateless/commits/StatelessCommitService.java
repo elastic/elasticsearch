@@ -1742,10 +1742,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         internalFiles.keySet(),
                         Set.of(),
                         Set.of(),
-                        // The blob might contain generational files, but these will be read from the recovered commit
-                        // (as they're copied over to new blobs), that's why we consider that the blob does not contain
-                        // any generational file.
-                        Set.of()
+                        // The recovered commit reads a generational file from the blob location it references, which is not necessarily
+                        // in the recovered blob. The blob that stores that location tracks the file until Lucene deletes it locally.
+                        generationalFilesOf(internalFiles.keySet())
                     );
                     internalFiles.forEach((key, value) -> {
                         var previous = blobLocations.put(key, new CommitAndBlobLocation(nonRecoveredBlobReference, value));
@@ -1768,12 +1767,6 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 .filter(bccBlobReference -> referencedBlobs.containsKey(bccBlobReference.getPrimaryTermAndGeneration()))
                 .collect(Collectors.toUnmodifiableSet());
 
-            final Set<String> includedGenerationalFiles = recoveredCommit.commitFiles()
-                .keySet()
-                .stream()
-                .filter(StatelessCompoundCommit::isGenerationalFile)
-                .collect(Collectors.toSet());
-
             var recoveryBCCBlob = new BlobReference(
                 recoveredBcc.primaryTermAndGeneration(),
                 recoveredBCCFilesUsedByRecoveredCommit,
@@ -1781,7 +1774,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 // During recovery we only read the latest stored commit,
                 // hence we consider that the recovered blob reference contains only that commit
                 Set.of(recoveredCommit.primaryTermAndGeneration()),
-                includedGenerationalFiles
+                // Only the generational files stored in the recovered blob, the others are tracked by the blobs that store them
+                generationalFilesOf(recoveredBCCFilesUsedByRecoveredCommit)
             );
 
             assert primaryTermAndGenToBlobReference.containsKey(recoveredCommit.primaryTermAndGeneration()) == false;
@@ -1837,11 +1831,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 });
             }
 
-            // Decrement all of the non-recovered BCCs that are not referenced by the recovered commit
+            // Decrement all of the non-recovered BCCs that are not referenced by the recovered commit. The generational files tracked by
+            // non-recovered BCCs are referenced by the recovered commit and are released once Lucene deletes them, like any other.
             for (BlobReference blobReference : primaryTermAndGenToBlobReference.values()) {
                 if (blobReference.getPrimaryTermAndGeneration().equals(recoveryBCCBlob.getPrimaryTermAndGeneration()) == false) {
                     blobReference.removeAllLocalCommitsRefs();
-                    blobReference.removeAllGenerationalFilesRefs();
                 }
                 if (referencedBCCGenerationsByRecoveredCommit.contains(blobReference.getPrimaryTermAndGeneration()) == false) {
                     blobReference.closedLocalReaders();
@@ -2226,18 +2220,14 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 // StatelessCompoundCommit#internalFiles contains additionalFiles + copied generational files
                 .flatMap(pendingCompoundCommit -> pendingCompoundCommit.getStatelessCompoundCommit().internalFiles().stream())
                 .collect(Collectors.toSet());
-            final Set<String> trackedGenerationalFiles = additionalFiles.stream()
-                .filter(StatelessCompoundCommit::isGenerationalFile)
-                .collect(Collectors.toUnmodifiableSet());
+            final Set<String> trackedGenerationalFiles = generationalFilesOf(additionalFiles);
 
-            // Generational files lifecycle is tracked independently, meaning that these are kept around until the generational file
-            // is deleted by Lucene. Hence, we don't need to include the BlobReference in the referencedBCCs set that tracks the local
-            // dependencies as we had to do before such tracking was introduced. Additionally, if a VBCC that's being uploaded needs
-            // to read a generational file to copy it into the new blob, the VBCC holds a Lucene commit reference that guarantees that
-            // the file won't be deleted until the upload finishes.
-            var referencedBCCs = commitFiles.stream().filter(fileName -> internalFiles.contains(fileName) == false).peek(fileName -> {
-                assert StatelessCompoundCommit.isGenerationalFile(fileName) == false;
-            }).map(fileName -> {
+            // The blobs storing the commit files that are not internal to this blob are referenced so that they outlive this blob, which
+            // a later recovery may read. Generational files copied into this blob are internal files and add no such reference: the
+            // original blob tracks the file itself for as long as Lucene has it open locally (see trackedGenerationalFiles), and the
+            // VBCC holds a Lucene commit reference that guarantees the file won't be deleted until the upload finishes. Generational
+            // files that are not copied into this blob are referenced like any other file.
+            var referencedBCCs = commitFiles.stream().filter(fileName -> internalFiles.contains(fileName) == false).map(fileName -> {
                 final var commitAndBlobLocation = blobLocations.get(fileName);
                 if (commitAndBlobLocation == null) {
                     final var message = Strings.format(
@@ -3676,10 +3666,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             /**
              * Set to track the generational files that are stored in this blob and are opened locally by Lucene.
-             * Generational files are copied to new blobs referencing it, but the index nodes use the first blob where they were stored
-             * (this can be the blob where the file was included for the first time or the recovered blob after a recovery)
-             * until the file is deleted by Lucene. Hence, this set only contains new generational files (not copied generational files) or
-             * with all the generational files that belong to a recovered commit.
+             * Generational files may be copied to new blobs referencing it, but the index nodes use the first blob where they were stored
+             * (this can be the blob where the file was included for the first time or, after a recovery, the blob the recovered commit
+             * references for the file) until the file is deleted by Lucene. Hence, this set only contains new generational files (not
+             * copied generational files) or, after a recovery, the generational files of the recovered commit that are stored in this
+             * blob.
              */
             private final Set<String> trackedGenerationalFiles;
             /**
@@ -4167,6 +4158,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
     private void waitForClusterStateProcessed(long clusterStateVersion, Runnable whenDone) {
         waitForClusterStateVersion.waitUntilVersion(clusterStateVersion, () -> threadPool.generic().execute(whenDone));
+    }
+
+    private static Set<String> generationalFilesOf(Set<String> files) {
+        return files.stream().filter(StatelessCompoundCommit::isGenerationalFile).collect(Collectors.toUnmodifiableSet());
     }
 
     private static boolean assertRecoveredCommitFilesHaveBlobLocations(

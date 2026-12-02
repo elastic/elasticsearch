@@ -1850,6 +1850,112 @@ public class StatelessCommitServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * A recovered commit may reference generational files that are stored in older BCCs than the recovered one. Each such file must be
+     * tracked by the blob that stores it, since this node reads the file from there until Lucene deletes it, and the recovered blob must
+     * keep those older blobs alive until the recovered commit is deleted locally.
+     */
+    public void testGenerationalFilesOfRecoveredCommitAreTrackedByTheBlobStoringThem() throws Exception {
+        Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+            @Override
+            protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
+                deletedCommits.add(staleCompoundCommit);
+            }
+        };
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected StatelessCommitCleaner createCommitCleaner(
+                StatelessClusterConsistencyService consistencyService,
+                ThreadPool threadPool,
+                ObjectStoreService objectStoreService
+            ) {
+                return commitCleaner;
+            }
+        }) {
+            var shardId = testHarness.shardId;
+            var commitService = testHarness.commitService;
+
+            // BCC 2 stores the core files of segment _0, BCC 3 stores a generational file of that segment, BCC 4 is not referenced by the
+            // recovered commit and BCC 5 is the recovered one, storing the commit point and a generational file of its own.
+            var bcc2 = new PrimaryTermAndGeneration(primaryTerm, 2L);
+            var bcc3 = new PrimaryTermAndGeneration(primaryTerm, 3L);
+            var bcc4 = new PrimaryTermAndGeneration(primaryTerm, 4L);
+            var bcc5 = new PrimaryTermAndGeneration(primaryTerm, 5L);
+            var recoveredCommit = new StatelessCompoundCommit(
+                shardId,
+                bcc5,
+                1L,
+                "xx",
+                Map.of(
+                    "_0.cfs",
+                    blobLocation(bcc2, 0L, 100L),
+                    "_0_1.liv",
+                    blobLocation(bcc3, 0L, 10L),
+                    "_1.cfs",
+                    blobLocation(bcc5, 0L, 100L),
+                    "_1_1.liv",
+                    blobLocation(bcc5, 100L, 10L),
+                    "segments_5",
+                    blobLocation(bcc5, 110L, 20L)
+                ),
+                130L,
+                Set.of("_1.cfs", "_1_1.liv", "segments_5"),
+                0L,
+                InternalFilesReplicatedRanges.EMPTY,
+                Map.of(),
+                null
+            );
+            commitService.markRecoveredBcc(
+                shardId,
+                new BatchedCompoundCommit(bcc5, List.of(recoveredCommit)),
+                Set.of(new BccBlob(bcc2), new BccBlob(bcc3), new BccBlob(bcc4)),
+                Collections.emptyIterator()
+            );
+
+            // A newer commit that references none of the recovered blobs is notified while no search shard is assigned, which releases
+            // the external readers of all recovered blobs, and the local reader of the recovered commit is closed. Only the unreferenced
+            // blob is released: the other blobs are kept by the recovered commit, which is not deleted locally yet, and by the
+            // generational files they store.
+            commitService.getSafe(shardId).updateUnpromotableShardAssignedNodes(Set.of(), 6L, Set.of());
+            commitService.getIndexEngineLocalReaderListenerForShard(shardId).onLocalReaderClosed(bcc5.generation(), Set.of());
+            assertBusy(() -> assertThat(deletedCommits, equalTo(Set.of(staleCommit(shardId, bcc4)))));
+            assertThat(commitService.getBlobLocation(shardId, "_0_1.liv").getBatchedCompoundCommitTermAndGeneration(), equalTo(bcc3));
+
+            // Deleting the recovered commit locally releases the blobs it references, except the one storing the still open generational
+            // file. The recovered blob itself is kept by the generational file it stores.
+            commitService.markCommitDeleted(shardId, bcc5.generation());
+            assertBusy(() -> assertThat(deletedCommits, equalTo(Set.of(staleCommit(shardId, bcc4), staleCommit(shardId, bcc2)))));
+            assertThat(commitService.getBlobLocation(shardId, "_0_1.liv").getBatchedCompoundCommitTermAndGeneration(), equalTo(bcc3));
+
+            // Each blob is released once Lucene deletes the generational file it stores
+            commitService.onGenerationalFileDeletion(shardId, "_1_1.liv");
+            assertBusy(
+                () -> assertThat(
+                    deletedCommits,
+                    equalTo(Set.of(staleCommit(shardId, bcc4), staleCommit(shardId, bcc2), staleCommit(shardId, bcc5)))
+                )
+            );
+            assertThat(commitService.getBlobLocation(shardId, "_0_1.liv").getBatchedCompoundCommitTermAndGeneration(), equalTo(bcc3));
+
+            commitService.onGenerationalFileDeletion(shardId, "_0_1.liv");
+            assertBusy(
+                () -> assertThat(
+                    deletedCommits,
+                    equalTo(
+                        Set.of(
+                            staleCommit(shardId, bcc4),
+                            staleCommit(shardId, bcc2),
+                            staleCommit(shardId, bcc5),
+                            staleCommit(shardId, bcc3)
+                        )
+                    )
+                )
+            );
+            assertThat(commitService.getBlobLocation(shardId, "_0_1.liv"), nullValue());
+        }
+    }
+
     public void testUnreferencedCommitsAreReleasedAfterRecovery() throws Exception {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
@@ -3774,7 +3880,15 @@ public class StatelessCommitServiceTests extends ESTestCase {
     }
 
     private StaleCompoundCommit staleCommit(ShardId shardId, StatelessCommitRef commit) {
-        return new StaleCompoundCommit(shardId, new PrimaryTermAndGeneration(primaryTerm, commit.getGeneration()), primaryTerm);
+        return staleCommit(shardId, new PrimaryTermAndGeneration(primaryTerm, commit.getGeneration()));
+    }
+
+    private StaleCompoundCommit staleCommit(ShardId shardId, PrimaryTermAndGeneration bccTermAndGeneration) {
+        return new StaleCompoundCommit(shardId, bccTermAndGeneration, primaryTerm);
+    }
+
+    private static BlobLocation blobLocation(PrimaryTermAndGeneration bccTermAndGeneration, long offset, long fileLength) {
+        return new BlobLocation(new BccBlob(bccTermAndGeneration), offset, fileLength);
     }
 
     private static class FakeSearchNode extends NoOpNodeClient {

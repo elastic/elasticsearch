@@ -1370,24 +1370,21 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
     )
     public void testCannotJoinClusterWithDifferentUUID() {
-        assertCannotJoinClusterWithDifferentUUID(false);
+        checkJoiningClusterWithDifferentUUIDAfterRestart(false);
     }
 
-    @TestLogging(
-        reason = "test includes assertions about JoinHelper logging",
-        value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
-    )
-    public void testCoordinatingOnlyNodeCannotJoinClusterWithDifferentUUID() {
+    public void testCoordinatingOnlyNodeCanJoinClusterWithDifferentUUIDAfterRestart() {
         assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
-        assertCannotJoinClusterWithDifferentUUID(true);
+        checkJoiningClusterWithDifferentUUIDAfterRestart(true);
     }
 
-    private void assertCannotJoinClusterWithDifferentUUID(boolean coordinatingOnly) {
+    private void checkJoiningClusterWithDifferentUUIDAfterRestart(boolean coordinatingOnly) {
         try (Cluster cluster1 = new Cluster(randomIntBetween(1, 3))) {
             cluster1.runRandomly();
             cluster1.stabilise();
 
             final ClusterNode nodeInOtherCluster;
+            final String originalClusterUuid;
             try (Cluster cluster2 = new Cluster(3)) {
                 cluster2.runRandomly();
                 cluster2.stabilise();
@@ -1404,6 +1401,7 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                 } else {
                     nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
                 }
+                originalClusterUuid = nodeInOtherCluster.getLastAppliedClusterState().metadata().clusterUUID();
             }
 
             final ClusterNode newNode = cluster1.new ClusterNode(
@@ -1418,6 +1416,14 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             );
 
             cluster1.clusterNodes.add(newNode);
+
+            if (coordinatingOnly) {
+                cluster1.stabilise();
+                final String joinedClusterUuid = newNode.getLastAppliedClusterState().metadata().clusterUUID();
+                assertNotEquals(originalClusterUuid, joinedClusterUuid);
+                assertEquals(cluster1.getAnyLeader().getLastAppliedClusterState().metadata().clusterUUID(), joinedClusterUuid);
+                return;
+            }
 
             try (var mockLog = MockLog.capture(JoinHelper.class)) {
                 mockLog.addExpectation(

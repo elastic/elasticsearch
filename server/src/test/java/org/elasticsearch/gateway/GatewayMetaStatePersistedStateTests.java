@@ -485,7 +485,7 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
         assertCoordinatingOnlyNodeCompactsOnCommit(0L, 0L, 1L);
     }
 
-    public void testFreshCoordinatingOnlyNodePersistsNodeIdAndCommittedClusterUuid() throws IOException {
+    public void testFreshCoordinatingOnlyNodePersistsNodeIdWithoutBindingClusterUuid() throws IOException {
         for (final Path path : nodeEnvironment.nodeDataPaths()) {
             Files.createDirectories(path.resolve(PersistedClusterStateService.METADATA_DIRECTORY_NAME));
         }
@@ -519,12 +519,15 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
                 )
             );
             coordinationState.handleCommit(new ApplyCommitRequest(leader, 1L, 1L));
+            final var committedMetadata = coordinationState.getLastAcceptedState().metadata();
+            assertTrue(committedMetadata.clusterUUIDCommitted());
+            assertEquals(clusterUuid, committedMetadata.clusterUUID());
         }
         try (var gateway = new MockGatewayMetaState(coordinatingOnlyNode, null)) {
             gateway.start(coordinatingOnlySettings, nodeEnvironment, xContentRegistry());
             final var persistedState = gateway.getPersistedState().getLastAcceptedState();
-            assertThat(persistedState.metadata().clusterUUID(), equalTo(clusterUuid));
-            assertTrue(persistedState.metadata().clusterUUIDCommitted());
+            assertThat(persistedState.metadata().clusterUUID(), equalTo(Metadata.UNKNOWN_CLUSTER_UUID));
+            assertFalse(persistedState.metadata().clusterUUIDCommitted());
             assertThat(persistedState.term(), equalTo(0L));
             assertThat(persistedState.version(), equalTo(0L));
         }
@@ -538,7 +541,7 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
             Metadata.builder()
                 .coordinationMetadata(createCoordinationMetadata(acceptedTerm))
                 .clusterUUID(randomAlphaOfLength(10))
-                .clusterUUIDCommitted(true)
+                .clusterUUIDCommitted(newTerm == false)
                 .put(createIndexMetadata("test", 1, 1L), false)
                 .build()
         );
@@ -580,7 +583,11 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
             }
             final var publishedState = ClusterState.builder(startupState)
                 .version(newTerm ? version - 1 : version + 1)
-                .metadata(Metadata.builder(startupState.metadata()).coordinationMetadata(publishedCoordinationMetadata.build()))
+                .metadata(
+                    Metadata.builder(startupState.metadata())
+                        .clusterUUIDCommitted(true)
+                        .coordinationMetadata(publishedCoordinationMetadata.build())
+                )
                 .build();
             coordinationState.handlePublishRequest(new PublishRequest(publishedState));
             expectThrows(
@@ -609,8 +616,12 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
             assertThat(compacted.version(), equalTo(version));
             assertThat(compacted.getLastAcceptedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
             assertThat(compacted.getLastCommittedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
-            assertThat(compacted.metadata().clusterUUID(), equalTo(startupState.metadata().clusterUUID()));
-            assertTrue(compacted.metadata().clusterUUIDCommitted());
+            final boolean hasNonzeroStartupTerm = startupTerm != 0L;
+            assertEquals(hasNonzeroStartupTerm, compacted.metadata().clusterUUIDCommitted());
+            assertEquals(
+                hasNonzeroStartupTerm ? startupState.metadata().clusterUUID() : Metadata.UNKNOWN_CLUSTER_UUID,
+                compacted.metadata().clusterUUID()
+            );
             assertTrue(compacted.metadata().getProject().indices().isEmpty());
             assertTrue(compacted.coordinationMetadata().getVotingConfigExclusions().isEmpty());
         }

@@ -599,9 +599,11 @@ public class PersistedClusterStateService {
             );
         }
 
-        // Recover the cluster UUID from the selected record. A coordinating-only node can technically commit its UUID on one path while
-        // leaving a fresher unbound record on a temporarily removed path. If that path is re-added, the fresher record still wins.
-        // It requires significant multiple-data-paths gymnastics to achieve this, and it doesn't have any significant impact.
+        // Note that `bestOnDiskState` includes a possibly-uncommitted cluster UUID. With sufficiently complicated multiple-data-paths
+        // gymnastics you can technically get a node into a state where the chosen path has an uncommitted cluster UUID while some other
+        // path saw a different cluster UUID having been committed. We decide to ignore this possibility: it doesn't have any significant
+        // impact (neither state can contain anything interesting) and you really can't get into this state without actively trying to seek
+        // it out.
         return bestOnDiskState;
     }
 

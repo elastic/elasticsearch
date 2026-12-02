@@ -372,8 +372,8 @@ public class GatewayMetaState implements Closeable {
     }
 
     /**
-     * Persists the committed cluster UUID and discards older metadata on the first commit, retaining the startup term and accepted
-     * position that constrain future votes.
+     * Discards older metadata on the first commit, retaining the startup term and accepted position that constrain future votes.
+     * Persists the committed cluster UUID if the startup term is nonzero.
      * <p>
      * This is mostly to handle the (rare but possible) case of a master-eligible node being restarted as master-ineligible and then
      * becoming master-eligible again later on. It might never join the cluster as a master-ineligible node, for instance if it was the only
@@ -429,13 +429,20 @@ public class GatewayMetaState implements Closeable {
                 // accepting a state strictly fresher than the startup state.
                 assert committedState.term() > stateForPersistence.term()
                     || (committedState.term() == stateForPersistence.term() && committedState.version() > stateForPersistence.version());
-                final ClusterState stateToWrite = ClusterState.builder(stateForPersistence)
-                    .metadata(
-                        Metadata.builder(stateForPersistence.metadata())
-                            .clusterUUID(committedState.metadata().clusterUUID())
-                            .clusterUUIDCommitted(true)
-                    )
-                    .build();
+                final ClusterState stateToWrite;
+                if (startupTerm == 0L) {
+                    // A node with no recorded votes may join a different cluster after restarting.
+                    stateToWrite = stateForPersistence;
+                    assert stateToWrite.metadata().clusterUUIDCommitted() == false;
+                } else {
+                    stateToWrite = ClusterState.builder(stateForPersistence)
+                        .metadata(
+                            Metadata.builder(stateForPersistence.metadata())
+                                .clusterUUID(committedState.metadata().clusterUUID())
+                                .clusterUUIDCommitted(true)
+                        )
+                        .build();
+                }
                 try {
                     persistedClusterStateService.writeFullStateAndLegacyNodeMetadata(startupTerm, stateToWrite);
                 } catch (IOException e) {

@@ -4001,7 +4001,7 @@ attrs.host:keyword
 a
 ;
 
-// A view answers a name as an index does: after the rename it still answers [attrs.host], with the key of the map it outputs
+// After the rename the map of the view is [a], and its children are under that name. [attrs.host] is an unknown column.
 flattenedKeyOfViewColumnRenamedInQuery
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -4010,11 +4010,11 @@ required_capability: views_crud_as_index_actions
 
 FROM view_flattened_renamed
 | RENAME attrs AS a
-| KEEP id, attrs.host
+| KEEP id, a.host
 | SORT id
 ;
 
-id:keyword | attrs.host:keyword
+id:keyword | a.host:keyword
 f1         | a
 f2         | c
 ;

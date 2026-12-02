@@ -350,8 +350,8 @@ c
 null
 ;
 
-// As for an unmapped field: no branch has a column of that name, so the name reaches every branch. One answers with its key, the
-// other from _source
+// Above the union the name is read from the value of [attributes]. The subquery over the unmapped index has no such value, so
+// what it has under the name in _source is not read: the map in scope answers, and load is not asked.
 keyUnderLoadNotNamedBySubquery
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -367,7 +367,7 @@ FROM flattened_paths_mapped, (FROM flattened_paths_unmapped)
 attributes.host:keyword
 a
 c
-d
+null
 ;
 
 keyInSubqueryUnderLoadAll
@@ -532,13 +532,14 @@ f2         | c                       | null
 k1         | L                       | L
 ;
 
-// A key is not tied to its parent: it is inferred to be there, as an unmapped field that is loaded, so replacing the flattened column
-// does not replace its keys. keyOfReplacedUnmappedUnderLoad is the same query for a field that is loaded from _source
-keyOfReplacedFlattenedStaysReadable
+// Naming a key makes it a column, and a column belongs to no parent: replacing the flattened column does not replace it. A key
+// that is first named after the EVAL is an unknown column, since no map is in scope then.
+keyNamedBeforeItsMapIsReplacedStaysAColumn
 required_capability: flattened_keys
 required_capability: map_value_reads
 
 FROM flattened_paths_mapped
+| WHERE attributes.host IS NOT NULL
 | EVAL attributes = "x"
 | KEEP id, attributes, attributes.host
 | SORT id
@@ -647,8 +648,6 @@ k1         | L
 ;
 
 // A key of the attributes of the lookup index replaces the key of the attributes it replaces; f2 has no match
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
 keyReplacesKeyLookupJoin
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -661,8 +660,8 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.host:keyword
-f1         | a
-f2         | c
+f1         | L
+f2         | null
 ;
 
 // A key that a command named is a column from there on, so the command that replaces the attributes does not replace it
@@ -699,8 +698,6 @@ f2         | c
 ;
 
 // Naming one key does not make the other keys of the attributes columns
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
 keyNamedBeforeDoesNotPinOtherKeysLookupJoin
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -713,13 +710,11 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.host:keyword
-f1         | a
+f1         | L
 ;
 
 // The attributes of FROM are flattened, and host is named before the command that replaces them: host is a column that keeps its
 // value, while zone and env were not named, so they are read from the attributes the command brings in. f2 has no match
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
 keysNamedBeforeAndAfterReplacingTheFlattenedFieldLookupJoin
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -733,7 +728,7 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.host:keyword | attributes.zone:keyword | attributes.env:keyword
-f1         | a                       | null                    | prod
+f1         | a                       | L                       | null
 f2         | c                       | null                    | null
 ;
 
@@ -751,8 +746,7 @@ id:keyword | attributes.zone:keyword
 k1         | L
 ;
 
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
+// The map in scope answers: after the command that is the [attributes] it brings in, and no longer the one of FROM. f2 has no match
 keyAlsoTheOldFieldHoldsLookupJoin
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -765,7 +759,7 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.zone:keyword
-f1         | null
+f1         | L
 f2         | null
 ;
 
@@ -857,8 +851,6 @@ k1         | L
 ;
 
 // A key of the attributes of the enrich index replaces the key of the attributes it replaces; f2 has no match
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
 keyReplacesKeyEnrich
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys
@@ -872,8 +864,8 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.host:keyword
-f1         | a
-f2         | c
+f1         | L
+f2         | null
 ;
 
 // A key that a command named is a column from there on, so the command that replaces the attributes does not replace it
@@ -912,8 +904,6 @@ f2         | c
 ;
 
 // Naming one key does not make the other keys of the attributes columns
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
 keyNamedBeforeDoesNotPinOtherKeysEnrich
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys
@@ -927,13 +917,11 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.host:keyword
-f1         | a
+f1         | L
 ;
 
 // The attributes of FROM are flattened, and host is named before the command that replaces them: host is a column that keeps its
 // value, while zone and env were not named, so they are read from the attributes the command brings in. f2 has no match
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
 keysNamedBeforeAndAfterReplacingTheFlattenedFieldEnrich
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys
@@ -948,7 +936,7 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.host:keyword | attributes.zone:keyword | attributes.env:keyword
-f1         | a                       | null                    | prod
+f1         | a                       | L                       | null
 f2         | c                       | null                    | null
 ;
 
@@ -967,8 +955,7 @@ id:keyword | attributes.zone:keyword
 k1         | L
 ;
 
-// Changed from the earlier drafts: a name that is not a column goes to FROM first, and [attributes] is a map there, so FROM
-// answers. DROP attributes* before the command to read from the map it brings in.
+// The map in scope answers: after the command that is the [attributes] it brings in, and no longer the one of FROM. f2 has no match
 keyAlsoTheOldFieldHoldsEnrich
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys
@@ -982,7 +969,7 @@ FROM flattened_paths_mapped
 ;
 
 id:keyword | attributes.zone:keyword
-f1         | null
+f1         | L
 f2         | null
 ;
 

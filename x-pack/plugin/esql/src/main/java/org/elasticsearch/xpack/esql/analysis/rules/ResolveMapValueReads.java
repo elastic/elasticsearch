@@ -26,16 +26,19 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The last step of what a dotted name means, see {@link MapLike}: a name that is not a column, and that {@code FROM} did not answer,
- * is a read from the value of the most specific map-like column in scope whose name is a prefix of it.
- * {@code RENAME attrs AS a | WHERE a.host == "x"} reads the key {@code host} of {@code a}, and so do a name under a map that a
- * {@code LOOKUP JOIN} or an {@code ENRICH} brought in, a name after a {@code STATS}, and a name above a view.
+ * What a dotted name means when no column has it, see {@link MapLike}: a read from the value of the most specific map-like column in
+ * scope whose name is a prefix of it. {@code RENAME attrs AS a | WHERE a.host == "x"} reads the key {@code host} of {@code a}, and so
+ * do a name under a map that a {@code LOOKUP JOIN} or an {@code ENRICH} brought in, a name after a {@code STATS}, and a name above a
+ * view or a union.
  * <p>
- * This rule wraps {@link ResolveUnmapped} and only acts on a plan that it left unchanged. That gives the order of the steps:
- * under {@code unmapped_fields} of {@code load} or {@code load_all} a name that {@code FROM} can be asked for is loaded there, as
- * it was before children existed, and only a name it cannot answer is read from a value. Under {@code nullify},
- * {@link ResolveUnmapped} leaves a name under a map-like column to this rule when no index has it as a child, so it is the value
- * and not a {@code null}. That changes a released result of {@code nullify}.
+ * The map in scope answers in every mode of {@code unmapped_fields}, and before it: {@link ResolveUnmapped}, which this rule wraps,
+ * leaves a name under a map-like column of the input alone. Only a name with no such map is unmapped. That changes released results
+ * of {@code nullify}, where the name was a {@code null}, and of {@code load} and {@code load_all}, where it was read from
+ * {@code _source}.
+ * <p>
+ * Where the map is a field of an index of the command's own {@code FROM}, {@link ResolveUnmapped} reads the child from the index
+ * instead, which gives the same and can be pushed down. This rule only acts on a plan that it left unchanged, so it reads from the
+ * value what could not be read from an index.
  * <p>
  * Naming a child makes it a column, as naming an unmapped field does under {@code unmapped_fields="load"}: this rule puts an
  * {@code EVAL} with the read under the command that names it, so after {@code WHERE a.host == "x"} the output has {@code a.host}.
@@ -126,6 +129,20 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
      */
     @Nullable
     public static Expression valueRead(UnresolvedAttribute name, List<Attribute> scope) {
+        Attribute map = mapColumn(name, scope);
+        if (map == null) {
+            return null;
+        }
+        String path = name.name().substring(map.name().length() + 1);
+        return MapLike.of(map.dataType()).valueRead(name.source(), map, path);
+    }
+
+    /**
+     * The column that {@code name} is read from: the most specific map-like column of {@code scope} whose name is a prefix of it and
+     * whose type has such a child. {@code null} when a column of {@code scope} has that name, or when there is no such map.
+     */
+    @Nullable
+    public static Attribute mapColumn(UnresolvedAttribute name, List<Attribute> scope) {
         String full = name.name();
         if (full.indexOf('.') < 0 || name.qualifier() != null) {
             return null;
@@ -144,7 +161,7 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
                 }
                 MapLike type = MapLike.of(column.dataType());
                 if (type != null && type.childType(path) != null) {
-                    return type.valueRead(name.source(), column, path);
+                    return column;
                 }
             }
         }

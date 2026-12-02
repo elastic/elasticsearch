@@ -20,11 +20,13 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtra
  * <p>
  * What a name {@code p.x} means is decided in one place for every map-like type, in this order:
  * <ol>
- *     <li>A column of that name is the column. A mapped field, and a child that a command has made a column, belong to no parent.</li>
- *     <li>Otherwise {@code FROM} answers if it can: the index resolver adds a field for a name the query uses that is a child of a
- *     map-like field of the mapping, and {@code unmapped_fields} adds what it would add anyway. Each shard decides what it serves.</li>
+ *     <li>A column of that name is the column. A mapped field, and a child that a command has made a column, belong to no parent.
+ *     A name that one index of a {@code FROM} maps as a field is a column of that {@code FROM}, and an index where it is the child
+ *     of a map-like field fills it with that child.</li>
  *     <li>Otherwise it is a read from the value of the most specific map-like column in scope whose name is a prefix of it, see
- *     {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads}.</li>
+ *     {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads}. Where that column is a field of an index, reading
+ *     the child from the index is an optimization of this, and not another meaning.</li>
+ *     <li>Otherwise the name is under no map, and {@code unmapped_fields} decides as it does for any other name.</li>
  * </ol>
  * Naming a child makes it a column from there on, as naming an unmapped field does under {@code unmapped_fields="load"}.
  * <p>

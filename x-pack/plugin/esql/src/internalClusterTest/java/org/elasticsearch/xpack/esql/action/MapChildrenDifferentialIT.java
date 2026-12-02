@@ -35,16 +35,20 @@ import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQuery
  * <p>
  * {@link #testQueriesMeanWhatTheyMeantWithoutChildren}: every query of a generated matrix runs once with the pragma
  * {@code flattened_keys=false}, which is the behavior from before children existed, and once as it runs now. A query that fails
- * without children is free to mean anything. A query that succeeds must return the same with them, with two exceptions that are
- * deliberate: a {@code null} may become a value, where a name that nothing answered is now a child, and the type {@code null} of
- * such a column may become {@code keyword}. Everything else is a break. The matrix places a {@code flattened} field {@code attrs}
+ * without children is free to mean anything. A query that succeeds must return the same with them, with three exceptions that are
+ * deliberate: a {@code null} may become a value, where a name that nothing answered is now a child, the type {@code null} of
+ * such a column may become {@code keyword}, and under {@code unmapped_fields} of {@code load} or {@code load_all} a value from
+ * {@code _source} may become the child of a map in scope that is not a field of the {@code FROM}, see {@link #sourceValueToChild}.
+ * The last one changes non-null results of released queries, and is what the model of this branch costs. Everything else is a
+ * break. The matrix places a {@code flattened} field {@code attrs}
  * wherever it can meet a name {@code attrs.<x>} that already meant something: a mapped field of another index, a field that only
  * {@code _source} holds, a column that the query computes, and a map that a lookup index brings in.
  * <p>
- * {@link #testChildrenFollowLoad}: naming a child makes it a column by the mechanism that {@code unmapped_fields="load"} has for
- * an unmapped field. So a query that names {@code u.msg} must return the same from an index that only has it in {@code _source},
- * under {@code load} and without children, as from an index with the same documents where {@code u} is a {@code flattened}
- * field, in the default mode. The query shapes are those of {@code unmapped-load.csv-spec} for {@code FORK} and subqueries.
+ * {@link #testChildrenFollowLoad}: how far a child behaves like a field that {@code unmapped_fields="load"} loads. A query that
+ * names {@code u.msg} runs against an index that only has it in {@code _source}, under {@code load} and without children, and
+ * against an index with the same documents where {@code u} is a {@code flattened} field, in the default mode. The two differ
+ * where the map is still in scope after the query dropped or renamed the child, see {@link #KNOWN_DIFFERENCES}. The query shapes
+ * are those of {@code unmapped-load.csv-spec} for {@code FORK} and subqueries.
  */
 public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
 
@@ -58,6 +62,8 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         /** an expression over a name whose null became a value, or whose null type became keyword */
         FOLLOWS_FROM_NULL_TO_VALUE,
         NULL_TYPE_TO_KEYWORD,
+        /** under load, a value of _source became the child of a map in scope: a released non-null result changes */
+        SOURCE_VALUE_TO_CHILD,
         /** the same columns and rows, in another column order: a child is a field of its index, where a nullified name came last */
         COLUMNS_REORDERED,
         BREAK_NOW_FAILS,
@@ -170,6 +176,7 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         List<String> breaks = new ArrayList<>();
         List<String> nullsToValues = new ArrayList<>();
         List<String> follows = new ArrayList<>();
+        List<String> sourceValuesToChildren = new ArrayList<>();
         int followsByFailing = 0;
         for (String mode : MODES) {
             Map<Outcome, Integer> counts = new EnumMap<>(Outcome.class);
@@ -193,6 +200,10 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
                         follows.add(query + "\n    " + detail);
                     }
                 } else {
+                    if (outcome == Outcome.BREAK_VALUE_CHANGED && sourceValueToChild(mode, query)) {
+                        outcome = Outcome.SOURCE_VALUE_TO_CHILD;
+                        sourceValuesToChildren.add(query + "\n    " + detail);
+                    }
                     plainRead = outcome;
                 }
                 counts.merge(outcome, 1, Integer::sum);
@@ -213,10 +224,23 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
             .append(followsByFailing)
             .append(" no longer type check), first 40:\n");
         follows.stream().limit(40).forEach(q -> report.append("  ").append(q).append('\n'));
+        report.append("values of _source that became the child of a map in scope (").append(sourceValuesToChildren.size()).append("):\n");
+        sourceValuesToChildren.forEach(q -> report.append("  ").append(q).append('\n'));
         report.append("breaks (").append(breaks.size()).append("):\n");
         breaks.forEach(b -> report.append("  ").append(b).append('\n'));
         logger.info(report.toString());
         assertTrue(report.toString(), breaks.isEmpty());
+    }
+
+    /**
+     * Whether {@code query} reads a name that {@code unmapped_fields="load"} took from {@code _source} before children existed, and
+     * that is now under a map in scope: one that a {@code LOOKUP JOIN} brought in, or one that the query renamed or copied to
+     * {@code a}. The map answers, whatever {@code _source} has under the name. When the map is a field of the {@code FROM} itself
+     * and keeps its name, the released query is an error, so nothing changes there.
+     */
+    private static boolean sourceValueToChild(String mode, String query) {
+        return mode.startsWith("load")
+            && (query.contains("LOOKUP JOIN lk ON id") || query.contains("RENAME attrs AS a") || query.contains("EVAL a = attrs"));
     }
 
     private static List<String> queries(String mode) {
@@ -310,17 +334,30 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
             + " | KEEP id | SORT id"
     );
 
+    private static final String SCOPE = "scope: a union asks every branch for a column that one branch has, and a branch with the map"
+        + " answers; load adds a field named inside one subquery only to that subquery";
+
+    private static final String STILL_IN_THE_MAP = "a DROP or a RENAME of a child takes the column away and leaves the map as it is, so"
+        + " the name is still a child of the map; a loaded field is gone";
+
     /**
-     * Shapes where a child does not behave as a loaded field does, with the reason. A union asks every branch for a child that one
-     * of its branches has as a column, which is what {@code unmapped_fields="load_all"} does for a field of {@code _source}.
-     * {@code load} does not, and should: see the pull request.
+     * Shapes where a child does not behave as a loaded field does, with the reason.
      */
     private static final Map<String, String> KNOWN_DIFFERENCES = Map.of(
         "FROM (FROM $ | SORT u.msg), (FROM $ | WHERE msg == \"b\") | KEEP id, u.m* | SORT id",
-        "scope: a union asks every branch for a column that one branch has; load adds a field named inside one subquery only to that"
-            + " subquery",
+        SCOPE,
         "FROM (FROM $ | WHERE msg == \"a\" | KEEP id, u.msg), (FROM $ | WHERE msg == \"b\") | SORT id",
-        "scope: as above"
+        SCOPE,
+        "FROM $ | FORK (WHERE msg == \"a\" | DROP u.msg) (WHERE msg == \"b\") | KEEP _fork, id, u.msg | SORT _fork, id",
+        STILL_IN_THE_MAP,
+        "FROM $ | WHERE msg == \"a\" | FORK (DROP u.msg) (WHERE true) | KEEP _fork, id, u.msg | SORT _fork, id",
+        STILL_IN_THE_MAP,
+        "FROM (FROM $ | WHERE msg == \"a\" | DROP u.msg), (FROM $ | WHERE msg == \"b\") | KEEP id, u.msg | SORT id",
+        STILL_IN_THE_MAP,
+        "FROM (FROM $ | WHERE msg == \"a\" | RENAME u.msg AS renamed), (FROM $ | WHERE msg == \"b\") | KEEP id, u.msg, renamed | SORT id",
+        STILL_IN_THE_MAP,
+        "FROM (FROM $ | WHERE u.msg == \"x2\" | DROP u.msg), (FROM $ | WHERE msg == \"a\") | KEEP id, u.msg | SORT id",
+        STILL_IN_THE_MAP
     );
 
     public void testChildrenFollowLoad() {

@@ -126,7 +126,7 @@ public class EncryptionPlugin extends Plugin
             pekService,
             pekEncryption,
             handlerRegistry,
-            coordinator::nodesWithoutPassword,
+            coordinator::nodesThatCannotPersist,
             persistsClusterState
         );
 

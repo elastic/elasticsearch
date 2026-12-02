@@ -10,6 +10,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.health.Diagnosis;
 import org.elasticsearch.health.HealthIndicatorDetails;
@@ -49,8 +50,7 @@ class ProjectEncryptionKeyHealthIndicatorService implements HealthIndicatorServi
 
     static final String NAME = "cluster_state_encryption";
 
-    // TODO add URL when available
-    private static final String HELP_URL = null;
+    private static final String HELP_URL = ReferenceDocs.CLUSTER_STATE_ENCRYPTION.toString();
 
     static final String GREEN_NOT_CONFIGURED = "Cluster state encryption is not configured.";
     static final String GREEN_HEALTHY = "Cluster state encryption is healthy.";
@@ -141,7 +141,7 @@ class ProjectEncryptionKeyHealthIndicatorService implements HealthIndicatorServi
     private final ProjectEncryptionKeyService pekService;
     private final PasswordPekEncryption pekEncryption;
     private final EncryptedDataHandlerRegistry handlerRegistry;
-    private final Supplier<Set<String>> nodesWithoutPassword;
+    private final Supplier<Set<String>> nodesThatCannotPersist;
     private final boolean persistsClusterState;
 
     ProjectEncryptionKeyHealthIndicatorService(
@@ -150,7 +150,7 @@ class ProjectEncryptionKeyHealthIndicatorService implements HealthIndicatorServi
         ProjectEncryptionKeyService pekService,
         PasswordPekEncryption pekEncryption,
         EncryptedDataHandlerRegistry handlerRegistry,
-        Supplier<Set<String>> nodesWithoutPassword,
+        Supplier<Set<String>> nodesThatCannotPersist,
         boolean persistsClusterState
     ) {
         this.clusterService = clusterService;
@@ -158,7 +158,7 @@ class ProjectEncryptionKeyHealthIndicatorService implements HealthIndicatorServi
         this.pekService = pekService;
         this.pekEncryption = pekEncryption;
         this.handlerRegistry = handlerRegistry;
-        this.nodesWithoutPassword = nodesWithoutPassword;
+        this.nodesThatCannotPersist = nodesThatCannotPersist;
         this.persistsClusterState = persistsClusterState;
     }
 
@@ -173,7 +173,7 @@ class ProjectEncryptionKeyHealthIndicatorService implements HealthIndicatorServi
         ProjectMetadata project = clusterState.metadata().getProject(projectResolver.getProjectId());
         ProjectEncryptionKeyMetadata metadata = project.custom(ProjectEncryptionKeyMetadata.TYPE);
         EncryptionServiceState serviceState = pekService.state();
-        Set<String> waitingFor = nodesWithoutPassword.get();
+        Set<String> waitingFor = nodesThatCannotPersist.get();
         HealthIndicatorDetails details = details(metadata, serviceState, waitingFor);
 
         return switch (serviceState) {

@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
@@ -22,12 +23,14 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.node.NodeRoleSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.KeyEntry;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -104,6 +107,37 @@ public class EncryptionPluginTests extends ESTestCase {
         plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> plugin.reload(Settings.EMPTY));
         assertThat(e.getMessage(), containsString("keeping the previous settings"));
+
+        // it still has the password, so it can join a cluster with a key
+        plugin.getJoinValidator().accept(localNode, stateWith(key()));
+    }
+
+    /** A node that doesn't persist cluster state, such as a coordinating-only node, needs no password, so it can reload it away. */
+    public void testPasswordCanBeReloadedAwayOnNodeThatDoesNotPersistClusterState() {
+        plugin = new EncryptionPlugin(Settings.builder().putList(NodeRoleSettings.NODE_ROLES_SETTING.getKey()).build());
+        plugin.createComponents(pluginServices());
+        assertNull(plugin.getJoinValidator());
+
+        plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
+        plugin.reload(Settings.EMPTY);
+    }
+
+    /** On stateless with the password in cluster secrets, the reload is the cluster secrets being applied, which the node follows. */
+    public void testPasswordCanBeReloadedAwayWhenPasswordsComeFromClusterSecrets() throws IOException {
+        plugin = new EncryptionPlugin(
+            Settings.builder()
+                .put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true)
+                .putList(NodeRoleSettings.NODE_ROLES_SETTING.getKey(), DiscoveryNodeRole.MASTER_ROLE.roleName())
+                .build()
+        );
+        plugin.createComponents(pluginServices());
+        plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
+        expectThrows(IllegalArgumentException.class, () -> plugin.reload(Settings.EMPTY));
+
+        state.set(
+            EncryptionIntegTestUtils.withClusterSecrets(state.get(), ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, "v1")
+        );
+        plugin.reload(Settings.EMPTY);
     }
 
     private static ProjectEncryptionKeyMetadata key() {

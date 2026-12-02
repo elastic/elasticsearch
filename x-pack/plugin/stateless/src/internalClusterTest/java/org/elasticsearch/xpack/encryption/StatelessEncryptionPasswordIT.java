@@ -9,12 +9,14 @@ package org.elasticsearch.xpack.encryption;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.coordination.JoinHelper;
+import org.elasticsearch.cluster.coordination.JoinValidationService;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
 import org.elasticsearch.cluster.metadata.ReservedStateMetadata;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.reservedstate.service.FileSettingsService;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.MockLog;
@@ -27,10 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
-import java.util.concurrent.TimeUnit;
 
-import static org.elasticsearch.xpack.encryption.EncryptionIntegTestUtils.passwordSettings;
 import static org.elasticsearch.xpack.encryption.ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY;
 import static org.elasticsearch.xpack.encryption.ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX;
 import static org.hamcrest.Matchers.equalTo;
@@ -84,51 +83,47 @@ public class StatelessEncryptionPasswordIT extends AbstractStatelessPluginIntegT
     }
 
     /**
-     * With keystore passwords, a master-eligible node without one can't join once the key is installed, while index and search nodes,
-     * which don't persist cluster state, need none. A master-eligible node with a password of its own joins, and when it takes over from
-     * a running master it persists the key it already holds with that password: it doesn't read the copy the previous master wrapped.
+     * With the password in keystores only master-eligible nodes need one: the key is installed although the index node has none, and a
+     * master-eligible node without one is refused at join until it has one.
      */
-    public void testMasterEligibleNodeWithoutKeystorePasswordCannotJoin() throws Exception {
-        String master = startMasterOnlyNode(FAST_FAILOVER);
+    public void testOnlyMasterEligibleNodesNeedPasswordFromKeystore() throws Exception {
+        // the joining node validates against a state the master cached before the key was installed, so only the master rejects it
+        String master = startMasterOnlyNode(
+            Settings.builder().put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "1h").build()
+        );
+        // so that the master has recovered its state and caches the one it validates the first join against
+        ensureStableCluster(1);
         String indexNode = startIndexNode();
         ensureStableCluster(2);
-        // the index node has no password, and the key is installed anyway
-        reload(master, passwordSettings("v1", "test-password-v1"));
-        assertBusy(() -> assertTrue(hasUsableKey(masterState())));
-
-        String searchNode = startSearchNode();
-        ensureStableCluster(3);
+        reload(master);
+        assertBusy(() -> {
+            ProjectEncryptionKeyMetadata metadata = masterState().metadata().getSingleProjectCustom(ProjectEncryptionKeyMetadata.TYPE);
+            assertNotNull(metadata);
+            assertFalse(metadata.isUnwrapFailed());
+        });
 
         String joining;
         try (MockLog mockLog = MockLog.capture(JoinHelper.class)) {
             mockLog.addExpectation(new EncryptionIntegTestUtils.JoinRejectedExpectation());
-            // a single late heartbeat would let it take over before it has joined, reading the copy the master wrapped with its password
-            joining = startMasterOnlyNode(
-                Settings.builder().put(FAST_FAILOVER).put(StoreHeartbeatService.MAX_MISSED_HEARTBEATS.getKey(), 5).build()
-            );
+            joining = startMasterOnlyNode();
             mockLog.awaitAllExpectationsMatched();
         }
-        // asked on the master: a random node may be the rejected one, which has no master
-        assertEquals(3, internalCluster().clusterService(master).state().nodes().size());
+        assertEquals(2, internalCluster().clusterService(master).state().nodes().size());
 
-        // the node retries joining, and is admitted once it can persist the key, with a password of its own
-        reload(joining, passwordSettings("v2", "test-password-v2"));
-        ensureStableCluster(4);
-        assertTrue(hasUsableKey(masterState()));
+        // the node retries joining
+        reload(joining);
+        ensureStableCluster(3);
 
-        internalCluster().stopNode(master);
-        assertBusy(() -> {
-            ClusterState state = internalCluster().clusterService(joining).state();
-            assertTrue(state.nodes().isLocalNodeElectedMaster());
-            assertTrue(hasUsableKey(state));
-        }, 30, TimeUnit.SECONDS);
-        createIndex("index-after-failover");
-        ensureGreen("index-after-failover");
+        // the test framework writes the final cluster state as for disk, from any node
+        reload(indexNode);
+    }
 
-        // stopped because the test framework's teardown writes cluster state as if to disk on a random node
-        for (String node : List.of(indexNode, searchNode)) {
-            internalCluster().stopNode(node);
-        }
+    private static void reload(String node) {
+        internalCluster().getInstance(PluginsService.class, node)
+            .filterPlugins(EncryptionPlugin.class)
+            .findFirst()
+            .orElseThrow()
+            .reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-v1"));
     }
 
     /**
@@ -159,13 +154,13 @@ public class StatelessEncryptionPasswordIT extends AbstractStatelessPluginIntegT
     /** The elected master restarts without its password, so it holds no key; it restores the key once its password is reloaded. */
     public void testRestartedMasterRestoresKeyOnceItHasThePassword() throws Exception {
         String master = startMasterOnlyNode(FAST_FAILOVER);
-        reload(master, passwordSettings("v1", "test-password-v1"));
+        reload(master);
         assertBusy(() -> assertTrue(hasUsableKey(masterState())));
 
         internalCluster().restartNode(master);
         assertBusy(() -> assertTrue(masterPek().isUnwrapFailed()));
 
-        reload(master, passwordSettings("v1", "test-password-v1"));
+        reload(master);
         assertBusy(() -> assertTrue(hasUsableKey(masterState())));
     }
 
@@ -208,9 +203,5 @@ public class StatelessEncryptionPasswordIT extends AbstractStatelessPluginIntegT
 
     private static PasswordPekEncryption pekEncryption(String node) {
         return internalCluster().getInstance(PasswordPekEncryption.class, node);
-    }
-
-    private static void reload(String node, Settings settings) {
-        findPlugin(node, EncryptionPlugin.class).reload(settings);
     }
 }

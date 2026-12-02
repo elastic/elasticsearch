@@ -93,9 +93,9 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
         ProjectEncryptionKeyService pekService,
         PasswordPekEncryption pekEncryption,
         List<EncryptedDataHandler<?>> handlers,
-        Set<String> nodesWithoutPassword
+        Set<String> nodesThatCannotPersist
     ) {
-        return indicator(state, pekService, pekEncryption, handlers, nodesWithoutPassword, true);
+        return indicator(state, pekService, pekEncryption, handlers, nodesThatCannotPersist, true);
     }
 
     private static ProjectEncryptionKeyHealthIndicatorService indicator(
@@ -103,7 +103,7 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
         ProjectEncryptionKeyService pekService,
         PasswordPekEncryption pekEncryption,
         List<EncryptedDataHandler<?>> handlers,
-        Set<String> nodesWithoutPassword,
+        Set<String> nodesThatCannotPersist,
         boolean persistsClusterState
     ) {
         return new ProjectEncryptionKeyHealthIndicatorService(
@@ -112,7 +112,7 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             pekService,
             pekEncryption,
             new EncryptedDataHandlerRegistry(handlers),
-            () -> nodesWithoutPassword,
+            () -> nodesThatCannotPersist,
             persistsClusterState
         );
     }

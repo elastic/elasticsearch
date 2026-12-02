@@ -175,8 +175,8 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     // whichever of the scheduled retry and an early one takes it releases the check
     private final AtomicReference<Object> pendingPersistCheckRetry = new AtomicReference<>();
     // the nodes last warned about, so each warning is logged only when they change
-    private final AtomicReference<Set<String>> nodesWithoutPEKPassword = new AtomicReference<>();
-    // kept apart from nodesWithoutPEKPassword, which health reports: a node that doesn't answer may only be unreachable
+    private final AtomicReference<Set<String>> nodesThatCannotPersist = new AtomicReference<>();
+    // kept apart from nodesThatCannotPersist, which health reports: a node that doesn't answer may only be unreachable
     private final AtomicReference<Set<String>> nodesNotAnswering = new AtomicReference<>();
     // whether the warning that some nodes are on a version without the persist check was logged, so it's logged once per wait
     private final AtomicBoolean waitingForUpgrade = new AtomicBoolean();
@@ -248,7 +248,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
      * mismatch to go undetected until the next periodic tick.
      */
     void reload() {
-        threadPool.generic().execute(() -> {
+        fork("reconcile the project encryption key after a secure settings reload", () -> {
             Object retry = pendingPersistCheckRetry.get();
             if (retry != null) {
                 runPersistCheckRetry(retry);
@@ -256,6 +256,12 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
                 reconcileKeyIfMaster();
             }
         });
+    }
+
+    /** Runs {@code task} on the generic pool. Callers may be on the cluster applier thread, which a failure must not reach. */
+    private void fork(String description, Runnable task) {
+        ActionListener<Void> logFailure = ActionListener.wrap(r -> {}, e -> logger.warn(() -> "failed to " + description, e));
+        threadPool.generic().execute(ActionRunnable.run(logFailure, task::run));
     }
 
     @Override
@@ -279,7 +285,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     }
 
     private void clearWaitingWarnings() {
-        nodesWithoutPEKPassword.set(null);
+        nodesThatCannotPersist.set(null);
         nodesNotAnswering.set(null);
         waitingForUpgrade.set(false);
     }
@@ -311,7 +317,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         Object retry = pendingPersistCheckRetry.get();
         // a node that needs a password joined or left, which may unblock the waiting install or restore
         if (retry != null && nodesThatNeedPasswordChanged(event)) {
-            threadPool.generic().execute(() -> runPersistCheckRetry(retry));
+            fork("retry the project encryption key persist check", () -> runPersistCheckRetry(retry));
             return;
         }
         reconcileKey(state);
@@ -339,7 +345,9 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         if (metadata == null) {
             if (activePasswordId != null
                 && featureService.clusterHasFeature(state, ProjectEncryptionKeyService.PROJECT_ENCRYPTION_KEY_FEATURE)) {
-                scheduleInstall(activePasswordId, state);
+                whenEveryNodeCanPersist(state, "installed", ready -> submitInstall(activePasswordId, ready));
+            } else {
+                clearWaitingWarnings();
             }
             return;
         }
@@ -508,8 +516,8 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
      * Returns the names of the nodes that the elected master last found unable to persist the key while an install or restore waits
      * for them. Empty on other nodes, and once the key is installed or restored.
      */
-    Set<String> nodesWithoutPassword() {
-        Set<String> nodes = nodesWithoutPEKPassword.get();
+    Set<String> nodesThatCannotPersist() {
+        Set<String> nodes = nodesThatCannotPersist.get();
         // a check that completes after this node stopped being master would leave its names behind
         return nodes == null || clusterService.state().nodes().isLocalNodeElectedMaster() == false ? Set.of() : nodes;
     }
@@ -525,18 +533,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         return projectResolver.getProjectState(state).metadata().custom(ProjectEncryptionKeyMetadata.TYPE);
     }
 
-    private void scheduleInstall(String passwordId, ClusterState state) {
-        if (ProjectEncryptionKeyPasswordSettings.hasPassword(settingsSupplier.get(), passwordId) == false) {
-            logger.warn(
-                "project encryption key install skipped: secure setting [{}{}] is not configured",
-                ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX,
-                passwordId
-            );
-            return;
-        }
-        whenEveryNodeCanPersist(state, "installed", ready -> submitInstall(passwordId, ready));
-    }
-
     /**
      * Calls {@code onReady} with the ids of the nodes that reported they can wrap the key, once every node that persists cluster state
      * has, and asks again while some can't. One check runs at a time. {@code operation} is what waits for it, as a past participle for
@@ -547,10 +543,10 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     private void whenEveryNodeCanPersist(ClusterState state, String operation, Consumer<Set<String>> onReady) {
         if (PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless)) {
             // every node has the master's password, which can still be unusable, such as one too short for FIPS
-            threadPool.generic().execute(() -> {
+            fork("check that the elected master can persist the project encryption key", () -> {
                 String failure = pekEncryption.wrapForGatewayFailure();
                 if (failure != null) {
-                    if (warnAgain(nodesWithoutPEKPassword, Set.of(state.nodes().getLocalNode().getName()))) {
+                    if (warnAgain(nodesThatCannotPersist, Set.of(state.nodes().getLocalNode().getName()))) {
                         logger.warn("project encryption key not {} yet: the elected master cannot persist it ({})", operation, failure);
                     }
                     return;
@@ -612,15 +608,17 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         }
         clearWaitingWarnings();
         try {
-            onReady.accept(ready);
+            try {
+                onReady.accept(ready);
+            } finally {
+                persistCheckInFlight.set(false);
+            }
+            if (persistCheckRecheck.getAndSet(false)) {
+                reconcileKeyIfMaster();
+            }
         } catch (Exception e) {
             // not rethrown: the failure handler would schedule a retry that releases a check another call may hold by then
-            logger.warn(() -> "failed to submit the project encryption key task once every node could persist it", e);
-        } finally {
-            persistCheckInFlight.set(false);
-        }
-        if (persistCheckRecheck.getAndSet(false)) {
-            reconcileKeyIfMaster();
+            logger.warn(() -> "failed to submit the project encryption key task, or to check again, once every node could persist it", e);
         }
     }
 
@@ -634,7 +632,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             .filter(r -> r.canPersist() == false)
             .map(r -> r.getNode().getName())
             .collect(Collectors.toCollection(TreeSet::new));
-        if (warnAgain(nodesWithoutPEKPassword, notReady)) {
+        if (warnAgain(nodesThatCannotPersist, notReady)) {
             logger.warn(
                 "project encryption key not {} yet: nodes {} cannot persist it. Configure [{}] and the matching [{}<id>]"
                     + " secure setting on these nodes and reload their secure settings",

@@ -36,6 +36,7 @@ import static org.hamcrest.Matchers.nullValue;
 public class EncryptionKeyRollingUpgradeIT extends ParameterizedRollingUpgradeTestCase {
 
     private static final int FIRST_UPGRADED_NODE = 0;
+    private static final String CAN_PERSIST_KEY_CHECK = "encryption.can_persist_key_check";
     // the nodes are upgraded in order, and each one's keystore is written when it starts
     private static final MutableSettingsProvider[] keystores = new MutableSettingsProvider[] {
         new MutableSettingsProvider(),
@@ -44,6 +45,7 @@ public class EncryptionKeyRollingUpgradeIT extends ParameterizedRollingUpgradeTe
 
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
+        // the integ-test distribution has no x-pack modules, and this build can't add them to nodes on the earlier version
         .distribution(DistributionType.DEFAULT)
         .version(getOldClusterVersion(), isOldClusterDetachedVersion())
         .nodes(NODE_NUM)
@@ -83,15 +85,17 @@ public class EncryptionKeyRollingUpgradeIT extends ParameterizedRollingUpgradeTe
             client().performRequest(new Request("POST", "/_cluster/voting_config_exclusions?node_names=" + excluded));
             try {
                 assertBusy(() -> assertEquals(cluster.getName(FIRST_UPGRADED_NODE), electedMaster()), 60, TimeUnit.SECONDS);
-                // it waits for the earlier-version nodes instead of asking them
+                // it waits for the earlier-version nodes instead of asking them, unless their version has the check: then it asks them,
+                // and they have no password yet
+                String waiting = oldClusterHasFeature(CAN_PERSIST_KEY_CHECK)
+                    ? "cannot persist it"
+                    : "some nodes are on a version that can't report whether they can persist it";
                 assertBusy(() -> {
                     try (InputStream log = cluster.getNodeLog(FIRST_UPGRADED_NODE, LogType.SERVER)) {
                         assertTrue(
                             Streams.readAllLines(log)
                                 .stream()
-                                .anyMatch(
-                                    line -> line.contains("some nodes are on a version that can't report whether they can persist it")
-                                )
+                                .anyMatch(line -> line.contains("project encryption key not installed yet") && line.contains(waiting))
                         );
                     }
                 }, 60, TimeUnit.SECONDS);

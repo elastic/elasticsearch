@@ -785,11 +785,6 @@ tests:
   - :server:internalClusterTest
   method: testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch
   issue: https://github.com/elastic/elasticsearch/issues/168361
-- class: org.elasticsearch.xpack.esql.fetch.FetchOperatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testMergesTheResponseHeadersOfEveryNode
-  issue: https://github.com/elastic/elasticsearch/issues/168393
 - class: org.elasticsearch.xpack.stateless.recovery.StatelessDirectRecoveryCancellationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

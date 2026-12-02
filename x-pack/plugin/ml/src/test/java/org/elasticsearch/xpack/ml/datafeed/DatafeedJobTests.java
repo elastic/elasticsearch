@@ -100,6 +100,7 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeastOnce;
@@ -887,9 +888,21 @@ public class DatafeedJobTests extends ESTestCase {
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
             + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
             + "The rows beyond the limit are not retried. "
-            + "To cover the window, use a larger BUCKET interval than [1h], reduce the BY keys, "
-            + "or add a WHERE filter so that each time interval returns fewer rows.";
+            + "To avoid this in later windows, recreate the datafeed with a query that returns fewer rows for each time interval. "
+            + "Add a WHERE filter, reduce the BY keys if the query has any, "
+            + "or use a time bucket larger than [1h] if [1h] is smaller than the job bucket_span.";
         verify(auditor).warning(jobId, expectedMessage);
+    }
+
+    public void testEsqlTruncatedAggregatedChunkShouldAuditBucketIntervalWithoutRounding() throws Exception {
+        when(dataExtractor.getEndTime()).thenReturn(1000L);
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+        when(dataExtractor.getIncompleteBucketIntervalMillis()).thenReturn(OptionalLong.of(TimeValue.timeValueSeconds(75).millis()));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        datafeedJob.runLookBack(0L, 1000L);
+
+        verify(auditor).warning(eq(jobId), contains("larger than [75s] if [75s] is smaller"));
     }
 
     public void testEsqlTruncatedChunkShouldAuditWarningAndAdvancePastInterval() throws Exception {
@@ -915,8 +928,8 @@ public class DatafeedJobTests extends ESTestCase {
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
             + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
             + "The rows beyond the limit are not retried. "
-            + "To cover the window, filter the query with a WHERE clause or aggregate it with "
-            + "STATS ... BY BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
+            + "To avoid this in later windows, recreate the datafeed with a query that filters with a WHERE clause or aggregates with "
+            + "STATS ... BY <time field> = BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }

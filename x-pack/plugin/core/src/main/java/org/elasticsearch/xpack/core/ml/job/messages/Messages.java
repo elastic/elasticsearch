@@ -135,14 +135,15 @@ public final class Messages {
             + "The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
             + "The rows beyond the limit are not retried. ";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_RAW = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
-        + "To cover the window, filter the query with a WHERE clause or aggregate it with "
-        + "STATS ... BY BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
+        + "To avoid this in later windows, recreate the datafeed with a query that filters with a WHERE clause or aggregates with "
+        + "STATS ... BY <time field> = BUCKET(<time field>, <interval>) so that each time interval returns fewer rows.";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK_AGGREGATED = DATAFEED_ESQL_INCOMPLETE_CHUNK_HEAD
-        + "To cover the window, use a larger BUCKET interval than [{3}], reduce the BY keys, "
-        + "or add a WHERE filter so that each time interval returns fewer rows.";
+        + "To avoid this in later windows, recreate the datafeed with a query that returns fewer rows for each time interval. "
+        + "Add a WHERE filter, reduce the BY keys if the query has any, "
+        + "or use a time bucket larger than [{3}] if [{3}] is smaller than the job bucket_span.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
-            + "depend on it, so do not set chunking_config.mode to off";
+            + "depend on it, so do not set chunking_config.mode to off.";
 
     public static final String DATAFEED_DOES_NOT_SUPPORT_JOB_WITH_LATENCY = "A job configured with datafeed cannot support latency";
     public static final String DATAFEED_NOT_FOUND = "No datafeed with id [{0}] exists";

@@ -59,6 +59,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
@@ -748,10 +749,24 @@ class DatafeedJob {
             Instant.ofEpochMilli(interval.startMs()),
             Instant.ofEpochMilli(interval.endMs()),
             EsqlDataExtractor.INJECTED_ROW_LIMIT,
-            bucketIntervalMillis.isPresent() ? TimeValue.timeValueMillis(bucketIntervalMillis.getAsLong()) : ""
+            bucketIntervalMillis.isPresent() ? exactInterval(bucketIntervalMillis.getAsLong()) : ""
         );
         LOGGER.warn("[{}] {}", jobId, message);
         auditor.warning(jobId, message);
+    }
+
+    /** Uses the largest unit that divides the interval exactly, because {@link TimeValue#toString()} rounds, for example 75s to 1.2m. */
+    private static String exactInterval(long millis) {
+        if (millis % TimeUnit.DAYS.toMillis(1) == 0) {
+            return millis / TimeUnit.DAYS.toMillis(1) + "d";
+        } else if (millis % TimeUnit.HOURS.toMillis(1) == 0) {
+            return millis / TimeUnit.HOURS.toMillis(1) + "h";
+        } else if (millis % TimeUnit.MINUTES.toMillis(1) == 0) {
+            return millis / TimeUnit.MINUTES.toMillis(1) + "m";
+        } else if (millis % TimeUnit.SECONDS.toMillis(1) == 0) {
+            return millis / TimeUnit.SECONDS.toMillis(1) + "s";
+        }
+        return millis + "ms";
     }
 
     private void cancelActiveExtractor() {

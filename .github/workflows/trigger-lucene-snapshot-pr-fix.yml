@@ -84,9 +84,12 @@ jobs:
     # The PR number is only known after the lookup above. Queue the check, the
     # Buildkite dispatch, and the marker comment on that number so a second
     # revision cannot pass the check before the first revision has marked the PR.
+    # queue: max keeps every waiting revision. The default keeps one, so a stale
+    # revision can replace the pending repair for the current head and then skip.
     concurrency:
       group: lucene-snapshot-pr-fix-pr-${{ needs.match.outputs.number }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - name: Check if a fix was already triggered

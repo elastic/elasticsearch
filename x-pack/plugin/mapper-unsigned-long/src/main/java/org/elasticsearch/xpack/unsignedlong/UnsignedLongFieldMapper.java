@@ -934,7 +934,7 @@ public class UnsignedLongFieldMapper extends FieldMapper {
         try (EscfColumnBuilder builder = newLongColumn(recycler)) {
             final LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                builder.setLong(doc, shifted(unsignedFromLong(cursor.longValue())));
+                builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromLong(cursor.longValue())));
             }
             return builder.finish(source.docCount());
         }
@@ -944,7 +944,7 @@ public class UnsignedLongFieldMapper extends FieldMapper {
         try (EscfColumnBuilder builder = newLongColumn(recycler)) {
             final LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                builder.setLong(doc, shifted(unsignedFromDouble(Double.longBitsToDouble(cursor.longValue()))));
+                builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromDouble(Double.longBitsToDouble(cursor.longValue()))));
             }
             return builder.finish(source.docCount());
         }
@@ -969,10 +969,22 @@ public class UnsignedLongFieldMapper extends FieldMapper {
             for (int doc = docs.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docs.nextDoc()) {
                 final byte type = source.getTypeByte(doc);
                 switch (type) {
-                    case SourceValueType.LONG -> builder.setLong(doc, shifted(unsignedFromLong(source.getLongValue(doc))));
-                    case SourceValueType.INT -> builder.setLong(doc, shifted(unsignedFromLong(source.getIntValue(doc))));
-                    case SourceValueType.DOUBLE -> builder.setLong(doc, shifted(unsignedFromDouble(source.getDoubleValue(doc))));
-                    case SourceValueType.FLOAT -> builder.setLong(doc, shifted(unsignedFromDouble(source.getFloatValue(doc))));
+                    case SourceValueType.LONG -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromLong(source.getLongValue(doc)))
+                    );
+                    case SourceValueType.INT -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromLong(source.getIntValue(doc)))
+                    );
+                    case SourceValueType.DOUBLE -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromDouble(source.getDoubleValue(doc)))
+                    );
+                    case SourceValueType.FLOAT -> builder.setLong(
+                        doc,
+                        unsignedToSortableSignedLong(unsignedFromDouble(source.getFloatValue(doc)))
+                    );
                     case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
                     // A scalar null records no offsets slot on the row path, so it is absent unless null_value replaces it.
                     case SourceValueType.NULL -> {
@@ -1009,11 +1021,7 @@ public class UnsignedLongFieldMapper extends FieldMapper {
             // else leave absent: no slot written, validity bit stays clear
             return;
         }
-        builder.setLong(doc, shifted(unsignedFromString(value.utf8ToString())));
-    }
-
-    private static long shifted(long unsigned) {
-        return unsignedToSortableSignedLong(unsigned);
+        builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromString(value.utf8ToString())));
     }
 
     private static EscfColumnBuilder newLongColumn(Recycler<BytesRef> recycler) {

@@ -39,6 +39,7 @@ import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -77,8 +78,8 @@ import java.util.concurrent.TimeUnit;
  * including success, partial success responses, and errors due to bad data or server errors.
  *
  * <p>When {@link BatchIndexingEnabled} and {@link XPackSettings#METRICS_BATCH_INDEXING_ENABLED} are active cluster-wide,
- * the target backing indices support batch indexing (regardless of {@code index.batch_indexing}), exemplar ingestion
- * does not apply, and all attributes in the request are expressible as ESCF columns (string/bool/int/double values and arrays thereof),
+ * the target backing indices support batch indexing (regardless of {@code index.batch_indexing}), no default or final ingest
+ * pipeline applies to the target, exemplar ingestion does not apply, and all attributes in the request are expressible as ESCF columns (string/bool/int/double values and arrays thereof),
  * metrics of every type are written directly into an {@link EscfBatch} without a CBOR intermediate representation,
  * and the coordinator derives {@code _tsid} column-major via
  * {@link org.elasticsearch.cluster.routing.ColumnarTsidCalculator}. For all other cases
@@ -390,6 +391,10 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         if (dataStream == null) {
             return false;
         }
+        // Bulk rejects pre-built batches when an ingest pipeline applies, so leave the request to doc-mode to run the pipelines.
+        if (hasIngestPipelines(projectMetadata, dataStreamName)) {
+            return false;
+        }
         // Determine which backing indices the batch actually targets based on document timestamps,
         // then verify each one supports ESCF (has dimensions and supports batch indexing). index.batch_indexing is deliberately
         // not checked: it only controls the conversion of JSON items in _bulk, not pre-built batches like the one built here.
@@ -404,6 +409,16 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether bulk would run a default or final pipeline for requests to {@code target}, resolved the same way bulk resolves them.
+     */
+    private static boolean hasIngestPipelines(ProjectMetadata projectMetadata, String target) {
+        IndexRequest probe = new IndexRequest(target);
+        IngestService.Pipelines pipelines = IngestService.resolvePipelines(probe, probe, projectMetadata, System.currentTimeMillis());
+        return IngestService.NOOP_PIPELINE_NAME.equals(pipelines.defaultPipeline()) == false
+            || IngestService.NOOP_PIPELINE_NAME.equals(pipelines.finalPipeline()) == false;
     }
 
     private void addExemplarIndexRequests(

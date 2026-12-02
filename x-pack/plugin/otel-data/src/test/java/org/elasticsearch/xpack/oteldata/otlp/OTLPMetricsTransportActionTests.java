@@ -43,6 +43,7 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
@@ -453,6 +454,23 @@ public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportAction
         assertTrue(metricsAction.canUseBatchIndexing(true, timeSeriesProject(Settings.EMPTY, target), groups));
         Settings explicit = Settings.builder().put(IndexSettings.BATCH_INDEXING.getKey(), randomBoolean()).build();
         assertTrue(metricsAction.canUseBatchIndexing(true, timeSeriesProject(explicit, target), groups));
+    }
+
+    /**
+     * Bulk rejects pre-built batches when a default or final pipeline applies, so such targets must take the doc-mode path,
+     * while a pipeline explicitly set to {@code _none} doesn't prevent batch indexing.
+     */
+    public void testBatchIndexingGateRejectsIngestPipelines() throws Exception {
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        List<DataPointGroupingContext.DataPointGroup> groups = collectGroups(
+            ExportMetricsServiceRequest.parseFrom(createMetricsRequest(createMetric()).getRequest().streamInput())
+        );
+        String target = "metrics-generic.otel-default";
+        String pipelineSetting = randomFrom(IndexSettings.DEFAULT_PIPELINE, IndexSettings.FINAL_PIPELINE).getKey();
+        Settings withPipeline = Settings.builder().put(pipelineSetting, "my-pipeline").build();
+        assertFalse(metricsAction.canUseBatchIndexing(true, timeSeriesProject(withPipeline, target), groups));
+        Settings withNoopPipeline = Settings.builder().put(pipelineSetting, IngestService.NOOP_PIPELINE_NAME).build();
+        assertTrue(metricsAction.canUseBatchIndexing(true, timeSeriesProject(withNoopPipeline, target), groups));
     }
 
     /**

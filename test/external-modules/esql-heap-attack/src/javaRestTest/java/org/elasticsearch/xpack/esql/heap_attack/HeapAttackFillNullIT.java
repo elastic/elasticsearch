@@ -211,6 +211,46 @@ public class HeapAttackFillNullIT extends HeapAttackFillNullTestCase {
         }
     }
 
+    /**
+     * Index: four indices of 300 disjoint {@code long} columns each, so {@code FROM fillnull_pattern-*} unions a
+     * 1,200-column mapping - wider than the default {@code index.mapping.total_fields.limit} - across an index pattern
+     * that covers many indices.
+     * Query: {@code FILLNULL 0 ON *} over the pattern.
+     * Expected: at the default cap the query is rejected counting the merged column total; once the cap is raised past
+     * it, {@code ON *} fills the whole union across the indices.
+     */
+    @SuppressWarnings("unchecked")
+    public void testFillNullAcrossWideIndexPattern() throws IOException {
+        int indices = 4;
+        int fieldsPerIndex = 300;
+        int docsPerIndex = 20;
+        int merged = indices * fieldsPerIndex;
+        initWidePattern("fillnull_pattern", indices, fieldsPerIndex, docsPerIndex);
+
+        // At the default cap the pattern is rejected, counting every index's columns toward the merged total plus sort_key.
+        int defaultCap = EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getDefault(Settings.EMPTY);
+        ResponseException e = expectThrows(ResponseException.class, () -> query(patternFillNullQuery("fillnull_pattern-*"), "error"));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        Map<String, Object> error = (Map<String, Object>) responseAsMap(e.getResponse()).get("error");
+        assertThat(error.get("type"), equalTo("verification_exception"));
+        assertThat(
+            (String) error.get("reason"),
+            allOf(
+                containsString("FILLNULL would fill " + (merged + 1) + " columns"),
+                containsString("exceeding the limit of " + defaultCap + " set by the [esql.query.max_fillnull_fields] cluster setting")
+            )
+        );
+
+        // Raising the cap over the merged total lets ON * fill the whole union across the four indices.
+        allowFillNullOnAll(merged);
+        Map<String, Object> response = responseAsMap(query(patternFillNullQuery("fillnull_pattern-*"), "columns,values"));
+        assertFilledResponse(response, merged, indices * docsPerIndex, Shape.ALL_NULL);
+    }
+
+    private static String patternFillNullQuery(String pattern) {
+        return startQuery().append("FROM ").append(pattern).append("\n| FILLNULL 0 ON *\n| LIMIT 10000").append('"').append('}').toString();
+    }
+
     private void assertFilled(int fields, int docs, Shape shape) throws IOException {
         assertFilledResponse(responseAsMap(query(wideQuery(true, docs, false), "columns,values")), fields, docs, shape);
     }

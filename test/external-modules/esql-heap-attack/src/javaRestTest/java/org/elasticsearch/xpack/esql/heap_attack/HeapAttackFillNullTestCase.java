@@ -94,6 +94,38 @@ public abstract class HeapAttackFillNullTestCase extends HeapAttackTestCase {
     }
 
     /**
+     * Creates {@code indices} indices named {@code <prefix>-0 .. <prefix>-(indices - 1)}, each with a {@code sort_key} plus
+     * {@code fieldsPerIndex} {@code long} columns whose names are disjoint across the indices, so {@code FROM <prefix>-*} unions them
+     * into a merged mapping of {@code indices * fieldsPerIndex} columns, and loads {@code docsPerIndex} all-null documents into each.
+     * This lets a {@code FILLNULL ... ON *} over the pattern exercise a mapping wider than any single index, as an index pattern that
+     * spans many indices produces, and wider than the default {@code index.mapping.total_fields.limit}.
+     */
+    protected void initWidePattern(String prefix, int indices, int fieldsPerIndex, int docsPerIndex) throws IOException {
+        for (int i = 0; i < indices; i++) {
+            String index = prefix + "-" + i;
+            int firstField = i * fieldsPerIndex;
+            Request create = new Request("PUT", "/" + index);
+            XContentBuilder config = JsonXContent.contentBuilder().startObject();
+            config.startObject("settings").field("index.number_of_shards", 1).endObject();
+            config.startObject("mappings").startObject("properties");
+            config.startObject("sort_key").field("type", "long").endObject();
+            for (int f = 0; f < fieldsPerIndex; f++) {
+                config.startObject(fieldName(firstField + f)).field("type", "long").endObject();
+            }
+            config.endObject().endObject();
+            create.setJsonEntity(Strings.toString(config.endObject()));
+            Response response = client().performRequest(create);
+            assertThat(EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8), containsString("\"acknowledged\":true"));
+
+            StringBuilder bulk = new StringBuilder();
+            for (int d = 0; d < docsPerIndex; d++) {
+                bulk.append("{\"create\":{}}\n{\"sort_key\":").append(d).append("}\n");
+            }
+            initIndex(index, bulk.toString());
+        }
+    }
+
+    /**
      * Sets {@code esql.query.max_fillnull_fields} for this test to fit {@code FILLNULL 0 ON *} over {@code fields} columns, which also
      * fills {@code sort_key}. ESRestTestCase wipes cluster settings after each test.
      */

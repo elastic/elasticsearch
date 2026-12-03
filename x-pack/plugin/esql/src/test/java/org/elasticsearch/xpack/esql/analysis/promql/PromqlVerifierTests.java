@@ -1208,6 +1208,39 @@ public class PromqlVerifierTests extends ESTestCase {
             "PROMQL index=test step=5m topk without (host) (1, label_join(network.bytes_in, \"$prom_sig\", \"-\", \"host\"))",
             containsString("label [$prom_sig] in call to function [label_join] collides with a reserved column")
         );
+        // The tag of a merge branch and the timestamp field the command reads are columns of that kind too.
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"_branch\", \"$1\", \"host\", \"(.+)\") or network.bytes_in",
+            containsString("label [_branch] in call to function [label_replace] collides with a reserved column")
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"@timestamp\", \"$1\", \"host\", \"(.+)\")",
+            containsString("label [@timestamp] in call to function [label_replace] collides with a reserved column")
+        );
+    }
+
+    public void testRelabelPrefixedDestinationNamingHeldLabelRejectedOverLabelContainers() {
+        // A `labels.`-prefixed destination names the label of its bare form. Where that label is one the operand holds, a
+        // relabel that reaches the output would show it under the written name, so the query has to name the label itself.
+        tsdb.minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"labels.host\", \"h-$1\", \"host\", \"(.+)\")",
+            "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in), \"labels.host\", \"h-$1\", \"host\", \"(.+)\")",
+            "PROMQL index=test step=5m abs(label_join(sum without (pod) (network.bytes_in), \"labels.host\", \"-\", \"host\"))"
+        )) {
+            tsdb.error(query, containsString("destination [labels.host] in call to function ["));
+            tsdb.error(query, containsString("] names the label [host] of its operand, write it as [host]"));
+        }
+        // Under a `by(...)` the label is grouped on under the name the grouping gives it, as without the label container
+        // functions, and a prefixed name no label has is a new label.
+        assertTrue(
+            tsdb.query(
+                "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"labels.host\", \"h-$1\", \"host\", \"(.+)\"))"
+            ).resolved()
+        );
+        assertTrue(
+            tsdb.query("PROMQL index=test step=5m label_replace(network.bytes_in, \"labels.dst\", \"$1\", \"host\", \"(.+)\")").resolved()
+        );
     }
 
     public void testRelabelOverAggregateCollidingWithStepColumnRejected() {

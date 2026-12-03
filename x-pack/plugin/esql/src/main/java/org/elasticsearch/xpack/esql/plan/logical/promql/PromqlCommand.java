@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -766,9 +767,28 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             boolean underBy = consumer instanceof AcrossSeriesAggregate by && by.grouping() == AcrossSeriesAggregate.Grouping.BY;
             if (underBy == false) {
                 checkBuiltInColumnCollision(relabel, destination, failures);
+                // A destination written with the prefix of the stored labels names the label without it, and the result would
+                // show it under the written name: where the operand may hold that label, the query has to name it.
+                String written = relabel.destination().name();
+                if (written.equals(destination) == false && (overwritesLabel(relabel, destination) || storesLabel(destination))) {
+                    failures.add(
+                        fail(
+                            relabel,
+                            "destination [{}] in call to function [{}] names the label [{}] of its operand, write it as [{}] [{}]",
+                            written,
+                            relabel.definition().name(),
+                            destination,
+                            destination,
+                            relabel.sourceText()
+                        )
+                    );
+                }
             }
-            // The destination is a column of the relabeled table, beside its label container and the keys derived from it.
-            if (TranslationContext.isReserved(destination)) {
+            // The destination is a column of the relabeled table, beside its label container and the keys derived from it, and
+            // of the command's output, beside the tag of a merge branch. Named like the timestamp field it would shadow it.
+            if (TranslationContext.isReserved(destination)
+                || BRANCH_COLUMN.equals(destination)
+                || timestamp instanceof NamedExpression time && time.name().equals(destination)) {
                 failures.add(
                     fail(
                         relabel,

@@ -170,8 +170,9 @@ public final class DataSourceCounters {
         }
 
         // ---- bytes histogram (uses the same count ladder as files_scanned and splits_scanned) ----
+        // The size of the files the listing found, not bytes read: those are datasources.storage.bytes_read.total.
         for (int b = 0; b < DataSourceUsageAccumulator.BUCKET_COUNT; b++) {
-            counters.inc("datasources.discovery.bytes_scanned." + cs.get(b), acc.discoveryBytesScanned(b));
+            counters.inc("datasources.discovery.bytes_listed." + cs.get(b), acc.discoveryBytesListed(b));
         }
     }
 

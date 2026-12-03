@@ -25,6 +25,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.SecuritySettingsSource;
@@ -59,10 +60,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken.basicAuthHeaderValue;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
@@ -237,6 +241,34 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(hasAccess(null, streamOfUser1), equalTo(false));
     }
 
+    /**
+     * The task of a stream query holds the security headers of the user the security plugin authenticated, and they are the ones stored
+     * with the stream. A delete or cancel of the stream checks its caller against the task while nothing is stored yet, and against the
+     * stored stream after, so the two must name the same owner.
+     */
+    public void testTaskHoldsTheStoredOwner() throws Exception {
+        indexDocs();
+        for (String user : List.of(USER_1, USER_2)) {
+            AtomicReference<Task> taskAtStart = new AtomicReference<>();
+            // The owner is read when the stream starts, before the client can have the stream id: the task must hold it by then.
+            AtomicReference<Map<String, String>> ownerAtStart = new AtomicReference<>();
+            String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)), started -> {
+                Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                taskAtStart.set(task);
+                ownerAtStart.set(StreamQueryTestUtils.ownerOfTask(task));
+            });
+
+            EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+            assertThat(task.streamId().encoded(), equalTo(streamId));
+            assertNotNull("the task must hold its owner when the stream starts", ownerAtStart.get());
+            assertThat(ownerAtStart.get(), equalTo(storedHeaders(streamId)));
+            Authentication owner = AuthenticationContextSerializer.decode(ownerAtStart.get().get(AuthenticationField.AUTHENTICATION_KEY));
+            assertThat(owner.getEffectiveSubject().getUser().principal(), equalTo(user));
+            assertThat(hasAccess(authenticate(user), ownerAtStart.get()), equalTo(true));
+            assertThat(hasAccess(authenticate(user.equals(USER_1) ? USER_2 : USER_1), ownerAtStart.get()), equalTo(false));
+        }
+    }
+
     /** The authentication the security plugin gives a request with the credentials of this user. */
     private static Authentication authenticate(String user) {
         return client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)))
@@ -289,6 +321,14 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
      * @return the id of the stored stream
      */
     private String storeStream(Map<String, String> requestHeaders) throws IOException {
+        return storeStream(requestHeaders, started -> {});
+    }
+
+    /**
+     * @param onStreamStarted called with the stream when the query starts it, while the query still runs
+     */
+    private String storeStream(Map<String, String> requestHeaders, Consumer<EsqlStreamQueryAction.ResultStream> onStreamStarted)
+        throws IOException {
         Client nodeClient = internalCluster().getInstance(Client.class);
         List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
             nodeClient.filterWithHeader(requestHeaders),
@@ -296,7 +336,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             internalCluster().getInstance(EscfBulkService.class),
             internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
             EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT 1000"),
-            new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT)
+            new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT),
+            onStreamStarted
         );
         Map<String, Object> columnsLine = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
         assertThat("the first line must carry the stream id: " + lines.getFirst(), columnsLine, hasKey(STREAM_ID_FIELD));

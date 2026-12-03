@@ -4431,6 +4431,20 @@ public class EsqlCapabilities {
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
+         * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
+         * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         */
+        PROMQL_REDUCTION_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code without(...)} over another {@code without(...)}: each level leaves out its own labels from what the level
+         * below kept. It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS}
+         * is.
+         */
+        PROMQL_NESTED_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
          * Fix PromQL {@code count_over_time} and {@code present_over_time} over a series without a sample in the window,
          * and {@code count} over a group without a valued series: like Prometheus, they emit no element rather than
          * {@code 0}. {@code absent_over_time} likewise emits no element for a series with a sample, nor for a series its
@@ -4574,7 +4588,7 @@ public class EsqlCapabilities {
         /**
          * Support for the FILLNULL command that replaces null values with defaults or with user-specified value.
          */
-        FILLNULL(Build.current().isSnapshot()),
+        FILLNULL,
 
         /**
          * {@code FILLNULL} under {@code unmapped_fields="LOAD_ALL"}, where {@code ON *} leaves {@code _unmapped_fields} alone, and filled

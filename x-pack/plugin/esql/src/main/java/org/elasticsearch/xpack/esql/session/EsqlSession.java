@@ -685,13 +685,14 @@ public class EsqlSession {
             maxCommandCount,
             maxCommandCountSource,
             planningCpu.meteredCpu(listener.delegateFailureAndWrap((l, viewResolution) -> {
+                // Before the checks below, so that a query they reject still logs the views it resolved.
+                request.setViewSettings(viewResolution.viewSettings());
                 // Validate: no InSubquery expressions should survive view and subquery resolution.
                 InSubqueryResolver.verify(viewResolution.plan());
                 if (QuerySettings.EXEMPLARS.get(resolved).enabled()) {
                     verifyExemplarsQuery(viewResolution);
                 }
                 viewResolutionProfile.stop();
-                request.setViewSettings(viewResolution.viewSettings());
                 analyzeUnreferencedSubqueries(
                     request,
                     List.copyOf(unreferencedSubqueries.values()),

@@ -763,3 +763,8 @@ tests:
   - :server:internalClusterTest
   method: testCanMatchRecordsNonZeroBytes
   issue: https://github.com/elastic/elasticsearch/issues/168647
+- class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testILMDownsampleMasterFailover
+  issue: https://github.com/elastic/elasticsearch/issues/168697

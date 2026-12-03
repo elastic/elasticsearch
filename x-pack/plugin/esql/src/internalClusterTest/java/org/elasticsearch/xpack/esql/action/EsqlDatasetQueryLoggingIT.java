@@ -95,7 +95,7 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
         assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), notNullValue());
     }
 
-    /** A dataset resolved through a view, itself resolved through another view: the dataset is logged. */
+    /** A dataset resolved through a view, itself resolved through another view: the dataset and both views are logged. */
     public void testDatasetQueryThroughNestedViews() throws Exception {
         Path dir = createTempDir();
         Files.writeString(dir.resolve("data.csv"), "emp_no:integer\n1\n2\n");
@@ -106,6 +106,7 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
             LogEvent event = loggedEvent("outer_view");
             assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining("viewed_ds"));
             assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("test_ds"));
+            assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), arrayContaining("inner_view", "outer_view"));
         } finally {
             assertAcked(
                 client().execute(

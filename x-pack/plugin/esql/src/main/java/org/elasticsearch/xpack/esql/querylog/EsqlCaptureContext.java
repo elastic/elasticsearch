@@ -134,6 +134,11 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
 
+    /** The views the query resolved, at any depth, sorted. */
+    String[] getViews() {
+        return sorted(getViewSettings().keySet());
+    }
+
     /** A query that read a dataset reads more than system indices, so it is not a system search, whatever indices it read. */
     @Override
     public boolean isSystemSearch(Predicate<String> systemChecker) {

@@ -172,6 +172,10 @@
                   "type": "keyword",
                   "ignore_above": 2048
                 },
+                "views": {
+                  "type": "keyword",
+                  "ignore_above": 2048
+                },
                 "is_remote": {
                   "type": "boolean",
                   "index": false

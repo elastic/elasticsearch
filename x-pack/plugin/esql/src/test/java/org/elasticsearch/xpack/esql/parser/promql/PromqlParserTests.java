@@ -1158,6 +1158,28 @@ public class PromqlParserTests extends ESTestCase {
         assertThat(match.groupingLabels(), equalTo(Set.of("zone")));
     }
 
+    /** A matching modifier names PromQL labels: one spelled with the passthrough prefix is the label itself. */
+    public void testMatchingModifierLabelsDropPassthroughPrefix() {
+        PromqlParser parser = new PromqlParser();
+        VectorMatch on = as(
+            parser.createStatement("foo * on(labels.job, instance) group_left(labels.pod) bar"),
+            VectorBinaryArithmetic.class
+        ).match();
+        assertThat(on.filterLabels(), equalTo(Set.of("job", "instance")));
+        assertThat(on.groupingLabels(), equalTo(Set.of("pod")));
+
+        VectorMatch ignoring = as(
+            parser.createStatement("foo / ignoring(labels.instance) group_right(zone) bar"),
+            VectorBinaryArithmetic.class
+        ).match();
+        assertThat(ignoring.filterLabels(), equalTo(Set.of("instance")));
+        assertThat(ignoring.groupingLabels(), equalTo(Set.of("zone")));
+
+        // One label in both clauses stays an error when the two spell it differently.
+        ParsingException e = assertThrows(ParsingException.class, () -> parser.createStatement("foo * on(job) group_left(labels.job) bar"));
+        assertThat(e.getMessage(), containsString("Label [job] must not occur in ON and GROUP clause at once"));
+    }
+
     public void testUnknownIdentifierParamInLabelList() {
         ParsingException e = assertThrows(
             ParsingException.class,

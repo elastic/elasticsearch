@@ -2770,6 +2770,13 @@ public class EsqlCapabilities {
         PROMQL_VECTOR_MATCHING_V0,
 
         /**
+         * Fix PromQL vector matching over a label spelled with the {@code labels.} passthrough prefix, in {@code on},
+         * {@code ignoring}, {@code group_left}, {@code group_right} or in an operand: the match uses the label itself rather
+         * than failing to plan or matching nothing.
+         */
+        FIX_PROMQL_VECTOR_MATCHING_PREFIXED_LABELS(PROMQL_VECTOR_MATCHING_V0.isEnabled()),
+
+        /**
          * Support for PromQL time() function.
          */
         PROMQL_TIME,

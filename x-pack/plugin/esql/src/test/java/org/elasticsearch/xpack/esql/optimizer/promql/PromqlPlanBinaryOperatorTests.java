@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -975,6 +976,85 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             }
         }
         throw new AssertionError("no column [" + column + "] in " + project.projections());
+    }
+
+    /**
+     * A matching modifier names PromQL labels, and so does an operand that spells one with the passthrough prefix: the match
+     * key is the label whichever way either is written. The result names the label the way its operand does.
+     */
+    public void testVectorMatchOnPrefixedLabel() {
+        for (String by : List.of("job", "labels.job")) {
+            for (String on : List.of("job", "labels.job")) {
+                String promql = Strings.format(
+                    "sum by (%1$s) (node_memory_MemAvailable_bytes) / on (%2$s) sum by (%1$s) (node_memory_MemTotal_bytes)",
+                    by,
+                    on
+                );
+                LogicalPlan plan = planPrometheusLayout(promql);
+                assertThat(promql, plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", by)));
+                HashJoin join = plan.collect(HashJoin.class).getFirst();
+                assertThat(promql, keyedLabels(join.left()), equalTo(List.of("labels.job")));
+                assertThat(promql, keyedLabels(join.right()), equalTo(List.of("labels.job")));
+            }
+        }
+    }
+
+    /** An ignored label leaves the match key and the one-to-one result, whichever way the modifier or the operand spells it. */
+    public void testVectorMatchIgnoringPrefixedLabel() {
+        for (String by : List.of("instance", "labels.instance")) {
+            for (String ignoring : List.of("instance", "labels.instance")) {
+                String promql = Strings.format(
+                    "sum by (job, %s) (node_memory_MemAvailable_bytes) / ignoring (%s) sum by (job) (node_memory_MemTotal_bytes)",
+                    by,
+                    ignoring
+                );
+                LogicalPlan plan = planPrometheusLayout(promql);
+                assertThat(promql, plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", "job")));
+                HashJoin join = plan.collect(HashJoin.class).getFirst();
+                assertThat(promql, keyedLabels(join.left()), equalTo(List.of("labels.job")));
+                assertThat(promql, keyedLabels(join.right()), equalTo(List.of("labels.job")));
+            }
+        }
+    }
+
+    /**
+     * A group modifier copies its labels from the "one" side and keeps the labels of the "many" side, each under the name its
+     * own operand gives it: a label that the query spells in two ways is still one column of the result.
+     */
+    public void testVectorMatchGroupLabelsPrefixed() {
+        assertThat(
+            prometheusLayoutOutputNames(
+                "sum by (labels.job) (node_memory_MemAvailable_bytes) / on (labels.job) group_left (labels.instance) "
+                    + "sum by (labels.job, labels.instance) (node_memory_MemTotal_bytes)"
+            ),
+            containsInAnyOrder("result", "step", "labels.job", "labels.instance")
+        );
+        assertThat(
+            prometheusLayoutOutputNames(
+                "sum by (labels.job, labels.instance) (node_memory_MemAvailable_bytes) / on (job) group_left "
+                    + "sum by (labels.job) (node_memory_MemTotal_bytes)"
+            ),
+            containsInAnyOrder("result", "step", "labels.job", "labels.instance")
+        );
+        assertThat(
+            prometheusLayoutOutputNames(
+                "sum by (job) (node_memory_MemAvailable_bytes) / on (labels.job) group_left (labels.instance) "
+                    + "sum by (job, instance) (node_memory_MemTotal_bytes)"
+            ),
+            containsInAnyOrder("result", "step", "job", "instance")
+        );
+        // group_right: the "many" side is the right operand, so the matched label takes its spelling.
+        assertThat(
+            prometheusLayoutOutputNames(
+                "sum by (labels.job) (node_memory_MemAvailable_bytes) / on (job) group_right "
+                    + "sum by (job, instance) (node_memory_MemTotal_bytes)"
+            ),
+            containsInAnyOrder("result", "step", "job", "instance")
+        );
+    }
+
+    private List<String> prometheusLayoutOutputNames(String promql) {
+        return planPrometheusLayout(promql).output().stream().map(Attribute::name).toList();
     }
 
     private List<String> outputNames(String promql) {

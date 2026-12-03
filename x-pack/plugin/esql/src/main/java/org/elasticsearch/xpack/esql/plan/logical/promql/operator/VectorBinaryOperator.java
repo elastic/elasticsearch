@@ -157,8 +157,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Set<String> guaranteed = new HashSet<>();
         List<Attribute> leftAttrs = left().output();
         List<Attribute> rightAttrs = right().output();
-        Set<String> leftLabels = extractLabelNames(leftAttrs);
-        Set<String> rightLabels = extractLabelNames(rightAttrs);
+        // Labels are told apart by PromQL label name, as the match does: an operand may spell one with the passthrough
+        // prefix (`labels.job`).
+        Set<String> leftLabels = new HashSet<>(TranslationContext.mapFinite(leftAttrs));
+        Set<String> rightLabels = new HashSet<>(TranslationContext.mapFinite(rightAttrs));
         if (match.grouping() == VectorMatch.Joining.LEFT) {
             // group_left keeps the left ("many") label set and copies only explicitly included labels from the right.
             outputLabels = new HashSet<>(leftLabels);
@@ -196,9 +198,16 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             outputLabels.remove(LabelMatcher.NAME);
         }
 
+        // A label is declared under the attribute of the operand that carries it across the join, so the result names it
+        // the way that operand does: the group modifier labels come from the "one" side, every other label from the
+        // "many" side, which is the left operand unless group_right.
+        boolean manyOnRight = match.grouping() == VectorMatch.Joining.RIGHT;
+        List<Attribute> many = manyOnRight ? rightAttrs : leftAttrs;
+        List<Attribute> one = manyOnRight ? leftAttrs : rightAttrs;
         List<Attribute> result = new ArrayList<>();
         for (String label : outputLabels) {
-            Attribute attr = findAttribute(label, leftAttrs, rightAttrs);
+            boolean copied = match.groupingLabels().contains(label);
+            Attribute attr = findAttribute(label, copied ? one : many, copied ? many : one);
             if (attr != null) {
                 result.add(attr);
             } else if (guaranteed.contains(label)) {
@@ -242,18 +251,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return labels;
     }
 
-    private Attribute findAttribute(String name, List<Attribute> left, List<Attribute> right) {
-        for (Attribute attr : left) {
-            if (attr.name().equals(name)) {
-                return attr;
-            }
-        }
-        for (Attribute attr : right) {
-            if (attr.name().equals(name)) {
-                return attr;
-            }
-        }
-        return null;
+    /** The attribute carrying a label, from {@code first} where it has the label and from {@code second} otherwise. */
+    private static Attribute findAttribute(String label, List<Attribute> first, List<Attribute> second) {
+        Attribute attribute = TranslationContext.find(first, label);
+        return attribute != null ? attribute : TranslationContext.find(second, label);
     }
 
     @Override

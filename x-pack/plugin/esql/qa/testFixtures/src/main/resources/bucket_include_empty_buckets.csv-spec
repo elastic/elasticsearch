@@ -618,7 +618,8 @@ count:long | bucket:double
 
 
 Negative numeric range generates degenerate bucket
-required_capability_coordinator: bucket_include_empty_buckets
+required_capability: bucket_include_empty_buckets
+// Data nodes must have the feature too: an older remote evaluates this BUCKET itself, and its result or cost differs.
 
 FROM employees
 | STATS count = COUNT(*)
@@ -739,7 +740,8 @@ hires_per_month:long | salary:long | hire_date:datetime
 
 
 Large number of buckets doesn't OOM - results
-required_capability_coordinator: bucket_include_empty_buckets
+required_capability: bucket_include_empty_buckets
+// Data nodes must have the feature too: an older remote evaluates this BUCKET itself, and its result or cost differs.
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -765,7 +767,8 @@ hires_per_month:long | bucket:datetime
 
 
 Large number of buckets doesn't OOM - stats
-required_capability_coordinator: bucket_include_empty_buckets
+required_capability: bucket_include_empty_buckets
+// Data nodes must have the feature too: an older remote evaluates this BUCKET itself, and its result or cost differs.
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -805,6 +808,7 @@ null                     | null                     | 2023-10-23T13:40:00.000Z
 
 
 Empty buckets with TS
+required_capability: tbucket
 required_capability_coordinator: bucket_include_empty_buckets
 
 // tag::docsTBucketIncludeEmptyBuckets[]
@@ -859,6 +863,7 @@ null            | 2024-05-10T00:25:00.000Z | staging
 
 
 Empty buckets with TS dimensions and aggregation expression
+required_capability: tbucket
 required_capability_coordinator: bucket_include_empty_buckets
 
 TS k8s

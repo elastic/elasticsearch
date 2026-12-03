@@ -1337,8 +1337,9 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
-     * A nested {@code any_of} must build the same source as the flat one, so that an unordered {@code all_of} over
-     * both deduplicates them and needs two intervals, as it did before alternatives were grouped by width.
+     * A nested {@code any_of}, also when wrapped in a single-child {@code all_of}, must build the same source as the
+     * flat one, so that an unordered {@code all_of} over them deduplicates them and needs separate intervals, as it
+     * did before alternatives were grouped by width.
      */
     public void testNestedFixedWidthAlternativesAreFlattened() throws IOException {
         String json = Strings.format("""
@@ -1356,6 +1357,12 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                         { "any_of": { "intervals": [
                           { "match": { "query": "red apple", "max_gaps": 0, "ordered": true } },
                           { "match": { "query": "green pear", "max_gaps": 0, "ordered": true } } ] } },
+                        { "match": { "query": "blue plum", "max_gaps": 0, "ordered": true } } ] } },
+                      { "any_of": { "intervals": [
+                        { "all_of": { "intervals": [
+                          { "any_of": { "intervals": [
+                            { "match": { "query": "red apple", "max_gaps": 0, "ordered": true } },
+                            { "match": { "query": "green pear", "max_gaps": 0, "ordered": true } } ] } } ] } },
                         { "match": { "query": "blue plum", "max_gaps": 0, "ordered": true } } ] } }
                     ]
                   }
@@ -1366,10 +1373,10 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         SearchExecutionContext context = createSearchExecutionContext();
         TextFamilyFieldType fieldType = textFieldType(context);
         IntervalsSourceProvider.Combine combine = (IntervalsSourceProvider.Combine) builder.getSourceProvider();
-        assertEquals(
-            combine.getSubSources().get(0).getSource(context, fieldType),
-            combine.getSubSources().get(1).getSource(context, fieldType)
-        );
+        IntervalsSource flat = combine.getSubSources().get(0).getSource(context, fieldType);
+        assertEquals(flat, combine.getSubSources().get(1).getSource(context, fieldType));
+        // an all_of with a single sub-source builds that sub-source unchanged
+        assertEquals(flat, combine.getSubSources().get(2).getSource(context, fieldType));
     }
 
     /**

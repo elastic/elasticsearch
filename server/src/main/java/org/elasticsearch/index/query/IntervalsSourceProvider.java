@@ -411,11 +411,15 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * Lucene flattens nested disjunctions itself, but not the width groups built by {@link #groupByWidth}, so
          * without this {@code any_of(P, Q, R)} and {@code any_of(any_of(P, Q), R)} would build unequal sources. An
          * unordered source deduplicates equal sub-sources so that each needs its own interval, and with unequal
-         * sources a single occurrence of {@code P} could satisfy both.
+         * sources a single occurrence of {@code P} could satisfy both. An {@code all_of} with a single sub-source and
+         * no filter builds that sub-source unchanged, so it is looked through too.
          */
         private void collectAlternatives(SearchExecutionContext ctx, TextFamilyFieldType fieldType, List<SizedSource> alternatives)
             throws IOException {
             for (IntervalsSourceProvider provider : subSources) {
+                while (provider instanceof Combine wrapper && wrapper.filter == null && wrapper.subSources.size() == 1) {
+                    provider = wrapper.subSources.get(0);
+                }
                 if (provider instanceof Disjunction nested && nested.filter == null) {
                     nested.collectAlternatives(ctx, fieldType, alternatives);
                 } else {

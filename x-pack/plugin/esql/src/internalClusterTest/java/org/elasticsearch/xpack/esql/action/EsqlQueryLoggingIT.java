@@ -20,6 +20,8 @@ import org.elasticsearch.common.logging.AccumulatingMockAppender;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.BoolQueryBuilder;
@@ -27,6 +29,8 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.MockSearchService;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
@@ -39,6 +43,7 @@ import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -69,6 +74,7 @@ import static org.elasticsearch.test.ActivityLoggingUtils.getMessageField;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -183,6 +189,18 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
      * shard failures. Only the data node builds the long strings, for the filter that runs before the field that fails is loaded.
      */
     public void testLoggingFailureOnADataNodeLogsItsPeakMemory() {
+        assertFailureOnADataNodeLogsItsPeakMemory(false);
+    }
+
+    /**
+     * With partial results, the data node reports the failures of its shards with what it did, and the query fails once every
+     * shard failed. It still logs the peak memory of the data node.
+     */
+    public void testLoggingAllShardsFailedLogsThePeakMemoryOfTheDataNode() {
+        assertFailureOnADataNodeLogsItsPeakMemory(true);
+    }
+
+    private void assertFailureOnADataNodeLogsItsPeakMemory(boolean allowPartialResults) {
         assertAcked(indicesAdmin().prepareCreate("fail-on-data-node").setSettings(indexSettings(1, 0)).setMapping("""
             {
               "runtime": { "fail_me": { "type": "long", "script": { "source": "", "lang": "failing_field" } } },
@@ -197,7 +215,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
 
         var request = syncEsqlQueryRequest(
             "FROM fail-on-data-node | WHERE LENGTH(REPEAT(foo::keyword, 800000)) == 800000 | KEEP fail_me | LIMIT 100"
-        );
+        ).allowPartialResults(allowPartialResults);
         Exception e = expectThrows(
             Exception.class,
             () -> internalCluster().coordOnlyNodeClient().execute(EsqlQueryAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT)
@@ -207,6 +225,64 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         String peak = message.get(EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes");
         assertNotNull("the failed query logs the peak memory of the data node", peak);
         assertThat(Long.parseLong(peak), greaterThanOrEqualTo(800_000L));
+    }
+
+    /**
+     * A data node whose search contexts all fail to open, after they charged memory, runs no driver. The query still logs the
+     * peak memory the contexts charged on the data node.
+     */
+    public void testLoggingShardsThatFailToOpenLogsWhatTheyCharged() {
+        assertShardsThatFailToOpenLogWhatTheyCharged(false);
+    }
+
+    /**
+     * Like {@link #testLoggingShardsThatFailToOpenLogsWhatTheyCharged}, with partial results, where the query fails once every
+     * shard failed.
+     */
+    public void testLoggingShardsThatFailToOpenWithPartialResultsLogsWhatTheyCharged() {
+        assertShardsThatFailToOpenLogWhatTheyCharged(true);
+    }
+
+    private void assertShardsThatFailToOpenLogWhatTheyCharged(boolean allowPartialResults) {
+        String dataNode = internalCluster().getRandomDataNodeName();
+        // the coordinator charges the same breaker when it runs on the data node
+        String coordinator = randomValueOtherThan(dataNode, () -> randomFrom(internalCluster().getNodeNames()));
+        assertAcked(
+            indicesAdmin().prepareCreate("fail-to-open")
+                .setSettings(indexSettings(2, 0).put("index.routing.allocation.require._name", dataNode))
+                .setMapping("foo", "type=long")
+        );
+        ensureGreen("fail-to-open");
+        for (int d = 0; d < 10; d++) {
+            prepareIndex("fail-to-open").setSource("foo", d).get();
+        }
+        indicesAdmin().prepareRefresh("fail-to-open").get();
+        appender.reset();
+
+        long bytes = ByteSizeValue.ofMb(1).getBytes();
+        MockSearchService searchService = (MockSearchService) internalCluster().getInstance(SearchService.class, dataNode);
+        searchService.setOnCreateSearchContext(context -> {
+            if (context.indexShard().shardId().getIndexName().equals("fail-to-open")) {
+                context.getSearchExecutionContext().addCircuitBreakerMemory(bytes, "test");
+                throw new IllegalStateException("failed to open the shard");
+            }
+        });
+        try {
+            // without a node-level reduction, nothing else on the data node holds the query
+            var request = syncEsqlQueryRequest("FROM fail-to-open | LIMIT 100").allowPartialResults(allowPartialResults)
+                .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), false).build()));
+            Exception e = expectThrows(
+                Exception.class,
+                () -> internalCluster().client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT)
+            );
+            assertThat(e.getMessage(), containsString("failed to open the shard"));
+        } finally {
+            searchService.setOnCreateSearchContext(context -> {});
+        }
+        var message = getMessageData(appender.getLastEventAndReset());
+        String peak = message.get(EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes");
+        assertNotNull("the failed query logs the peak memory of the data node", peak);
+        assertThat(Long.parseLong(peak), greaterThanOrEqualTo(bytes));
     }
 
     public void testLoggingRequestedTimeRangeOnFailure() {

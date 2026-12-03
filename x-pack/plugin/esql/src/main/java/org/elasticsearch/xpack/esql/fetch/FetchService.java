@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.fetch;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.OriginalIndices;
@@ -105,6 +106,10 @@ import java.util.stream.IntStream;
 public final class FetchService {
     private static final Logger logger = LogManager.getLogger(FetchService.class);
 
+    /**
+     * A coordinator that knows the peak memory header takes it off a response that succeeded, so it never reaches the client.
+     */
+    private static final TransportVersion SEARCH_PEAK_MEMORY = TransportVersion.fromName("search_peak_memory");
     /**
      * A jumbo size no page reaches, so {@link ValuesSourceReaderOperator} loads each slice as one page.
      */
@@ -260,6 +265,7 @@ public final class FetchService {
             (request, channel, task) -> execute(
                 request,
                 (CancellableTask) task,
+                channel.getVersion().supports(SEARCH_PEAK_MEMORY),
                 new ChannelActionListener<>(channel, blockFactory.breaker())
             )
         );
@@ -270,7 +276,14 @@ public final class FetchService {
      * the authorization of the request.
      */
     void execute(FetchRequest request, CancellableTask task, ActionListener<FetchResponse> listener) {
-        new Execution(request, task, listener).start();
+        execute(request, task, true, listener);
+    }
+
+    /**
+     * @param peakMemoryHeader whether a response that succeeds also sends the peak memory in a header, in case it fails to send
+     */
+    void execute(FetchRequest request, CancellableTask task, boolean peakMemoryHeader, ActionListener<FetchResponse> listener) {
+        new Execution(request, task, peakMemoryHeader, listener).start();
     }
 
     /**
@@ -280,6 +293,7 @@ public final class FetchService {
         private final long startNanos = System.nanoTime();
         private final FetchRequest request;
         private final CancellableTask task;
+        private final boolean peakMemoryHeader;
         private final ActionListener<FetchResponse> listener;
         /**
          * The context of each shard the request opened, in request order. A request that fails to open a shard opens no
@@ -294,9 +308,10 @@ public final class FetchService {
         private final QueryScheduler.QueryPart part;
         private final BlockFactory queryBlockFactory;
 
-        Execution(FetchRequest request, CancellableTask task, ActionListener<FetchResponse> listener) {
+        Execution(FetchRequest request, CancellableTask task, boolean peakMemoryHeader, ActionListener<FetchResponse> listener) {
             this.request = request;
             this.task = task;
+            this.peakMemoryHeader = peakMemoryHeader;
             this.listener = listener;
             this.contexts = new ArrayList<>(request.shards().size());
             this.part = searchService.queryPart(task);
@@ -546,8 +561,10 @@ public final class FetchService {
                 TimeValue.timeValueNanos(response.tookNanos())
             );
             try {
-                // a response that trips the breaker while it is serialized goes back as an error, which carries the header
-                writePeakMemory();
+                if (peakMemoryHeader) {
+                    // a response that trips the breaker while it is serialized goes back as an error, which carries the header
+                    writePeakMemory();
+                }
                 ActionListener.respondAndRelease(listener, response);
             } finally {
                 release();

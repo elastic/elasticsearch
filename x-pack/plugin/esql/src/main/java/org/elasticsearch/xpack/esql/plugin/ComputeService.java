@@ -1680,7 +1680,7 @@ public class ComputeService {
             // A non-null sink means this executePlan is one FORK / UNION ALL / FROM-subquery branch. Skip the query-wide all-targets check
             // and markEndQuery; the root merge listener runs both after every branch has reported.
             if (exchangeSinkSupplier == null) {
-                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 execInfo.markEndQuery();
             }
             l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
@@ -2117,14 +2117,21 @@ public class ComputeService {
     /**
      * Runs {@link #failIfAllShardsFailed} unless this query already streamed rows to the client. Streaming roots never fill
      * {@code collectedPages}; an empty list would otherwise look like "no results" and fail a query that already published rows.
+     * A query that fails here reports {@code completionInfo} as the work it did, see {@link EsqlExecutionInfo#addFailedWork}.
      */
     static void failIfAllShardsFailedUnlessStreamed(
         EsqlExecutionInfo execInfo,
         List<Page> collectedPages,
-        @Nullable PageStreamPublisher streamPublisher
+        @Nullable PageStreamPublisher streamPublisher,
+        DriverCompletionInfo completionInfo
     ) {
         if (streamPublisher == null || streamPublisher.rowsPublished() == 0) {
-            failIfAllShardsFailed(execInfo, collectedPages);
+            try {
+                failIfAllShardsFailed(execInfo, collectedPages);
+            } catch (Exception e) {
+                execInfo.addFailedWork(completionInfo);
+                throw e;
+            }
         }
     }
 

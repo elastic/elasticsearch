@@ -387,6 +387,29 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     /**
+     * A coordinator that doesn't know the peak memory header wouldn't take it off a response that succeeded, so it doesn't get it.
+     */
+    public void testAResponseToAnOlderCoordinatorSendsNoPeakMemoryHeader() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, newTask(), computeExecutor(), PlannerSettings.DEFAULTS, false, future.map(fetched -> {
+            usage.set(FailedComputeUsageHeader.take(threadContext));
+            return fetched;
+        }));
+        try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
+            assertThat(fetched.info().peakMemoryBytes(), greaterThan(0L));
+            assertThat(usage.get(), equalTo(DriverCompletionInfo.EMPTY));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
      * Charges the returned number of bytes through each search context that opens from now on.
      */
     private long chargeEachSearchContext() {
@@ -650,6 +673,20 @@ public class FetchServiceTests extends FetchContextsTestCase {
         PlannerSettings plannerSettings,
         ActionListener<Fetched> listener
     ) {
+        start(request, task, driverExecutor, plannerSettings, true, listener);
+    }
+
+    /**
+     * @param peakMemoryHeader whether the coordinator that sent the request knows the peak memory header
+     */
+    private void start(
+        FetchRequest request,
+        CancellableTask task,
+        DriverExecutor driverExecutor,
+        PlannerSettings plannerSettings,
+        boolean peakMemoryHeader,
+        ActionListener<Fetched> listener
+    ) {
         ThreadPool threadPool = getInstanceFromNode(ThreadPool.class);
         FetchService service = new FetchService(
             getInstanceFromNode(TransportService.class),
@@ -663,7 +700,9 @@ public class FetchServiceTests extends FetchContextsTestCase {
             driverExecutor
         );
         threadPool.executor(ThreadPool.Names.SEARCH)
-            .execute(() -> service.execute(request, task, listener.map(r -> new Fetched(r.takePages(), r.completionInfo()))));
+            .execute(
+                () -> service.execute(request, task, peakMemoryHeader, listener.map(r -> new Fetched(r.takePages(), r.completionInfo())))
+            );
     }
 
     /**

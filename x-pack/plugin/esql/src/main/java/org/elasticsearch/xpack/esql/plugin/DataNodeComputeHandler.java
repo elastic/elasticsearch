@@ -66,6 +66,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -1427,11 +1428,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             List<DataNodeRequest.Shard> batch = shards.subList(startBatchIndex, endBatchIndex);
             // acquiring the search contexts of the batch is work of its compute
             QueryLoad batchLoad = new QueryLoad();
+            // keeps the query tracked while the batch opens its search contexts, so a batch that fails before any driver ran
+            // still reports what they charged
+            QueryScheduler.QueryPart batchPart = searchService.queryPart(request.queryId(), parentTask);
             ComputeCompletionListener batchListener = new ComputeCompletionListener() {
                 final ComputeCompletionListener ref = computeListener.acquireCompute();
 
                 @Override
                 public void onResponse(DriverCompletionInfo info) {
+                    batchPart.close();
                     try {
                         onBatchCompleted(endBatchIndex);
                     } finally {
@@ -1441,8 +1446,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
                 @Override
                 public void onFailure(Exception e) {
-                    // no driver ran, so the batch only did what it charged to its load
-                    onFailure(e, batchUsage(batchLoad));
+                    // no driver ran, so the batch only did what it charged to its load and to the query
+                    onFailure(e, batchUsage(batchLoad, batchPart));
                 }
 
                 @Override
@@ -1458,6 +1463,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         // none of its pages are returned, so it did not approximate them
                         onResponse(usage.withoutApproximationApplied());
                     } else {
+                        batchPart.close();
                         // TODO: add these to fatal failures so we can continue processing other shards.
                         try {
                             if (internalExchange != null) {
@@ -1481,7 +1487,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 ActionListener.wrap(acquiredSearchContexts -> {
                     assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
                     if (acquiredSearchContexts.isEmpty()) {
-                        batchListener.onResponse(batchUsage(batchLoad));
+                        batchListener.onResponse(batchUsage(batchLoad, batchPart));
                         return;
                     }
                     var computeContext = new ComputeContext(
@@ -1516,14 +1522,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
 
         /**
-         * What a batch that ran no driver did: the load it charged, including the task running it so far.
+         * What a batch that ran no driver did: the load it charged, including the task running it so far, and the peak memory of
+         * the query, which covers its search contexts.
          */
-        private static DriverCompletionInfo batchUsage(QueryLoad batchLoad) {
+        private static DriverCompletionInfo batchUsage(QueryLoad batchLoad, QueryScheduler.QueryPart batchPart) {
             QueryLoad.Charging running = QueryLoad.Charging.running();
             if (running != null && running.load() == batchLoad) {
                 TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
             }
-            return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, 0L, false);
+            return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, batchPart.peakMemoryBytes(), false);
         }
 
         private void acquireSearchContexts(

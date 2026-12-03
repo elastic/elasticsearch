@@ -6,11 +6,15 @@
  */
 package org.elasticsearch.xpack.encryption;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -22,10 +26,50 @@ import java.util.function.Supplier;
  */
 final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEncryption {
 
+    private static final Logger logger = LogManager.getLogger(PasswordPekEncryption.class);
+
     private final Supplier<Settings> settingsSupplier;
+    private final AtomicReference<WrapFailure> wrapFailure = new AtomicReference<>();
+
+    private record WrapFailure(Settings settings, String reason) {}
 
     PasswordPekEncryption(Supplier<Settings> settingsSupplier) {
         this.settingsSupplier = settingsSupplier;
+    }
+
+    @Override
+    public void onWrapForGatewayFailed(Exception e) {
+        Settings settings = settingsSupplier.get();
+        WrapFailure previous = wrapFailure.get();
+        if (previous != null && previous.settings() == settings) {
+            return;
+        }
+        // the settings may have been reloaded since the wrap failed, so record them only if they can't wrap either
+        String reason;
+        try {
+            wrap(settings, new byte[32]);
+            return;
+        } catch (RuntimeException failure) {
+            reason = failure.getMessage();
+        }
+        wrapFailure.set(new WrapFailure(settings, reason));
+        logger.warn(
+            "this node cannot persist the cluster state encryption key ({}). {}",
+            reason,
+            ProjectEncryptionKeyPasswordSettings.CHECK_PASSWORD
+        );
+    }
+
+    /**
+     * Returns why this node failed to persist the key, if it did with its current secure settings, or {@code null}.
+     */
+    @Nullable
+    String keyPersistFailure() {
+        WrapFailure failure = wrapFailure.get();
+        if (failure == null || failure.settings() != settingsSupplier.get()) {
+            return null;
+        }
+        return failure.reason();
     }
 
     @Override
@@ -41,7 +85,10 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
 
     @Override
     public WrappedKey wrap(byte[] plaintextPek) {
-        Settings s = settingsSupplier.get();
+        return wrap(settingsSupplier.get(), plaintextPek);
+    }
+
+    private static WrappedKey wrap(Settings s, byte[] plaintextPek) {
         String passwordId = ProjectEncryptionKeyPasswordSettings.getActivePasswordId(s);
         if (passwordId == null) {
             throw new ElasticsearchException(

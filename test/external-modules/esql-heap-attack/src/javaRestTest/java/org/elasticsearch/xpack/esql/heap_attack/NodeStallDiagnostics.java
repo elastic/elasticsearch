@@ -39,6 +39,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * longer than {@link #SLOW_MILLIS}, is logged as a warning, and then the hot threads of the nodes that do answer are logged too, at
  * most {@link #MAX_HOT_THREAD_CAPTURES} times as they are long.
  * <p>
+ * On Linux the machine is sampled too, for the stalls that it reports for CPU, memory and I/O and the CPU time that its hypervisor
+ * took, see {@link HostPressure}: a node that stops answering while the machine reports none of them stalled by itself, and one that
+ * stops while it does was not run by the machine.
+ * <p>
  * The lines are logged at {@code INFO} and are shown only when the test fails, or with {@code -Dtests.output=always}.
  */
 final class NodeStallDiagnostics implements Closeable {
@@ -61,17 +65,19 @@ final class NodeStallDiagnostics implements Closeable {
     private final AtomicInteger hotThreadCaptures = new AtomicInteger();
     private final long[] previousGcMillis;
     private final long[] previousGcCount;
+    private final HostPressure host = new HostPressure();
 
     NodeStallDiagnostics(List<RestClient> nodes, Logger logger) {
         this.nodes = List.copyOf(nodes);
         this.logger = logger;
         this.previousGcMillis = new long[nodes.size()];
         this.previousGcCount = new long[nodes.size()];
-        this.samplers = Executors.newScheduledThreadPool(nodes.size(), daemon("stall-diagnostics"));
+        this.samplers = Executors.newScheduledThreadPool(nodes.size() + 1, daemon("stall-diagnostics"));
         for (int node = 0; node < nodes.size(); node++) {
             int n = node;
             samplers.scheduleWithFixedDelay(() -> sample(n), 0, PERIOD_MILLIS, TimeUnit.MILLISECONDS);
         }
+        samplers.scheduleWithFixedDelay(this::sampleHost, 0, PERIOD_MILLIS, TimeUnit.MILLISECONDS);
         logger.info(
             "stall diagnostics: sampling {} nodes every {} ms, a reading is slow after {} ms",
             nodes.size(),
@@ -98,6 +104,17 @@ final class NodeStallDiagnostics implements Closeable {
             long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin);
             logger.warn("stall diagnostics {} node[{}] NO ANSWER after {} ms: {}", elapsed(), node, took, e.toString());
             captureHotThreadsOfOthers(node);
+        }
+    }
+
+    /**
+     * What the machine says about itself, see {@link HostPressure}. If the nodes stall while the machine reports no pressure and no
+     * stolen CPU time, the stall is in the nodes. If it reports either, the machine did not run them.
+     */
+    private void sampleHost() {
+        String line = host.sample();
+        if (line.isEmpty() == false) {
+            logger.info("stall diagnostics {} host: {}", elapsed(), line);
         }
     }
 

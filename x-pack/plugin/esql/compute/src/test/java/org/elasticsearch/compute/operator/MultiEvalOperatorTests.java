@@ -21,6 +21,7 @@ import org.elasticsearch.core.Tuple;
 import org.hamcrest.Matcher;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -146,5 +147,41 @@ public class MultiEvalOperatorTests extends OperatorTestCase {
         }
         results.forEach(Page::releaseBlocks);
         assertThat(runner.context().breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * When the driver is cancelled or early-terminated part way through a batch, the operator bails out between
+     * evaluator calls and releases the blocks it has already produced, so nothing leaks.
+     */
+    public void testEarlyTerminationReleasesProducedBlocks() {
+        DriverContext context = driverContext();
+        BlockFactory blockFactory = context.blockFactory();
+        Page input;
+        try (
+            LongVector.FixedBuilder channel0 = blockFactory.newLongVectorFixedBuilder(3);
+            LongVector.FixedBuilder channel1 = blockFactory.newLongVectorFixedBuilder(3)
+        ) {
+            for (int i = 0; i < 3; i++) {
+                channel0.appendLong(i);
+                channel1.appendLong(i);
+            }
+            input = new Page(channel0.build().asBlock(), channel1.build().asBlock());
+        }
+        // Terminate on the second check, so the first evaluator produces a block before the batch is interrupted.
+        AtomicInteger checks = new AtomicInteger();
+        context.initializeEarlyTerminationChecker(() -> {
+            if (checks.getAndIncrement() == 1) {
+                throw new DriverEarlyTerminationException("early terminated");
+            }
+        });
+        try (
+            Operator operator = new MultiEvalOperatorFactory(List.of(dvrCtx -> new LoadFromPage(0), dvrCtx -> new LoadFromPage(1))).get(
+                context
+            )
+        ) {
+            operator.addInput(input);
+            expectThrows(DriverEarlyTerminationException.class, operator::getOutput);
+        } // close() releases the retained input page
+        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 }

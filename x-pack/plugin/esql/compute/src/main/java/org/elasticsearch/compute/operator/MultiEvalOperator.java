@@ -64,6 +64,13 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
     private final DriverContext ctx;
     private final ExpressionEvaluator[] evaluators;
     private final long evaluatorsRamBytesUsed;
+    /**
+     * Cached {@link #toString()} representation. The evaluator trees are immutable after construction,
+     * so their combined string form is deterministic. {@link Driver} reads this on every status update;
+     * caching avoids walking every evaluator tree per call, which matters for the wide batches this
+     * operator targets.
+     */
+    private final String description;
 
     public MultiEvalOperator(DriverContext ctx, List<ExpressionEvaluator> evaluators) {
         this.ctx = ctx;
@@ -73,6 +80,7 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
             ramBytesUsed += evaluator.baseRamBytesUsed();
         }
         this.evaluatorsRamBytesUsed = ramBytesUsed;
+        this.description = getClass().getSimpleName() + "[evaluators=" + List.of(this.evaluators) + "]";
         ctx.breaker().addEstimateBytesAndMaybeBreak(BASE_RAM_BYTES_USED + evaluatorsRamBytesUsed, "ESQL");
     }
 
@@ -82,6 +90,10 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
         boolean success = false;
         try {
             for (int i = 0; i < evaluators.length; i++) {
+                // A wide batch of expensive independent expressions can take a while; bail out between
+                // columns if the driver was cancelled or early-terminated rather than evaluating the rest.
+                // The finally below releases any blocks already produced if this throws.
+                ctx.checkForEarlyTermination();
                 blocks[i] = evaluators[i].eval(page);
             }
             Page result = page.appendBlocks(blocks);
@@ -97,7 +109,7 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
 
     @Override
     public String toString() {
-        return getClass().getSimpleName() + "[evaluators=" + List.of(evaluators) + "]";
+        return description;
     }
 
     @Override

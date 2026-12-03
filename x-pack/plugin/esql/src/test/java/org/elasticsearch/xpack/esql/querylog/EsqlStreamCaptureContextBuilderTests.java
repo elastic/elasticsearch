@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.List;
 import java.util.Map;
@@ -88,6 +89,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
 
     public void testBuildWithExceptionProducesFailureContext() {
         EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
+        request.setViewSettings(Map.of("v", ViewQuerySettings.DEFAULTS));
         PageStreamPublisher publisher = new PageStreamPublisher();
         EsqlExecutionInfo executionInfo = makeExecutionInfoWithTook();
         executionInfo.addDataset("ds", "src");
@@ -111,6 +113,8 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getQueryProfile().orElseThrow(), sameInstance(executionInfo.queryProfile()));
         assertThat(context.getDatasets(), arrayContaining("ds"));
         assertThat(context.getDataSources(), arrayContaining("src"));
+        // the views come from the request, so a failure still logs them
+        assertThat(context.getViews(), arrayContaining("v"));
         assertThat(
             context.getRollupCounters().orElseThrow(),
             equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY))

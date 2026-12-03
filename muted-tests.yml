@@ -532,11 +532,6 @@ tests:
   - :server:internalClusterTest
   method: testTopHitsReleasedAfterSuccessfulHighlight
   issue: https://github.com/elastic/elasticsearch/issues/166292
-- class: org.elasticsearch.xpack.search.AsyncSearchActionIT
-  tasks:
-  - :x-pack:plugin:async-search:internalClusterTest
-  method: testUpdateStoreKeepAlive
-  issue: https://github.com/elastic/elasticsearch/issues/166452
 - class: org.elasticsearch.xpack.esql.action.ExternalAsyncStopAndCancelIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -758,3 +753,13 @@ tests:
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/168431
+- class: org.elasticsearch.columnar.string.PlainStringColumnLifecycleTests
+  tasks:
+  - :libs:columnar:test
+  method: testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds
+  issue: https://github.com/elastic/elasticsearch/issues/168529
+- class: org.elasticsearch.datastreams.DataStreamsSnapshotsIT
+  tasks:
+  - :modules:data-streams:internalClusterTest
+  method: testDataStreamAndBackingIndicesAreRenamedUsingRegex
+  issue: https://github.com/elastic/elasticsearch/issues/168546

@@ -521,11 +521,15 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
         Store store = null;
         IndexShard indexShard = null;
         ShardLock lock = null;
+        final long beforeListenersStartNanos = System.nanoTime();
         eventListener.beforeIndexShardCreated(routing, indexSettings);
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_BEFORE_LISTENERS, shardId, beforeListenersStartNanos);
         try {
             // Try and acquire the shard lock, but we are on the cluster applier thread so we do not wait if it is unavailable; in that
             // case, the IndicesClusterStateService will try again (in the background)
+            final long shardLockStartNanos = System.nanoTime();
             lock = nodeEnv.shardLock(shardId, "starting shard");
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_SHARD_LOCK, shardId, shardLockStartNanos);
             ShardPath path;
             try {
                 final long loadShardPathStartNanos = System.nanoTime();
@@ -554,6 +558,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             }
 
             if (path == null) {
+                final long selectNewPathStartNanos = System.nanoTime();
                 // TODO: we should, instead, hold a "bytes reserved" of how large we anticipate this shard will be, e.g. for a shard
                 // that's being relocated/replicated we know how large it will become once it's done copying:
                 // Count up how many shards are currently on each data path:
@@ -576,6 +581,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                     dataPathToShardCount
                 );
                 logger.debug("{} creating using a new path [{}]", shardId, path);
+                ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_SELECT_NEW_PATH, shardId, selectNewPathStartNanos);
             } else {
                 logger.debug("{} creating using an existing path [{}]", shardId, path);
             }
@@ -592,7 +598,10 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                     warmer.warm(reader, shard, IndexService.this.indexSettings);
                 }
             };
+            final long directoryStartNanos = System.nanoTime();
             final Directory directory = directoryFactory.newDirectory(this.indexSettings, path, routing);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_DIRECTORY, shardId, directoryStartNanos);
+            final long storeStartNanos = System.nanoTime();
             store = new Store(
                 shardId,
                 this.indexSettings,
@@ -603,6 +612,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 metricHolder
             );
             eventListener.onStoreCreated(shardId);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_STORE, shardId, storeStartNanos);
+            final long indexShardStartNanos = System.nanoTime();
             indexShard = new IndexShard(
                 routing,
                 recoveryStateFactory,
@@ -638,8 +649,11 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 mergeMetrics,
                 flushMetrics
             );
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_INDEX_SHARD, shardId, indexShardStartNanos);
+            final long afterListenersStartNanos = System.nanoTime();
             eventListener.indexShardStateChanged(indexShard, null, indexShard.state(), "shard created");
             eventListener.afterIndexShardCreated(indexShard);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_AFTER_LISTENERS, shardId, afterListenersStartNanos);
             shards = Maps.copyMapWithAddedEntry(shards, shardId.id(), indexShard);
             success = true;
             return indexShard;

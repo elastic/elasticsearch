@@ -1219,6 +1219,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         final ShardAllocationId key = ShardAllocationId.fromRouting(shardRouting);
 
         try {
+            final long prepareStartNanos = System.nanoTime();
             final DiscoveryNode sourceNode = findSourceNode(state, project, shardRouting);
             if (sourceNode == null && requiresSourceNode(shardRouting)) {
                 logger.trace("ignoring initializing shard {} - no source node can be found.", shardId);
@@ -1226,6 +1227,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             }
 
             final Optional<PendingAllocationState.InFlight> claim = tryClaimInFlightTicket(key, primaryTerm);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_PREPARE, shardId, prepareStartNanos);
             if (claim.isEmpty()) {
                 // Something already owns creating this allocation, or master already knows it failed.
                 logger.debug("{} not creating shard: already owned by ticket [{}]", key, pendingAllocationStates.get(key));

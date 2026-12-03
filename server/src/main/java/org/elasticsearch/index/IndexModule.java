@@ -529,7 +529,13 @@ public final class IndexModule {
         final IndexEventListener eventListener = freeze();
         Function<IndexService, CheckedFunction<DirectoryReader, DirectoryReader, IOException>> readerWrapperFactory = indexReaderWrapper
             .get() == null ? (shard) -> null : indexReaderWrapper.get();
+        final long beforeIndexCreatedStartNanos = System.nanoTime();
         eventListener.beforeIndexCreated(indexSettings.getIndex(), indexSettings.getSettings());
+        ICSSApplyStats.recordIfApplying(
+            ICSSApplyStats.Op.CREATE_INDEX_BEFORE_INDEX_CREATED,
+            indexSettings.getIndex(),
+            beforeIndexCreatedStartNanos
+        );
         final IndexStorePlugin.DirectoryFactory directoryFactory = getDirectoryFactory(indexSettings, directoryFactories);
         final IndexStorePlugin.RecoveryStateFactory recoveryStateFactory = getRecoveryStateFactory(indexSettings, recoveryStateFactories);
         final IndexStorePlugin.SnapshotCommitSupplier snapshotCommitSupplier = getSnapshotCommitSupplier(

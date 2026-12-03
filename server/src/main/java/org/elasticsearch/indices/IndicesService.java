@@ -876,9 +876,11 @@ public class IndicesService extends AbstractLifecycleComponent
         List<IndexEventListener> builtInListeners,
         IndexingOperationListener... indexingOperationListeners
     ) throws IOException {
+        final long settingsStartNanos = System.nanoTime();
         final IndexSettings idxSettings = new IndexSettings(indexMetadata, settings, indexScopedSettings);
         // we ignore private settings since they are not registered settings
         indexScopedSettings.validate(indexMetadata.getSettings(), true, true, true);
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_INDEX_SETTINGS, indexMetadata.getIndex(), settingsStartNanos);
         logger.debug(
             "creating Index [{}], shards [{}]/[{}] - reason [{}]",
             indexMetadata.getIndex(),
@@ -887,6 +889,7 @@ public class IndicesService extends AbstractLifecycleComponent
             indexCreationContext
         );
 
+        final long indexModuleStartNanos = System.nanoTime();
         final IndexModule indexModule = new IndexModule(
             idxSettings,
             analysisRegistry,
@@ -911,7 +914,9 @@ public class IndicesService extends AbstractLifecycleComponent
         for (IndexEventListener listener : builtInListeners) {
             indexModule.addIndexEventListener(listener);
         }
-        return indexModule.newIndexService(
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_INDEX_INDEX_MODULE, indexMetadata.getIndex(), indexModuleStartNanos);
+        final long newIndexServiceStartNanos = System.nanoTime();
+        final IndexService newIndexService = indexModule.newIndexService(
             indexCreationContext,
             nodeEnv,
             parserConfig,
@@ -933,6 +938,12 @@ public class IndicesService extends AbstractLifecycleComponent
             indexFoldersDeletionListeners,
             snapshotCommitSuppliers
         );
+        ICSSApplyStats.recordIfApplying(
+            ICSSApplyStats.Op.CREATE_INDEX_NEW_INDEX_SERVICE,
+            indexMetadata.getIndex(),
+            newIndexServiceStartNanos
+        );
+        return newIndexService;
     }
 
     private EngineFactory getEngineFactory(final IndexSettings idxSettings) {
@@ -1082,6 +1093,7 @@ public class IndicesService extends AbstractLifecycleComponent
         ensureChangesAllowed();
         IndexService indexService = indexService(shardRouting.index());
         assert indexService != null;
+        final long createShardStartNanos = System.nanoTime();
         IndexShard indexShard = indexService.createShard(
             shardRouting,
             localNode,
@@ -1090,8 +1102,14 @@ public class IndicesService extends AbstractLifecycleComponent
             retentionLeaseSyncer,
             localRecoveryRetries
         );
+        ICSSApplyStats.recordIfApplying(
+            ICSSApplyStats.Op.CREATE_SHARD_INDEX_SERVICE_CREATE_SHARD,
+            shardRouting.shardId(),
+            createShardStartNanos
+        );
         indexShard.addShardFailureCallback(onShardFailure);
 
+        final long enqueueRecoveryStartNanos = System.nanoTime();
         throttlingRecoveryService.enqueue(projectId, recoveryListener, indexShard, indexService.getMetadata(), listener -> {
             // Take a store ref when the recovery task actually runs, and release it before invoking the recovery listener
             // to avoid conflicting with a concurrent shard closure. If the shard is already closed when the task runs,
@@ -1133,6 +1151,7 @@ public class IndicesService extends AbstractLifecycleComponent
                 throw e;
             }
         });
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_ENQUEUE_RECOVERY, shardRouting.shardId(), enqueueRecoveryStartNanos);
     }
 
     @Override

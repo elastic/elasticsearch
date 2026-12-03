@@ -3626,8 +3626,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 if (!fileNames.isEmpty()) {
                     ensureNotAborted(shardId, snapshotId, snapshotStatus, fileNames.iterator().next());
                 }
-                final var filesForSnapshot = snapshots.classifySnapshotFiles(fileNames, metadataFromStore);
                 indexTotalNumberOfFiles = fileNames.size();
+                final var filesForSnapshot = snapshots.partitionSnapshotFiles(fileNames, metadataFromStore);
 
                 // a commit point file with the same name, size and checksum was already copied to repository
                 // we will reuse it for this snapshot

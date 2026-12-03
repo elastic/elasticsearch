@@ -139,7 +139,7 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
         expectThrows(ArithmeticException.class, huge::retainedBlobBytes);
     }
 
-    public void testClassifySnapshotFiles() {
+    public void testPartitionSnapshotFiles() {
         final var oldFile = blobFile("__old", "_0.cfs", 1);
         final var updatedFile = blobFile("__updated", "_0.cfs", 2);
         final var sharedFile = blobFile("__shared", "_1.cfs", 3);
@@ -159,26 +159,26 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
         // doesn't return the `_0.cfs` in the reusable files because it's not the same one as the one in `metadata`
         assertFilesForSnapshot(
             new FilesForSnapshot(List.of(), List.of(updatedFile.metadata())),
-            oldSnapshots.classifySnapshotFiles(List.of("_0.cfs"), metadata)
+            oldSnapshots.partitionSnapshotFiles(List.of("_0.cfs"), metadata)
         );
 
         // returns `_0.cfs` in the reusable files because it's in `allSnapshots`
         assertFilesForSnapshot(
             new FilesForSnapshot(List.of(updatedFile), List.of()),
-            allSnapshots.classifySnapshotFiles(List.of("_0.cfs"), metadata)
+            allSnapshots.partitionSnapshotFiles(List.of("_0.cfs"), metadata)
         );
 
         // returns both `_0.cfs` and `_1.cfs` as reusable files (`_2.cfs` was never snapshotted)
         assertFilesForSnapshot(
             new FilesForSnapshot(List.of(sharedFile, updatedFile), List.of(newFile.metadata())),
-            allSnapshots.classifySnapshotFiles(List.of("_0.cfs", "_1.cfs", "_2.cfs"), metadata)
+            allSnapshots.partitionSnapshotFiles(List.of("_0.cfs", "_1.cfs", "_2.cfs"), metadata)
         );
 
         // sanity checks
-        assertFilesForSnapshot(new FilesForSnapshot(List.of(), List.of()), oldSnapshots.classifySnapshotFiles(List.of(), metadata));
+        assertFilesForSnapshot(new FilesForSnapshot(List.of(), List.of()), oldSnapshots.partitionSnapshotFiles(List.of(), metadata));
         assertFilesForSnapshot(
             new FilesForSnapshot(List.of(), List.of(newFile.metadata(), updatedFile.metadata(), sharedFile.metadata())),
-            BlobStoreIndexShardSnapshots.EMPTY.classifySnapshotFiles(List.of("_2.cfs", "_0.cfs", "_1.cfs"), metadata)
+            BlobStoreIndexShardSnapshots.EMPTY.partitionSnapshotFiles(List.of("_2.cfs", "_0.cfs", "_1.cfs"), metadata)
         );
     }
 

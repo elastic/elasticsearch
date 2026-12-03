@@ -152,14 +152,14 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
     public record FilesForSnapshot(Collection<FileInfo> reusableFiles, Collection<StoreFileMetadata> newFiles) {}
 
     /**
-     * Finds reusable repository files for the given commit files in a single pass over the shard's snapshot history.
-     * Keeps only matches for the requested files so that lookup memory depends on the size of the commit.
+     * Partitions the snapshot's files to the ones that are reusable (i.e., can be reused by the snapshot)
+     * and the ones that are new (i.e., first time appear in this snapshot).
      *
      * @param fileNames Lucene filenames to match, each present in {@code metadata}
      * @param metadata metadata for the current commit
      * @return reusable and new files for the snapshot
      */
-    public FilesForSnapshot classifySnapshotFiles(Collection<String> fileNames, Store.MetadataSnapshot metadata) {
+    public FilesForSnapshot partitionSnapshotFiles(Collection<String> fileNames, Store.MetadataSnapshot metadata) {
         final Map<String, StoreFileMetadata> remainingFilesByName = new HashMap<>(fileNames.size());
 
         for (String fileName : fileNames) {

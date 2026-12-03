@@ -91,3 +91,61 @@ setup:
       close_point_in_time:
         body:
           id: "$point_in_time_id"
+---
+"Search template over a point in time without a slice is rejected":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - do:
+      open_point_in_time:
+        index: slice_pit_index
+        _slice: a,b
+        keep_alive: 5m
+  - set: { id: point_in_time_id }
+
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      search_template:
+        body:
+          source: '{ "query": { "match_all": {} }, "pit": { "id": "{{pit}}", "keep_alive": "1m" } }'
+          params:
+            pit: "$point_in_time_id"
+
+  - do:
+      close_point_in_time:
+        body:
+          id: "$point_in_time_id"
+---
+"Multi search template over a point in time without a slice is rejected":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - do:
+      open_point_in_time:
+        index: slice_pit_index
+        _slice: a,b
+        keep_alive: 5m
+  - set: { id: point_in_time_id }
+
+  - do:
+      msearch_template:
+        body:
+          - {}
+          - source: '{ "query": { "match_all": {} }, "pit": { "id": "{{pit}}", "keep_alive": "1m" } }'
+            params:
+              pit: "$point_in_time_id"
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.reason: "/.*\\[_slice\\]\\sis\\srequired\\swhen\\s\\[index.slice.enabled\\].*/" }
+
+  - do:
+      close_point_in_time:
+        body:
+          id: "$point_in_time_id"

@@ -35,6 +35,7 @@ import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.Cha
 import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.CharCodes.SUBTOKEN_DELIMITER_CHAR_CODE;
 import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.CharCodes.TOKEN_BOUNDARY_CHAR_CODE;
 import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.CharCodes.TOKEN_DELIMITER_CHAR_CODE;
+import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler.SchemaCompiler.ASCII_RANGE;
 
 /**
  * During parsing, the different current bitmasks represent a superset of all applicable types for the currently parsed entity (subToken,
@@ -72,7 +73,6 @@ public final class CharParser implements Parser {
     private final BitmaskRegistry<MultiTokenType> multiTokenBitmaskRegistry;
 
     private final int[] charToSubTokenBitmask;
-    private final int numUsedCharacters;
 
     private final byte[] charToCharType;
 
@@ -140,7 +140,6 @@ public final class CharParser implements Parser {
         this.tokenBitmaskRegistry = compiledSchema.tokenBitmaskRegistry;
         this.multiTokenBitmaskRegistry = compiledSchema.multiTokenBitmaskRegistry;
         this.charToSubTokenBitmask = compiledSchema.charToSubTokenBitmask;
-        this.numUsedCharacters = this.charToSubTokenBitmask.length;
         this.charToCharType = compiledSchema.charToCharType;
         this.charSpecificParsingInfos = compiledSchema.charSpecificParsingInfos;
         this.isSpecialSubTokenDelimiter = compiledSchema.isSpecialSubTokenDelimiter;
@@ -190,6 +189,7 @@ public final class CharParser implements Parser {
         currentTokenSubTokenIndex = -1;
         isPotentialDecimalNumber = false;
         currentTokenValidDouble = true;
+        previousCharWasExponent = false;
     }
 
     private void resetMultiTokenState() {
@@ -277,12 +277,25 @@ public final class CharParser implements Parser {
         for (int indexWithinRawMessage = 0; indexWithinRawMessage <= rawMessage.length(); indexWithinRawMessage++) {
             byte charType;
             char currentChar;
+            // The per-character lookup tables cover ASCII only, and the schema's recognition alphabet is
+            // ASCII-only, so a non-ASCII character can never match any type. Test it once here and gate
+            // every table lookup below on it, rather than bounds-checking each lookup separately.
+            boolean isAsciiChar = true;
             if (indexWithinRawMessage == rawMessage.length()) {
                 currentChar = ' ';
                 charType = LINE_END_CODE;
             } else {
                 currentChar = rawMessage.charAt(indexWithinRawMessage);
-                charType = charToCharType[currentChar];
+                if (currentChar < ASCII_RANGE) {
+                    charType = charToCharType[currentChar];
+                } else {
+                    // todo - decide how non-ASCII input should be handled. For now it is opaque content:
+                    // typed as OTHER and narrowing every bitmask to nothing, so it matches no schema type
+                    // and cannot become a typed argument. A digit-bearing token containing it therefore
+                    // degrades to a single keyword argument covering the whole token.
+                    isAsciiChar = false;
+                    charType = OTHER_CHAR_CODE;
+                }
             }
 
             // exponent-aware double validity: capture whether the PREVIOUS char was e/E before we may treat the current
@@ -314,14 +327,6 @@ public final class CharParser implements Parser {
                 charType = SUBTOKEN_DELIMITER_CHAR_CODE;
             }
 
-            // The following check may break when dealing with non-ASCII characters, specifically for code points in the range
-            // 0xD800 to 0xDFFF that are used for surrogate pairs (four bytes) in UTF-16. For now, we assume we only allow ASCII characters
-            // in the schema settings.
-            if (currentChar > numUsedCharacters) {
-                // in the future we may want to handle non-ASCII characters, but for now we treat current tokens are simple text
-                currentSubTokenBitmask = currentTokenBitmask = currentMultiTokenBitmask = 0;
-            }
-
             // The current character normally narrows the sub-token bitmask (a no-op AND for delimiter/boundary characters, which map to
             // the all-ones bitmask). A character declared via special_sub_token_delimiters is the exception: within the specific token type
             // and position that declares it, it must instead END the current sub-token WITHOUT being folded into its bitmask - this matters
@@ -333,6 +338,8 @@ public final class CharParser implements Parser {
             // noinspection StatementWithEmptyBody
             if (interiorBoundarySplit) {
                 // no-op: preserve the preceding sub-token's bitmask untouched
+            } else if (isAsciiChar == false) {
+                currentSubTokenBitmask = currentTokenBitmask = currentMultiTokenBitmask = 0;
             } else if (isSpecialSubTokenDelimiter[currentChar] == false
                 || currentTokenBitmask == 0
                 || currentSubTokenStartIndex == indexWithinRawMessage) {
@@ -847,8 +854,12 @@ public final class CharParser implements Parser {
                 // char is the first char of the fresh sub-token that follows the boundary. Apply its per-char contribution here, mirroring
                 // the normal narrowing/digit handling that the switch performed for the (now finalized) preceding sub-token.
                 currentSubTokenStartIndex = indexWithinRawMessage;
-                currentSubTokenBitmask &= charToSubTokenBitmask[currentChar];
-                if (charToCharType[currentChar] == DIGIT_CHAR_CODE) {
+                if (isAsciiChar == false) {
+                    currentSubTokenBitmask = 0;
+                } else {
+                    currentSubTokenBitmask &= charToSubTokenBitmask[currentChar];
+                }
+                if (isAsciiChar && charToCharType[currentChar] == DIGIT_CHAR_CODE) {
                     isCurSubTokenContainsDigits = true;
                     currentSubTokenIntValue = currentSubTokenIntValue * 10 + currentChar - '0';
                 }

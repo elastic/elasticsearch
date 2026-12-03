@@ -72,6 +72,105 @@ clients:double | step:datetime            | cluster:keyword
 205.0          | 2024-05-10T00:06:00.000Z | staging
 ;
 
+// The operands of an instant query are evaluated on their own: an instant selector looks back 5m whatever range the other
+// operand reads. At 00:26 the last network.eth0.tx samples of prod/three and qa/two are older than 5m, so neither is an
+// element of the left operand, though both have samples in the 10m range of the right one.
+instant_binary_operands_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster, pod) (network.eth0.tx - min_over_time(network.eth0.tx[10m]))
+)
+| SORT cluster, pod;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+362.0         | 2024-05-10T00:26:00.000Z | prod            | one
+397.0         | 2024-05-10T00:26:00.000Z | prod            | two
+414.0         | 2024-05-10T00:26:00.000Z | qa              | one
+227.0         | 2024-05-10T00:26:00.000Z | qa              | three
+45.0          | 2024-05-10T00:26:00.000Z | staging         | one
+159.0         | 2024-05-10T00:26:00.000Z | staging         | three
+273.0         | 2024-05-10T00:26:00.000Z | staging         | two
+;
+
+// The right operand reads (00:20, 00:22], a range shorter than the 5m the left operand looks back: the last samples, between
+// 00:22:12 and 00:22:59, are older than 2m at 00:26. qa/three has no sample in the range of the right operand.
+instant_binary_offset_operands_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_offset_modifier
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster, pod) (network.eth0.tx - max_over_time(network.eth0.tx[2m] offset 4m))
+)
+| SORT cluster, pod;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+92.0          | 2024-05-10T00:26:00.000Z | prod            | one
+94.0          | 2024-05-10T00:26:00.000Z | prod            | two
+1.0           | 2024-05-10T00:26:00.000Z | qa              | one
+29.0          | 2024-05-10T00:26:00.000Z | staging         | one
+19.0          | 2024-05-10T00:26:00.000Z | staging         | three
+25.0          | 2024-05-10T00:26:00.000Z | staging         | two
+;
+
+// 5 series have a sample in the last 5m, 6 in the last 10m: qa/two is no element of the left operand.
+instant_binary_aggregates_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  count(network.eth0.tx{cluster!="prod"}) / count(max_over_time(network.eth0.tx{cluster!="prod"}[10m]))
+);
+
+result:double      | step:datetime
+0.8333333333333334 | 2024-05-10T00:26:00.000Z
+;
+
+// The scalar counts the 6 series with a sample in the last 10m. The qa maximum is 1380, of qa/one: the 1716 of qa/two is
+// older than 5m.
+instant_binary_scalar_reads_own_window
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) / scalar(count(max_over_time(network.eth0.tx{cluster!="prod"}[10m])))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+191.5         | 2024-05-10T00:26:00.000Z | prod
+230.0         | 2024-05-10T00:26:00.000Z | qa
+201.5         | 2024-05-10T00:26:00.000Z | staging
+;
+
+// The left operand wins every cluster: qa counts the 2 series with a sample in the last 5m, not the 3 of the last 10m.
+instant_union_operands_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_set_operator_union
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  count by (cluster) (network.eth0.tx{cluster!="prod"}) or count by (cluster) (max_over_time(network.eth0.tx{cluster!="prod"}[10m]))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+2.0           | 2024-05-10T00:26:00.000Z | qa
+3.0           | 2024-05-10T00:26:00.000Z | staging
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

@@ -3153,17 +3153,19 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
-     * {@code FROM ds | LIMIT n} with a single driver (n ≤ page size) issues no probes. Production
-     * discovery is {@link FileSplitProvider#discoverSplitsAsync}.
+     * {@code FROM ds | LIMIT n} with a single driver (n ≤ {@link ExternalLimitSplits#MIN_ROWS_PER_LIMIT_DRIVER})
+     * issues no probes. Production discovery is {@link FileSplitProvider#discoverSplitsAsync}.
      */
     public void testASingleDriverLimitDoesNotProbePlainCsv() throws Exception {
         assertSingleDriverLimitDoesNotProbe(10, false);
         assertSingleDriverLimitDoesNotProbe(1000, false);
+        assertSingleDriverLimitDoesNotProbe(ExternalLimitSplits.MIN_ROWS_PER_LIMIT_DRIVER, false);
     }
 
     public void testASingleDriverLimitDoesNotProbeQuotedCsv() throws Exception {
         assertSingleDriverLimitDoesNotProbe(10, true);
         assertSingleDriverLimitDoesNotProbe(1000, true);
+        assertSingleDriverLimitDoesNotProbe(ExternalLimitSplits.MIN_ROWS_PER_LIMIT_DRIVER, true);
     }
 
     public void testASingleDriverLimitDoesNotProbeNdjson() throws Exception {
@@ -3186,14 +3188,7 @@ public class FileSplitProviderTests extends ESTestCase {
         assertThat(positions, greaterThan(7));
         StreamTracking tracking = new StreamTracking(1);
         SplitDiscoveryResult result = discoverLimitedPlainCsv(Map.of("big.csv", payload), stride, tracking, 100_000, 7);
-        int cuts = ExternalLimitSplits.demandCuts(
-            100_000,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            7,
-            1,
-            stride,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(100_000, 7, 1, stride, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         assertEquals(6, cuts);
         assertThat(tracking.opens.get(), lessThanOrEqualTo(cuts));
         assertThat(result.splits().size(), lessThanOrEqualTo(cuts + 1));
@@ -3316,14 +3311,7 @@ public class FileSplitProviderTests extends ESTestCase {
         files.put("a.csv", payload);
         StreamTracking tracking = new StreamTracking(1);
         SplitDiscoveryResult result = discoverLimitedPlainCsv(files, stride, tracking, 100_000, 7);
-        int cuts = ExternalLimitSplits.demandCuts(
-            100_000,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            7,
-            files.size(),
-            stride,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(100_000, 7, files.size(), stride, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         assertEquals(4, cuts);
         assertThat("later files must not be probed past the leftover cuts", tracking.opens.get(), lessThanOrEqualTo(cuts));
         Map<String, List<FileSplit>> byFile = new LinkedHashMap<>();
@@ -3343,14 +3331,7 @@ public class FileSplitProviderTests extends ESTestCase {
         byte[] payload = repeatingLines(quotedLine, 40L * stride);
         StreamTracking tracking = new StreamTracking(1);
         SplitDiscoveryResult limited = discoverLimitedQuotedCsv(Map.of("quoted.csv", payload), stride, tracking, 100_000, 7);
-        int cuts = ExternalLimitSplits.demandCuts(
-            100_000,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            7,
-            1,
-            stride,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(100_000, 7, 1, stride, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         assertEquals(6, cuts);
         assertThat("quoted walk under LIMIT must stop after the leftover cuts", limited.splits().size(), lessThanOrEqualTo(cuts + 1));
         assertThat(limited.splits().size(), greaterThan(1));
@@ -3377,14 +3358,7 @@ public class FileSplitProviderTests extends ESTestCase {
         files.put("a.csv", payload);
         StreamTracking tracking = new StreamTracking(1);
         SplitDiscoveryResult result = discoverLimitedQuotedCsv(files, stride, tracking, 100_000, 7);
-        int cuts = ExternalLimitSplits.demandCuts(
-            100_000,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            7,
-            files.size(),
-            stride,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(100_000, 7, files.size(), stride, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         Map<String, List<FileSplit>> byFile = new LinkedHashMap<>();
         for (ExternalSplit split : result.splits()) {
             FileSplit fileSplit = (FileSplit) split;
@@ -3440,17 +3414,7 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         SplitDiscoveryContext inferred = sampleWidthContext(meta, DeclaredReadSpec.NONE);
         assertEquals(4_660L, FileSplitProvider.rowBytes(inferred));
-        assertEquals(
-            0,
-            ExternalLimitSplits.demandCuts(
-                100_000,
-                ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-                19,
-                8,
-                64L << 20,
-                FileSplitProvider.rowBytes(inferred)
-            )
-        );
+        assertEquals(0, ExternalLimitSplits.demandCuts(100_000, 19, 8, 64L << 20, FileSplitProvider.rowBytes(inferred)));
     }
 
     public void testRowBytesKeepsDefaultForDeclaredMapping() {

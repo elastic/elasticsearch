@@ -1625,9 +1625,9 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Matching on __name__ is rejected wherever an operand may carry a metric name, even where the series store it, as here:
-     * which series store it is known only from the data, and one whose metric is a field reads it as absent. That holds for
-     * operands that keep their labels in a label container and for aggregates grouping by the name.
+     * Matching on __name__ is rejected even where the series store it, as here: which series store it is known only from
+     * the data, and one whose metric is a field reads it as absent. Operands that carry no metric name are the exception,
+     * see {@link #testPromqlMatchingOnMetricNameBetweenAggregates}.
      */
     public void testPromqlMatchingOnMetricNameIsRejected() {
         assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
@@ -1639,42 +1639,6 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         for (String q : List.of("tx / on(__name__, host) rx")) {
             var error = expectThrows(Exception.class, () -> run(promqlQuery(index, q)));
             assertThat(error.getMessage(), containsString("matching on __name__ is not supported at this time"));
-        }
-        for (String q : List.of(
-            "sum by (host) (tx) / on(__name__, host) rx",
-            "sum by (__name__, host) (tx) / on(__name__, host) sum by (__name__, host) (rx)",
-            "sum by (cluster, host) (tx) * on(cluster) group_left(__name__) sum by (__name__, cluster) (rx)"
-        )) {
-            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, q)));
-            assertThat(q, error.getMessage(), containsString("matching on __name__ is not supported at this time"));
-        }
-    }
-
-    /**
-     * Aggregates that group by other labels carry no metric name, in Prometheus and here, whether or not the series below
-     * them store one, as these do: __name__ is absent on both sides of the match, which is the one without it, and a group
-     * modifier copies nothing for it.
-     */
-    public void testPromqlMatchingOnMetricNameBetweenAggregatesWithoutOne() {
-        String index = "promql-matching-on-metric-name-between-aggregates";
-        createOptionalLabelMetricsIndex(index);
-        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "rx", "rx", 60.0);
-        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 40.0);
-        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 15.0);
-        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "tx", "tx", 10.0);
-        refresh(index);
-        for (String list : List.of("host", "__name__, host")) {
-            assertRowsAnyOrder(
-                promqlQuery(index, "sum by (host) (tx) / on(" + list + ") sum by (host) (rx)") + " | KEEP result, host",
-                List.of(List.of(0.25, "a"), List.of(0.25, "b"))
-            );
-        }
-        for (String included : List.of("", "__name__")) {
-            assertRowsAnyOrder(
-                promqlQuery(index, "sum by (cluster, host) (tx) / on(cluster) group_left(" + included + ") sum by (cluster) (rx)")
-                    + " | KEEP result, cluster, host",
-                List.of(List.of(0.15, "prod", "a"), List.of(0.1, "prod", "b"))
-            );
         }
     }
 
@@ -1722,6 +1686,46 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             promqlQuery(index, "histogram_quantile(0.5,sum by(le,__name__,cluster)(tx))") + " | KEEP result",
             List.of(List.of(1.0), List.of(2.0 / 3.0))
         );
+    }
+
+    /**
+     * Aggregates that group by other labels carry no metric name, in Prometheus and here, whether or not the series below
+     * them store one, as these do: __name__ is absent on both sides of the match, which is the one without it, and a group
+     * modifier copies nothing for it. An aggregate grouping by the name may carry one, as may an operand that keeps its
+     * labels in a label container: beside either, matching on __name__ stays rejected with the label container functions.
+     */
+    public void testPromqlMatchingOnMetricNameBetweenAggregates() {
+        String index = "promql-matching-on-metric-name-between-aggregates";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "rx", "rx", 60.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 40.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 15.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "tx", "tx", 10.0);
+        refresh(index);
+        for (String list : List.of("host", "__name__, host")) {
+            assertRowsAnyOrder(
+                promqlQuery(index, "sum by (host) (tx) / on(" + list + ") sum by (host) (rx)") + " | KEEP result, host",
+                List.of(List.of(0.25, "a"), List.of(0.25, "b"))
+            );
+        }
+        for (String included : List.of("", "__name__")) {
+            assertRowsAnyOrder(
+                promqlQuery(index, "sum by (cluster, host) (tx) / on(cluster) group_left(" + included + ") sum by (cluster) (rx)")
+                    + " | KEEP result, cluster, host",
+                List.of(List.of(0.15, "prod", "a"), List.of(0.1, "prod", "b"))
+            );
+        }
+        if (EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled() == false) {
+            return;
+        }
+        for (String q : List.of(
+            "sum by (host) (tx) / on(__name__, host) rx",
+            "sum by (__name__, host) (tx) / on(__name__, host) sum by (__name__, host) (rx)",
+            "sum by (cluster, host) (tx) * on(cluster) group_left(__name__) sum by (__name__, cluster) (rx)"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, q)));
+            assertThat(q, error.getMessage(), containsString("matching on __name__ is not supported at this time"));
+        }
     }
 
     private void createOptionalLabelMetricsIndex(String index) {

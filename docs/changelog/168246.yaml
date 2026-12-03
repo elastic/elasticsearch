@@ -1,5 +1,9 @@
 area: Search
 issues: []
 pr: 168246
-summary: Group fixed-width `any_of` alternatives in intervals
+summary: >-
+  Group fixed-width `any_of` alternatives in intervals queries to avoid expanding them
+  into a cross product. As in Lucene 11, `not_contained_by` over phrase alternatives of
+  equal length now excludes intervals contained by any of them, and unordered `all_of`
+  clauses sharing such alternatives can match a single occurrence
 type: enhancement

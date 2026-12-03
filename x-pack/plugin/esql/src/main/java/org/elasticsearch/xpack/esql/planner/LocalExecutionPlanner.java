@@ -3577,6 +3577,7 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context
     ) {
         if (context.plannerSettings().minCompetitiveTimestampOptimizationEnabled() == false
+            || preFilter.nullsFirst()
             || preFilter.key() instanceof FieldAttribute == false
             || preFilter.key().dataType() != DataType.LONG) {
             return null;

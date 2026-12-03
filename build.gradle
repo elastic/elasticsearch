@@ -596,8 +596,6 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
     // Measured on main ff3ed1ce5a62. Counts are direct model references, not action counts.
     'execution-closure-project-reference': [
       'build.gradle::2',
-      'modules/lang-painless/build.gradle::4',
-      'qa/vector/build.gradle::1',
     ],
     // Legacy test-clusters REST integ test task types. Counted so new usages fail even in baselined
     // files; migrate to JUnit rule based clusters and lower or remove the entry.

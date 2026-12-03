@@ -44,6 +44,7 @@ import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -554,6 +555,9 @@ public class FetchOperatorTests extends ComputeTestCase {
             null,
             Set.of()
         );
+        // A data node unregisters the task of a request just after it sends the response, so the test can end and close the
+        // channel before that. Closing a channel cancels the tasks still tracked on it, which needs the cancellation service.
+        transport.getTaskManager().setTaskCancellationService(new TaskCancellationService(transport));
         transport.start();
         transport.acceptIncomingRequests();
         return transport;

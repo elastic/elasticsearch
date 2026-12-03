@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.CountValuesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlDataType;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
@@ -67,6 +68,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     private final VectorMatch match;
     private final boolean dropMetricName;
+    private final boolean enableTsMetaFunctions;
     private final BinaryOp binaryOp;
     private volatile List<Attribute> output;
 
@@ -93,11 +95,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         LogicalPlan right,
         VectorMatch match,
         boolean dropMetricName,
+        boolean enableTsMetaFunctions,
         BinaryOp binaryOp
     ) {
         super(source, left, right);
         this.match = Objects.requireNonNull(match, "match must be VectorMatch.NONE rather than null");
         this.dropMetricName = dropMetricName;
+        this.enableTsMetaFunctions = enableTsMetaFunctions;
         this.binaryOp = binaryOp;
     }
 
@@ -109,6 +113,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     public boolean dropMetricName() {
         return dropMetricName;
     }
+
+    /**
+     * Whether the plan uses the label container functions, see {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves it
+     * once for the whole command. Only then does the operator drop the metric name as Prometheus does.
+     */
+    public boolean enableTsMetaFunctions() {
+        return enableTsMetaFunctions;
+    }
+
+    /** This operator under the analysis' decision on the label container functions. */
+    public abstract VectorBinaryOperator withEnableTsMetaFunctions(boolean enableTsMetaFunctions);
 
     public BinaryOp binaryOp() {
         return binaryOp;
@@ -129,10 +144,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // If both the left and right are a scalar, this works, too
         // as both outputs will be empty (scalars don't have any grouping attributes).
         if (PromqlPlan.returnsScalar(left())) {
-            return right().output();
+            return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(right().output()) : right().output();
         }
         if (PromqlPlan.returnsScalar(right())) {
-            return left().output();
+            return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(left().output()) : left().output();
         }
         Set<String> outputLabels;
         // Labels the translation guarantees as result columns even when no operand declares them as attributes (an
@@ -255,14 +270,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (o == null || getClass() != o.getClass()) return false;
         if (super.equals(o)) {
             VectorBinaryOperator that = (VectorBinaryOperator) o;
-            return dropMetricName == that.dropMetricName && Objects.equals(match, that.match) && Objects.equals(binaryOp, that.binaryOp);
+            return dropMetricName == that.dropMetricName
+                && enableTsMetaFunctions == that.enableTsMetaFunctions
+                && Objects.equals(match, that.match)
+                && Objects.equals(binaryOp, that.binaryOp);
         }
         return false;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), match, dropMetricName, binaryOp);
+        return Objects.hash(super.hashCode(), match, dropMetricName, enableTsMetaFunctions, binaryOp);
     }
 
     @Override
@@ -311,6 +329,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */
     private IntermediateResult translateAggregate(TranslationContext context) {
+        // Arithmetic and a bool comparison drop the metric name; so do both operands, folding into one frame.
+        context = dropMetricName ? context.withoutMetricName() : context;
         IntermediateResult left = context.translate(left());
         Expression leftExpr = new ToDouble(left.value().source(), left.value());
         if (this instanceof VectorBinaryComparison comp && comp.filterMode()) {
@@ -334,8 +354,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Kind kind = left.kind().afterInitialAggregation || right.kind().afterInitialAggregation
             ? Kind.AFTER_INITIAL_AGGREGATE
             : Kind.BEFORE_INITIAL_AGGREGATE;
-        IntermediateResult result = new IntermediateResult(plan, shape, null, left.step(), filter, kind);
-        return context.eval(result, binaryExpr);
+        IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
+        return dropMetricName ? context.withoutMetricName(result) : result;
     }
 
     /**
@@ -383,7 +403,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression leftValue = probeRight ? build.value() : probe.value();
         Expression rightValue = probeRight ? probe.value() : build.value();
 
-        LogicalPlan join = emitJoin(context.cmd(), probe, build, keyLabels(left, right));
+        LogicalPlan join = emitJoin(context, probe, build, keyLabels(left, right));
         List<NamedExpression> output = bindOutput(schema, declared, probe, build);
         return bindResult(context, schema, leftValue, rightValue, probe.step(), join, output);
     }
@@ -461,9 +481,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /** The inner join of the two operands on step plus the packed match key. */
-    private LogicalPlan emitJoin(PromqlCommand cmd, IntermediateResult probe, IntermediateResult build, List<String> keyLabels) {
-        Input probeInput = emitInput(cmd, probe, keyLabels);
-        Input buildInput = emitInput(cmd, build, keyLabels);
+    private LogicalPlan emitJoin(TranslationContext context, IntermediateResult probe, IntermediateResult build, List<String> keyLabels) {
+        PromqlCommand cmd = context.cmd();
+        Input probeInput = emitInput(context, probe, keyLabels);
+        Input buildInput = emitInput(context, build, keyLabels);
 
         // The build side carries its join fields plus what the join adds: its value and the group_x labels. Neither can
         // already be a join field (the step, or the freshly packed key), so the two lists are disjoint.
@@ -497,8 +518,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /** One side's plan with its match key defined and packed next to step; step alone when the key is empty. */
-    private Input emitInput(PromqlCommand cmd, IntermediateResult input, List<String> keyLabels) {
-        List<NamedExpression> key = joinKey(input, keyLabels);
+    private Input emitInput(TranslationContext context, IntermediateResult input, List<String> keyLabels) {
+        PromqlCommand cmd = context.cmd();
+        List<NamedExpression> key = joinKey(context, input, keyLabels);
         List<Alias> nullFills = defined(key);
         LogicalPlan plan = nullFills.isEmpty() ? input.plan() : new Eval(cmd.source(), input.plan(), nullFills);
         if (key.isEmpty()) {
@@ -513,14 +535,18 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * The operand's match key columns: its packed columns surviving the ignored labels (an opaque operand under
      * ignoring), then the shared key labels, each as the operand's own column or a null where it lacks the label.
      */
-    private List<NamedExpression> joinKey(IntermediateResult input, List<String> keyLabels) {
+    private List<NamedExpression> joinKey(TranslationContext context, IntermediateResult input, List<String> keyLabels) {
         var key = new ArrayList<NamedExpression>();
         if (match.filter() != VectorMatch.Filter.ON) {
             TranslationSchema surviving = intersect(input.schema(), match.filterLabels());
             for (Set<String> skip : TranslationContext.finestFirst(surviving.skips())) {
-                Attribute packed = input.packed(skip);
+                NamedExpression packed = context.packing(input, skip);
                 assert packed != null : "invariant: packing " + skip + " must be carried by the operand";
                 key.add(packed);
+                if (context.enableTsMetaFunctions()) {
+                    // every coarser packing is the finest one with more labels left out: it adds nothing to the key
+                    break;
+                }
             }
         }
         for (String name : keyLabels) {

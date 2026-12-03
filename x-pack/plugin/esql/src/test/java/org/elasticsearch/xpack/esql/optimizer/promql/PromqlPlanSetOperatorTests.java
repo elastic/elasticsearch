@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -133,6 +134,25 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
         )) {
             assertThat(promql, joinKinds(planPrometheusLayout(promql)), hasItem(HashJoin.Kind.PROMQL_ONE_TO_ONE));
         }
+    }
+
+    /**
+     * {@code unless} keeps the left series no right one matches. Its join keeps every left row, and the rows a right series
+     * matched are filtered out rather than left without a value: a node above that does not read the value, as
+     * {@code timestamp} or {@code limitk}, would otherwise take them for elements of the result.
+     */
+    public void testUnlessFiltersTheMatchedSeries() {
+        assumeTrue("unless requires the label container functions", containerFunctions());
+        LogicalPlan plan = planPrometheusLayout("timestamp(node_memory_MemTotal_bytes unless node_memory_MemTotal_bytes{job=\"a\"})");
+        List<HashJoin> joins = plan.collect(HashJoin.class);
+        assertThat(joins, hasSize(1));
+        HashJoin join = joins.getFirst();
+        assertThat(join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+        Attribute rightValue = join.addedFields().getFirst();
+        boolean filtersMatched = plan.collect(Filter.class)
+            .stream()
+            .anyMatch(filter -> filter.condition().anyMatch(e -> e instanceof IsNull isNull && isNull.field().semanticEquals(rightValue)));
+        assertTrue("the rows a right series matched must be filtered: " + plan, filtersMatched);
     }
 
     private static List<HashJoin.Kind> joinKinds(LogicalPlan plan) {

@@ -817,11 +817,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression value;
         Expression filter = null;
         if (this instanceof VectorBinarySet set) {
-            // and keeps the left value where a right series matches, unless where none does
-            Expression matched = set.op() == VectorBinarySet.SetOp.SUBTRACT
-                ? new IsNull(source(), rightValue)
-                : new IsNotNull(source(), rightValue);
-            value = new Case(source(), matched, List.of(lhsExpr));
+            // and keeps the left series a right one matches, which are the rows of its join. unless keeps the left series no
+            // right one matches: the rows its join left without a right value. The others are no element of the result, so
+            // they are filtered rather than left without a value, which a node not reading it, as timestamp, would keep.
+            value = lhsExpr;
+            filter = set.op() == VectorBinarySet.SetOp.SUBTRACT ? new IsNull(source(), rightValue) : null;
         } else {
             value = binaryOp().asFunction().create(source(), lhsExpr, rhsExpr, context.configuration());
             if (this instanceof VectorBinaryComparison comparison) {

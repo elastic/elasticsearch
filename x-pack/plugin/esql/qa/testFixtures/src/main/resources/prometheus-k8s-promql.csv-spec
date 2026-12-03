@@ -3551,3 +3551,23 @@ result:double | __name__:keyword | cluster:keyword
 1.0           | 908              | qa
 1355.0        | null             | staging
 ;
+
+// unless removes the left series a right one matches: timestamp, which does not read the value, sees only the others.
+// At 00:10 qa one and two are above 500, and at 00:20 every series is.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+timestamp_over_unless
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_timestamp
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(timestamp(network.eth0.tx{cluster!="prod"} unless network.eth0.tx{cluster!="prod"} > 500) > bool 0)
+| KEEP result, step, _timeseries
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+1.0           | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+1.0           | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""staging"",""pod"":""one"",""region"":""us""}}"
+1.0           | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""staging"",""pod"":""three"",""region"":""us""}}"
+1.0           | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;

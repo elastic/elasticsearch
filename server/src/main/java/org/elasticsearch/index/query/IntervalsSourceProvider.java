@@ -251,6 +251,15 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return build(context, fieldType, false);
+        }
+
+        @Override
+        IntervalsSource getUngroupedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return build(context, fieldType, true).source();
+        }
+
+        private SizedSource build(SearchExecutionContext context, TextFamilyFieldType fieldType, boolean ungrouped) throws IOException {
             NamedAnalyzer analyzer = null;
             if (this.analyzer != null) {
                 analyzer = context.getIndexAnalyzers().get(this.analyzer);
@@ -267,7 +276,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             if (filter != null) {
-                return SizedSource.variable(filter.filter(source, context, fieldType));
+                return SizedSource.variable(filter.filter(source, context, fieldType, ungrouped));
             }
             return new SizedSource(source, sized.width());
         }
@@ -418,7 +427,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 sources.add(provider.getUngroupedSource(ctx, fieldType));
             }
             IntervalsSource source = Intervals.or(sources);
-            return filter == null ? source : filter.filter(source, ctx, fieldType);
+            return filter == null ? source : filter.filter(source, ctx, fieldType, true);
         }
 
         /**
@@ -603,7 +612,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 ss.add(provider.getUngroupedSource(ctx, fieldType));
             }
             IntervalsSource source = IntervalBuilder.combineSources(ss, maxGaps, ordered);
-            return filter == null ? source : filter.filter(source, ctx, fieldType);
+            return filter == null ? source : filter.filter(source, ctx, fieldType, true);
         }
 
         @Override
@@ -1492,13 +1501,23 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         public IntervalsSource filter(IntervalsSource input, SearchExecutionContext context, TextFamilyFieldType fieldType)
             throws IOException {
+            return filter(input, context, fieldType, false);
+        }
+
+        /**
+         * Applies this filter to {@code input}. With {@code ungrouped}, or for a {@code not_contained_by} filter, the
+         * filter source and everything nested in it is built without grouping alternatives by width, see
+         * {@link IntervalsSourceProvider#getUngroupedSource}.
+         */
+        IntervalsSource filter(IntervalsSource input, SearchExecutionContext context, TextFamilyFieldType fieldType, boolean ungrouped)
+            throws IOException {
             if (script != null) {
                 IntervalFilterScript ifs = context.compile(script, IntervalFilterScript.CONTEXT).newInstance();
                 ifs._setCancellationCheck((context.searcher() instanceof ContextIndexSearcher cis) ? cis::checkCancelled : null);
                 return new ScriptFilterSource(input, script.getIdOrCode(), ifs);
             }
             // Lucene splits the disjunctions of a not_contained_by filter into separate exclusions, see getUngroupedSource
-            IntervalsSource filterSource = type.equals("not_contained_by")
+            IntervalsSource filterSource = ungrouped || type.equals("not_contained_by")
                 ? filter.getUngroupedSource(context, fieldType)
                 : filter.getSource(context, fieldType);
             return switch (type) {

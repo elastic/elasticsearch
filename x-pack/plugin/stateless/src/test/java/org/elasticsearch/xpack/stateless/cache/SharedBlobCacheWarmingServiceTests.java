@@ -1301,7 +1301,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             try {
                 final long blobSize = 5 * regionSizeInBytes;
                 writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, generation, blobSize);
-                final var warmFuture = startWarmingBccBlob(fakeNode, mockSearchShard(fakeNode), primaryTerm, generation, blobSize);
+                final var warmFuture = requestWarmingOfWholeBccBlob(fakeNode, mockSearchShard(fakeNode), primaryTerm, generation, blobSize);
 
                 final var slotReleased = new CountDownLatch(1);
                 capturedTasks.remove().onResponse(slotReleased::countDown);
@@ -1346,7 +1346,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             )
         ) {
             writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
-            final var warmFuture = startWarmingBccBlob(fakeNode, mockSearchShard(fakeNode), primaryTerm, 1, blobSize);
+            final var warmFuture = requestWarmingOfWholeBccBlob(fakeNode, mockSearchShard(fakeNode), primaryTerm, 1, blobSize);
 
             final var slotReleased = new CountDownLatch(1);
             capturedTasks.remove().onResponse(slotReleased::countDown);
@@ -1506,8 +1506,9 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         return indexShard;
     }
 
-    /// Starts warming the whole of a single BCC blob, and returns the future that completes when it is warmed
-    private static PlainActionFuture<Void> startWarmingBccBlob(
+    /// Requests warming of the whole of a single BCC blob, and returns the future that completes when it is warmed. On a node that
+    /// captures its warming tasks, the warming only runs once the test runs the captured task.
+    private static PlainActionFuture<Void> requestWarmingOfWholeBccBlob(
         FakeStatelessNode node,
         IndexShard indexShard,
         long primaryTerm,
@@ -1559,12 +1560,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
                 final var indexShard = mockSearchShard(fakeNode);
 
-                final var earlierFuture = startWarmingBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                final var earlierFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
                 capturedTasks.remove().onResponse(() -> {});
                 safeAwait(earlierRegion0ReadStarted);
 
                 // the earlier region 0 holds the only slot, so the regions of both blobs are queued when it is released
-                final var laterFuture = startWarmingBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
+                final var laterFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
                 capturedTasks.remove().onResponse(() -> {});
                 releaseEarlierRegion0Read.countDown();
                 safeGet(earlierFuture);
@@ -1612,7 +1613,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 final var indexShard = mockSearchShard(fakeNode);
                 fakeNode.warmingService.shardsAwaitingRecoveryWarming.add(indexShard);
 
-                final var warmFuture = startWarmingBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                final var warmFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
                 capturedTasks.remove().onResponse(() -> {});
                 safeAwait(region0ReadStarted);
 

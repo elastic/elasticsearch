@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -32,8 +33,8 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
     private final List<Attribute> leftFields;
     private final List<Attribute> rightFields;
     private final List<Attribute> addedFields;
-    /** Whether the build side may repeat a key. See {@code HashJoin} for what that changes. */
-    private final boolean repeatedKeys;
+    /** What the lookup table does with a key the build side repeats. See {@code HashJoin} for what that changes. */
+    private final RowInTableLookup.RepeatedKeys repeatedKeys;
     private volatile List<Attribute> lazyOutput;
     private AttributeSet lazyAddedFields;
 
@@ -44,7 +45,7 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
         List<Attribute> leftFields,
         List<Attribute> rightFields,
         List<Attribute> addedFields,
-        boolean repeatedKeys
+        RowInTableLookup.RepeatedKeys repeatedKeys
     ) {
         super(source, left, hashData);
         this.leftFields = leftFields;
@@ -75,7 +76,7 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
         return rightFields;
     }
 
-    public boolean repeatedKeys() {
+    public RowInTableLookup.RepeatedKeys repeatedKeys() {
         return repeatedKeys;
     }
 

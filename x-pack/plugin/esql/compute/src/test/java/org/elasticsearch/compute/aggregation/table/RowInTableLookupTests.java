@@ -27,7 +27,11 @@ import org.junit.After;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.stream.IntStream;
 
@@ -123,7 +127,7 @@ public class RowInTableLookupTests extends ESTestCase {
         Page[] probes = new Page[threads];
         try (
             IntBlock buildKeys = blockFactory.newIntArrayVector(keys, keys.length).asBlock();
-            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { buildKeys }, true)
+            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { buildKeys }, RowInTableLookup.RepeatedKeys.MATCH)
         ) {
             long tableBytes = breaker.getUsed();
             for (int t = 0; t < threads; t++) {
@@ -165,7 +169,7 @@ public class RowInTableLookupTests extends ESTestCase {
         List<Integer> expectedMatches = IntStream.range(0, buildRows).boxed().toList();
         try (
             IntBlock key = blockFactory.newConstantIntBlockWith(7, buildRows);
-            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { key }, true);
+            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { key }, RowInTableLookup.RepeatedKeys.MATCH);
             Page probe = new Page(blockFactory.newConstantIntBlockWith(7, probeRows));
             ReleasableIterator<IntBlock> blocks = lookup.lookup(probe, blockFactory, ByteSizeValue.ofKb(1))
         ) {
@@ -191,7 +195,7 @@ public class RowInTableLookupTests extends ESTestCase {
         List<Integer> blockSizes = new ArrayList<>();
         try (
             IntBlock key = blockFactory.newConstantIntBlockWith(7, 2);
-            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { key }, true);
+            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { key }, RowInTableLookup.RepeatedKeys.MATCH);
             Page probe = new Page(blockFactory.newConstantIntBlockWith(7, probeRows));
             ReleasableIterator<IntBlock> blocks = lookup.lookup(probe, blockFactory, target)
         ) {
@@ -253,9 +257,17 @@ public class RowInTableLookupTests extends ESTestCase {
      * checks that each probe row gets exactly the build rows it expects.
      */
     private void assertRepeatedKeyLookup(List<List<Object>> buildRows, ProbeRow... probes) {
+        assertLookup(RowInTableLookup.RepeatedKeys.MATCH, buildRows, probes);
+    }
+
+    /**
+     * Builds a lookup from {@code buildRows} that treats a repeated key as {@code repeatedKeys} says, probes it with every
+     * row in {@code probes} as one page, and checks that each probe row gets exactly the build rows it expects.
+     */
+    private void assertLookup(RowInTableLookup.RepeatedKeys repeatedKeys, List<List<Object>> buildRows, ProbeRow... probes) {
         Block[] buildKeys = BlockUtils.fromList(blockFactory, buildRows);
         try (
-            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, buildKeys, true);
+            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, buildKeys, repeatedKeys);
             Page probe = new Page(BlockUtils.fromList(blockFactory, Arrays.stream(probes).map(ProbeRow::key).toList()));
             ReleasableIterator<IntBlock> blocks = lookup.lookup(probe, blockFactory, ByteSizeValue.ofKb(1));
             IntBlock matches = blocks.next()
@@ -293,6 +305,189 @@ public class RowInTableLookupTests extends ESTestCase {
 
         ProbeRow matchesNothing() {
             return new ProbeRow(key, List.of());
+        }
+    }
+
+    /**
+     * A table built to fail on lookup that repeats no key looks up as one built to fail: each row finds the row holding its
+     * key, and the table keeps nothing more.
+     */
+    public void testFailOnLookupWithoutRepeatedKey() {
+        List<List<Object>> buildRows = List.of(row(1, "a"), row(1, "b"), row(2, "a"));
+        for (RowInTableLookup.RepeatedKeys repeatedKeys : List.of(
+            RowInTableLookup.RepeatedKeys.FAIL,
+            RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP
+        )) {
+            assertLookup(
+                repeatedKeys,
+                buildRows,
+                probe(2, "a").matches(2),
+                probe(1, "b").matches(1),
+                probe(2, "b").matchesNothing(),
+                probe(1, "a").matches(0),
+                probe(3, "a").matchesNothing()
+            );
+        }
+        assertThat(
+            tableBytes(RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP, buildRows),
+            equalTo(tableBytes(RowInTableLookup.RepeatedKeys.FAIL, buildRows))
+        );
+    }
+
+    /**
+     * A table built to fail on lookup may repeat a key. The rows that share no first key with a repeated key find the row
+     * holding their key, before and after the repeated one, whose group in the hash is no longer its row.
+     */
+    public void testFailOnLookupFindsRowsBesideARepeatedKey() {
+        assertLookup(
+            RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP,
+            List.of(
+                row(1, "a"), // 0
+                row(2, "a"), // 1
+                row(2, "a"), // 2, repeats row 1
+                row(2, "b"), // 3
+                row(3, "a"), // 4
+                row(1, "b"), // 5
+                row(2, "a"), // 6, repeats row 1
+                row(4, "a")  // 7
+            ),
+            probe(1, "a").matches(0),
+            probe(3, "a").matches(4),
+            probe(1, "b").matches(5),
+            probe(4, "a").matches(7),
+            probe(3, "b").matchesNothing(),
+            probe(5, "a").matchesNothing(),
+            probe(1, "a").matches(0)
+        );
+    }
+
+    /**
+     * A row that shares its first key with a repeated key fails when it is looked up: with the repeated key, with another
+     * key of the table, and with a key the table does not hold.
+     */
+    public void testFailOnLookupFailsTheRowsOfARepeatedKeysFirstKey() {
+        List<List<Object>> buildRows = List.of(row(1, "a"), row(2, "a"), row(2, "a"), row(2, "b"), row(3, "a"));
+        for (List<Object> failing : List.of(row(2, "a"), row(2, "b"), row(2, "z"))) {
+            Exception e = expectThrows(
+                IllegalArgumentException.class,
+                () -> assertLookup(
+                    RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP,
+                    buildRows,
+                    probe(1, "a").matches(0),
+                    new ProbeRow(failing, List.of())
+                )
+            );
+            assertThat(e.getMessage(), equalTo("found a duplicate row"));
+        }
+        Block[] buildKeys = BlockUtils.fromList(blockFactory, buildRows);
+        try {
+            Exception e = expectThrows(
+                IllegalArgumentException.class,
+                () -> RowInTableLookup.build(blockFactory, buildKeys, RowInTableLookup.RepeatedKeys.FAIL)
+            );
+            assertThat(e.getMessage(), equalTo("found a duplicate row"));
+        } finally {
+            Releasables.close(buildKeys);
+        }
+    }
+
+    /**
+     * The first key of a table of one key is that key: a repeated key fails the rows that hold it and no other.
+     */
+    public void testFailOnLookupWithOneKey() {
+        List<List<Object>> buildRows = List.of(row("x"), row("y"), row("x"), row("z"));
+        assertLookup(
+            RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP,
+            buildRows,
+            probe("z").matches(3),
+            probe("y").matches(1),
+            probe("w").matchesNothing()
+        );
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> assertLookup(RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP, buildRows, probe("y").matches(1), probe("x").matches(0))
+        );
+        assertThat(e.getMessage(), equalTo("found a duplicate row"));
+    }
+
+    /**
+     * Random tables of two keys, larger than one batch of the hash, against a map of the first row of each key.
+     */
+    public void testFailOnLookupRandomTable() {
+        int rowCount = between(1, 3 * BlockHashRowInTableLookup.EMIT_BATCH_SIZE);
+        int firstKeys = between(1, 50);
+        int secondKeys = between(1, 2 * rowCount / firstKeys + 1);
+        List<List<Object>> buildRows = new ArrayList<>(rowCount);
+        Map<List<Object>, Integer> firstRow = new HashMap<>();
+        Set<Object> repeated = new HashSet<>();
+        for (int r = 0; r < rowCount; r++) {
+            List<Object> key = row((long) between(0, firstKeys - 1), between(0, secondKeys - 1));
+            buildRows.add(key);
+            if (firstRow.putIfAbsent(key, r) != null) {
+                repeated.add(key.get(0));
+            }
+        }
+        Block[] buildKeys = BlockUtils.fromList(blockFactory, buildRows);
+        try (RowInTableLookup lookup = RowInTableLookup.build(blockFactory, buildKeys, RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP)) {
+            for (int t = 0; t < 20; t++) {
+                List<List<Object>> probes = new ArrayList<>();
+                boolean fails = false;
+                for (int p = between(1, 200); p > 0; p--) {
+                    List<Object> key = row((long) between(0, firstKeys), between(0, secondKeys));
+                    probes.add(key);
+                    fails |= repeated.contains(key.get(0));
+                }
+                Page probe = new Page(BlockUtils.fromList(blockFactory, probes));
+                try {
+                    if (fails) {
+                        Exception e = expectThrows(
+                            IllegalArgumentException.class,
+                            () -> lookup.lookup(probe, blockFactory, ByteSizeValue.ofKb(1)).close()
+                        );
+                        assertThat(e.getMessage(), equalTo("found a duplicate row"));
+                        continue;
+                    }
+                    List<Integer> actual = new ArrayList<>();
+                    try (ReleasableIterator<IntBlock> blocks = lookup.lookup(probe, blockFactory, ByteSizeValue.ofKb(1))) {
+                        while (blocks.hasNext()) {
+                            try (IntBlock rows = blocks.next()) {
+                                for (int p = 0; p < rows.getPositionCount(); p++) {
+                                    actual.add(rows.isNull(p) ? null : rows.getInt(rows.getFirstValueIndex(p)));
+                                }
+                            }
+                        }
+                    }
+                    assertThat(actual, equalTo(probes.stream().map(firstRow::get).toList()));
+                } finally {
+                    probe.releaseBlocks();
+                }
+            }
+        } finally {
+            Releasables.close(buildKeys);
+        }
+    }
+
+    public void testFailOnLookupRejectsMultivaluedKeys() {
+        Block[] keys = BlockUtils.fromList(blockFactory, List.of(row(1, "a"), row(List.of(1, 2), "a")));
+        try {
+            Exception e = expectThrows(
+                IllegalArgumentException.class,
+                () -> RowInTableLookup.build(blockFactory, keys, RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP)
+            );
+            assertThat(e.getMessage(), equalTo("only single valued keys are supported"));
+        } finally {
+            Releasables.close(keys);
+        }
+    }
+
+    /** The bytes the breaker holds for a table of {@code buildRows}, beside its keys. */
+    private long tableBytes(RowInTableLookup.RepeatedKeys repeatedKeys, List<List<Object>> buildRows) {
+        Block[] buildKeys = BlockUtils.fromList(blockFactory, buildRows);
+        long before = breaker.getUsed();
+        try (RowInTableLookup lookup = RowInTableLookup.build(blockFactory, buildKeys, repeatedKeys)) {
+            return breaker.getUsed() - before;
+        } finally {
+            Releasables.close(buildKeys);
         }
     }
 

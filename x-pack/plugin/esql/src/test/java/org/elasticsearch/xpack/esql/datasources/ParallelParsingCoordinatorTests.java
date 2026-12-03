@@ -754,9 +754,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         String signature = "X-Amz-Signature=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         String path = "https://bucket.s3.example.com/data/employees.csv?" + signature;
         CountDownLatch leaderRelease = new CountDownLatch(1);
-        CountDownLatch leaderOpened = new CountDownLatch(1);
-        FailingAbortStorageObject obj = new FailingAbortStorageObject(contentBytes, path, leaderRelease, leaderOpened);
-        FirstSegmentStallingReader reader = new FirstSegmentStallingReader(blockFactory(), leaderRelease);
+        CountDownLatch leaderParked = new CountDownLatch(1);
+        FailingAbortStorageObject obj = new FailingAbortStorageObject(contentBytes, path, leaderRelease);
+        FirstSegmentStallingReader reader = new FirstSegmentStallingReader(blockFactory(), leaderRelease, leaderParked);
 
         // Guard: a single-segment file takes the fallback that hands back the reader's own iterator, and the
         // abort this warning sits in never runs.
@@ -804,10 +804,12 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 )
             ) {
                 assertTrue("a later segment should produce a page while the leader is parked", it.hasNext());
-                // A page from a later segment says nothing about where the leader got to, and the abort only
-                // has something to fail on once the leader's stream is open. Waiting for that open is what
-                // makes the warning this asserts reachable on every schedule rather than the lucky one.
-                assertTrue("the leading segment never opened its stream", leaderOpened.await(30, TimeUnit.SECONDS));
+                // A page from a later segment says nothing about where the leader got to. Opening its stream is
+                // not enough either: a leader still reading its first batch when the close sets the closed flag
+                // stops on its own and closes its stream itself, which removes it before the abort looks, so
+                // the warning is never logged. Only a leader parked past that check can be released by the
+                // abort alone, which is what makes the warning this asserts reachable on every schedule.
+                assertTrue("the leading segment never parked", leaderParked.await(30, TimeUnit.SECONDS));
             }
             mockLog.assertAllExpectationsMatched();
         } finally {
@@ -2576,10 +2578,17 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
      */
     private static class FirstSegmentStallingReader extends LineFormatReader {
         private final CountDownLatch leaderRelease;
+        private final CountDownLatch leaderParked;
 
         FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease) {
+            this(blockFactory, leaderRelease, new CountDownLatch(1));
+        }
+
+        /** {@code leaderParked} is counted down once the leader is blocked waiting for {@code leaderRelease}. */
+        FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease, CountDownLatch leaderParked) {
             super(blockFactory);
             this.leaderRelease = leaderRelease;
+            this.leaderParked = leaderParked;
         }
 
         @Override
@@ -2601,6 +2610,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                         // Block the leader before emitting anything until the consumer releases it (which it
                         // does only after pulling a page — necessarily from a later segment, since the leader
                         // has enqueued nothing). Later segments are never gated and run at full speed.
+                        leaderParked.countDown();
                         try {
                             leaderRelease.await(30, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
@@ -3529,13 +3539,11 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     private static final class FailingAbortStorageObject extends InMemoryStorageObject {
         private final StoragePath path;
         private final CountDownLatch leaderRelease;
-        private final CountDownLatch leaderOpened;
 
-        FailingAbortStorageObject(byte[] data, String path, CountDownLatch leaderRelease, CountDownLatch leaderOpened) {
+        FailingAbortStorageObject(byte[] data, String path, CountDownLatch leaderRelease) {
             super(data);
             this.path = StoragePath.of(path);
             this.leaderRelease = leaderRelease;
-            this.leaderOpened = leaderOpened;
         }
 
         @Override
@@ -3551,7 +3559,6 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             }
             // The leading segment is registered as a live stream from here on, which is what the abort
             // reaches. A worker that has not got this far returns before opening anything.
-            leaderOpened.countDown();
             return new FilterInputStream(in) {
                 @Override
                 public void close() throws IOException {

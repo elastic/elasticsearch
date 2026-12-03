@@ -28,6 +28,7 @@ import org.elasticsearch.action.datastreams.UpdateDataStreamSettingsAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.compress.CompressedXContent;
@@ -179,7 +180,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         });
         assertResponse(searchSlice("slice-ds", "b"), response -> assertThat(values(response), equalTo(Set.of("vb"))));
         assertResponse(searchSlice("slice-ds", "a,b"), response -> assertThat(values(response), equalTo(Set.of("va", "vb"))));
-        assertResponse(prepareSearch("slice-ds"), response -> assertHitCount(response, 2));
+        expectThrows(SearchSliceMissingException.class, prepareSearch("slice-ds"));
         assertResponse(searchSlice("slice-ds", "unused"), response -> assertHitCount(response, 0));
     }
 
@@ -253,7 +254,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertResponse(searchSlice("slice-ds", "a"), r -> assertThat(values(r), equalTo(Set.of("gen1-a", "gen2-a"))));
         assertResponse(searchSlice("slice-ds", "b"), r -> assertThat(values(r), equalTo(Set.of("gen1-b"))));
         assertResponse(searchSlice("slice-ds", "c"), r -> assertThat(values(r), equalTo(Set.of("gen2-c"))));
-        assertResponse(prepareSearch("slice-ds"), r -> assertHitCount(r, 4));
+        expectThrows(SearchSliceMissingException.class, prepareSearch("slice-ds"));
     }
 
     /**
@@ -454,7 +455,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
 
     /**
      * A slice search over a slice data stream and a plain index skips the plain index, which holds no slice documents; a
-     * search without a slice still sees both.
+     * search without a slice is rejected.
      */
     public void testSliceSearchSkipsPlainIndexAlongsideDataStream() throws Exception {
         putTemplate("slice-ds*", true, true);
@@ -468,10 +469,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
             assertNoFailures(r);
             assertThat(values(r), equalTo(Set.of("ds-a")));
         });
-        assertResponse(prepareSearch("slice-ds", "plain-idx"), r -> {
-            assertNoFailures(r);
-            assertThat(values(r), equalTo(Set.of("ds-a", "plain")));
-        });
+        expectThrows(SearchSliceMissingException.class, prepareSearch("slice-ds", "plain-idx"));
     }
 
     /**

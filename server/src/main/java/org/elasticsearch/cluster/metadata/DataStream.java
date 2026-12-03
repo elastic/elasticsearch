@@ -528,9 +528,7 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
         if (writeIndexSliceEnabled == templateSliceEnabled) {
             return template;
         }
-        // slice-enabled indices always require routing
-        final boolean writeIndexRequiresRouting = writeIndexSliceEnabled
-            || (writeIndexMetadata.mapping() != null && writeIndexMetadata.mapping().routingRequired());
+        final boolean writeIndexRequiresRouting = writeIndexMetadata.isRoutingRequired();
         final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = template.getDataStreamTemplate();
         return template.mergeSettings(Settings.builder().put(key, writeIndexSliceEnabled).build())
             .toBuilder()

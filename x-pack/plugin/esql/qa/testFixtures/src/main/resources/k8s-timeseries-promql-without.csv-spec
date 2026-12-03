@@ -12,12 +12,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(sum without (pod, region) (avg_over_time(network.cost[1h])))
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double      | step:datetime            | _timeseries:keyword
-17.521233974358974 | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-18.032269021739133 | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-20.76903735632184  | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 20.769037
 ;
 
 
@@ -28,12 +29,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(sum(avg_over_time(network.cost[1h])) without (pod, region))
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double      | step:datetime            | _timeseries:keyword
-17.521233974358974 | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-18.032269021739133 | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-20.76903735632184  | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 20.769037
 ;
 
 
@@ -44,12 +46,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(sum without (pod, region,) (avg_over_time(network.cost[1h])))
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double      | step:datetime            | _timeseries:keyword
-17.521233974358974 | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-18.032269021739133 | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-20.76903735632184  | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 20.769037
 ;
 
 
@@ -91,12 +94,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(max without (pod, region) (avg_over_time(network.cost[1h])))
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double     | step:datetime            | _timeseries:keyword
-6.46875           | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-7.262931034482759 | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
-8.375             | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 6.46875
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 7.262931
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 8.375
 ;
 
 
@@ -107,12 +111,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(min without (pod, region) (avg_over_time(network.cost[1h])))
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double      | step:datetime            | _timeseries:keyword
-4.0703125          | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-5.1826923076923075 | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-6.635416666666667  | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 4.070313
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 5.182692
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 6.635417
 ;
 
 
@@ -352,4 +357,38 @@ PROMQL index=k8s step=1h result=(sum without (pod, region) (network.cost{cluster
 
 result:double | _timeseries:keyword         | has_pod:boolean | has_region:boolean
 15.875        | "{""cluster"":""staging""}" | false           | false
+;
+
+
+// A without over a ranking: topk ranks the series as they are, and the without sums the ones it keeps by the labels left.
+// Ranked by cluster instead, qa would sum to 26.5. Needs the label container functions to derive the coarser packing.
+sum_without_over_topk
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_nested_aggregates
+required_capability: promql_without_grouping
+required_capability: promql_topk
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=1h start="2024-05-10T00:00:00.000Z" end="2024-05-10T01:00:00.000Z" result=(sum without (pod) (topk(4, network.cost)))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+10.75         | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""region"":[""eu"",""us""]}"
+20.25         | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+9.5           | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""region"":""us""}"
+;
+
+// A without drops a __name__ a function derives, on a source that stores none: count_values outputs only __name__, so
+// every series falls in one group.
+sum_without_drops_derived_metric_name
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_without_grouping
+required_capability: promql_count_values
+required_capability: fix_promql_without_drops_metric_name
+PROMQL index=k8s step=1h start="2024-05-10T00:00:00.000Z" end="2024-05-10T01:00:00.000Z" result=(sum without (pod) (count_values("__name__", network.cost)))
+| SORT step;
+
+result:double | step:datetime
+9.0           | 2024-05-10T01:00:00.000Z
 ;

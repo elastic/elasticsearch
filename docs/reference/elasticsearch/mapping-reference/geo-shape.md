@@ -75,7 +75,7 @@ When `doc_values` is enabled, each `geo_shape` value is also stored on disk, enc
 
 How a value is stored depends on the version the index was created in:
 
-* {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` Each value stores its vertices once, in a table that is shared by a tree of the triangles in its triangular mesh and by a description of how the vertices connect into the original points, lines, and polygons. The original geometry can therefore be rebuilt from the doc values, at the precision of the index. A line that crosses the dateline using longitudes beyond ±180° is rebuilt split at the dateline, as it is indexed. Values made only of points store just the table of points.
+* {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` Each value stores its vertices once, in a table that is shared by a tree of the triangles in its triangular mesh and by a description of how the vertices connect into points, lines, and polygons. The geometry can therefore be rebuilt from the doc values, at the precision of the index, as it was indexed, which is also how {{esql}} returns it from the `_source`. Geometries that are changed for indexing are rebuilt changed: a line or polygon that crosses the dateline is rebuilt split at the dateline, longitudes beyond ±180° are wrapped into range, and a collection reduced to a single geometry is rebuilt as that geometry. Other geometries are rebuilt as they were written. Values made only of points store just the table of points.
 * In indices created in earlier versions, each value is stored as a tree of the triangles in its triangular mesh, with the coordinates inline. These indices keep this layout until they are reindexed.
 
 ### Input Structure [input-structure]

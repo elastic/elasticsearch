@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.esql.session.Result;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -436,6 +437,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -452,6 +454,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
     public void testFooterWarningsFromCompletionInfoOnly() {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         DriverCompletionInfo completionInfo = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -484,6 +487,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning(sharedWarning));
         DriverCompletionInfo completionInfo = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -686,6 +690,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             10,
             5,
             1024,
+            0,
             100,
             50,
             200,
@@ -715,6 +720,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning("limit warning"));
 
         DriverCompletionInfo completedWork = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -757,6 +763,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -776,12 +783,98 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         assertTrue("is_partial must be true when completedWork.partial() is true", footer.isPartial());
     }
 
+    public void testPartialSoFarReflectsAccumulatedPartialBeforeExecutionInfo() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
+        BooleanSupplier supplier = TransportEsqlStreamQueryAction.partialSoFar(executionInfo, completedWork);
+        assertFalse(supplier.getAsBoolean());
+
+        completedWork.accumulate(
+            new DriverCompletionInfo(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                List.of(),
+                List.of(),
+                Map.of(),
+                true,
+                false,
+                Set.of()
+            )
+        );
+
+        assertFalse(executionInfo.isPartial());
+        assertTrue("an intermediate phase's partial work must be visible before the query ends", supplier.getAsBoolean());
+    }
+
+    /**
+     * A limit footer reads the accumulator's warnings live, and a failure footer reads them from the finished accumulator.
+     * Both must report the same ones, so a response that ends at a limit explains its {@code is_partial} as a failure does.
+     */
+    public void testAccumulatedWarningsAgreeWithFailureFooter() {
+        String warning = "Line 1:1: skipped a row; results are partial";
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
+        assertThat(completedWork.warnings(), equalTo(Set.of()));
+
+        completedWork.accumulate(
+            new DriverCompletionInfo(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                List.of(),
+                List.of(),
+                Map.of(),
+                true,
+                false,
+                Set.of(warning)
+            )
+        );
+
+        assertThat(completedWork.warnings(), equalTo(Set.of(warning)));
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        assertThat(
+            TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWork.warnings()),
+            equalTo(
+                TransportEsqlStreamQueryAction.failureFooter(
+                    new RuntimeException("boom"),
+                    executionInfo,
+                    completedWork.finish(),
+                    threadContext
+                ).warnings()
+            )
+        );
+    }
+
+    public void testPartialSoFarReflectsExecutionInfo() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        BooleanSupplier supplier = TransportEsqlStreamQueryAction.partialSoFar(executionInfo, new DriverCompletionInfo.AtomicAccumulator());
+        assertFalse(supplier.getAsBoolean());
+        executionInfo.markPartial();
+        assertTrue(supplier.getAsBoolean());
+    }
+
     private static DriverCompletionInfo usageWithBytesRead(long bytesRead) {
         return new DriverCompletionInfo(
             0,
             0,
             0,
             bytesRead,
+            0,
             0,
             0,
             0,

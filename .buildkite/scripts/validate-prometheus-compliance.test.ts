@@ -3,31 +3,37 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { parse } from "yaml";
 
+const PROMCHECK_ENV = parse(readFileSync(resolve(import.meta.dirname, "../pipelines/pull-request-validate-prometheus-compliance.yml"), "utf8")).env;
 const SCRIPT = resolve(`${import.meta.dirname}/validate-prometheus-compliance.sh`);
-const CORPUS = "grafanalabs-top100";
+const WORKLOAD = PROMCHECK_ENV.PROMCHECK_WORKLOAD;
 const JQ = execFileSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
-const VERSION = "0.9.7+prometheus-3.13.1";
+const VERSION = PROMCHECK_ENV.PROMCHECK_VER;
 
-type Status = "match" | "mismatch" | "error" | "error4xx" | "error5xx" | "flaky" | "filtered";
+type Status = "match" | "mismatch" | "error" | "error4xx" | "error5xx" | "flaky" | "filtered" | "notRunnable" | "bothRejected";
 type Case = [id: string, status: Status, expr: string];
 
 /** JSONL records matching promcheck --output json, with the full expression. */
 function promcheckLog(cases: Case[]): string {
   const count = (status: Status) => cases.filter(([, value]) => value === status).length;
+  const SKIP_REASONS: Partial<Record<Status, string>> = { flaky: "flaky", filtered: "response_filtered", notRunnable: "not_runnable" };
   const rows = cases.map(([name, status, query]) => ({
     type: "query", name, query,
-    status: status === "flaky" || status === "filtered" ? "skipped" : status.startsWith("error") ? "error" : status,
+    status: status in SKIP_REASONS ? "skipped" : status.startsWith("error") ? "error" : status === "bothRejected" ? "both_rejected" : status,
     ...(status === "error4xx" ? { es_status: 400 } : status === "error5xx" ? { es_status: 503 } : {}),
-    ...(status === "flaky" || status === "filtered" ? { skip_reason: status === "flaky" ? "flaky" : "response_filtered" } : {}),
+    ...(status in SKIP_REASONS ? { skip_reason: SKIP_REASONS[status] } : {}),
   }));
+  // Like promcheck, the summary leaves out the counts only some corpora have while they are zero.
+  const optional = (key: string, status: Status) => (count(status) > 0 ? { [key]: count(status) } : {});
   return [
     { type: "build_info", version: VERSION },
     ...rows,
     { type: "summary", total: cases.length, inspected: cases.length,
       match: count("match"), mismatch: count("mismatch"),
       es_4xx: count("error4xx"), es_5xx: count("error5xx"), error: count("error"),
-      request_filtered: 0, response_filtered: count("filtered"), flaky: count("flaky") },
+      request_filtered: 0, response_filtered: count("filtered"), flaky: count("flaky"),
+      ...optional("not_runnable", "notRunnable"), ...optional("both_rejected", "bothRejected") },
   ].map((row) => JSON.stringify(row)).join("\n") + "\n";
 }
 
@@ -83,7 +89,7 @@ cat "${dir}/$run.log"
 exit "$(cat "${dir}/$run.rc" 2>/dev/null || echo 0)"
 `;
     for (const arch of ["amd64", "arm64"]) writeFileSync(join(assets, `promcheck-linux-${arch}`), fakeBin, { mode: 0o755 });
-    writeFileSync(join(assets, `${CORPUS}.tar.gz`), "bundle");
+    writeFileSync(join(assets, `${WORKLOAD}.tar.gz`), "bundle");
 
     // curl: release metadata lists the assets; an asset download copies the file to the -o target.
     writeFileSync(
@@ -101,9 +107,8 @@ while (($#)); do
 done
 case $url in
   */releases/tags/*)
-    printf '{"assets":[{"name":"promcheck-linux-amd64","url":"https://assets/promcheck-linux-amd64"},'
-    printf '{"name":"promcheck-linux-arm64","url":"https://assets/promcheck-linux-arm64"},'
-    printf '{"name":"${CORPUS}.tar.gz","url":"https://assets/${CORPUS}.tar.gz"}]}' ;;
+    for asset in "${assets}"/*; do printf '{"name":"%s","url":"https://assets/%s"}\n' "\${asset##*/}" "\${asset##*/}"; done |
+      "${JQ}" -sc '{assets: .}' ;;
   https://assets/*) cp "${assets}/\${url##*/}" "$out" ;;
   *) exit 22 ;;
 esac
@@ -122,20 +127,21 @@ esac
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   /** Runs the script with the given control and test logs, returning what CI would see. */
-  function run(control: Case[], tested: Case[], opts: { controlRc?: number; testRc?: number; controlLog?: string; testLog?: string; env?: Record<string, string> } = {}) {
+  function run(control: Case[], tested: Case[], opts: { controlRc?: number; testRc?: number; controlLog?: string; testLog?: string; env?: Record<string, string>; args?: string[]; workload?: string } = {}) {
+    const workload = opts.workload ?? WORKLOAD;
     writeFileSync(join(dir, "control.log"), opts.controlLog ?? promcheckLog(control));
     writeFileSync(join(dir, "test.log"), opts.testLog ?? promcheckLog(tested));
     if (opts.controlRc !== undefined) writeFileSync(join(dir, "control.rc"), String(opts.controlRc));
     if (opts.testRc !== undefined) writeFileSync(join(dir, "test.rc"), String(opts.testRc));
-    const result = spawnSync("bash", [SCRIPT], {
+    const result = spawnSync("bash", [SCRIPT, "oneshot", ...(opts.args ?? [])], {
       cwd: repo,
       env: {
         ...process.env,
         PATH: `${join(dir, "bin")}:${process.env.PATH}`,
         PROMETHEUS_COMPLIANCE_TMPDIR: join(dir, "tmp"),
         GH_TOKEN: "token",
-        PROMCHECK_VER: VERSION,
-        PROMCHECK_TEST_INSTANCE_TIMEOUT: "900",
+        ...PROMCHECK_ENV,
+        GRADLEW: GRADLEW,
         GITHUB_PR_TARGET_BRANCH: "main",
         BUILDKITE_BUILD_URL: "",
         BUILDKITE_JOB_ID: "",
@@ -143,7 +149,7 @@ esac
       },
       encoding: "utf8",
     });
-    const report = join(dir, "tmp", "validate-prometheus-compliance-output", `@${CORPUS}-report.md`);
+    const report = join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-report.md`);
     const read = (f: string) => (existsSync(f) ? readFileSync(f, "utf8") : "");
     return {
       status: result.status,
@@ -151,15 +157,19 @@ esac
       stdout: result.stdout,
       stderr: result.stderr,
       report: read(report),
-      controlStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${CORPUS}-control.stderr.log`)),
-      testStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${CORPUS}-test.stderr.log`)),
-      controlLog: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${CORPUS}-control.log`)),
-      changes: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${CORPUS}-changes.json`)),
+      controlStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-control.stderr.log`)),
+      testStderr: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-test.stderr.log`)),
+      controlLog: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-control.log`)),
+      changes: read(join(dir, "tmp", "validate-prometheus-compliance-output", `@${workload}-changes.json`)),
       agent: read(join(dir, "agent.log")),
       controlHead: read(join(dir, "control.head")).trim(),
       args: read(join(dir, "args.log")),
     };
   }
+
+  // The pre-command hook's GRADLEW, whose options the script reuses.
+  const GRADLEW =
+    "./gradlew --console=plain --parallel --scan --build-cache --no-watch-fs -Dorg.elasticsearch.build.cache.url=https://gradle-enterprise.elastic.co/cache/";
 
   const STABLE: Case[] = [
     ["001", "match", "up"],
@@ -227,15 +237,23 @@ esac
     expect(r.output).toContain('"flaky":1');
   });
 
-  test("the binary gets the checkout, the timeout in seconds, and JSONL output", () => {
+  test("the binary gets the checkout, the timeout, JSONL output, the remote build cache, and a node sized for the agent", () => {
     const r = run(STABLE, STABLE);
     expect(r.status).toBe(0);
+    const cpus = execFileSync("getconf", ["_NPROCESSORS_ONLN"]).toString().trim();
     const lines = r.args.trim().split("\n");
     expect(lines).toHaveLength(2);
     for (const args of lines) {
       expect(args).toContain("--elasticsearch ");
       expect(args).toContain("--elasticsearch-timeout 900s");
       expect(args).toContain("--output json");
+      expect(args).toContain(`--concurrency ${cpus} --`);
+      expect(args).toMatch(
+        / -- --console=plain --parallel --scan --build-cache --no-watch-fs -Dorg\.elasticsearch\.build\.cache\.url=https:\/\/gradle-enterprise\.elastic\.co\/cache\/ --configuration-cache -I \S+\/\.ci\/init\.gradle /,
+      );
+      expect(args).toContain(` -Dtests.es.node.processors=${cpus} `);
+      expect(args).toMatch(/ -Dtests\.heap\.size=[1-9]\d*m /);
+      expect(args).toMatch(/ -Drun\.license_type=trial -Dtests\.es\.xpack\.ml\.enabled=false$/);
     }
   });
 
@@ -336,14 +354,16 @@ esac
     expect(r.report).toContain(`**Compared** \`${r.controlHead.slice(0, 10)}\` -> \`${head.slice(0, 10)}\`  \n`);
     expect(r.report).toContain(
       `[Buildkite run](https://buildkite.com/elastic/elasticsearch-pull-request/builds/42#job-7) | ` +
-        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION})\n`
+        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION}), corpus \`${WORKLOAD}\`\n`
     );
   });
 
   test("without a build there is no Buildkite link", () => {
     const r = run(STABLE, STABLE);
     expect(r.report).not.toContain("Buildkite run");
-    expect(r.report.trimEnd().endsWith(`[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION})`)).toBe(true);
+    expect(
+      r.report.trimEnd().endsWith(`[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION}), corpus \`${WORKLOAD}\``)
+    ).toBe(true);
   });
 
   test("the same runs give the same report", () => {
@@ -412,7 +432,7 @@ esac
       ids.map((id) => [id, "mismatch", `m${id}`] as Case)
     );
     expect(r.report.match(/^\| \d{3} \|/gm)).toHaveLength(50);
-    expect(r.report).toContain(`_2 more in <a href="artifact://${join(dir, "tmp").slice(1)}/validate-prometheus-compliance-output/@${CORPUS}-changes.json">`);
+    expect(r.report).toContain(`_2 more in <a href="artifact://${join(dir, "tmp").slice(1)}/validate-prometheus-compliance-output/@${WORKLOAD}-changes.json">`);
   });
 
   test("a control run that crashes is reported as not compared without failing the job", () => {
@@ -422,7 +442,7 @@ esac
     expect(r.agent).toContain("== annotate --context ctx-validate-prometheus-compliance --style warning");
     expect(r.agent).toContain(
       "<!-- promcheck-pr-report -->\n## Promcheck\n\n**Not compared**\n\nThe control run failed.\n\n" +
-        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION})\n`
+        `[promcheck v${VERSION}](https://github.com/elastic/promcheck/releases/tag/v${VERSION}), corpus \`${WORKLOAD}\`\n`
     );
     expect(r.agent).toContain("== meta-data set pr_comment:validate-prometheus-compliance:body");
     expect(r.report).toBe("");
@@ -431,6 +451,16 @@ esac
   test.each(["control", "test"] as const)("malformed %s JSON produces Not compared", (side) => {
     const malformed = promcheckLog(STABLE) + "{broken\n";
     const r = run(STABLE, STABLE, side === "control" ? { controlLog: malformed } : { testLog: malformed });
+    expect(r.status).toBe(0);
+    expect(r.agent).toContain("**Not compared**");
+    expect(r.report).toBe("");
+  });
+
+  test.each([
+    (log: string) => log + log,
+    (log: string) => log.replace('"total":2', '"total":3'),
+  ])("invalid summaries are rejected before comparing queries", (invalidate) => {
+    const r = run(STABLE, STABLE, { controlLog: invalidate(promcheckLog(STABLE)) });
     expect(r.status).toBe(0);
     expect(r.agent).toContain("**Not compared**");
     expect(r.report).toBe("");
@@ -542,11 +572,113 @@ exec "${JQ}" "$@"
     expect(r.stdout).not.toContain("Failed to");
   });
 
+  test("notify posts only the running note and asks the build bot to comment early", () => {
+    const r = run(STABLE, STABLE, {
+      args: ["notify"],
+      env: {
+        GH_TOKEN: "",
+        GRADLEW: "",
+        GITHUB_PR_TARGET_BRANCH: "",
+        BUILDKITE_BUILD_URL: "https://buildkite.example/builds/7",
+        BUILDKITE_JOB_ID: "notify-job",
+      },
+    });
+    expect(r.status).toBe(0);
+    expect(r.args).toBe("");
+    expect(r.agent).toContain("== meta-data set pr_comment:validate-prometheus-compliance:body");
+    expect(r.agent).toContain("<!-- promcheck-pr-report -->\n## Promcheck\n\n**Promcheck running**");
+    // The note links the build, not the short-lived notify job.
+    expect(r.agent).toContain("[Buildkite run](https://buildkite.example/builds/7) | ");
+    expect(r.agent).not.toContain("#notify-job");
+    expect(r.agent).toContain("== meta-data set pr_comment:early_comment_job_id notify-job");
+    expect(r.agent.indexOf("pr_comment:early_comment_job_id")).toBeGreaterThan(
+      r.agent.indexOf("pr_comment:validate-prometheus-compliance:body"),
+    );
+  });
+
+  test("the corpus the PR comment names takes the place of the default one", () => {
+    writeFileSync(join(dir, "assets", "prometheus-go.tar.gz"), "bundle");
+    const r = run(STABLE, STABLE, { env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: "prometheus-go" }, workload: "prometheus-go" });
+    expect(r.status, r.output).toBe(0);
+    expect(readFileSync(join(dir, "curl-args.log"), "utf8")).toContain("https://assets/prometheus-go.tar.gz");
+    expect(readFileSync(join(dir, "curl-args.log"), "utf8")).not.toContain(`https://assets/${WORKLOAD}.tar.gz`);
+    expect(r.report).toContain("**No regressions**");
+    expect(r.report.trimEnd().endsWith("corpus `prometheus-go`")).toBe(true);
+    expect(r.controlLog).not.toBe("");
+  });
+
+  test("a corpus the release lacks is reported as not compared, with the corpora it has", () => {
+    const r = run(STABLE, STABLE, { env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: "prometheus-gone" }, workload: "prometheus-gone" });
+    expect(r.status, r.output).toBe(0);
+    expect(r.output).toContain(`release has no prometheus-gone.tar.gz; it has ${WORKLOAD}.tar.gz, promcheck-linux-amd64, promcheck-linux-arm64`);
+    expect(r.agent).toContain("**Not compared**\n\nCould not prepare promcheck with the `prometheus-gone` corpus.\n\n");
+    expect(r.args).toBe("");
+  });
+
+  test("a corpus name that is not a file name fails the job before any download", () => {
+    for (const name of ["../main", "a/b", ".hidden", "two words"]) {
+      const r = run(STABLE, STABLE, { env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: name } });
+      expect(r.status).toBe(1);
+      expect(r.output).toContain(`PROMCHECK_WORKLOAD must be a corpus name: ${name}`);
+      expect(existsSync(join(dir, "curl-args.log"))).toBe(false);
+      expect(r.agent).toBe("");
+    }
+  });
+
+  test("notify names the corpus of the PR comment", () => {
+    const r = run(STABLE, STABLE, { args: ["notify"], env: { GITHUB_PR_COMMENT_VAR_WORKLOAD: "prometheus-go" } });
+    expect(r.status).toBe(0);
+    expect(r.agent).toContain("**Promcheck running**");
+    expect(r.agent).toContain("corpus `prometheus-go`\n");
+  });
+
+  test("queries a corpus cannot run and queries both engines reject are compared like any other", () => {
+    const before: Case[] = [
+      ["001", "notRunnable", "histogram_quantile(0.9, native)"],
+      ["002", "bothRejected", "sum(1, 2)"],
+      ["003", "bothRejected", "rate(up)"],
+      ["004", "error4xx", "up and on (job) up"],
+      ["005", "match", "up"],
+    ];
+    const after: Case[] = [
+      ["001", "notRunnable", "histogram_quantile(0.9, native)"],
+      ["002", "bothRejected", "sum(1, 2)"],
+      ["003", "mismatch", "rate(up)"],
+      ["004", "match", "up and on (job) up"],
+      ["005", "match", "up"],
+    ];
+    const r = run(before, after);
+    expect(r.status, r.output).toBe(1);
+    expect(r.report).toContain("**Regression detected**\n\n1 regression, 1 improvement, 0 flaky cases\n");
+    expect(r.report).toContain("| 003 | `PASS -> FAIL` | `rate(up)` |");
+    expect(r.report).toContain("| 004 | `ERROR 4xx -> PASS` | `up and on (job) up` |");
+    expect(r.report).not.toContain("histogram_quantile");
+    expect(r.report).not.toContain("sum(1, 2)");
+    expect(r.output).toContain('"not_runnable":1');
+    expect(r.output).toContain('"both_rejected":2');
+  });
+
   test("a misconfigured pipeline fails the job", () => {
     const r = run(STABLE, STABLE, { env: { PROMCHECK_TEST_INSTANCE_TIMEOUT: "soon" } });
     expect(r.status).toBe(1);
     expect(r.output).toContain("PROMCHECK_TEST_INSTANCE_TIMEOUT must be a positive integer: soon");
     expect(r.agent).toBe("");
+    const noGradlew = run(STABLE, STABLE, { env: { GRADLEW: "" } });
+    expect(noGradlew.status).toBe(1);
+    expect(noGradlew.output).toContain("GRADLEW must be set");
+    const badConcurrency = run(STABLE, STABLE, { env: { PROMCHECK_CONCURRENCY: "lots" } });
+    expect(badConcurrency.status).toBe(1);
+    expect(badConcurrency.output).toContain("PROMCHECK_CONCURRENCY must be a positive integer: lots");
+  });
+
+  test("PROMCHECK_CONCURRENCY overrides the CPU count for promcheck but not for the node", () => {
+    const cpus = execFileSync("getconf", ["_NPROCESSORS_ONLN"]).toString().trim();
+    const r = run(STABLE, STABLE, { env: { PROMCHECK_CONCURRENCY: "3" } });
+    expect(r.status).toBe(0);
+    for (const args of r.args.trim().split("\n")) {
+      expect(args).toContain("--concurrency 3 --");
+      expect(args).toContain(` -Dtests.es.node.processors=${cpus} `);
+    }
   });
 
   test("stderr is streamed to the console and saved separately from JSONL", () => {

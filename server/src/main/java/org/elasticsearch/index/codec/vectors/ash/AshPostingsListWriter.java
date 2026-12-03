@@ -31,6 +31,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
+import java.util.Objects;
 
 import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 
@@ -52,12 +53,15 @@ public class AshPostingsListWriter {
 
     private static final Logger logger = LogManager.getLogger(AshPostingsListWriter.class);
 
+    /** The tolerance of a merge's check that an input W fits the merged vectors, see {@link AshProjectionMatrix}. */
+    static final double REUSE_ENERGY_TOLERANCE = 0.02;
+
     /**
-     * Number of Procrustes refinement iterations to run when warm-starting W from an inherited
-     * projection matrix at merge time. Fewer than the full {@code trainingIterations} used for cold
-     * training, since the inherited matrix is already a good starting basis.
+     * Most multiplications by the second-moment matrix to run when warm-starting W from an inherited
+     * projection matrix at merge time. Far fewer than learning W from a random starting basis may need,
+     * since the inherited matrix is already a good starting subspace.
      */
-    private static final int WARM_START_REFINE_ITERATIONS = 1;
+    static final int WARM_START_REFINE_ITERATIONS = 2;
     /**
      * Training benefits from a relatively large bulk size, due to the training being represented as a matrix
      * Performing a single large multiplication at once is generally better than several smaller multiplications,
@@ -76,6 +80,30 @@ public class AshPostingsListWriter {
     }
 
     /**
+     * Where the projection matrix of the segment being written comes from: trained from its vectors, or, at merge, the
+     * matrix of an input segment, reused as-is or warm-started from. An input segment's matrix must project the field's
+     * dimensions to the configured projected dimensions.
+     */
+    public sealed interface ProjectionSource {
+        /** Train W from the segment's vectors. */
+        record Train() implements ProjectionSource {}
+
+        /** Keep an input segment's matrix if it fits, see {@link AsymmetricHashingQuantizer#reuseIfFits}. */
+        record ReuseIfFits(AshProjectionMatrix matrix) implements ProjectionSource {
+            public ReuseIfFits {
+                Objects.requireNonNull(matrix);
+            }
+        }
+
+        /** Refine an input segment's learned matrix into a new one by a warm start against the segment's vectors. */
+        record WarmStart(AshProjectionMatrix matrix) implements ProjectionSource {
+            public WarmStart {
+                Objects.requireNonNull(matrix);
+            }
+        }
+    }
+
+    /**
      * Result of writing posting lists: per-cluster offsets and lengths into the postings file.
      */
     public record PostingsOffsetAndLength(PackedLongValues offsets, PackedLongValues lengths) {}
@@ -86,14 +114,9 @@ public class AshPostingsListWriter {
      * @param skipDocIds when {@code true}, per-block doc IDs are not written into the posting lists.
      *        Used for sliced flush segments where vectors are in ordinal order and the reader
      *        translates ordinals to doc IDs via {@code KnnVectorValues.ordToDoc()}.
-     * @param pretrainedWT an already-learned transposed projection matrix W^T (row-major, shape
-     *        {@code (nDims, originalDim)}) to reuse instead of training a new one, or {@code null}
-     *        to train W from the supplied vectors. Used at merge time to seed the merged segment's
-     *        projection matrix from an existing input segment. When supplied, its length must equal
-     *        {@code originalDim * nDims}; a mismatch is a programming error and throws.
-     * @param trainOnFullSample when {@code true}, W is learned on the full training sample; when
-     *        {@code false}, W is learned on a reduced training sample to cut training cost and
-     *        heap footprint at the expense of a slightly smaller training set.
+     * @param projectionSource where W comes from; a matrix passed in must project {@code originalDim} to the configured
+     *        projected dimensions.
+     * @param trainingFactor the size of the sample W is learned from, as a multiple of the vector dimension.
      */
     public PostingsOffsetAndLength buildAndWrite(
         FieldInfo fieldInfo,
@@ -107,8 +130,8 @@ public class AshPostingsListWriter {
         TaskExecutor quantizerExec,
         VectorSimilarityFunction similarityFunction,
         boolean skipDocIds,
-        float[] pretrainedWT,
-        boolean trainOnFullSample
+        ProjectionSource projectionSource,
+        int trainingFactor
     ) throws IOException {
         int nVectors = assignments.length;
         int originalDim = fieldInfo.getVectorDimension();
@@ -124,16 +147,13 @@ public class AshPostingsListWriter {
         // values at merge without cloning the corpus.
         final CheckedIntFunction<float[], IOException> vectors = floatVectorValues::vectorValue;
 
-        // Select the projection-matrix training profile. When training on a reduced sample
-        // we keep the recall-critical PCA subspace while cutting training cost and heap
-        // footprint; otherwise we train on the full sample.
-        final int effectiveTrainingFactor = trainOnFullSample ? ashConfig.trainingFactor() : ashConfig.flushTrainingFactor();
         AsymmetricHashingQuantizer ashQuantizer = new AsymmetricHashingQuantizer(
             ashConfig.projectedDimsFraction(),
+            ashConfig.maxProjectedDims(),
             ashConfig.bitsPerDim(),
             AsymmetricHashingQuantizer.Method.LEARNED,
             ashConfig.trainingIterations(),
-            effectiveTrainingFactor,
+            trainingFactor,
             42L,
             quantizerExec
         );
@@ -141,44 +161,39 @@ public class AshPostingsListWriter {
         int nDims = ashQuantizer.nDims(originalDim);
 
         // Projection matrix selection:
-        // - merge with an inheritable W (pretrainedWT != null): warm-start from it, running a few
-        // Procrustes refinement iterations to re-fit the rotation to the merged set (skips PCA).
-        // - flush: full LEARNED training but on a reduced training sample.
-        // - otherwise: full cold training (PCA + Procrustes).
+        // - merge with a W to reuse: keep it unchanged, with its id, if it fits the merged vectors.
+        // - merge with a W to warm-start from: run a couple of steps of subspace iteration against the merged set's
+        // second-moment matrix, then apply a new rotation.
+        // - otherwise: train W from scratch: the PCA subspace of the training sample, then a rotation (random, unless
+        // Procrustes iterations are configured); or, for a segment too small to learn from or a field without
+        // dimensionality reduction, the seeded projection.
         CheckedIntFunction<float[], IOException> centroidGetter = i -> centroidSupplier.centroid(assignments[i]);
-        final AsymmetricHashingQuantizer.TrainedProjection trained;
-        if (pretrainedWT != null) {
-            if (pretrainedWT.length != originalDim * nDims) {
-                throw new IllegalArgumentException(
-                    "inherited projection matrix has length ["
-                        + pretrainedWT.length
-                        + "] but expected ["
-                        + (originalDim * nDims)
-                        + "] for originalDim ["
-                        + originalDim
-                        + "] and nDims ["
-                        + nDims
-                        + "]"
-                );
-            }
-            trained = ashQuantizer.trainWarmStart(
+        final AsymmetricHashingQuantizer.TrainedProjection trained = switch (projectionSource) {
+            case ProjectionSource.Train() -> ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
+            // reuseIfFits and trainWarmStart check the matrix's shape themselves
+            case ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> ashQuantizer.reuseIfFits(
                 vectors,
                 nVectors,
                 originalDim,
                 centroidGetter,
-                pretrainedWT,
+                matrix,
+                WARM_START_REFINE_ITERATIONS,
+                REUSE_ENERGY_TOLERANCE
+            );
+            case ProjectionSource.WarmStart(AshProjectionMatrix matrix) -> ashQuantizer.trainWarmStart(
+                vectors,
+                nVectors,
+                originalDim,
+                centroidGetter,
+                matrix,
                 WARM_START_REFINE_ITERATIONS
             );
-        } else {
-            // LEARNED runs full PCA + Procrustes on the (possibly reduced) training sample.
-            trained = ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
-        }
+        };
 
-        // Store the projection matrix for later serialization. The quantizer reports whether W was
-        // genuinely learned or a random orthonormal fallback (degenerate tiny segments); only a learned
-        // W may be inherited/warm-started at merge time, so a random one is marked learned=false
-        // to stop merge inheriting a random rotation.
-        this.ashProjectionMatrix = new AshProjectionMatrix(trained.wT(), originalDim, nDims, trained.learned());
+        // Store the projection matrix for later serialization. The quantizer reports whether W may be inherited or
+        // warm-started at merge; the seeded projection, used by segments too small to learn from and by full-dimension
+        // rotations, is not.
+        this.ashProjectionMatrix = trained.matrix();
 
         // Build cluster-to-vector mappings, counting primary + SOAR overspill assignments
         ClusterAssignmentBuilder clusterAssignments = ClusterAssignmentBuilder.build(assignments, overspillAssignments, nClusters);
@@ -235,9 +250,6 @@ public class AshPostingsListWriter {
         final byte[] blockCodesBuf = new byte[BULK_SIZE * packedCodeBytes];
         final byte[] blockCorrectionsBuf = new byte[BULK_SIZE * AshPostingsVisitor.CORRECTION_BYTES];
         final boolean isEuclidean = similarityFunction == VectorSimilarityFunction.EUCLIDEAN;
-        // Encodes a whole block in one matrix multiply, so W is read once per block rather than once
-        // per vector. Created here and reused for every posting list, since W does not change.
-        final AsymmetricHashingQuantizer.BlockEncoder encoder = ashQuantizer.newBlockEncoder(w, originalDim, ENCODE_SIZE);
         final float[] blockVecCentroidSqDists = new float[ENCODE_SIZE];
         DocIdsWriter idsWriter = new DocIdsWriter();
 
@@ -251,7 +263,9 @@ public class AshPostingsListWriter {
             offHeapValues.updateReadAdvice(DataAccessHint.RANDOM);
         }
 
-        try {
+        // Encodes a whole block in one matrix multiply, so W is read once per block rather than once
+        // per vector. Created here and reused for every posting list, since W does not change.
+        try (AsymmetricHashingQuantizer.BlockEncoder encoder = ashQuantizer.newBlockEncoder(w, originalDim, ENCODE_SIZE)) {
             for (int c = 0; c < nClusters; c++) {
                 float[] centroid = centroidSupplier.centroid(c);
                 // Precompute centroid projection + norm once per posting list

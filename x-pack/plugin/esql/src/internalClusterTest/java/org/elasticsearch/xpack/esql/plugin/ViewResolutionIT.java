@@ -20,6 +20,7 @@ import java.util.Map;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -254,15 +255,34 @@ public class ViewResolutionIT extends AbstractEsqlIntegTestCase {
                 containsString("Unknown index [missing] referenced by view [unresolvable]"),
                 () -> run(syncEsqlQueryRequest("FROM missing, unresolvable")).close()
             );
+            // "FROM missing" is compacted into the outer pattern and keeps query order. "FROM missing | KEEP f1" stays a separate
+            // pattern, and separate patterns are registered in pattern-text order.
             expectThrows(
                 VerificationException.class,
-                containsString("Unknown index [other-missing,missing] ([missing] referenced by view [unresolvable])"),
+                anyOf(
+                    containsString("Unknown index [other-missing,missing] ([missing] referenced by view [unresolvable])"),
+                    containsString("Unknown index [missing,other-missing] ([missing] referenced by view [unresolvable])")
+                ),
                 () -> run(syncEsqlQueryRequest("FROM other-missing, unresolvable")).close()
             );
             expectThrows(
                 VerificationException.class,
                 allOf(containsString("Unknown index [missing]"), not(containsString("referenced by view"))),
                 () -> run(syncEsqlQueryRequest("FROM missing, resolvable")).close()
+            );
+        }
+    }
+
+    /**
+     * The exclusion in a view's pattern applies to that pattern only. It must not cancel a missing index that the
+     * query names next to the view, even though both patterns end up registered for the same cluster.
+     */
+    public void testExclusionInViewDoesNotCancelOuterIndex() {
+        try (var excluding = createView("excluding", "FROM zzz*,-missing | KEEP f1")) {
+            expectThrows(
+                VerificationException.class,
+                containsString("Unknown index [missing,zzz*,-missing]"),
+                () -> run(syncEsqlQueryRequest("FROM missing, excluding")).close()
             );
         }
     }

@@ -20,6 +20,8 @@ import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
@@ -35,6 +37,7 @@ import org.elasticsearch.search.query.ThrowingQueryBuilder;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.ContextParser;
@@ -67,7 +70,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.xpack.core.XPackPlugin.ASYNC_RESULTS_INDEX;
 import static org.elasticsearch.xpack.core.async.AsyncTaskMaintenanceService.ASYNC_SEARCH_CLEANUP_INTERVAL_SETTING;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
@@ -79,7 +84,9 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         @Override
         public List<QuerySpec<?>> getQueries() {
             return Arrays.asList(new QuerySpec<>(BlockingQueryBuilder.NAME, BlockingQueryBuilder::new, p -> {
-                throw new IllegalStateException("not implemented");
+                // For REST requests, which have no other way to block a search.
+                p.skipChildren();
+                return new BlockingQueryBuilder(0L);
             }),
                 new QuerySpec<>(
                     ThrowingQueryBuilder.NAME,
@@ -115,10 +122,33 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
     }
 
     @After
-    public void pauseMaintenanceService() {
-        for (AsyncTaskMaintenanceService service : internalCluster().getDataNodeInstances(AsyncTaskMaintenanceService.class)) {
-            service.pause();
+    public void pauseMaintenanceServiceAndAwaitCleanup() throws Exception {
+        pauseMaintenanceService();
+        awaitMaintenanceDeleteByQuery();
+    }
+
+    protected void pauseMaintenanceService() {
+        for (String nodeName : internalCluster().getNodeNames()) {
+            ClusterService clusterService = internalCluster().getInstance(ClusterService.class, nodeName);
+            if (clusterService.localNode().canContainData() == false) {
+                continue;
+            }
+            AsyncTaskMaintenanceService service = internalCluster().getInstance(AsyncTaskMaintenanceService.class, nodeName);
+            ESTestCase.<Void>safeAwait(
+                listener -> clusterService.getClusterApplierService()
+                    .runOnApplierThread("pause async task maintenance", Priority.IMMEDIATE, state -> service.pause(), listener)
+            );
         }
+    }
+
+    private void awaitMaintenanceDeleteByQuery() throws Exception {
+        assertBusy(() -> {
+            for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+                for (CancellableTask task : transportService.getTaskManager().getCancellableTasks().values()) {
+                    assertNotEquals("delete-by-query still running", DeleteByQueryAction.NAME, task.getAction());
+                }
+            }
+        });
     }
 
     @After
@@ -162,14 +192,13 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         // pause() only cancels the next scheduled run. Wait for a delete-by-query already in
         // flight: that task is removed only after its scroll is cleared.
         pauseMaintenanceService();
-        assertBusy(() -> {
-            for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
-                for (CancellableTask task : transportService.getTaskManager().getCancellableTasks().values()) {
-                    assertNotEquals("delete-by-query still running", DeleteByQueryAction.NAME, task.getAction());
-                }
-            }
-        });
+        awaitMaintenanceDeleteByQuery();
         ensureAllSearchContextsReleased();
+
+        // Wait for the replica of the just-created async results index to finish peer recovery. Restarting its node mid-recovery
+        // leaves an empty copy that is only reallocated after the 1m node-left delay,
+        // https://github.com/elastic/elasticsearch/issues/162607
+        ensureGreen(ASYNC_RESULTS_INDEX, indexName);
 
         internalCluster().restartNode(node.getName(), new InternalTestCluster.RestartCallback() {
             @Override
@@ -292,7 +321,7 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         assertThat(initial.status(), equalTo(RestStatus.OK));
         assertThat(initial.getSearchResponse().getTotalShards(), equalTo(numShards));
         assertThat(initial.getSearchResponse().getSuccessfulShards(), equalTo(0));
-        assertThat(initial.getSearchResponse().getShardFailures().length, equalTo(0));
+        assertThat(initial.getSearchResponse().getShardFailures(), empty());
 
         return new SearchResponseIterator() {
             private AsyncSearchResponse response = initial;
@@ -330,7 +359,7 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
                     assertNull(newResponse.getFailure());
                     assertNotNull(newResponse.getSearchResponse());
                     assertThat(newResponse.getSearchResponse().getTotalShards(), equalTo(numShards));
-                    assertThat(newResponse.getSearchResponse().getShardFailures().length, lessThanOrEqualTo(numFailures));
+                    assertThat(newResponse.getSearchResponse().getShardFailures(), hasSize(lessThanOrEqualTo(numFailures)));
                 } else if (numFailures == numShards) {
                     assertThat(newResponse.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
                     assertNotNull(newResponse.getFailure());
@@ -338,7 +367,7 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
                     assertNotNull(newResponse.getSearchResponse());
                     assertThat(newResponse.getSearchResponse().getTotalShards(), equalTo(numShards));
                     assertThat(newResponse.getSearchResponse().getSuccessfulShards(), equalTo(0));
-                    assertThat(newResponse.getSearchResponse().getShardFailures().length, equalTo(numFailures));
+                    assertThat(newResponse.getSearchResponse().getShardFailures(), hasSize(numFailures));
                     assertNull(newResponse.getSearchResponse().getAggregations());
                     assertNotNull(newResponse.getSearchResponse().getHits().getTotalHits());
                     assertThat(newResponse.getSearchResponse().getHits().getTotalHits().value(), equalTo(0L));
@@ -352,10 +381,10 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
                     assertFalse(newResponse.isPartial());
                     assertThat(newResponse.status(), equalTo(RestStatus.OK));
                     assertThat(newResponse.getSearchResponse().getTotalShards(), equalTo(numShards));
-                    assertThat(newResponse.getSearchResponse().getShardFailures().length, equalTo(numFailures));
+                    assertThat(newResponse.getSearchResponse().getShardFailures(), hasSize(numFailures));
                     assertThat(
                         newResponse.getSearchResponse().getSuccessfulShards(),
-                        equalTo(numShards - newResponse.getSearchResponse().getShardFailures().length)
+                        equalTo(numShards - newResponse.getSearchResponse().getShardFailures().size())
                     );
                 }
                 return response = newResponse;

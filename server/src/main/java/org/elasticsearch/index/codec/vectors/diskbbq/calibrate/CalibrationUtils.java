@@ -15,6 +15,7 @@ import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.MergeState;
+import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.Bits;
@@ -298,8 +299,8 @@ public final class CalibrationUtils {
         return new SampledData(queryOrdinals, corpusOrdinals);
     }
 
-    private static FloatVectorValues segmentFloatVectorValues(FieldInfo fieldInfo, MergeState mergeState, int segmentIndex)
-        throws IOException {
+    /** Opens the segment's vectors for {@code fieldInfo} as {@link ByteVectorValues} or {@link FloatVectorValues} per its encoding. */
+    private static KnnVectorValues segmentVectorValues(FieldInfo fieldInfo, MergeState mergeState, int segmentIndex) throws IOException {
         if (mergeState.fieldInfos != null) {
             if (mergeState.fieldInfos[segmentIndex].fieldInfo(fieldInfo.name) == null) {
                 return null;
@@ -309,14 +310,13 @@ public final class CalibrationUtils {
         if (reader == null) {
             return null;
         }
-        return reader.getFloatVectorValues(fieldInfo.name);
+        return fieldInfo.getVectorEncoding() == VectorEncoding.BYTE
+            ? reader.getByteVectorValues(fieldInfo.name)
+            : reader.getFloatVectorValues(fieldInfo.name);
     }
 
     /**
-     * Total live (non-deleted) vectors for {@code fieldInfo} across merge inputs. Segments without deletes
-     * ({@code liveDocs == null}) contribute {@link FloatVectorValues#size()} directly; segments with deletes
-     * are counted by intersecting their vector doc ids with {@code liveDocs} (one pass over the segment's
-     * vectors), the only way to exclude deleted vectors since Lucene's merged sub-readers are package-private.
+     * Total live (non-deleted) vectors for {@code fieldInfo} across merge inputs, see {@link #liveVectorCount}.
      */
     public static int countMergedVectors(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         Objects.requireNonNull(fieldInfo, "fieldInfo");
@@ -324,25 +324,36 @@ public final class CalibrationUtils {
         if (mergeState.knnVectorsReaders == null) {
             return 0;
         }
-        int total = 0;
+        long total = 0;
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
-            FloatVectorValues segmentVectors = segmentFloatVectorValues(fieldInfo, mergeState, i);
-            if (segmentVectors == null) {
-                continue;
-            }
-            Bits liveDocs = mergeState.liveDocs == null ? null : mergeState.liveDocs[i];
-            if (liveDocs == null) {
-                total += segmentVectors.size();
-            } else {
-                KnnVectorValues.DocIndexIterator iterator = segmentVectors.iterator();
-                for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
-                    if (liveDocs.get(doc)) {
-                        total++;
-                    }
-                }
+            total += liveVectorCount(fieldInfo, mergeState, i);
+        }
+        return Math.toIntExact(total);
+    }
+
+    /**
+     * Live (non-deleted) vectors for {@code fieldInfo} in merge input {@code segmentIndex}. A segment without deletes
+     * ({@code liveDocs == null}) contributes its {@link KnnVectorValues#size()} directly; a segment with deletes is
+     * counted by intersecting its vector doc ids with {@code liveDocs} (one pass over the segment's vectors), the only way
+     * to exclude deleted vectors since Lucene's merged sub-readers are package-private.
+     */
+    public static long liveVectorCount(FieldInfo fieldInfo, MergeState mergeState, int segmentIndex) throws IOException {
+        KnnVectorValues segmentVectors = segmentVectorValues(fieldInfo, mergeState, segmentIndex);
+        if (segmentVectors == null) {
+            return 0;
+        }
+        Bits liveDocs = mergeState.liveDocs == null ? null : mergeState.liveDocs[segmentIndex];
+        if (liveDocs == null) {
+            return segmentVectors.size();
+        }
+        long live = 0;
+        KnnVectorValues.DocIndexIterator iterator = segmentVectors.iterator();
+        for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
+            if (liveDocs.get(doc)) {
+                live++;
             }
         }
-        return total;
+        return live;
     }
 
     /**
@@ -350,7 +361,7 @@ public final class CalibrationUtils {
      * pre-computed total vector count (avoids a second metadata pass when the caller already
      * holds the result of {@link #countMergedVectors}).
      */
-    public static KMeansFloatVectorValues buildSampled(FieldInfo fieldInfo, MergeState mergeState, int totalVectors) throws IOException {
+    public static FloatVectorValues buildSampled(FieldInfo fieldInfo, MergeState mergeState, int totalVectors) throws IOException {
         return buildSampled(fieldInfo, mergeState, totalVectors, MAX_QUERY_SAMPLE + MAX_CORPUS_SAMPLE);
     }
 
@@ -362,7 +373,8 @@ public final class CalibrationUtils {
      * ({@code segQuota = segSize × totalSample / totalVectors}). Within the segment, vectors
      * are read at evenly-spaced ordinals ({@code stride = segSize / segQuota}) via
      * {@link FloatVectorValues#vectorValue(int)}, which on flat-binary storage is an O(1) seek.
-     * At most {@code totalSample} {@code float[]} arrays are materialised on the heap.
+     * At most {@code totalSample} {@code float[]} arrays are materialised on the heap. For {@code BYTE} fields the
+     * sample is instead kept as {@code byte[]} arrays and widened to float per read, so it stays a quarter of the size.
      *
      * <p>Compared with a full-scan reservoir approach, this reads only
      * {@code totalSample / totalVectors} of the data — typically hundreds of times less IO for
@@ -370,7 +382,7 @@ public final class CalibrationUtils {
      * Each segment's {@link FloatVectorValues} is opened, read at strided ordinals, then
      * immediately released; no readers are left dangling.
      */
-    public static KMeansFloatVectorValues buildSampled(FieldInfo fieldInfo, MergeState mergeState, int totalVectors, int totalSample)
+    public static FloatVectorValues buildSampled(FieldInfo fieldInfo, MergeState mergeState, int totalVectors, int totalSample)
         throws IOException {
         Objects.requireNonNull(fieldInfo, "fieldInfo");
         Objects.requireNonNull(mergeState, "mergeState");
@@ -379,26 +391,37 @@ public final class CalibrationUtils {
             return KMeansFloatVectorValues.build(List.of(), null, dim);
         }
 
-        List<float[]> result = new ArrayList<>(Math.min(totalSample, totalVectors));
+        boolean isByte = fieldInfo.getVectorEncoding() == VectorEncoding.BYTE;
+        int capacity = Math.min(totalSample, totalVectors);
+        List<byte[]> byteResult = isByte ? new ArrayList<>(capacity) : null;
+        List<float[]> floatResult = isByte ? null : new ArrayList<>(capacity);
+        int sampled = 0;
 
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
-            FloatVectorValues fvv = segmentFloatVectorValues(fieldInfo, mergeState, i);
-            if (fvv == null || fvv.size() == 0) {
+            KnnVectorValues vectors = segmentVectorValues(fieldInfo, mergeState, i);
+            if (vectors == null || vectors.size() == 0) {
                 continue;
             }
-            int segSize = fvv.size();
+            int segSize = vectors.size();
             // Proportional quota: segment contributes in proportion to its share of total vectors.
             int segQuota = Math.max(1, Math.min(segSize, (int) ((long) segSize * totalSample / totalVectors)));
             // Stride gives even coverage across the full ordinal range of this segment.
             int stride = Math.max(1, segSize / segQuota);
 
-            for (int ord = 0; ord < segSize && result.size() < totalSample; ord += stride) {
-                result.add(fvv.vectorValue(ord).clone());
+            for (int ord = 0; ord < segSize && sampled < totalSample; ord += stride) {
+                // segmentVectorValues opened the segment per the field's encoding, so these casts match isByte
+                if (isByte) {
+                    byteResult.add(((ByteVectorValues) vectors).vectorValue(ord).clone());
+                } else {
+                    floatResult.add(((FloatVectorValues) vectors).vectorValue(ord).clone());
+                }
+                sampled++;
             }
-            // fvv goes out of scope; no reference to the segment reader is retained.
         }
 
-        return KMeansFloatVectorValues.build(result, null, dim);
+        return isByte
+            ? new WidenedByteVectorValues(ByteVectorValues.fromBytes(byteResult, dim))
+            : KMeansFloatVectorValues.build(floatResult, null, dim);
     }
 
     /**

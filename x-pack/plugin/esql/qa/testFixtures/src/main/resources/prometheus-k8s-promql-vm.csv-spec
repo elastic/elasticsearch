@@ -1632,3 +1632,114 @@ result:double | cluster:keyword | pod:keyword
 264500.0      | qa              | three
 562960.0      | qa              | two
 ;
+
+// A one-to-one on(...) names every label of its result, so it carries no label container: a without over it regroups the
+// labels that remain as columns.
+without_over_one_to_one_on_match
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum without (pod) (last_over_time(network.eth0.tx[5m]) / on (cluster, pod, region) last_over_time(network.eth0.rx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster, region
+| SORT cluster;
+
+result:double | cluster:keyword | region:keyword
+3.782079      | prod            | [eu, us]
+3.028278      | qa              | null
+2.887942      | staging         | us
+;
+
+// The same where the left operand names the labels: the result takes its label columns from the label containers.
+without_over_one_to_one_on_match_of_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max without (pod) (max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) / on (cluster, pod) max without (region) (last_over_time(network.eth0.rx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+1.874214      | prod
+1.464516      | qa
+1.154639      | staging
+;
+
+// A topk without over it ranks within its label columns but the listed ones, and a without regroups the kept series.
+without_over_topk_without_over_one_to_one_on_match
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max without (pod, region) (topk without (pod, region) (1, last_over_time(network.eth0.tx[5m]) / on (cluster, pod, region) last_over_time(network.eth0.rx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+1.874214      | prod
+1.464516      | qa
+1.154639      | staging
+;
+
+// A one-to-one on(...) over raw operands pairs with an aggregate naming its labels on those label columns: neither side
+// keys the match by a label container.
+one_to_one_on_match_group_left_aggregate
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((last_over_time(network.eth0.tx[5m]) / on (cluster, pod, region) last_over_time(network.eth0.rx[5m])) + ignoring (region) group_left () max by (cluster, pod) (last_over_time(network.cost[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster, pod, region
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword | region:keyword
+2.929545      | prod            | one         | [eu, us]
+11.47832      | prod            | three       | [eu, us]
+10.749214     | prod            | two         | [eu, us]
+6.493582      | qa              | one         | null
+7.44518       | qa              | three       | null
+13.339516     | qa              | two         | null
+10.075549     | staging         | one         | us
+9.779639      | staging         | three       | us
+13.282753     | staging         | two         | us
+;
+
+// The same under default matching, the inner match pairing an aggregate naming its labels with one keeping a label container.
+one_to_one_on_match_plus_aggregate
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) / on (cluster, pod) max without (region) (last_over_time(network.eth0.rx[5m]))) + max by (cluster, pod) (last_over_time(network.cost[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster, pod
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword
+2.929545      | prod            | one
+11.47832      | prod            | three
+10.749214     | prod            | two
+6.493582      | qa              | one
+7.44518       | qa              | three
+13.339516     | qa              | two
+10.075549     | staging         | one
+9.779639      | staging         | three
+13.282753     | staging         | two
+;

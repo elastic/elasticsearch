@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 168712
-summary: Move the query log's datasets, data sources and views under esql
-type: enhancement

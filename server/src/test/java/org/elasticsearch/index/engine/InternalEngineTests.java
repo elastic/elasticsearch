@@ -548,7 +548,7 @@ public class InternalEngineTests extends EngineTestCase {
     }
 
     public void testShardFieldStatsIncludesPostingsReaderOverhead() throws Exception {
-        try (Store store = createStore(); InternalEngine engine = createEngine(store, createTempDir())) {
+        try (Store store = createStore(); Engine engine = createEngine(defaultSettings, store, createTempDir(), NoMergePolicy.INSTANCE)) {
             int numSegments = randomIntBetween(1, 3);
             for (int segment = 0; segment < numSegments; segment++) {
                 for (int doc = 0; doc < randomIntBetween(1, 5); doc++) {

@@ -112,7 +112,9 @@ public abstract class TransportBroadcastByNodeAction<
         Executor executor,
         boolean canTripCircuitBreaker
     ) {
-        // TODO replace SAME when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
+        // We use a DIRECT executor and fork manually in doExecute because we need to retain the request
+        // for longer than TransportAction.handleExecution allows when running on the node-local path with
+        // a non-DIRECT executor.
         super(actionName, canTripCircuitBreaker, transportService, actionFilters, request, EsExecutors.DIRECT_EXECUTOR_SERVICE);
 
         this.clusterService = clusterService;
@@ -245,9 +247,8 @@ public abstract class TransportBroadcastByNodeAction<
 
     @Override
     protected void doExecute(Task task, Request request, ActionListener<Response> listener) {
-        // workaround for https://github.com/elastic/elasticsearch/issues/97916 - TODO remove this when we can
         request.mustIncRef();
-        executor.execute(ActionRunnable.wrapReleasing(listener, request::decRef, l -> doExecuteForked(task, request, listener)));
+        executor.execute(ActionRunnable.wrapReleasing(listener, request::decRef, l -> doExecuteForked(task, request, l)));
     }
 
     private void doExecuteForked(Task task, Request request, ActionListener<Response> listener) {

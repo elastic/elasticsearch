@@ -36,6 +36,7 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
@@ -839,23 +840,34 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         });
     }
 
-    public void testFuzzySearchResultsVersusKeywordField() throws IOException {
-        List<Integer> alphabet = List.of((int) 'a', (int) 'b', (int) 'c', (int) 'd');
+    /**
+     * Queries are an indexed value with two adjacent characters swapped, so the value is within one edit when transpositions are
+     * allowed. A wide alphabet keeps the ngrams that a swap breaks from matching by chance elsewhere in the value, which would
+     * hide a swap that breaks two of the ngrams the approximation requires.
+     */
+    public void testFuzzyTranspositionsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = "abcdefghijkl".codePoints().boxed().toList();
         List<String> values = new ArrayList<>();
-        for (int i = 0; i < 200; i++) {
-            values.add(randomString(alphabet, between(1, 12)));
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(4, 12)));
         }
         withIndex(values, randomBoolean(), (searcher, wc) -> {
             MappedFieldType kw = keywordFieldType.fieldType();
             for (int i = 0; i < 100; i++) {
-                String text = randomFrom(values);
-                Fuzziness fuzziness = randomFrom(Fuzziness.ONE, Fuzziness.TWO, Fuzziness.AUTO);
-                int prefixLength = between(0, Math.min(2, text.length()));
-                boolean transpositions = randomBoolean();
+                String value = randomFrom(values);
+                int prefixLength = between(0, 2);
+                int swapAt = between(prefixLength, value.length() - 2);
+                char[] chars = value.toCharArray();
+                char swapped = chars[swapAt];
+                chars[swapAt] = chars[swapAt + 1];
+                chars[swapAt + 1] = swapped;
+                String query = new String(chars);
+                // Keep the keyword field from stopping at its maximum number of expansions, which the wildcard field does not have
+                MultiTermQuery.RewriteMethod rewrite = MultiTermQuery.CONSTANT_SCORE_REWRITE;
                 assertSameHits(
                     searcher,
-                    kw.fuzzyQuery(text, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT),
-                    wc.fuzzyQuery(text, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT)
+                    kw.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
+                    wc.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
                 );
             }
         });
@@ -1589,7 +1601,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             return randomValue;
         }
 
-        if (randomValue.length() > prefixLength) {
+        // A transposition of two adjacent characters is one edit, but it changes two ngrams when they are on the boundary of two
+        if (randomValue.length() - prefixLength >= 2 && randomBoolean()) {
+            int swapAt = randomIntBetween(prefixLength, randomValue.length() - 2);
+            char[] chars = randomValue.toCharArray();
+            char swapped = chars[swapAt];
+            chars[swapAt] = chars[swapAt + 1];
+            chars[swapAt + 1] = swapped;
+            randomValue = new String(chars);
+            edits--;
+        }
+
+        if (edits > 0 && randomValue.length() > prefixLength) {
             randomValue = randomValue.substring(0, prefixLength) + "C" + randomValue.substring(prefixLength);
             edits--;
         }

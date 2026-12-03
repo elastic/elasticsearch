@@ -55,14 +55,7 @@ public final class IntoDestinationMapping {
         FLATTENED;
 
         static Dynamic parse(Object value) {
-            return switch (value.toString().toLowerCase(Locale.ROOT)) {
-                case "true" -> TRUE;
-                case "false" -> FALSE;
-                case "strict" -> STRICT;
-                case "runtime" -> RUNTIME;
-                case "flattened" -> FLATTENED;
-                default -> throw new IllegalArgumentException("unknown dynamic setting [" + value + "]");
-            };
+            return valueOf(value.toString().toUpperCase(Locale.ROOT));
         }
     }
 
@@ -198,8 +191,13 @@ public final class IntoDestinationMapping {
         return fromMapping(source, dataStream);
     }
 
-    private static boolean isFalse(Object setting) {
+    /** Whether a mapping parameter says {@code false}, as either a boolean or a string, which the mapper accepts alike. */
+    static boolean isExplicitlyFalse(Object setting) {
         return Boolean.FALSE.equals(setting) || "false".equals(setting);
+    }
+
+    static boolean isExplicitlyTrue(Object setting) {
+        return Boolean.TRUE.equals(setting) || "true".equals(setting);
     }
 
     /** Flattens a mapping into the collections of an {@link IntoDestinationMapping}. */
@@ -214,8 +212,8 @@ public final class IntoDestinationMapping {
             Object dynamicSetting = object.get("dynamic");
             ObjectInfo info = new ObjectInfo(
                 dynamicSetting == null ? enclosing.dynamic() : Dynamic.parse(dynamicSetting),
-                enclosing.enabled() && isFalse(object.get("enabled")) == false,
-                enclosing.subobjects() && isFalse(object.get("subobjects")) == false && passthrough == false
+                enclosing.enabled() && isExplicitlyFalse(object.get("enabled")) == false,
+                enclosing.subobjects() && isExplicitlyFalse(object.get("subobjects")) == false && passthrough == false
             );
             objects.put(path, info);
             if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {

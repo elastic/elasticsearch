@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.MappedField;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck.Compatibility;
 import org.elasticsearch.xpack.esql.into.IntoMappingCheck.Outcome;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -53,6 +54,11 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 public class IntoMappingCheckTests extends ESTestCase {
+
+    public void testACastIsGivenExactlyForALossyOutcome() {
+        expectThrows(IllegalArgumentException.class, () -> new Compatibility(Outcome.OK, "TO_LONG"));
+        expectThrows(IllegalArgumentException.class, () -> new Compatibility(Outcome.LOSSY, null));
+    }
 
     public void testLossyPairsNameTheirCast() {
         assertLossy(DOUBLE, "long", "TO_LONG");

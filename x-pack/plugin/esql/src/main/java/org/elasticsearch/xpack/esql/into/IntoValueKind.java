@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  */
 public enum IntoValueKind {
     LONG,
-    /** A JSON long that fits 32 bits. */
     INT,
     DOUBLE,
     /** An array of JSON doubles, one per dimension. */
@@ -27,13 +26,11 @@ public enum IntoValueKind {
     BOOLEAN,
     /** A JSON long holding a non-negative value. */
     UNSIGNED_LONG,
-    /** A JSON string holding the column's value as is. */
     KEYWORD,
     SOURCE,
     /** A JSON string holding the column's value formatted the way the ES|QL response formats it. */
     STRINGIFIED;
 
-    /** The kind a column of {@code type} is written as. Throws for a type {@code INTO} cannot write. */
     public static IntoValueKind of(DataType type) {
         IntoValueKind kind = forType(type);
         if (kind == null) {
@@ -42,7 +39,7 @@ public enum IntoValueKind {
         return kind;
     }
 
-    /** The kind a column of {@code type} is written as, or {@code null} for a type {@code INTO} cannot write. */
+    /** The kind {@code type} is written as, or {@code null} if {@code INTO} cannot write it. */
     @Nullable
     public static IntoValueKind forType(DataType type) {
         return switch (type) {

@@ -195,7 +195,10 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         // The child must expose the labels the derivation reads, on top of whatever the enclosing translation requires, and
         // every label of raw series too: a table of the required labels alone holds one row for all the series sharing them,
         // which loses the ones with equal samples, where the label container keeps a row per series.
-        TranslationSchema childRequired = union(context.required(), finite(sourceLabels()));
+        TranslationSchema childRequired = union(
+            context.required(),
+            finite(sourceLabels().stream().filter(label -> namesLabel(context, label)).toList())
+        );
         boolean concrete = child().output().stream().noneMatch(a -> MetadataAttribute.isTimeSeriesAttributeName(a.name()));
         String name = TranslationContext.mapFinite(destination());
         // The destination may name a label the series hold: one the child outputs, a relabel below included, or a stored one.
@@ -322,13 +325,31 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
     }
 
     /**
+     * Whether {@code label} names a label the operand may hold. With the label container functions the name of a column the
+     * command keeps for itself - the step, the value, the label container, a key derived from it - names a label only where
+     * the operand outputs one or the source stores one: otherwise no series holds it, and reading the column in its place
+     * would hand out the step, the sample or the container as a label value.
+     */
+    private boolean namesLabel(TranslationContext context, String label) {
+        PromqlCommand cmd = context.cmd();
+        boolean column = label.equals(cmd.stepColumnName()) || label.equals(cmd.valueColumnName()) || TranslationContext.isReserved(label);
+        if (context.enableTsMetaFunctions() == false || column == false) {
+            return true;
+        }
+        return cmd.storesLabel(label)
+            || child().output()
+                .stream()
+                .anyMatch(a -> MetadataAttribute.isTimeSeriesAttribute(a) == false && TranslationContext.mapFinite(a).equals(label));
+    }
+
+    /**
      * The value of a source label as a non-null string: {@code COALESCE(ToString(label), "")}, or {@code ""} if the
      * table does not carry the label. The lookup reads the table's plan, so it sees stored labels only: a destination an
      * enclosing {@code by(dst)} requires is a name in the schema, never a column here, and cannot resolve to itself. A
      * metric name a node below dropped reads as absent, whether the source stores it or a relabel below wrote it.
      */
     private Expression sourceLabelValue(TranslationContext context, Source source, IntermediateResult table, String labelName) {
-        Attribute label = context.carrier(table, labelName);
+        Attribute label = namesLabel(context, labelName) ? context.carrier(table, labelName) : null;
         if (label == null) {
             return Literal.keyword(source, "");
         }

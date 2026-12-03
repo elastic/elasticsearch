@@ -1256,6 +1256,13 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && LabelMatcher.NAME.equals(PromqlLabels.labelName(f)));
     }
 
+    /** Whether the source stores a label named {@code label} as a dimension. */
+    public boolean storesLabel(String label) {
+        return child().output()
+            .stream()
+            .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && label.equals(PromqlLabels.labelName(f)));
+    }
+
     /** Whether a relabel of the query writes a metric name, which its series then hold like one the source stores. */
     public boolean writesMetricName() {
         return promqlPlan().anyMatch(

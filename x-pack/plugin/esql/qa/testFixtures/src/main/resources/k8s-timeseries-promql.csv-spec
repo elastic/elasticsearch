@@ -4971,3 +4971,35 @@ result:double | step:datetime            | dst:keyword
 908.0         | 2024-05-10T00:10:00.000Z | /two
 1709.0        | 2024-05-10T00:20:00.000Z | /two
 ;
+
+// A source named like a column the command keeps for itself - the step, the value, the label container - is a label no
+// series holds: it reads as the empty string, not as that column.
+label_join_reads_built_in_column_names_as_absent_labels
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(label_join(network.eth0.tx{cluster="qa"}, "x", "/", "step", "result", "_timeseries", "pod"))
+| KEEP result, step, x
+| SORT x, step;
+
+result:double | step:datetime            | x:keyword
+506.0         | 2024-05-10T00:10:00.000Z | ///one
+1248.0        | 2024-05-10T00:20:00.000Z | ///one
+500.0         | 2024-05-10T00:10:00.000Z | ///three
+1200.0        | 2024-05-10T00:20:00.000Z | ///three
+908.0         | 2024-05-10T00:10:00.000Z | ///two
+1709.0        | 2024-05-10T00:20:00.000Z | ///two
+;
+
+label_replace_sum_by_label_read_from_built_in_column_name
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (x) (label_replace(network.eth0.tx{cluster="qa"}, "x", "s-$1", "step", "(.*)")))
+| KEEP result, step, x
+| SORT step;
+
+result:double | step:datetime            | x:keyword
+1914.0        | 2024-05-10T00:10:00.000Z | s-
+4157.0        | 2024-05-10T00:20:00.000Z | s-
+;

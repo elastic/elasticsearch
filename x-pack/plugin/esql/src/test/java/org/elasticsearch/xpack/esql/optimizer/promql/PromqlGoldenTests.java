@@ -240,4 +240,21 @@ public class PromqlGoldenTests extends GoldenTestCase {
             .expectationChangesAt(ENABLE_TSMETADATA_FN)
             .run();
     }
+
+    // A source named like the step column, which no label is named like: without the label container functions the relabel
+    // reads the column, with them the label is absent and reads as the empty string.
+    public void testLabelReplaceReadsStepColumnNameAsAbsentLabel() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
+        assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
+        builder("""
+            PROMQL index=k8s step=1h result=(
+              sum by (tier) (label_replace(network.bytes_in, "tier", "s-$1", "step", "(.*)"))
+            )""").stages(EnumSet.of(Stage.ANALYSIS, Stage.LOGICAL_OPTIMIZATION))
+            .expectationChangesAt(DIMENSION_VALUES)
+            .expectationChangesAt(ESQL_SUM_LONG_OVERFLOW_FIX)
+            .expectationChangesAt(PACK_DIMS_AGG)
+            .expectationChangesAt(ENABLE_TSMETADATA_FN)
+            .run();
+    }
 }

@@ -302,6 +302,17 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         check(ndjson, field("only_first", DataType.INTEGER, true), field("a", DataType.INTEGER, true));
     }
 
+    /**
+     * Jackson rejects a stray character while skipping whitespace, before it records where the next token starts. That
+     * line belongs to the next record, so the good record before it keeps its columns.
+     */
+    public void testStrayCharacterOnNextLineKeepsPrecedingRecord() throws IOException {
+        for (String stray : List.of("/ bad", "\u0001 bad")) {
+            String ndjson = "{\"only_first\":1}\n" + stray + "\n{\"a\":3}\n";
+            check(ndjson, field("only_first", DataType.INTEGER, true), field("a", DataType.INTEGER, true));
+        }
+    }
+
     /** A rejected record adds nothing to the types of the columns it shares with the good records. */
     public void testMisFramedLineDoesNotWidenExistingColumn() throws IOException {
         String ndjson = "{\"a\":1}\n{\"a\":\"x\"}{\"b\":2}\n{\"a\":3}\n";

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.ndjson;
 
+import com.fasterxml.jackson.core.JsonLocation;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
@@ -217,8 +218,12 @@ public class NdJsonSchemaInferrer {
             }
         } catch (JsonParseException | StreamConstraintsException e) {
             // Malformed content right after the record. On its line it is trailing content; on a later line it is the
-            // next record's own failure. Not the exception's location: an over-long number carries none.
-            if (parser.getTokenLocation().getLineNr() == endLine) {
+            // next record's own failure. The exception's location is the better witness: Jackson fails before it
+            // records a token start when it rejects a stray character while skipping whitespace. An over-long number
+            // carries no location, and its token start is already set.
+            JsonLocation failedAt = e.getLocation();
+            int failedLine = failedAt != null ? failedAt.getLineNr() : parser.getTokenLocation().getLineNr();
+            if (failedLine == endLine) {
                 return Framing.SHARES_LINE;
             }
             junkAfterRecord = true;

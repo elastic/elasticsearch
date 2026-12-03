@@ -1278,6 +1278,8 @@ public class ComputeService {
             for (Map.Entry<String, EsqlExecutionInfo.Cluster> entry : execInfo.clusterInfo.entrySet()) {
                 initialClusterStatuses.put(entry.getKey(), entry.getValue().getStatus());
             }
+            execInfo.clearClustersReturningEvents();
+            execInfo.capturePlanningClusterStatuses(initialClusterStatuses);
         } catch (Exception e) {
             listener.onFailure(e);
             return;
@@ -1944,7 +1946,7 @@ public class ComputeService {
 
     // For queries like: FROM logs* | LIMIT 0 (including cross-cluster LIMIT 0 queries).
     // Merge leaves share one EsqlExecutionInfo; only the root (or a standalone plan) should stop query timers.
-    private static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
+    static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
         if (finalizeQuery) {
             execInfo.markEndQuery();
         }
@@ -1959,9 +1961,26 @@ public class ComputeService {
                     } else if (v.getTook() == null) {
                         builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
                     }
-                    if (v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
-                        boolean failed = zeroIfNull(v.getFailedShards()) > 0 || v.getFailures().isEmpty() == false;
-                        builder.setStatus(failed ? EsqlExecutionInfo.Cluster.Status.PARTIAL : EsqlExecutionInfo.Cluster.Status.SUCCESSFUL);
+                    // Merge branches leave RUNNING clusters to the merge root, which settles them after every branch reported.
+                    if (finalizeQuery && v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        builder.setStatus(EsqlCCSUtils.completedStatus(v));
+                    }
+                    return builder.build();
+                });
+            }
+        }
+    }
+
+    static void settleRunningClustersAfterMerge(EsqlExecutionInfo execInfo) {
+        if ((execInfo.isCrossClusterSearch() || execInfo.includeExecutionMetadata() == ALWAYS) && execInfo.isMainPlan()) {
+            for (String clusterAlias : execInfo.clusterAliases()) {
+                execInfo.swapCluster(clusterAlias, (k, v) -> {
+                    if (v.getStatus() != EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        return v;
+                    }
+                    var builder = new EsqlExecutionInfo.Cluster.Builder(v).setStatus(EsqlCCSUtils.completedStatus(v));
+                    if (v.getTook() == null) {
+                        builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
                     }
                     return builder.build();
                 });
@@ -2063,16 +2082,23 @@ public class ComputeService {
         boolean receivedResults,
         Exception e
     ) {
+        markClusterAfterRuntimeBranchFailure(executionInfo, clusterAlias, receivedResults, List.of(new ShardSearchFailure(e)));
+    }
+
+    public static void markClusterAfterRuntimeBranchFailure(
+        EsqlExecutionInfo executionInfo,
+        String clusterAlias,
+        boolean receivedResults,
+        List<ShardSearchFailure> failures
+    ) {
         executionInfo.swapCluster(clusterAlias, (k, v) -> {
             var builder = new EsqlExecutionInfo.Cluster.Builder(v).setTook(executionInfo.queryProfile().total().timeSinceStarted())
                 .setTotalShards(zeroIfNull(v.getTotalShards()))
                 .setSuccessfulShards(zeroIfNull(v.getSuccessfulShards()))
                 .setSkippedShards(zeroIfNull(v.getSkippedShards()))
-                .setFailedShards(zeroIfNull(v.getFailedShards()));
-            if (e != null) {
-                builder.addFailures(List.of(new ShardSearchFailure(e)));
-            }
-            applyClusterStatusAfterBranch(builder, v, true, receivedResults);
+                .setFailedShards(zeroIfNull(v.getFailedShards()))
+                .addFailures(failures);
+            applyClusterStatusAfterBranch(builder, v, true, receivedResults || executionInfo.clusterReturnedEvents(clusterAlias));
             return builder.build();
         });
     }

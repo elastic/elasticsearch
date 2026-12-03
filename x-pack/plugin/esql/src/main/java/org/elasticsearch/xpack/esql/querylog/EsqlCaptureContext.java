@@ -94,7 +94,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     }
 
     public Optional<ShardInfo> shardInfo() {
-        return Optional.ofNullable(response).map(EsqlQueryResponse::getExecutionInfo).map(EsqlCaptureContext::getShardInfo);
+        return executionInfo().map(EsqlCaptureContext::getShardInfo);
     }
 
     static ShardInfo getShardInfo(EsqlExecutionInfo info) {
@@ -251,14 +251,12 @@ public class EsqlCaptureContext extends QueryCaptureContext {
 
     @Override
     public Map<String, String> getClusters() {
-        if (response == null) {
-            return Map.of();
-        }
-        return response.getExecutionInfo()
-            .getClusters()
-            .entrySet()
-            .stream()
-            .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getStatus().toString()));
+        return executionInfo().map(
+            info -> info.getClusters()
+                .entrySet()
+                .stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getStatus().toString()))
+        ).orElse(Map.of());
     }
 
     @Override

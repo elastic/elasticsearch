@@ -13,9 +13,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
 
-import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 
 /**
  * {@link EsqlCaptureContext} for streaming queries ({@code POST /_query/stream}), which never build an
@@ -50,19 +48,6 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     @Override
     public int getResultCount() {
         return Math.clamp(publisher.rowsPublished(), 0, Integer.MAX_VALUE);
-    }
-
-    @Override
-    public Map<String, String> getClusters() {
-        return executionInfo.getClusters()
-            .entrySet()
-            .stream()
-            .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getStatus().toString()));
-    }
-
-    @Override
-    public Optional<ShardInfo> shardInfo() {
-        return Optional.of(EsqlCaptureContext.getShardInfo(executionInfo));
     }
 
     @Override

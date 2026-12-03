@@ -641,11 +641,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     if (containerFunctions
                         && ((binaryOperator.match().filter() == VectorMatch.Filter.ON
                             && binaryOperator.match().filterLabels().contains(LabelMatcher.NAME))
-                            || binaryOperator.match().groupingLabels().contains(LabelMatcher.NAME))) {
+                            || binaryOperator.match().groupingLabels().contains(LabelMatcher.NAME))
+                        && (mayCarryMetricName(binaryOperator.left()) || mayCarryMetricName(binaryOperator.right()))) {
                         // A series whose metric is a field stores no __name__ and reads it as absent, so on(__name__) would
                         // match the series of different metrics, which Prometheus keeps apart. Which series store it is
-                        // known only from the data, so it is rejected for all. Without the label container functions
-                        // operands name their labels and match on those columns, as they did before them.
+                        // known only from the data, so it is rejected wherever an operand may carry a name. Between
+                        // operands that carry none it is absent on both sides in Prometheus too: listing it changes neither
+                        // the series that match nor the labels copied. Without the label container functions operands
+                        // name their labels and match on those columns, as they did before them.
                         // TODO: Match on __name__ once the metric name is a dimension value.
                         // https://github.com/elastic/elasticsearch/issues/146989
                         failures.add(fail(lp, "matching on __name__ is not supported at this time [{}]", lp.sourceText()));
@@ -1093,6 +1096,33 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     private static boolean hasConcreteLabels(LogicalPlan plan) {
         return plan.output().stream().noneMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
+    }
+
+    /**
+     * Whether a series of {@code operand} may carry a metric name, as far as the plan tells. Labels that stay packed in a
+     * label container hold the name wherever the source stores it. An operand naming all its labels carries a name only where
+     * one of its nodes names {@code __name__}: an aggregate grouping by it, a relabel or a {@code count_values} writing it, a
+     * match keeping or copying it. Whatever stands above such a node may pass the name on, so every node of the operand
+     * counts.
+     */
+    private static boolean mayCarryMetricName(LogicalPlan operand) {
+        return hasConcreteLabels(operand) == false || operand.anyMatch(PromqlCommand::namesMetricName);
+    }
+
+    /**
+     * Whether {@code node} names {@code __name__} among the labels of its result. An aggregate grouping {@code by (__name__)}
+     * does whether or not the source maps the label: where the metric is a field the grouping reads no name and leaves it out
+     * of its output, while Prometheus groups by the name every series has.
+     */
+    private static boolean namesMetricName(LogicalPlan node) {
+        List<Attribute> labels = new ArrayList<>(node.output());
+        if (node instanceof AcrossSeriesAggregate aggregate && aggregate.grouping() == AcrossSeriesAggregate.Grouping.BY) {
+            labels.addAll(aggregate.groupings());
+        }
+        if (node instanceof CountValuesAggregate countValues) {
+            labels.add(countValues.valueLabel());
+        }
+        return labels.stream().anyMatch(label -> LabelMatcher.NAME.equals(PromqlLabels.labelName(label)));
     }
 
     /**

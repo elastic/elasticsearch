@@ -273,6 +273,26 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         }
     }
 
+    /**
+     * As {@link #doubleField(String, double, boolean, byte[], int, int)}, for a value that has no token because it was
+     * not parsed, and so is spelled as {@code Double.toString} renders it. Not for raw text mode, which passes the token on.
+     */
+    void doubleField(String fieldName, double value, boolean fitsFloat) {
+        assert rawTextMode == false : "raw text mode needs the text of the value";
+        if (kvDepth > 0) {
+            if (fitsFloat) {
+                kvWriter.writeFloatField(fieldName, (float) value);
+            } else {
+                kvWriter.writeDoubleField(fieldName, value);
+            }
+            return;
+        }
+        int colIdx = row.doubleField(fieldName, value);
+        if (firePathSink) {
+            sink.onDoublePrimitive(colIdx, backend.columnPath(colIdx), fitsFloat ? SourceValueType.FLOAT : SourceValueType.DOUBLE, value);
+        }
+    }
+
     @Override
     public void booleanField(String fieldName, boolean value, byte[] srcBuf, int srcOff, int srcLen) {
         if (kvDepth > 0) {

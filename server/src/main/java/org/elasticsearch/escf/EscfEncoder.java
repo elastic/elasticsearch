@@ -27,13 +27,12 @@ import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceBatchEncoder;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.transport.BytesRefRecycler;
-import org.elasticsearch.xcontent.DeprecationHandler;
-import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xcontent.support.MapXContentParser;
 
 import java.io.IOException;
 import java.util.List;
@@ -217,33 +216,50 @@ public final class EscfEncoder implements SourceBatchEncoder {
         row.finishRow();
     }
 
-    public void parseToScratch(Map<String, Object> source) throws IOException {
-        parseToScratch(source, LeafSink.NO_OP);
+    public void encodeToScratch(Map<String, Object> source) throws IOException {
+        encodeToScratch(source, LeafSink.NO_OP);
     }
 
     /**
-     * Parses a pre-decoded map document into the encoder's scratch buffers. The SIMD path is not
-     * applicable here; the map is walked directly via {@link MapXContentParser}.
+     * Encodes a document held as a map, as an ingest pipeline leaves it, into the encoder's scratch buffers.
      *
-     * <p>Because map keys are inherently unique, duplicate-key handling is not needed and
-     * {@link MapXContentParser#allowDuplicateKeys} is not called. In raw-text mode, numeric and
-     * boolean leaf bytes are the Java {@link Object#toString()} representation of the value rather
-     * than the original source bytes.
+     * <p>The row is the one that serializing the map to JSON and parsing the bytes builds, which is what the caller would
+     * otherwise do, without the bytes: {@link EscfMapWalker} reports the map to the handler that the direct walk of JSON
+     * reports to. A map that it does not walk, because of a value of a type that it does not know, is serialized and
+     * parsed instead, so this accepts what serializing accepts and fails where it fails.
+     *
+     * <p>In raw-text mode, the text of a number or a boolean is how Java renders the value, there being no source bytes.
+     *
+     * <p>The map must not contain itself, which is not checked.
      */
-    public void parseToScratch(Map<String, Object> source, LeafSink sink) throws IOException {
-        EscfRowBuffer row = backend.beginRow();
-        try (
-            XContentParser parser = new MapXContentParser(
-                NamedXContentRegistry.EMPTY,
-                DeprecationHandler.IGNORE_DEPRECATIONS,
-                source,
-                XContentType.JSON
-            )
-        ) {
-            parser.nextToken(); // START_OBJECT
-            flattenObject(row, parser, parser.nextToken(), sink, rootPath());
+    public void encodeToScratch(Map<String, Object> source, LeafSink sink) throws IOException {
+        final boolean rawTextMode = sink != LeafSink.NO_OP && sink.passRawText();
+        try {
+            EscfRowBuffer row = backend.beginRow();
+            EscfDocumentHandler handler = new EscfDocumentHandler(
+                row,
+                backend,
+                sink,
+                rawTextMode,
+                floatElementPaths,
+                floatArrayColumns,
+                doubleBuffer,
+                arrayAccumulators
+            );
+            EscfMapWalker.walk(source, handler, rawTextMode);
+            row.finishRow();
+            return;
+        } catch (EscfMapWalker.UnsupportedValueException | JsonParsingException e) {
+            // As when the direct walk of bytes fails: the next beginRow() discards what was written of the row, and
+            // the leaves that the sink was told of are reported again.
+            sink.reset();
+            arrayAccumulators.clear();
+            logger.debug("Map walk failed, falling back to serializing the map: [{}]", e.getMessage());
         }
-        row.finishRow();
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.map(source, false);
+            parseToScratch(BytesReference.bytes(builder), XContentType.JSON, sink);
+        }
     }
 
     /**

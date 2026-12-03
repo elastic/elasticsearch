@@ -229,6 +229,30 @@ result:double | step:datetime
 1.715301648E9 | 2024-05-10T00:20:00.000Z
 ;
 
+// vector(1) has one element without labels, which matches no series that has labels.
+instant_binary_constant_vector_matches_on_labels
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(network.eth0.tx + vector(1))
+| KEEP result, step;
+
+result:double | step:datetime
+;
+
+// Beside a vector without labels it matches: the 5 series of qa and staging sum to 6673.
+instant_binary_constant_vector_beside_no_labels
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(sum(network.eth0.tx{cluster!="prod"}) + vector(1));
+
+result:double | step:datetime
+6674.0        | 2024-05-10T00:20:00.000Z
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

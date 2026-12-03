@@ -497,12 +497,56 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             2
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
-        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
+        assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
             greaterThan(bytes.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG))
         );
+    }
+
+    public void testTheMembershipFilterSettingWritesFiltersAndKeepsTermQueriesExact() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        // Several chunks of the default size, none of them in order.
+        final List<String> values = new ArrayList<>();
+        for (int doc = 0; doc < 40_000; doc++) {
+            values.add("k-" + Long.toHexString(randomLong()) + "-" + doc);
+        }
+        final Map<Boolean, Long> bytes = new LinkedHashMap<>();
+        for (boolean filtered : new boolean[] { false, true }) {
+            final String index = INDEX + "-filtered-" + filtered;
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                );
+            settings.put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(), filtered);
+            indicesAdmin().prepareCreate(index).setSettings(settings.put("index.compound_format", false)).setMapping("""
+                {
+                  "properties": {
+                    "kw": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } }
+                  }
+                }""").get();
+            for (int from = 0; from < values.size(); from += 10_000) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                for (int doc = from; doc < from + 10_000; doc++) {
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource("kw", values.get(doc)));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertKeywordFieldUsesColumnarFormat(index);
+            for (int i = 0; i < 10; i++) {
+                assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", randomFrom(values))), 1);
+            }
+            assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", "k-absent")), 0);
+            bytes.put(filtered, skipIndexBytes(index));
+        }
+        assertThat("filters sit in the skip index: " + bytes, bytes.get(true), greaterThan(bytes.get(false) + 10_000));
     }
 
     private int columnarFormatVersion(String index) throws IOException {

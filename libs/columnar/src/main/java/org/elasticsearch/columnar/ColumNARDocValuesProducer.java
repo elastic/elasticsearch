@@ -31,11 +31,13 @@ import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
+import org.elasticsearch.columnar.string.MembershipFilterRegion;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -46,7 +48,7 @@ import java.util.Map;
  * ({@link #getBinary}). Fields are framed generically ({@code fieldNumber}, {@link ColumnarFieldType} id,
  * string framing, metadata), so a new column type slots in by extending the read dispatch here.
  */
-final class ColumNARDocValuesProducer extends DocValuesProducer {
+final class ColumNARDocValuesProducer extends DocValuesProducer implements DocValuesDiskUsage {
 
     private final int maxDoc;
     private final IndexInput data;
@@ -238,6 +240,20 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
         return new UnsupportedOperationException(
             "ColumNAR is a binary doc-values format and does not serve " + shape + " doc values; read the column at getBinary"
         );
+    }
+
+    /** Sizes are not kept per column, so a scan of the values reports them; only the filters are told apart. */
+    @Override
+    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
+        return false;
+    }
+
+    @Override
+    public long bloomFilterBytes(FieldInfo field) throws IOException {
+        final Column column = columns.get(field.number);
+        return column != null && column.metadata() instanceof StringColumnMetadata string
+            ? MembershipFilterRegion.bytes(string, skipIndex)
+            : 0L;
     }
 
     @Override

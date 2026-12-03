@@ -67,10 +67,20 @@ import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.index.codec.Elasticsearch96Codec;
 import org.elasticsearch.index.codec.bloomfilter.ES94BloomFilterDocValuesFormat;
 import org.elasticsearch.index.codec.bwc.Elasticsearch93Lucene104Codec;
 import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
@@ -503,6 +513,62 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             assertThat(tsdbSkipperBytes, greaterThan(0L));
             assertUnattributedBytes(formatFileBytes(dir, tsdbFormat, "dvd", "dvm"), tsdbDocValuesBytes);
             assertUnattributedBytes(formatFileBytes(dir, tsdbFormat, "dvs"), tsdbSkipperBytes);
+        }
+    }
+
+    /** The Bloom filters of a ColumNAR column sit in a file a scan of its values never reads, so they are reported on their own. */
+    public void testColumnarMembershipFiltersAreReportedAsBloomFilterBytes() throws Exception {
+        final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
+        final StringColumnOptions.Sizes sizes = new StringColumnOptions.Sizes(
+            defaults.valuesPerBlock(),
+            new ChunkBounds(4096, 256),
+            defaults.escapeChunks(),
+            defaults.packedOrdinalBlockSize(),
+            defaults.compressedOrdinalBlockSize(),
+            defaults.escapeRankBlockSize(),
+            defaults.slotCountsBlockSize(),
+            defaults.lengthBlockSize()
+        );
+        final String filtered = "filtered";
+        final String unfiltered = "unfiltered";
+        final StringColumnOptions plain = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
+            .withSizes(sizes);
+        final DocValuesFormat columnar = new ColumNARDocValuesFormat(
+            (field, type) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            (field, type) -> field.equals(filtered) ? plain.withMembershipFilter(10) : plain,
+            FormatVersion.CURRENT
+        );
+        final Codec codec = new Elasticsearch96Codec() {
+            @Override
+            public DocValuesFormat getDocValuesFormatForField(String field) {
+                return columnar;
+            }
+        };
+        final FieldType type = new FieldType();
+        type.setDocValuesType(DocValuesType.BINARY);
+        type.freeze();
+        try (Directory dir = createNewDirectory()) {
+            final IndexWriterConfig config = new IndexWriterConfig().setCommitOnClose(true).setUseCompoundFile(false).setCodec(codec);
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int i = between(3000, 6000); i > 0; i--) {
+                    final Document doc = new Document();
+                    final BytesRef payload = BytesRef.deepCopyOf(
+                        new StringBinaryPayload.Builder().encode(List.of(new BytesRef(randomAlphaOfLength(16))))
+                    );
+                    doc.add(new Field(filtered, payload, type));
+                    doc.add(new Field(unfiltered, payload, type));
+                    writer.addDocument(doc);
+                }
+            }
+            final IndexDiskUsageStats stats = IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(dir), () -> {});
+            final long skipIndexBytes = formatFileBytes(dir, columnar, "cns");
+            final long reported = stats.getFields().get(filtered).getBloomFilterBytes();
+            assertThat(reported, greaterThan(0L));
+            assertThat(reported, lessThanOrEqualTo(skipIndexBytes));
+            assertEquals(0L, stats.getFields().get(unfiltered).getBloomFilterBytes());
+            assertThat(stats.getFields().get(filtered).getDocValuesBytes(), greaterThan(0L));
         }
     }
 

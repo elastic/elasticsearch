@@ -39,6 +39,7 @@ interface PlainSkipKind {
     static PlainSkipKind forId(byte id) {
         return switch (id) {
             case SortedSeparatorsSkip.ID -> SortedSeparatorsSkip.INSTANCE;
+            case BloomSkip.ID -> BloomSkip.INSTANCE;
             default -> throw new IllegalArgumentException("unknown plain skip kind [" + id + "]");
         };
     }

@@ -22,7 +22,8 @@ record PlainWritePlan(boolean capturesBounds, boolean streamsValues, boolean che
      * Returns the plan for a column, given its options and what its cursor offers.
      * At most one of {@code capturesBounds}, {@code streamsValues} and {@code checksOrder} is true.
      *
-     * @param skipIndexRequested      whether the column's options ask for a skip region
+     * @param skipIndexRequested      whether the column's options ask for a skip region of bounds or of filters. Each
+     *                                needs every value, so it rules out copying bytes without reading them
      * @param skipIndexOutputAvailable whether the caller gave an output to write the region to
      * @param inputsStream             whether the cursor can hand over values without a caller holding them, and report
      *                                 which ones repeat the value before

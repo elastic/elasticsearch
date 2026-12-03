@@ -41,4 +41,12 @@ public interface DocValuesDiskUsage {
      * @return {@code false}, without calling the visitor, if this producer cannot report the size of {@code field}
      */
     boolean visitDiskUsage(FieldInfo field, Visitor visitor) throws IOException;
+
+    /**
+     * Bytes of Bloom filters that the doc values of {@code field} keep in a file a scan of the values does not read, which
+     * {@link #visitDiskUsage} does not report when it returns {@code false}. Zero when there are none.
+     */
+    default long bloomFilterBytes(FieldInfo field) throws IOException {
+        return 0L;
+    }
 }

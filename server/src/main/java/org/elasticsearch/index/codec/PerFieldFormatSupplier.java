@@ -478,9 +478,11 @@ public class PerFieldFormatSupplier {
                     "field [" + field + "] is written as a ColumNAR string column but its mapper has no string options"
                 );
             }
-            final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
+            final StringColumnOptions options = indexSettings.getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
-                : fieldOptions;
+                : fieldOptions.withMembershipFilter(indexSettings.columnarMembershipFilterBitsPerValue());
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

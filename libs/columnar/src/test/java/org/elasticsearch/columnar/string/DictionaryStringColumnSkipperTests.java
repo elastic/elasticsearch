@@ -27,6 +27,7 @@ import java.util.NavigableSet;
 import java.util.TreeSet;
 import java.util.function.Predicate;
 
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
@@ -55,6 +56,84 @@ public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
             assertTrue(((StringColumnMetadata.Dictionary) metadata).hasEscapes());
             assertNull(skipperOf(metadata));
         });
+    }
+
+    public void testAColumnWithEscapesKeepsItsIndexWhenItFiltersTheEscapes() throws IOException {
+        final int count = INTERVAL * between(8, 12);
+        final BytesRef[][] docSlots = randomBoolean() ? clustered(count, 2, between(20, 80)) : shuffled(count, between(20, 80));
+        withColumn(withEscapes(docSlots, 700), filtering(between(4, 32)), (metadata, reader) -> {
+            final StringColumnMetadata.Dictionary dictionary = (StringColumnMetadata.Dictionary) metadata;
+            assertTrue(dictionary.hasEscapes());
+            assertNotNull(skipperOf(metadata));
+            assertNotNull(dictionary.escapeFilters());
+            assertThat(dictionary.escapeFilters().entryCount(), greaterThan(0));
+        });
+    }
+
+    public void testAColumnWithoutEscapesWritesNoEscapeFilters() throws IOException {
+        final int count = INTERVAL * between(8, 12);
+        withColumn(shuffled(count, between(20, 80)), filtering(10), (metadata, reader) -> {
+            assertFalse(((StringColumnMetadata.Dictionary) metadata).hasEscapes());
+            assertNotNull(skipperOf(metadata));
+            assertNull(((StringColumnMetadata.Dictionary) metadata).escapeFilters());
+        });
+    }
+
+    public void testQueriesMatchWhatAScanFindsWhenTheEscapesAreFiltered() throws IOException {
+        for (int round = 0; round < 5; round++) {
+            final int count = between(INTERVAL, INTERVAL * 8);
+            final BytesRef[][] docSlots = randomDocSlots(count, between(2, 64), between(1, 4), true);
+            final List<BytesRef> pool = values(docSlots);
+            withColumn(docSlots, filtering(between(4, 32)), (metadata, reader) -> {
+                for (int query = 0; query < 25; query++) {
+                    final BytesRef term = randomFrom(
+                        pool.get(between(0, pool.size() - 1)),
+                        pool.get(between(0, pool.size() - 1)),
+                        new BytesRef(randomAlphaOfLength(between(1, 12)))
+                    );
+                    assertMatches(docSlots, value -> value.equals(term), reader.matchTerm(term));
+                    final BytesRef prefix = new BytesRef(term.utf8ToString().substring(0, between(0, term.length)));
+                    assertMatches(docSlots, value -> StringHelper.startsWith(value, prefix), reader.matchPrefix(prefix));
+                    final NavigableSet<BytesRef> terms = new TreeSet<>();
+                    for (int i = between(1, 5); i > 0; i--) {
+                        terms.add(rarely() ? new BytesRef(randomAlphaOfLength(8)) : pool.get(between(0, pool.size() - 1)));
+                    }
+                    assertMatches(docSlots, terms::contains, reader.matchAnyOf(terms, terms));
+                    final BytesRef lower = randomBound(pool);
+                    final BytesRef upper = randomBound(pool);
+                    final boolean includeLower = randomBoolean();
+                    final boolean includeUpper = randomBoolean();
+                    assertEquals(
+                        expectedInRange(docSlots, lower, includeLower, upper, includeUpper),
+                        matched(reader.matchRange(lower, includeLower, upper, includeUpper))
+                    );
+                }
+            });
+        }
+    }
+
+    public void testATermNoEscapeHoldsDecodesNoOrdinalBlocks() throws IOException {
+        final int count = INTERVAL * between(12, 16);
+        final BytesRef[][] docSlots = withEscapes(shuffled(count, 40), 500);
+        final BytesRef absent = new BytesRef("term-escaped-absent");
+        final NavigableSet<BytesRef> absentTerms = new TreeSet<>(List.of(absent, new BytesRef("term-also-absent")));
+        final long[] decoded = new long[2];
+        for (int arm = 0; arm < 2; arm++) {
+            final int index = arm;
+            final Counter seeks = new Counter();
+            withColumnAndSkipIndex(
+                docSlots,
+                arm == 0 ? filtering(32) : options(),
+                directory -> new SeekCountingDirectory(directory, seeks),
+                (metadata, reader, skip) -> {
+                    final long before = seeks.get();
+                    assertEquals(DocIdSetIterator.NO_MORE_DOCS, reader.matchTerm(absent).nextDoc());
+                    assertEquals(DocIdSetIterator.NO_MORE_DOCS, reader.matchAnyOf(absentTerms, absentTerms).nextDoc());
+                    decoded[index] = seeks.get() - before;
+                }
+            );
+        }
+        assertThat("seeks with the filters " + decoded[0] + ", without " + decoded[1], decoded[1], greaterThan(decoded[0] * 4));
     }
 
     public void testAColumnWithTheSkipIndexDisabledGetsNoIndex() throws IOException {
@@ -273,6 +352,10 @@ public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
     private static NumericColumnMetadata.Skipper skipperOf(StringColumnMetadata metadata) {
         assertTrue("a dictionary column", metadata instanceof StringColumnMetadata.Dictionary);
         return ((StringColumnMetadata.Dictionary) metadata).ordinals().skipper();
+    }
+
+    private static StringColumnOptions filtering(int bitsPerValue) {
+        return options().withMembershipFilter(bitsPerValue);
     }
 
     private static StringColumnOptions options() {

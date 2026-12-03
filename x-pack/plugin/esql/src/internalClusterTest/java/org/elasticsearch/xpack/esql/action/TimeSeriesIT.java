@@ -1686,9 +1686,24 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             "host",
             List.of(List.of(3.0, "h-b"))
         );
+        // Over a without() aggregation and over nodes dropping the metric name the series are checked all the same, and a
+        // label a relabel below wrote is one the series hold.
+        for (String kept : List.of(
+            "label_replace(sum without (cluster) (tx), \"host\", \"h-$1\", \"host\", \"(.*)\")",
+            "label_replace(abs(tx), \"host\", \"h-$1\", \"host\", \"(.*)\")",
+            "label_replace(max_over_time(tx[5m]) * 1, \"host\", \"h-$1\", \"host\", \"(.*)\")"
+        )) {
+            assertPromqlColumns(index, kept, "host", List.of(List.of(1.0, "h-a"), List.of(3.0, "h-b")));
+        }
         for (String merging : List.of(
             "label_replace(sum by (host) (tx), \"host\", \"x\", \"host\", \".*\")",
-            "sum by (region) (label_replace(tx, \"host\", \"x\", \"host\", \".*\"))"
+            "sum by (region) (label_replace(tx, \"host\", \"x\", \"host\", \".*\"))",
+            "label_replace(sum without (cluster) (tx), \"host\", \"x\", \"host\", \".*\")",
+            "label_join(sum without (cluster) (tx), \"host\", \"-\", \"region\")",
+            "label_replace(abs(tx), \"host\", \"x\", \"host\", \".*\")",
+            "label_replace(max_over_time(tx[5m]) * 1, \"host\", \"x\", \"host\", \".*\")",
+            "label_replace(label_replace(label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\"), \"host\", \"\", \"\", \"\"),"
+                + " \"tier\", \"same\", \"\", \"\")"
         )) {
             var error = expectThrows(Exception.class, () -> run(promqlQuery(index, merging)));
             assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
@@ -1699,6 +1714,27 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             "tier",
             List.of(List.of(1.0, "t-a"), List.of(3.0, "t-b"))
         );
+    }
+
+    /**
+     * A relabel keeps every series of its operand, two holding the same sample too: an aggregation over it reads each of them,
+     * whatever labels it groups by.
+     */
+    public void testPromqlRelabelKeepsSeriesHoldingEqualSamples() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-relabel-equal-samples";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "tx", 2.0);
+        refresh(index);
+
+        assertPromqlColumns(index, "sum by (tier) (label_replace(tx, \"tier\", \"t\", \"\", \"\"))", "tier", List.of(List.of(4.0, "t")));
+        assertPromqlColumns(index, "sum by (tier) (label_join(tx, \"tier\", \"-\", \"cluster\"))", "tier", List.of(List.of(4.0, "prod")));
+        // The label a without() keeps travels in the label container, so the value alone is read here.
+        assertPromqlValue(index, "sum without (host) (label_replace(tx, \"tier\", \"t\", \"\", \"\"))", 4.0);
+        assertPromqlValue(index, "count(label_replace(tx, \"tier\", \"t\", \"\", \"\"))", 2.0);
+        assertPromqlValue(index, "count(label_replace(abs(tx), \"tier\", \"$1\", \"cluster\", \"(.*)\"))", 2.0);
+        assertPromqlValue(index, "count(label_replace(max_over_time(tx[5m]), \"tier\", \"$1\", \"cluster\", \"(.*)\"))", 2.0);
     }
 
     /** A relabel over an aggregated result keeps its series, whether or not the regex matches, and composes under operators. */
@@ -2397,6 +2433,12 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     private void assertRowsAnyOrder(String query, List<List<Object>> expected) {
         try (EsqlQueryResponse response = run(query)) {
             assertThat(EsqlTestUtils.getValuesList(response), containsInAnyOrder(expected.toArray()));
+        }
+    }
+
+    private void assertPromqlValue(String index, String expression, double expected) {
+        try (EsqlQueryResponse response = run(promqlQuery(index, expression) + " | KEEP result")) {
+            assertThat(EsqlTestUtils.getValuesList(response), equalTo(List.of(List.of(expected))));
         }
     }
 

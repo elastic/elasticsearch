@@ -192,15 +192,16 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
      */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        // The child must expose the labels the derivation reads, on top of whatever the enclosing translation requires. A
-        // relabel that may overwrite a label of raw series needs every label of them too, to check two are left apart.
+        // The child must expose the labels the derivation reads, on top of whatever the enclosing translation requires, and
+        // every label of raw series too: a table of the required labels alone holds one row for all the series sharing them,
+        // which loses the ones with equal samples, where the label container keeps a row per series.
         TranslationSchema childRequired = union(context.required(), finite(sourceLabels()));
         boolean concrete = child().output().stream().noneMatch(a -> MetadataAttribute.isTimeSeriesAttributeName(a.name()));
         String name = TranslationContext.mapFinite(destination());
-        boolean overwrites = concrete
-            ? child().output().stream().anyMatch(label -> TranslationContext.mapFinite(label).equals(name))
-            : context.cmd().child().output().stream().anyMatch(field -> PromqlLabels.labelName(field).equals(name));
-        if (context.enableTsMetaFunctions() && overwrites && concrete == false) {
+        // The destination may name a label the series hold: one the child outputs, a relabel below included, or a stored one.
+        boolean overwrites = child().output().stream().anyMatch(label -> TranslationContext.mapFinite(label).equals(name))
+            || concrete == false && context.cmd().child().output().stream().anyMatch(field -> PromqlLabels.labelName(field).equals(name));
+        if (context.enableTsMetaFunctions() && concrete == false) {
             childRequired = union(childRequired, TranslationSchema.open());
         }
         IntermediateResult child = context.withRequired(childRequired).translate(child());
@@ -271,12 +272,11 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
             Kind.AFTER_INITIAL_AGGREGATE
         );
         // A relabel that may overwrite a label can leave two series with one label set, which Prometheus fails. The check reads
-        // every label of a series: the label columns of a concrete input, or the packing with the label columns it leaves out.
-        Set<String> finest = schema.finestSkip();
-        boolean complete = concrete || finest != null && schema.labels().containsAll(finest);
-        if (context.enableTsMetaFunctions() && overwrites && complete) {
+        // every label of a series: the table's label columns, with its packing when it has one. A label the packing leaves out
+        // without a column for it is one a node below dropped, so no series holds it.
+        if (context.enableTsMetaFunctions() && overwrites) {
             var labels = new ArrayList<Attribute>();
-            Attribute packing = opaque ? context.packed(relabeled, finest) : null;
+            Attribute packing = opaque ? context.packed(relabeled, schema.finestSkip()) : null;
             if (packing != null) {
                 labels.add(packing);
             }
@@ -286,13 +286,15 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
                     labels.add(column);
                 }
             }
-            plan = TranslationContext.uniqueSeries(
+            // The key the check packs is not a column of the table: a union above would group its branches by it.
+            LogicalPlan unique = TranslationContext.uniqueSeries(
                 context.cmd().source(),
                 plan,
                 aggregated.step(),
                 labels,
                 TranslationContext.DUPLICATE_LABELSET
             );
+            plan = new Project(context.cmd().source(), unique, plan.output());
         }
         return relabeled.with(plan, schema, aggregated.value());
     }

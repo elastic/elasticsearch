@@ -4088,3 +4088,57 @@ result:double | _timeseries:keyword
 448.0         | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
 472.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
 ;
+
+// The branches of an or chain match on their labels however each carries them: the aggregate outputs cluster and pod
+// as columns, the arithmetic keeps them in its label container, and they are the same series.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_matches_grouped_with_raw
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster, pod) (network.eth0.tx{cluster="qa"}) or network.eth0.rx{cluster="qa"} * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT pod;
+
+result:double | cluster:keyword | pod:keyword
+506.0         | qa              | one
+500.0         | qa              | three
+908.0         | qa              | two
+;
+
+// The same series the other way around: the arithmetic comes first, so its series stay and the aggregate adds none.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_matches_raw_with_grouped
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.rx{cluster="qa"} * 2 or sum by (cluster, pod) (network.eth0.tx{cluster="qa"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1636.0        | "{""cluster"":""qa"",""pod"":""one""}"
+1058.0        | "{""cluster"":""qa"",""pod"":""three""}"
+1240.0        | "{""cluster"":""qa"",""pod"":""two""}"
+;
+
+// An aggregate by cluster and one without every other label output the same label sets, one as a column, one in a container.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_matches_by_with_without
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"}) or sum without (pod, region) (network.eth0.rx{cluster!="prod"}) * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+1914.0        | qa
+1266.0        | staging
+;

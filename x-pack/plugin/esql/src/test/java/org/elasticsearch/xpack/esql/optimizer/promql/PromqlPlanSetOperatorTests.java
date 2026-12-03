@@ -12,6 +12,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -29,10 +30,12 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -77,6 +80,31 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
                 assertThat(promql, planPrometheusLayout(promql, current).collect(TopNBy.class), hasSize(1));
             }
             assertThat(promql, planPrometheusLayout(promql, old).collect(TopNBy.class), hasSize(1));
+        }
+    }
+
+    /**
+     * With the label container functions the branches of an {@code or} chain match on a signature holding every label of a
+     * series, however a branch carries its labels: an aggregate by labels as columns, a selector in its label container. The
+     * dedup groups by the step and that signature alone, so neither a label column one branch outputs nor a column a union
+     * below lines its own branches up under keeps two branches' series apart.
+     */
+    public void testUnionDedupsOnTheSignature() {
+        assumeTrue("the signature requires the label container functions", containerFunctions());
+        for (String promql : List.of(
+            "sum by (job) (node_memory_MemTotal_bytes) or node_memory_MemAvailable_bytes",
+            "node_memory_MemAvailable_bytes or sum by (job) (node_memory_MemTotal_bytes)",
+            "sum by (job) (node_memory_MemTotal_bytes) or sum without (instance) (node_memory_MemAvailable_bytes)",
+            "abs(node_memory_MemTotal_bytes or on (job) node_memory_MemAvailable_bytes) or node_memory_MemTotal_bytes",
+            "(node_memory_MemTotal_bytes or on (job) node_memory_MemAvailable_bytes) or node_memory_MemTotal_bytes * 2"
+        )) {
+            LogicalPlan plan = planPrometheusLayout(promql);
+            List<TopNBy> dedups = plan.collect(TopNBy.class)
+                .stream()
+                .filter(topN -> Expressions.name(topN.order().getFirst().child()).equals("_branch"))
+                .toList();
+            assertThat(promql, dedups, hasSize(1));
+            assertThat(promql, Expressions.names(dedups.getFirst().groupings()), containsInAnyOrder("step", TranslationContext.SIGNATURE));
         }
     }
 

@@ -174,6 +174,15 @@ public record TranslationContext(
      * the full series identity. The upward counterpart of {@link #withoutMetricName()}.
      */
     public IntermediateResult withoutMetricName(IntermediateResult result) {
+        return withoutMetricName(result, List.of());
+    }
+
+    /**
+     * {@link #withoutMetricName(IntermediateResult)} for a node dropping the name of the series of {@code operands}: where one
+     * holds a union of different metrics, each branch's series carry their own name, which may be all that keeps two of them
+     * apart, as a name of its own does.
+     */
+    public IntermediateResult withoutMetricName(IntermediateResult result, List<LogicalPlan> operands) {
         if (enableTsMetaFunctions() == false) {
             return result;
         }
@@ -181,11 +190,12 @@ public record TranslationContext(
         assert result.schema().isOpen() == false || required.isOpen() == false || schema.isOpen()
             : "invariant: a child translated without the metric name must carry a packing without it when one is required, got "
                 + result.schema();
-        IntermediateResult dropped = reshape(result, schema);
-        // A metric name that is a label of its own, as a relabel writes one and a by (__name__) outputs one, may be all that
-        // kept two series apart, which then share a label set.
-        boolean ownLabel = result.kind().afterInitialAggregation && result.schema().labels().contains(LabelMatcher.NAME);
-        return ownLabel ? unique(dropped) : dropped;
+        // A metric name that is a label of its own, as a relabel writes one and a by (__name__) outputs one, or the names of the
+        // branches of a union of metrics, may be all that kept two series apart, which then share a label set. The check reads
+        // the labels the table holds, before it is narrowed to the ones the enclosing translation asks for.
+        boolean ownLabel = result.kind().afterInitialAggregation
+            && (result.schema().labels().contains(LabelMatcher.NAME) || operands.stream().anyMatch(PromqlCommand::holdsUnionOfMetrics));
+        return reshape(ownLabel ? unique(result, List.of(LabelMatcher.NAME)) : result, schema);
     }
 
     /**
@@ -986,26 +996,45 @@ public record TranslationContext(
     }
 
     /**
-     * {@code table} failing the query where two of its series share a label set at a step. The check reads every label of a
-     * series: the table's label columns, with its packing when it has one. A label the packing leaves out without a column
-     * for it is one a node below dropped, so no series holds it.
+     * {@code table} failing the query where two of its series share a label set at a step, as Prometheus fails a vector
+     * holding one label set twice.
      */
     public IntermediateResult unique(IntermediateResult table) {
+        return unique(table, List.of());
+    }
+
+    /**
+     * {@code table} failing the query where two of its series share a label set at a step once {@code dropped} labels leave
+     * it. The check reads every other label of a series: the table's label columns, with its packing when it has one. A
+     * label the packing leaves out without a column for it is one a node below dropped, so no series holds it. A row
+     * without a value is no series and leaves the table here, before the check reads it: an operator folded over two
+     * metrics holds one for each series of one metric alone.
+     */
+    private IntermediateResult unique(IntermediateResult table, List<String> dropped) {
+        Source source = cmd.source();
+        LogicalPlan plan = new Filter(source, table.plan(), new IsNotNull(source, table.value()));
         var labels = new ArrayList<Attribute>();
         Set<String> finest = table.schema().finestSkip();
         Attribute packing = finest == null ? null : packed(table, finest);
         if (packing != null) {
-            labels.add(packing);
+            Expression kept = unset(packing, dropped.stream().filter(label -> finest.contains(label) == false));
+            if (kept == packing) {
+                labels.add(packing);
+            } else {
+                Alias key = new Alias(source, SIGNATURE, kept);
+                plan = new Eval(source, plan, List.of(key));
+                labels.add(key.toAttribute());
+            }
         }
         for (String label : table.schema().labels()) {
-            Attribute column = table.label(label);
+            Attribute column = dropped.contains(label) ? null : table.label(label);
             if (column != null) {
                 labels.add(column);
             }
         }
-        // The key the check packs is not a column of the table: a union above would group its branches by it.
-        LogicalPlan unique = uniqueSeries(cmd.source(), table.plan(), table.step(), labels, DUPLICATE_LABELSET);
-        return table.with(new Project(cmd.source(), unique, table.plan().output()), table.schema(), table.value());
+        // The keys the check derives are no columns of the table: a union above would group its branches by them.
+        LogicalPlan unique = uniqueSeries(source, plan, table.step(), labels, DUPLICATE_LABELSET);
+        return table.with(new Project(source, unique, table.plan().output()), table.schema(), table.value());
     }
 
     /**

@@ -257,4 +257,21 @@ public class PromqlGoldenTests extends GoldenTestCase {
             .expectationChangesAt(ENABLE_TSMETADATA_FN)
             .run();
     }
+
+    // A function drops the metric name a relabel wrote: with the label container functions the series the name alone kept
+    // apart fail the query, and only rows that have a value are series. Without them the plan is the one of main.
+    public void testNameDropOverRelabeledMetricNameChecksSeriesWithAValue() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
+        assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
+        builder("""
+            PROMQL index=k8s step=1h result=(
+              sum by (cluster) (abs(label_replace(network.bytes_in, "__name__", "renamed", "", "")))
+            )""").stages(EnumSet.of(Stage.ANALYSIS, Stage.LOGICAL_OPTIMIZATION))
+            .expectationChangesAt(DIMENSION_VALUES)
+            .expectationChangesAt(ESQL_SUM_LONG_OVERFLOW_FIX)
+            .expectationChangesAt(PACK_DIMS_AGG)
+            .expectationChangesAt(ENABLE_TSMETADATA_FN)
+            .run();
+    }
 }

@@ -859,6 +859,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                     List.of(labelsAlias.toAttribute()),
                     TranslationContext.DUPLICATE_MATCH
                 );
+            } else if (dropMetricName && listsMetricName()) {
+                // A match on __name__ pairs the series of each metric with its own, and the result drops the name it matched
+                // on: the pairs of two metrics alike in the labels the result keeps leave one label set twice, which
+                // Prometheus fails.
+                plan = TranslationContext.uniqueSeries(
+                    cmd.source(),
+                    plan,
+                    step,
+                    List.of(labelsAlias.toAttribute()),
+                    TranslationContext.DUPLICATE_LABELSET
+                );
             }
         }
         plan = new Eval(cmd.source(), plan, List.of(valueAlias, stepAlias));
@@ -1111,7 +1122,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             ? Kind.AFTER_INITIAL_AGGREGATE
             : Kind.BEFORE_INITIAL_AGGREGATE;
         IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
-        return dropMetricName ? context.withoutMetricName(result) : result;
+        return dropMetricName ? context.withoutMetricName(result, List.of(left(), right())) : result;
     }
 
     /** Whether an operand joins operands of its own while both operands read the source. */
@@ -1215,16 +1226,20 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         List<Alias> definitions = new ArrayList<>(List.of(valueAlias, stepAlias));
         List<Alias> nullFills = defined(output);
         LogicalPlan plan = join;
-        if (match.grouping() != Joining.NONE && context.enableTsMetaFunctions()) {
+        boolean groupMatch = match.grouping() != Joining.NONE;
+        if ((groupMatch || dropMetricName && listsMetricName()) && context.enableTsMetaFunctions()) {
             // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels over
-            // the many side's can leave two many side series with the same labels. The check reads the labels below the
-            // result's value: that value is named like an operand's, which a filter comparison above the check still reads.
-            // Without the label container functions the match plans as before them and keeps both series.
+            // the many side's can leave two many side series with the same labels. A match on __name__ pairs each metric's
+            // series with its own, and a result dropping the name it matched on can leave one label set twice too. The check
+            // reads the labels below the result's value: that value is named like an operand's, which a filter comparison
+            // above the check still reads. Without the label container functions the match plans as before them and keeps
+            // both series.
             if (nullFills.isEmpty() == false) {
                 plan = new Eval(cmd.source(), plan, nullFills);
             }
             List<Attribute> labels = output.stream().map(NamedExpression::toAttribute).toList();
-            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels, TranslationContext.DUPLICATE_MATCH);
+            String message = groupMatch ? TranslationContext.DUPLICATE_MATCH : TranslationContext.DUPLICATE_LABELSET;
+            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels, message);
         } else {
             definitions.addAll(nullFills);
         }

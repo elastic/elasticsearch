@@ -1,0 +1,3 @@
+PROMQL index=k8s step=1h result=(
+  sum by (cluster) (abs(label_replace(network.bytes_in, "__name__", "renamed", "", "")))
+)

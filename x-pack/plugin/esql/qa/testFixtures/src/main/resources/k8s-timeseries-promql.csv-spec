@@ -5003,3 +5003,62 @@ result:double | step:datetime            | x:keyword
 1914.0        | 2024-05-10T00:10:00.000Z | s-
 4157.0        | 2024-05-10T00:20:00.000Z | s-
 ;
+
+// A source that stores no metric name groups by the cluster alone, and the ratio is the one Prometheus answers. Where
+// the name is stored the fold leaves every row without a value; see the twin in prometheus-k8s-promql.csv-spec.
+ratio_by_metric_name_and_cluster_of_two_metrics
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__, cluster) (network.eth0.tx{cluster!="prod"}) / sum by (__name__, cluster) (network.eth0.rx{cluster!="prod"}))
+| EVAL result = ROUND(result, 9)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+0.973055414   | 2024-05-10T00:10:00.000Z | qa
+1.219419185   | 2024-05-10T00:20:00.000Z | qa
+0.934317343   | 2024-05-10T00:10:00.000Z | staging
+1.042685454   | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A function or an operator that drops a metric name a relabel wrote leaves the series apart as long as another label
+// does, whatever labels the aggregation above asks for.
+sum_by_metric_name_of_function_over_relabeled_metric_name
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__) (abs(label_replace(network.eth0.tx{cluster="qa"}, "__name__", "renamed", "", ""))))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+1914.0        | 2024-05-10T00:10:00.000Z
+4157.0        | 2024-05-10T00:20:00.000Z
+;
+
+sum_by_metric_name_and_cluster_of_operator_over_relabeled_metric_name
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__, cluster) (label_replace(network.eth0.tx{cluster="qa"}, "__name__", "renamed", "", "") * 2))
+| KEEP result, step, cluster
+| SORT step;
+
+result:double | step:datetime            | cluster:keyword
+3828.0        | 2024-05-10T00:10:00.000Z | qa
+8314.0        | 2024-05-10T00:20:00.000Z | qa
+;
+
+sum_without_pod_of_function_over_relabeled_metric_name
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum without (pod) (abs(label_replace(network.eth0.tx{cluster="qa"}, "__name__", "$1", "cluster", "(.*)"))))
+| KEEP result, step, _timeseries
+| SORT step;
+
+result:double | step:datetime            | _timeseries:keyword
+1914.0        | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa""}"
+4157.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa""}"
+;

@@ -1756,6 +1756,13 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         assertPromqlColumns(index, onlyNamed, "__name__", List.of(List.of(1.0, "a"), List.of(3.0, "b")));
         assertRowsAnyOrder(promqlQuery(index, "abs(" + named + ")") + " | KEEP result", List.of(List.of(1.0), List.of(3.0)));
         assertRowsAnyOrder(promqlQuery(index, named + " * 2") + " | KEEP result", List.of(List.of(2.0), List.of(6.0)));
+        // An aggregation above asks for fewer labels than the series hold: the host still keeps them apart.
+        assertPromqlValue(index, "sum by (__name__) (abs(" + named + "))", 4.0);
+        assertPromqlValue(index, "sum without (host) (abs(" + named + "))", 4.0);
+        assertPromqlValue(index, "sum by (__name__, cluster) (" + named + " * 2)", 8.0);
+        assertPromqlValue(index, "sum(abs(" + named + "))", 4.0);
+        assertPromqlValue(index, "count(" + named + " > bool 0)", 2.0);
+        assertPromqlValue(index, "max by (cluster) (-" + named + ")", -1.0);
         for (String merging : List.of(
             "abs(" + onlyNamed + ")",
             onlyNamed + " * 2",
@@ -1779,6 +1786,80 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         assertPromqlColumns(stored, "sum by (__name__) (tx or rx)", "__name__", List.of(List.of(1.0, "tx"), List.of(3.0, "rx")));
         var error = expectThrows(Exception.class, () -> run(promqlQuery(stored, "abs(sum by (__name__) (tx or rx))")));
         assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // A match on __name__ pairs each branch of a union with its own metric, and the division drops the name it matched on.
+        String union = "(tx{host=\"a\"} or rx{host=\"b\"})";
+        error = expectThrows(Exception.class, () -> run(promqlQuery(stored, union + " / on (__name__, cluster) " + union)));
+        assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // The same between aggregates that keep the name as a column of their own.
+        String byName = "sum by (__name__, cluster) (tx or rx)";
+        error = expectThrows(Exception.class, () -> run(promqlQuery(stored, byName + " / on (__name__, cluster) " + byName)));
+        assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // A row without a value is no series: the two an operator folded over both metrics leaves, one for each name, do not
+        // fail the query, with a value drop of the name or with a comparison.
+        for (String folded : List.of(
+            "sum by (__name__, cluster) (tx) / sum by (__name__, cluster) (rx)",
+            "sum by (__name__, cluster) (tx) > bool sum by (__name__, cluster) (rx)"
+        )) {
+            run(promqlQuery(stored, folded)).close();
+        }
+
+        // A match on __name__ pairs each metric's series with its own, and arithmetic drops the name it matched on: the
+        // pairs of two metrics alike in the cluster the result keeps leave one label set twice. A filter comparison keeps it.
+        String families = "promql-name-drop-matched";
+        createOptionalLabelMetricsIndex(families);
+        indexPromqlSample(families, "cluster", "prod", "host", "a", "__name__", "m1", "optional", "x", "tx", 2.0);
+        indexPromqlSample(families, "cluster", "prod", "host", "a", "__name__", "m2", "optional", "y", "tx", 4.0);
+        refresh(families);
+        for (String matched : List.of("tx / on(__name__, cluster) tx", "tx > bool on(__name__, cluster) tx")) {
+            var duplicate = expectThrows(Exception.class, () -> run(promqlQuery(families, matched)));
+            assertThat(matched, duplicate.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertRowsAnyOrder(promqlQuery(families, "tx >= on(__name__, cluster) tx") + " | KEEP result", List.of(List.of(2.0), List.of(4.0)));
+
+        // Where no source stores the name, the series of a union of two metrics carry one each: a node dropping the name leaves
+        // a series of tx and one of rx alike, as in Prometheus. An aggregate, a union deduplicated without the name, and and or
+        // unless keep them apart.
+        String fields = "promql-name-drop-fields";
+        assertAcked(
+            indicesAdmin().prepareCreate(fields)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge",
+                    "rx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        indexPromqlSample(fields, "cluster", "qa", "host", "a", "tx", 1.0, "rx", 3.0);
+        refresh(fields);
+        String metrics = "(tx or on (__name__) rx)";
+        for (String dropping : List.of(
+            "abs" + metrics,
+            "ceil" + metrics,
+            metrics + " * 2",
+            "-" + metrics,
+            "sum without (host) (abs" + metrics + ")"
+        )) {
+            var duplicate = expectThrows(Exception.class, () -> run(promqlQuery(fields, dropping)));
+            assertThat(dropping, duplicate.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertPromqlValue(fields, "sum by (cluster, host) " + metrics, 4.0);
+        assertRowsAnyOrder(promqlQuery(fields, "abs(tx or rx)") + " | KEEP result", List.of(List.of(1.0)));
+        assertRowsAnyOrder(promqlQuery(fields, "abs(tx unless on (__name__) rx)") + " | KEEP result", List.of(List.of(1.0)));
+        assertRowsAnyOrder(promqlQuery(fields, "abs(tx and on (__name__) rx)") + " | KEEP result", List.of());
+        assertRowsAnyOrder(promqlQuery(fields, "abs(sum without (host) " + metrics + ")") + " | KEEP result", List.of(List.of(4.0)));
     }
 
     /**

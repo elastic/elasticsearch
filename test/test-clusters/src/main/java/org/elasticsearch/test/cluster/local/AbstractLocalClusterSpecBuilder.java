@@ -32,10 +32,14 @@ public abstract class AbstractLocalClusterSpecBuilder<T extends ElasticsearchClu
     LocalClusterSpecBuilder<T>> implements LocalClusterSpecBuilder<T> {
 
     private static final Version BATCH_INDEXING_SETTING_VERSION = Version.fromString("9.4.0");
+    private static final String TESTS_MAX_PARALLEL_FORKS_SYSPROP = "tests.max.parallel.forks";
+    /** Set by Gradle in each test JVM it forks; unique among the forks of one build. */
+    static final String GRADLE_TEST_WORKER_SYSPROP = "org.gradle.test.worker";
 
     @Nullable
     private String name;
     private boolean shared = false;
+    private boolean perFork = false;
     private final List<DefaultLocalNodeSpecBuilder> nodeBuilders = new ArrayList<>();
     private final List<User> users = new ArrayList<>();
     private final List<Resource> roleFiles = new ArrayList<>();
@@ -120,7 +124,7 @@ public abstract class AbstractLocalClusterSpecBuilder<T extends ElasticsearchClu
 
     @Override
     public LocalClusterSpecBuilder<T> shared(Boolean isShared) {
-        if (Integer.parseInt(System.getProperty("tests.max.parallel.forks")) > 1) {
+        if (Integer.parseInt(System.getProperty(TESTS_MAX_PARALLEL_FORKS_SYSPROP)) > 1) {
             String taskPath = System.getProperty("tests.task");
             String project = taskPath.substring(0, taskPath.lastIndexOf(':'));
             String taskName = taskPath.substring(taskPath.lastIndexOf(':') + 1);
@@ -133,10 +137,19 @@ public abstract class AbstractLocalClusterSpecBuilder<T extends ElasticsearchClu
                     + taskName
                     + "') {\n"
                     + "  maxParallelForks = 1\n"
-                    + "}"
+                    + "}\n\n"
+                    + "or, to start one shared cluster in each test JVM fork, use sharedPerFork() instead of shared(true)."
             );
         }
         this.shared = isShared;
+        this.perFork = false;
+        return this;
+    }
+
+    @Override
+    public LocalClusterSpecBuilder<T> sharedPerFork() {
+        this.shared = true;
+        this.perFork = true;
         return this;
     }
 
@@ -144,7 +157,7 @@ public abstract class AbstractLocalClusterSpecBuilder<T extends ElasticsearchClu
         // Apply lazily provided configuration
         lazyConfigProviders.forEach(s -> s.get().apply(this));
 
-        String clusterName = this.name == null ? "test-cluster-" + randomAsciiAlphanumOfLength(8) : this.name;
+        String clusterName = this.name == null ? defaultClusterName() : this.name;
         List<User> clusterUsers = users.isEmpty() ? List.of(User.DEFAULT_USER) : users;
         LocalClusterSpec clusterSpec = new LocalClusterSpec(clusterName, clusterUsers, roleFiles, shared);
         List<LocalNodeSpec> nodeSpecs;
@@ -170,6 +183,16 @@ public abstract class AbstractLocalClusterSpecBuilder<T extends ElasticsearchClu
         clusterSpec.validate();
 
         return clusterSpec;
+    }
+
+    /**
+     * A random name, which for a per-fork cluster also names the Gradle worker that owns it, so that the logs and working
+     * directories of the clusters of different forks can be told apart.
+     */
+    private String defaultClusterName() {
+        String worker = perFork ? System.getProperty(GRADLE_TEST_WORKER_SYSPROP) : null;
+        String prefix = worker == null ? "test-cluster-" : "test-cluster-w" + worker + "-";
+        return prefix + randomAsciiAlphanumOfLength(8);
     }
 
     public static class DefaultLocalNodeSpecBuilder extends AbstractLocalSpecBuilder<LocalNodeSpecBuilder> implements LocalNodeSpecBuilder {

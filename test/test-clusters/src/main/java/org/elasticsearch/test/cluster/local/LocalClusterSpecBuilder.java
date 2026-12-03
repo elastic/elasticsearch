@@ -77,5 +77,23 @@ public interface LocalClusterSpecBuilder<T extends ElasticsearchCluster> extends
      */
     LocalClusterSpecBuilder<T> shared(Boolean isShared);
 
+    /**
+     * Share this cluster across the test suites (classes) that run in the same test JVM, like {@code shared(true)}, but also allow the
+     * test task to run more than one JVM fork. {@code shared(true)} refuses parallel forks because each fork would quietly start its
+     * own copy of a cluster that the test author meant to start once. This option asks for that on purpose: each fork starts one cluster
+     * the first time one of its suites needs it and reuses it for every later suite in that fork.
+     * <p>
+     * The clusters of different forks share nothing: each has its own working directory, ports and, unless {@link #name(String)} is set,
+     * a cluster name that includes the Gradle test worker id. Like any shared cluster, it is stopped when its JVM exits. Suites must not
+     * depend on which other suites ran against the same cluster before them, because the split of suites across forks is not fixed.
+     * <p>
+     * Builders based on {@link AbstractLocalClusterSpecBuilder} support this. The interface's default throws
+     * {@link UnsupportedOperationException}, so that other implementations keep compiling without claiming support.
+     */
+    default LocalClusterSpecBuilder<T> sharedPerFork() {
+        // A default so that builders implementing this interface directly keep compiling; AbstractLocalClusterSpecBuilder overrides it
+        throw new UnsupportedOperationException(getClass().getName() + " does not support per-fork shared clusters");
+    }
+
     T build();
 }

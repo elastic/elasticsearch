@@ -65,6 +65,9 @@ public class SystemIndexStreamDeleter {
      *     <li>Store the number of pages with every final status, so the pages of failed and cancelled streams are deleted too.</li>
      *     <li>When the number of pages is unknown, as for a forced delete of a running stream, find the pages with a refresh and a
      *     search.</li>
+     *     <li>Delete from the first stored page rather than from page 0 once pages can be dropped, as in overflow mode: store the first
+     *     stored sequence number with the number of pages, and delete {@code [first, pages)}, as a delete of a missing page still costs.
+     *     </li>
      *     <li>Make pages left behind by a failed delete findable, for a retry or for the cleanup of expired streams.</li>
      * </ul>
      *
@@ -137,8 +140,9 @@ public class SystemIndexStreamDeleter {
             deletePages(streamId, to, pages, failedSoFar, first, l);
         });
         storeClient.bulk(bulk, nextBulk.delegateResponse((l, e) -> {
-            ElasticsearchException bulkFailure = new ElasticsearchException(
+            ElasticsearchException bulkFailure = new ElasticsearchStatusException(
                 "failed to delete the pages [{}] to [{}] of stream [{}]",
+                ExceptionsHelper.status(e),
                 e,
                 from,
                 to - 1,
@@ -151,10 +155,14 @@ public class SystemIndexStreamDeleter {
         }));
     }
 
-    /** One exception for all failed pages, caused by the first: pages on one shard usually fail together, for the same reason. */
+    /**
+     * One exception for all failed pages, caused by the first: pages on one shard usually fail together, for the same reason. It has the
+     * status of the first failure, so that for example a rejection is a 429 and not a 500.
+     */
     private static ElasticsearchException pageFailures(String streamId, int failed, BulkItemResponse.Failure first) {
-        return new ElasticsearchException(
+        return new ElasticsearchStatusException(
             "failed to delete [{}] pages of stream [{}], the first is [{}]",
+            first.getStatus(),
             first.getCause(),
             failed,
             streamId,

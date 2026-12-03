@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -34,6 +35,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.TimeValue;
@@ -167,8 +169,12 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         String deleted = completedStream(3);
         String other = completedStream(3);
 
-        delete(streamDeleter(new StreamIndexClient()), metadata(deleted));
+        assertThat(delete(streamDeleter(new StreamIndexClient()), metadata(deleted)), is(true));
 
+        assertThat(metadata(deleted), nullValue());
+        for (int seq = 0; seq < 3; seq++) {
+            assertThat(pageExists(deleted, seq), is(false));
+        }
         assertThat(metadata(other).completionInfo().pages(), equalTo(3L));
         for (int seq = 0; seq < 3; seq++) {
             assertThat(pageExists(other, seq), is(true));
@@ -504,6 +510,42 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             // the second bulk failed before reaching the index, and no bulk was sent after it
             assertThat(pageExists(id, seq), is(true));
         }
+    }
+
+    /**
+     * A failed delete has the status of its cause, not a 500 that would page the on-call, whether the cause fails a page of a bulk or the
+     * whole bulk. The cause is one of several exceptions, each with a status other than 500.
+     */
+    public void testFailuresHaveTheStatusOfTheirCause() {
+        int batchSize = 3;
+        boolean wholeBulk = randomBoolean();
+        String id = completedStream(randomIntBetween(1, batchSize));
+        Map<RestStatus, Exception> causes = Map.of(
+            RestStatus.TOO_MANY_REQUESTS,
+            new EsRejectedExecutionException("simulated rejection"),
+            RestStatus.BAD_REQUEST,
+            new IllegalArgumentException("simulated bad request"),
+            RestStatus.NOT_FOUND,
+            new ResourceNotFoundException("simulated missing resource"),
+            RestStatus.SERVICE_UNAVAILABLE,
+            new ElasticsearchStatusException("simulated unavailability", RestStatus.SERVICE_UNAVAILABLE)
+        );
+        RestStatus expected = randomFrom(causes.keySet());
+        Exception cause = causes.get(expected);
+        StreamIndexClient failing = new StreamIndexClient() {
+            @Override
+            protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+                if (wholeBulk) {
+                    listener.onFailure(cause);
+                } else {
+                    listener.onResponse(new BulkResponse(failAll(request, cause), 1));
+                }
+            }
+        };
+
+        Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(failing, batchSize).delete(metadata(id), randomBoolean(), l));
+
+        assertThat(ExceptionsHelper.status(e), equalTo(expected));
     }
 
     // Helpers

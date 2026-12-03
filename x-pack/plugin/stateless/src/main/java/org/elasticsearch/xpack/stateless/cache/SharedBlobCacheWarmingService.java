@@ -2187,24 +2187,25 @@ public class SharedBlobCacheWarmingService {
             public void onResponse(Releasable releasable) {
                 runningBccBlobsMetric.add(1, bccSizeAttributes);
                 enqueuedBccBlobsMetric.add(-1, bccSizeAttributes);
-                final var doneListener = ActionListener.runBefore(listener, () -> {
+                final var metricsListener = ActionListener.runBefore(listener, () -> {
                     runningBccBlobsMetric.add(-1, bccSizeAttributes);
                     doneBccBlobsMetric.incrementBy(1, bccSizeAttributes);
                 });
-                // When the fetches are ordered by blob offset, the slot is held only while the fetches are submitted to the ordered
-                // runner, and not until the whole range is warmed. Otherwise, the blobs of newer recoveries would wait for a slot
-                // behind the blobs that are being warmed, and their early regions would never reach the ordered runner.
-                final var releasedListener = orderFetchesByBlobOffset
-                    ? doneListener
-                    : ActionListener.releaseAfter(doneListener, releasable);
+                // When the regions are ordered by blob offset, the slot is held only while the regions are submitted to the ordered
+                // runner, and not until the whole range is warmed, as the runner bounds how many regions are fetched at a time.
+                // Otherwise, the blobs of newer recoveries would wait for a slot behind the blobs that are being warmed, and their
+                // early regions would never reach the ordered runner.
+                final var byteRangeWarmedListener = orderFetchesByBlobOffset
+                    ? metricsListener
+                    : ActionListener.releaseAfter(metricsListener, releasable);
                 try {
                     if (isCancelled()) {
-                        releasedListener.onResponse(null);
+                        byteRangeWarmedListener.onResponse(null);
                         return;
                     }
                     var cacheKey = new FileCacheKey(warmingRun.shardId(), bccBlob.primaryTerm(), bccBlob.blobName());
                     var cacheBlobReader = directory.getCacheBlobReaderForWarming(bccBlob);
-                    fetchRange(cacheKey, cacheBlobReader, releasedListener.delegateResponse((l, e) -> {
+                    fetchRange(cacheKey, cacheBlobReader, byteRangeWarmedListener.delegateResponse((l, e) -> {
                         if (ExceptionsHelper.unwrap(e, ResourceAlreadyUploadedException.class) != null) {
                             logger.debug(() -> "retrying " + bccBlob + " " + byteRangeToWarm + " from object store", e);
                             // retrying runs on {@link StatelessPlugin#FILL_VIRTUAL_BATCHED_COMPOUND_COMMIT_CACHE_THREAD_POOL}
@@ -2216,7 +2217,7 @@ public class SharedBlobCacheWarmingService {
                         }
                     }));
                 } finally {
-                    // Otherwise, the slot is released by releasedListener, when the warming of the blob is done
+                    // Otherwise, the slot is released by byteRangeWarmedListener, when the byte range is warmed
                     if (orderFetchesByBlobOffset) {
                         releasable.close();
                     }

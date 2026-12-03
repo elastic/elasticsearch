@@ -141,7 +141,8 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
 
     /**
      * Several series sharing a match key on a "one" side fail the query, as in Prometheus: two on the right of a
-     * one-to-one match or of {@code group_left}, and two on the left matching one right series one-to-one.
+     * one-to-one match or of {@code group_left}, and two on the left matching one right series one-to-one. The failure is
+     * the client's, under an aggregation over the match too.
      */
     public void testManyToManyMatchingFails() throws IOException {
         assumeTrue(
@@ -149,6 +150,14 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
             hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
         );
         assertPromqlError("PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) network.eth0.rx)", "found a duplicate row");
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum without (pod) (network.eth0.tx * on (cluster) network.eth0.rx))",
+            "found a duplicate row"
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx * on (cluster) network.eth0.rx))",
+            "found a duplicate row"
+        );
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(network.eth0.tx / on (cluster) group_left network.eth0.rx)",
             "found a duplicate row"
@@ -192,6 +201,7 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
 
     private void assertPromqlError(String query, String expectedMessage) throws IOException {
         ResponseException error = expectThrows(ResponseException.class, () -> runEsqlSync(requestObjectBuilder().query(query)));
+        assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
         assertThat(EntityUtils.toString(error.getResponse().getEntity()), containsString(expectedMessage));
     }
 

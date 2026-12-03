@@ -316,7 +316,7 @@ public final class UnmappedFields {
 
     /**
      * Like {@link #skipped(String, String)} for a key of the walk. A scalar under a key without dots isn't looked up:
-     * {@link #value} already leaves it out if it's mapped.
+     * {@code Extraction#value} already leaves it out if it's mapped.
      */
     private boolean skipped(String prefix, String key, String path, XContentParser.Token token) {
         assert prefix.isEmpty() || prefix.endsWith(".") : prefix;

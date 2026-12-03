@@ -157,7 +157,7 @@ public class SampleIterator implements Executable {
 
     private void queryForCompositeAggPage(ActionListener<Payload> listener, final SampleQueryRequest request) {
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
-            addShardFailures(shardFailures, r);
+            addShardFailures(shardFailures, client.searchFailures(r));
             // either the fields values or the fields themselves are missing
             // or the filter applied on the eql query matches no documents
             if (r.hasAggregations() == false) {
@@ -228,7 +228,7 @@ public class SampleIterator implements Executable {
         int initialSize = samples.size();
         client.multiQuery(searches, listener.delegateFailureAndWrap((delegate, r) -> {
             for (MultiSearchResponse.Item item : r) {
-                addShardFailures(shardFailures, item.getResponse());
+                addShardFailures(shardFailures, client.searchFailures(item.getResponse()));
             }
             List<List<SearchHit>> sample = new ArrayList<>(maxCriteria);
             MultiSearchResponse.Item[] response = r.getResponses();
@@ -348,7 +348,7 @@ public class SampleIterator implements Executable {
      */
     static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey) {
         if (hits.size() < hitsCount) {
-            return null;
+            return List.of();
         }
         List<List<SearchHit>> result = new ArrayList<>(maxSamplesPerKey);
         match(0, hits, result, new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey);

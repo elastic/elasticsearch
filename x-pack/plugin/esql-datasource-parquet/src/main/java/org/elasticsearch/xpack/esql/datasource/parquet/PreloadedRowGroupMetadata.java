@@ -568,7 +568,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
             if (singleBatch) {
                 StartedCoalescedRead allStarted = startCoalescedRead(storageObject, ranges, breaker, ioWatermark, footerBytes, false, hold);
                 indexFetched = awaitStartedCoalescedRead(allStarted, remainingMs(deadlineNanos));
-                preWarmFetched = new CoalescedRangeReader.CoalescedRangeResult(Map.of(), () -> {});
+                preWarmFetched = CoalescedRangeReader.CoalescedRangeResult.empty();
             } else {
                 StartedCoalescedRead indexStarted = startCoalescedRead(
                     storageObject,
@@ -612,9 +612,19 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 }
             }
         }
-        Map<CoalescedRangeReader.ByteRange, ByteBuffer> fetched = new HashMap<>(indexFetched.ranges());
-        fetched.putAll(preWarmFetched.ranges());
         Releasable readRelease = Releasables.wrap(indexFetched.release(), preWarmFetched.release());
+        Map<CoalescedRangeReader.ByteRange, ByteBuffer> fetched;
+        try {
+            fetched = new HashMap<>(indexFetched.ranges());
+            fetched.putAll(preWarmFetched.ranges());
+        } catch (Throwable t) {
+            try {
+                readRelease.close();
+            } catch (Throwable closeFailure) {
+                t.addSuppressed(closeFailure);
+            }
+            throw t;
+        }
 
         Map<String, ColumnIndex> columnIndexes = new HashMap<>();
         Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
@@ -1038,10 +1048,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable ParquetIoWatermark.AdmitHold admitHold
     ) {
         if (ranges.isEmpty()) {
-            return new StartedCoalescedRead(
-                CompletableFuture.completedFuture(new CoalescedRangeReader.CoalescedRangeResult(Map.of(), () -> {})),
-                () -> {}
-            );
+            return new StartedCoalescedRead(CompletableFuture.completedFuture(CoalescedRangeReader.CoalescedRangeResult.empty()), () -> {});
         }
         if (InlineCompletionDrain.draining()) {
             throw new ElasticsearchTimeoutException("awaitCoalesced from a grant continuation; the nested ticket is not done yet");

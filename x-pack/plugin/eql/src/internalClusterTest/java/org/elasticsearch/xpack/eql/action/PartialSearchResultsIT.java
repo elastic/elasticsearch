@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.eql.action;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.admin.cluster.settings.ClusterUpdateSettingsAction;
 import org.elasticsearch.action.admin.cluster.settings.ClusterUpdateSettingsRequest;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
+import org.elasticsearch.action.search.SearchTransportService;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
@@ -17,6 +20,7 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.eql.plugin.EqlPlugin;
@@ -31,6 +35,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 0)
 public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
@@ -679,6 +684,43 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             }
         }
 
+    }
+
+    public void testSampleShardLostAfterKeysWereFound() throws Exception {
+        final String assignedNodeForIndex1 = createSchema();
+        String query = "sample by key [process where value == 2] [process where value == 1]";
+        updateClusterSettings(Settings.builder().put(SearchService.BATCHED_QUERY_PHASE.getKey(), false));
+        MockTransportService transport = MockTransportService.getInstance(assignedNodeForIndex1);
+        try {
+            transport.addRequestHandlingBehavior(SearchTransportService.QUERY_ACTION_NAME, (handler, request, channel, task) -> {
+                if (request instanceof ShardSearchRequest shardRequest
+                    && shardRequest.source() != null
+                    && shardRequest.source().aggregations() == null
+                    && shardRequest.source().terminateAfter() > 0) {
+                    channel.sendResponse(new ElasticsearchException("sample shard lost"));
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+            EqlSearchResponse response = client().execute(
+                EqlSearchAction.INSTANCE,
+                new EqlSearchRequest().indices("test-*").query(query).allowPartialSearchResults(true)
+            ).get();
+            try {
+                assertThat(response.hits().sequences().size(), equalTo(0));
+                assertThat(response.shardFailures(), not(empty()));
+                for (ShardSearchFailure failure : response.shardFailures()) {
+                    assertThat(failure.index(), is("test-1"));
+                    assertThat(failure.reason(), containsString("sample shard lost"));
+                }
+            } finally {
+                EqlSearchResponseIntegTestHelpers.decRef(response);
+            }
+            shouldFail(query);
+        } finally {
+            transport.clearAllRules();
+            updateClusterSettings(Settings.builder().putNull(SearchService.BATCHED_QUERY_PHASE.getKey()));
+        }
     }
 
     // ------------------------------------------------------------------------

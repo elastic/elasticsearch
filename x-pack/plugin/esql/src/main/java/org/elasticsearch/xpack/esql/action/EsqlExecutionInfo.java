@@ -324,6 +324,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             work.valuesLoaded(),
             work.rowsEmitted(),
             work.bytesRead(),
+            work.externalBytesRead(),
             work.readNanos(),
             work.readCpuNanos(),
             work.cpuNanos(),

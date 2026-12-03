@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
@@ -114,6 +115,15 @@ public abstract class AbstractPromqlPlanOptimizerTests extends AbstractLogicalPl
      * objects, so each sub-field is also exposed under its bare name, and {@code labels.__name__} is a dimension.
      */
     protected LogicalPlan planPrometheusLayout(String promql) {
+        return planPrometheusLayout(promql, tsAnalyzer());
+    }
+
+    /** {@link #planPrometheusLayout(String)} where every node is on {@code minimumVersion}. */
+    protected LogicalPlan planPrometheusLayout(String promql, TransportVersion minimumVersion) {
+        return planPrometheusLayout(promql, tsAnalyzer().minimumTransportVersion(minimumVersion));
+    }
+
+    private LogicalPlan planPrometheusLayout(String promql, TestAnalyzer analyzer) {
         EsField name = dimension("__name__");
         EsField instance = dimension("instance");
         EsField job = dimension("job");
@@ -134,7 +144,7 @@ public abstract class AbstractPromqlPlanOptimizerTests extends AbstractLogicalPl
             Map.of(),
             Map.of()
         );
-        var analyzed = tsAnalyzer().addIndex(index).query("PROMQL index=metrics-node.prometheus-default step=1m result=(" + promql + ")");
+        var analyzed = analyzer.addIndex(index).query("PROMQL index=metrics-node.prometheus-default step=1m result=(" + promql + ")");
         return logicalOptimizerWithLatestVersion.optimize(analyzed);
     }
 

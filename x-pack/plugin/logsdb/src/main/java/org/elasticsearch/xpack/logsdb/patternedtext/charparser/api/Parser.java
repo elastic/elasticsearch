@@ -66,4 +66,35 @@ public interface Parser {
             patternedMessage.append(rawMessage, currentIndex, rawMessage.length());
         }
     }
+
+    /**
+     * Builds the typed template that the template id is computed over (see {@link TemplateId}). Each argument becomes
+     * {@link #PLACEHOLDER_PREFIX} followed by its type symbol, and a literal {@code %} in the message is written as {@code %%}, so a
+     * literal that looks like a placeholder (e.g. "%I") can never produce the same template, and id, as a real argument.
+     * The char parser builds this template during the parse itself; this method rebuilds it from the arguments.
+     *
+     * @param rawMessage the original raw message
+     * @param arguments the arguments extracted from it, in order
+     * @param template a StringBuilder that is cleared and receives the template
+     */
+    static void constructTemplate(String rawMessage, List<Argument<?>> arguments, StringBuilder template) {
+        template.setLength(0);
+        int currentIndex = 0;
+        for (Argument<?> argument : arguments) {
+            appendEscapedLiteral(rawMessage, currentIndex, argument.startPosition(), template);
+            template.append(PLACEHOLDER_PREFIX).append(argument.type().getSymbol());
+            currentIndex = argument.startPosition() + argument.length();
+        }
+        appendEscapedLiteral(rawMessage, currentIndex, rawMessage.length(), template);
+    }
+
+    private static void appendEscapedLiteral(String rawMessage, int start, int end, StringBuilder template) {
+        for (int i = start; i < end; i++) {
+            char c = rawMessage.charAt(i);
+            if (c == PLACEHOLDER_PREFIX) {
+                template.append(PLACEHOLDER_PREFIX);
+            }
+            template.append(c);
+        }
+    }
 }

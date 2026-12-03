@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.KeywordArgume
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.ParseException;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.Parser;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.Sign;
+import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.TemplateId;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.Timestamp;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.UUIDArgument;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.EncodingType;
@@ -23,6 +24,7 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler.Compiled
 
 import java.time.DateTimeException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -141,6 +143,15 @@ public final class CharParser implements Parser {
     private final int[] bufferedTokenSubTokenFirstIndexes;
     private final int[] bufferedTokenSubTokenLastIndexes;
 
+    // The typed template of the current message (see Parser#constructTemplate), built as UTF-8 while arguments are emitted. Arguments
+    // are emitted in message order and never overlap, so the literal text between them is copied as soon as each argument is known,
+    // and the id is hashed once at the end of the message - no second pass over the message or the arguments.
+    private byte[] templateUtf8 = new byte[256];
+    private int templateUtf8Length;
+    // index in the raw message of the first character not yet copied to the template
+    private int templateCursor;
+    private final TemplateId templateId = new TemplateId();
+
     public CharParser(CompiledSchema compiledSchema) {
         this.compiledSchema = compiledSchema;
         this.subTokenBitmaskRegistry = compiledSchema.subTokenBitmaskRegistry;
@@ -217,6 +228,83 @@ public final class CharParser implements Parser {
         resetTokenState();
         resetMultiTokenState();
         resetBuffers();
+        templateUtf8Length = 0;
+        templateCursor = 0;
+    }
+
+    /**
+     * The UTF-8 bytes of the typed template of the last parsed message, in {@code [0, templateUtf8Length())}. The buffer is reused:
+     * it is valid only until the next call to {@link #parse}.
+     */
+    public byte[] templateUtf8() {
+        return templateUtf8;
+    }
+
+    public int templateUtf8Length() {
+        return templateUtf8Length;
+    }
+
+    /** The id of the last parsed message's template, computed as {@code pattern_text} computes it. Reused across calls. */
+    public TemplateId templateId() {
+        return templateId;
+    }
+
+    /** Adds an argument and extends the template with the literal text before it and its placeholder. */
+    private void emitArgument(List<Argument<?>> templateArguments, String rawMessage, Argument<?> argument) {
+        assert argument.startPosition() >= templateCursor : "arguments must be emitted in message order without overlap";
+        appendTemplateLiteral(rawMessage, argument.startPosition());
+        ensureTemplateCapacity(2);
+        templateUtf8[templateUtf8Length++] = (byte) Parser.PLACEHOLDER_PREFIX;
+        templateUtf8[templateUtf8Length++] = (byte) argument.type().getSymbol();
+        templateCursor = argument.startPosition() + argument.length();
+        templateArguments.addLast(argument);
+    }
+
+    /**
+     * Copies {@code rawMessage[templateCursor, end)} to the template as UTF-8, writing a literal '%' as "%%". Encodes like
+     * {@code String.getBytes(UTF_8)}, including '?' for an unpaired surrogate, so the id matches one computed from the string.
+     */
+    private void appendTemplateLiteral(String rawMessage, int end) {
+        // at most 3 bytes per char: a surrogate pair is 2 chars and 4 bytes, and an escaped '%' is 2 bytes
+        ensureTemplateCapacity((end - templateCursor) * 3);
+        byte[] out = templateUtf8;
+        int length = templateUtf8Length;
+        for (int i = templateCursor; i < end; i++) {
+            char c = rawMessage.charAt(i);
+            if (c < 0x80) {
+                if (c == Parser.PLACEHOLDER_PREFIX) {
+                    out[length++] = (byte) Parser.PLACEHOLDER_PREFIX;
+                }
+                out[length++] = (byte) c;
+            } else if (c < 0x800) {
+                out[length++] = (byte) (0xC0 | (c >> 6));
+                out[length++] = (byte) (0x80 | (c & 0x3F));
+            } else if (Character.isSurrogate(c)) {
+                char low;
+                if (Character.isHighSurrogate(c) && i + 1 < end && Character.isLowSurrogate(low = rawMessage.charAt(i + 1))) {
+                    int codePoint = Character.toCodePoint(c, low);
+                    i++;
+                    out[length++] = (byte) (0xF0 | (codePoint >> 18));
+                    out[length++] = (byte) (0x80 | ((codePoint >> 12) & 0x3F));
+                    out[length++] = (byte) (0x80 | ((codePoint >> 6) & 0x3F));
+                    out[length++] = (byte) (0x80 | (codePoint & 0x3F));
+                } else {
+                    out[length++] = (byte) '?';
+                }
+            } else {
+                out[length++] = (byte) (0xE0 | (c >> 12));
+                out[length++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                out[length++] = (byte) (0x80 | (c & 0x3F));
+            }
+        }
+        templateUtf8Length = length;
+        templateCursor = end;
+    }
+
+    private void ensureTemplateCapacity(int extraBytes) {
+        if (templateUtf8Length + extraBytes > templateUtf8.length) {
+            templateUtf8 = Arrays.copyOf(templateUtf8, Math.max(templateUtf8Length + extraBytes, templateUtf8.length * 2));
+        }
     }
 
     /**
@@ -276,10 +364,11 @@ public final class CharParser implements Parser {
      */
     @SuppressWarnings("fallthrough")
     public List<Argument<?>> parse(String rawMessage) throws ParseException {
+        reset();
         if (rawMessage == null || rawMessage.isEmpty()) {
+            templateId.compute(templateUtf8, 0, 0);
             return Collections.emptyList();
         }
-        reset();
         SubstringView substringView = new SubstringView(rawMessage);
         List<Argument<?>> templateArguments = new ArrayList<>();
         for (int indexWithinRawMessage = 0; indexWithinRawMessage <= rawMessage.length(); indexWithinRawMessage++) {
@@ -709,7 +798,7 @@ public final class CharParser implements Parser {
                                         throw new ParseException("Unknown multi-token type: " + multiTokenType.name());
                                     }
                                     if (argument != null) {
-                                        templateArguments.addLast(argument);
+                                        emitArgument(templateArguments, rawMessage, argument);
                                         // multi-token generation consumes all buffered tokens and sub-tokens
                                         flushedTokens = bufferedTokensIndex + 1;
                                         flushedSubTokens = bufferedSubTokensIndex + 1;
@@ -819,7 +908,9 @@ public final class CharParser implements Parser {
                                         int portIndex = firstOctetIndex + 4;
                                         int addressLength = bufferedSubTokenStartIndexes[lastOctetIndex]
                                             + bufferedSubTokenLengths[lastOctetIndex] - bufferedTokenStartIndexes[i];
-                                        templateArguments.addLast(
+                                        emitArgument(
+                                            templateArguments,
+                                            rawMessage,
                                             new IPv4Argument(
                                                 bufferedTokenStartIndexes[i],
                                                 addressLength,
@@ -845,7 +936,7 @@ public final class CharParser implements Parser {
                                 argument = new KeywordArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
                             }
                             if (argument != null) {
-                                templateArguments.addLast(argument);
+                                emitArgument(templateArguments, rawMessage, argument);
                                 flushedTokens++;
                                 flushedSubTokens = bufferedTokenSubTokenLastIndexes[i] + 1;
                             }
@@ -895,7 +986,7 @@ public final class CharParser implements Parser {
                             }
 
                             if (argument != null) {
-                                templateArguments.addLast(argument);
+                                emitArgument(templateArguments, rawMessage, argument);
                             }
                         }
                         resetMultiTokenState();
@@ -940,6 +1031,8 @@ public final class CharParser implements Parser {
                 }
             }
         }
+        appendTemplateLiteral(rawMessage, rawMessage.length());
+        templateId.compute(templateUtf8, 0, templateUtf8Length);
         return templateArguments;
     }
 

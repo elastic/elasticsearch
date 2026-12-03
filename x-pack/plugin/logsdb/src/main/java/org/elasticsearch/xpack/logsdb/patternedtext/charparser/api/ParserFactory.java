@@ -34,4 +34,14 @@ public class ParserFactory {
     public static Parser createParser() {
         return new CharParser(compiledSchema);
     }
+
+    /**
+     * Creates a new char parser, typed as such for callers that also need the template and template id it builds during each
+     * parse (see {@link CharParser#templateUtf8()} and {@link CharParser#templateId()}).
+     *
+     * @return a new {@link CharParser} instance
+     */
+    public static CharParser createCharParser() {
+        return new CharParser(compiledSchema);
+    }
 }

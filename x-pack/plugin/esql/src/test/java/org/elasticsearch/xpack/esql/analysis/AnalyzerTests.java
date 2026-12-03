@@ -1484,6 +1484,26 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
     }
 
+    public void testImplicitMaxLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            | limit 20000
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitTimeSeriesDefaultLimitWithLimitOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            ts k8s
+            | stats mx = max(network.bytes_in) where cluster in (from k8s | keep cluster | limit 1) by cluster
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_TIMESERIES_LIMIT));
+        assertThat(takeResponseWarnings(), hasSize(0));
+    }
+
     private static final String[] COMPARISONS = new String[] { "==", "!=", "<", "<=", ">", ">=" };
 
     public void testCompareIntToString() {

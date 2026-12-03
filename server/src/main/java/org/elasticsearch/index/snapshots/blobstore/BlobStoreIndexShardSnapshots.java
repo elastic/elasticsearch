@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +50,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
     private BlobStoreIndexShardSnapshots(Map<String, FileInfo> files, List<SnapshotFiles> shardSnapshots) {
         this.shardSnapshots = List.copyOf(shardSnapshots);
         this.files = files;
+        assert assertFilesMatchSnapshots();
     }
 
     /**
@@ -168,10 +170,9 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
 
         final List<FileInfo> reusableFiles = new ArrayList<>();
 
-        for (FileInfo fileInfo: files.values()) {
-            final String name = fileInfo.physicalName();
+        for (FileInfo candidate: files.values()) {
+            final String name = candidate.physicalName();
             final StoreFileMetadata currentFile = remainingFilesByName.get(name);
-            final FileInfo candidate = files.get(fileInfo.name());
             if (currentFile != null && candidate.isSame(currentFile)) {
                 reusableFiles.add(candidate);
                 remainingFilesByName.remove(name);
@@ -297,6 +298,19 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
 
     public static boolean areIntegrityAssertionsEnabled() {
         return INTEGRITY_ASSERTIONS_ENABLED;
+    }
+
+    // assert that every file in `files` is referenced by at least one snapshot and vice versa (i.e., there's no file that is
+    // referenced by a snapshot that is not in `files`)
+    private boolean assertFilesMatchSnapshots() {
+        final Set<String> referenced = new HashSet<>();
+        for (SnapshotFiles snapshot : shardSnapshots) {
+            for (FileInfo fileInfo : snapshot.indexFiles()) {
+                referenced.add(fileInfo.name());
+            }
+        }
+        assert referenced.equals(files.keySet()) : "files " + files.keySet() + " do not match snapshot references " + referenced;
+        return true;
     }
 
     public static BlobStoreIndexShardSnapshots fromXContent(XContentParser parser) throws IOException {

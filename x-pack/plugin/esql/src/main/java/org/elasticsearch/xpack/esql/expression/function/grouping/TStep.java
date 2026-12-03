@@ -309,6 +309,10 @@ public class TStep extends GroupingFunction.EvaluatableGroupingFunction
             return typeResolution;
         }
 
+        if (stepOrBuckets.foldable() && stepOrBuckets.fold(FoldContext.small()) == null) {
+            return new TypeResolution("[" + sourceText() + "] step must not be null");
+        }
+
         if (from == null != (to == null)) {
             return new TypeResolution("[" + sourceText() + "] requires both 'from' and 'to' arguments, or neither");
         }

@@ -167,6 +167,34 @@ public class TStepResolutionTests extends AnalyzerTestCase {
         }
     }
 
+    /**
+     * A duration step that folds to {@code null} has the type of the duration but no value. It fails the verification, with or
+     * without bounds, instead of throwing a {@link NullPointerException} when the {@code TSTEP} is replaced with a {@code BUCKET}.
+     */
+    public void testTstepDurationStepThatIsNullFails() {
+        assumeTStepEnabled();
+        assumeTrue("TSTEP explicit bounds requires corresponding capability", EsqlCapabilities.Cap.TSTEP_EXPLICIT_BOUNDS.isEnabled());
+        assumeTrue("the cast is lenient", minimumVersion.supports(ConvertFunction.LENIENT_CAST));
+        var bounds = new QueryDslTimestampBoundsExtractor.TimestampBounds(
+            Instant.parse("2023-10-23T12:15:00Z"),
+            Instant.parse("2023-10-23T13:55:01.543Z")
+        );
+        String from = "\"2023-10-23T12:15:00.000Z\"";
+        String to = "\"2023-10-23T13:55:01.543Z\"";
+        for (String step : List.of("TO_TIMEDURATION(TO_TEXT(true))", "TO_TIMEDURATION(null)")) {
+            analyzer().addSampleData().error(Strings.format("""
+                FROM sample_data
+                | STATS c = COUNT(*) BY b = TSTEP(%s, %s, %s)
+                | LIMIT 10
+                """, step, from, to), containsString("step must not be null"));
+            analyzer().addSampleData().timestampBounds(bounds).error(Strings.format("""
+                FROM sample_data
+                | STATS c = COUNT(*) BY b = TSTEP(%s)
+                | LIMIT 10
+                """, step), containsString("step must not be null"));
+        }
+    }
+
     private static void assumeTStepEnabled() {
         assumeTrue("TSTEP requires corresponding capability", EsqlCapabilities.Cap.TSTEP.isEnabled());
     }

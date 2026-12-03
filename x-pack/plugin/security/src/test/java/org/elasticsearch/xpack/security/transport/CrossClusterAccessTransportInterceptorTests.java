@@ -13,6 +13,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.state.ClusterStateAction;
 import org.elasticsearch.action.admin.cluster.state.ClusterStateRequest;
 import org.elasticsearch.action.support.DestructiveOperations;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -32,6 +33,7 @@ import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.BytesTransportRequest;
 import org.elasticsearch.transport.RemoteConnectionManager;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.Transport;
@@ -347,6 +349,87 @@ public class CrossClusterAccessTransportInterceptorTests extends AbstractServerT
         assertThat(securityContext.getThreadContext().getHeader(CROSS_CLUSTER_ACCESS_SUBJECT_INFO_HEADER_KEY), nullValue());
         assertThat(securityContext.getThreadContext().getHeader(CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER_KEY), nullValue());
         assertThat(AuditUtil.extractRequestId(securityContext.getThreadContext()), equalTo(expectedRequestId));
+    }
+
+    /**
+     * Releases the caller's reference once {@code sendRequest} returns, while the interceptor still waits for the role descriptors.
+     * The interceptor must keep the request referenced until it has sent it.
+     */
+    public void testSendWithCrossClusterAccessHeadersHoldsRequestUntilSent() throws Exception {
+        final Authentication authentication = randomValueOtherThanMany(
+            authc -> authc.getAuthenticationType() == Authentication.AuthenticationType.INTERNAL,
+            () -> AuthenticationTestHelper.builder().build()
+        );
+        authentication.writeToContext(threadContext);
+        final String encodedApiKey = randomAlphaOfLengthBetween(10, 42);
+        final AuthorizationService authzService = mock(AuthorizationService.class);
+        @SuppressWarnings("unchecked")
+        final ArgumentCaptor<ActionListener<RoleDescriptorsIntersection>> listenerCaptor = ArgumentCaptor.forClass(ActionListener.class);
+        doAnswer(i -> null).when(authzService)
+            .getRoleDescriptorsIntersectionForRemoteCluster(any(), any(), any(), listenerCaptor.capture());
+
+        final SecurityServerTransportInterceptor interceptor = new SecurityServerTransportInterceptor(
+            settings,
+            threadPool,
+            mock(AuthenticationService.class),
+            authzService,
+            mockSslService(),
+            securityContext,
+            destructiveOperations,
+            new CrossClusterAccessTransportInterceptor(
+                settings,
+                threadPool,
+                mock(AuthenticationService.class),
+                authzService,
+                securityContext,
+                mock(CrossClusterAccessAuthenticationService.class),
+                crossClusterApiKeySignatureManager,
+                mockLicenseState,
+                ignored -> Optional.of(
+                    new RemoteConnectionManager.RemoteClusterAliasWithCredentials(
+                        randomAlphaOfLengthBetween(5, 10),
+                        new SecureString(encodedApiKey.toCharArray())
+                    )
+                )
+            )
+        );
+
+        final AtomicBoolean referencedWhenSent = new AtomicBoolean();
+        final TransportInterceptor.AsyncSender sender = interceptor.interceptSender(new TransportInterceptor.AsyncSender() {
+            @Override
+            public <T extends TransportResponse> void sendRequest(
+                Transport.Connection connection,
+                String action,
+                TransportRequest request,
+                TransportRequestOptions options,
+                TransportResponseHandler<T> handler
+            ) {
+                referencedWhenSent.set(request.hasReferences());
+                handler.handleResponse(null);
+            }
+        });
+        final Transport.Connection connection = mock(Transport.Connection.class);
+        when(connection.getTransportVersion()).thenReturn(TransportVersion.current());
+
+        final BytesTransportRequest request = new BytesTransportRequest(
+            randomReleasableBytesReference(between(1, 100)),
+            TransportVersion.current()
+        );
+        final PlainActionFuture<Void> future = new PlainActionFuture<>();
+        sender.sendRequest(
+            connection,
+            randomAlphaOfLengthBetween(5, 30),
+            request,
+            null,
+            TransportResponseHandler.empty(TransportResponseHandler.TRANSPORT_WORKER, future)
+        );
+        request.decRef();
+        listenerCaptor.getValue()
+            .onResponse(new RoleDescriptorsIntersection(randomList(1, 3, () -> Set.copyOf(randomUniquelyNamedRoleDescriptors(0, 1)))));
+        safeGet(future);
+
+        assertTrue("interceptor sent a released request", referencedWhenSent.get());
+        assertFalse("interceptor leaked a reference", request.hasReferences());
     }
 
     public void testSendWithUserIfCrossClusterAccessHeadersConditionNotMet() throws Exception {

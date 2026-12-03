@@ -261,7 +261,6 @@ public class CrossClusterAccessTransportInterceptor implements RemoteClusterTran
                         remoteClusterAlias,
                         connection.getTransportVersion(),
                         authentication.getEffectiveSubject(),
-                        // the request is sent from this listener, after our caller may have released it, so hold it until then
                         ActionListener.withRef(ActionListener.wrap(roleDescriptorsIntersection -> {
                             logger.trace(
                                 () -> format(

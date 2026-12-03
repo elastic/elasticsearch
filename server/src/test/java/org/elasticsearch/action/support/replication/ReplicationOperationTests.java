@@ -32,6 +32,8 @@ import org.elasticsearch.common.transport.TransportAddress;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.shard.IndexShardClosedException;
@@ -243,6 +245,65 @@ public class ReplicationOperationTests extends ESTestCase {
         assertThat(primary.knownLocalCheckpoints, equalTo(replicasProxy.generatedLocalCheckpoints));
         assertThat(primary.knownGlobalCheckpoints.remove(primaryShard.allocationId().getId()), equalTo(primary.globalCheckpoint));
         assertThat(primary.knownGlobalCheckpoints, equalTo(replicasProxy.generatedGlobalCheckpoints));
+    }
+
+    /**
+     * Releases the owner's reference while a replica retry sends the request, as a concurrent cancellation of the replica action would.
+     * The retry must keep the request referenced until the send returns.
+     */
+    public void testReplicaRetryHoldsRequestWhileSending() throws Exception {
+        final String index = "test";
+        final ShardId shardId = new ShardId(index, "_na_", 0);
+        final ClusterState state = state(index, true, ShardRoutingState.STARTED, ShardRoutingState.STARTED);
+        final IndexMetadata indexMetadata = state.metadata().getProject().index(index);
+        final IndexShardRoutingTable shardRoutingTable = state.getRoutingTable().shardRoutingTable(shardId);
+        final Set<String> trackedShards = new HashSet<>();
+        addTrackingInfo(shardRoutingTable, null, trackedShards, new HashSet<>());
+        final ReplicationGroup replicationGroup = new ReplicationGroup(
+            shardRoutingTable,
+            indexMetadata.inSyncAllocationIds(0),
+            trackedShards,
+            0
+        );
+
+        final RefCountedRequest request = new RefCountedRequest(shardId);
+        final AtomicInteger attempts = new AtomicInteger();
+        final AtomicBoolean referencedWhileSending = new AtomicBoolean();
+        final TestReplicaProxy replicasProxy = new TestReplicaProxy() {
+            @Override
+            public void performOn(
+                ShardRouting replica,
+                Request replicaRequest,
+                long primaryTerm,
+                long globalCheckpoint,
+                long maxSeqNoOfUpdatesOrDeletes,
+                ActionListener<ReplicationOperation.ReplicaResponse> listener
+            ) {
+                if (attempts.incrementAndGet() == 1) {
+                    listener.onFailure(new ConnectTransportException(DiscoveryNodeUtils.create("replica"), "simulated"));
+                } else {
+                    replicaRequest.decRef();
+                    referencedWhileSending.set(replicaRequest.hasReferences());
+                    listener.onResponse(new ReplicaResponse(randomNonNegativeLong(), randomNonNegativeLong()));
+                }
+            }
+        };
+
+        final PlainActionFuture<TestPrimary.Result> listener = new PlainActionFuture<>();
+        new TestReplicationOperation(
+            request,
+            new TestPrimary(shardRoutingTable.primaryShard(), () -> replicationGroup, threadPool),
+            listener,
+            replicasProxy,
+            indexMetadata.primaryTerm(0),
+            TimeValue.timeValueMillis(20),
+            TimeValue.timeValueSeconds(60)
+        ).execute();
+        safeGet(listener);
+
+        assertThat(attempts.get(), equalTo(2));
+        assertTrue("retry sent a released request", referencedWhileSending.get());
+        assertFalse("retry leaked a reference", request.hasReferences());
     }
 
     private void addTrackingInfo(
@@ -709,6 +770,37 @@ public class ReplicationOperationTests extends ESTestCase {
         @Override
         public String toString() {
             return "Request{}";
+        }
+    }
+
+    /**
+     * Counts references like a pooled request, so a test can see whether a request is still referenced.
+     */
+    static class RefCountedRequest extends Request {
+        private final RefCounted refs = AbstractRefCounted.of(() -> {});
+
+        RefCountedRequest(ShardId shardId) {
+            super(shardId);
+        }
+
+        @Override
+        public void incRef() {
+            refs.incRef();
+        }
+
+        @Override
+        public boolean tryIncRef() {
+            return refs.tryIncRef();
+        }
+
+        @Override
+        public boolean decRef() {
+            return refs.decRef();
+        }
+
+        @Override
+        public boolean hasReferences() {
+            return refs.hasReferences();
         }
     }
 

@@ -47,6 +47,7 @@ public class FetchResponseTests extends ComputeTestCase {
             5,
             rows,
             11,
+            0,
             13,
             17,
             19,

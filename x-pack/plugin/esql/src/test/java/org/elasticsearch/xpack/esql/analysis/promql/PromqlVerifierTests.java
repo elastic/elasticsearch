@@ -1190,6 +1190,26 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    public void testRelabelDestinationCollidingWithReservedColumnRejectedOverLabelContainers() {
+        // The relabeled table holds its destination as a column beside the label container and the keys derived from it, so
+        // a destination of one of those names is rejected wherever the relabel sits, under a `by(...)` too.
+        tsdb.minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"_timeseries\", \"$1\", \"host\", \"(.+)\")",
+            "PROMQL index=test step=5m label_replace(sum without (host) (network.bytes_in), \"_timeseries\", \"x\", \"\", \"\")",
+            "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"labels._timeseries\", \"x\", \"\", \"\"))"
+        )) {
+            tsdb.error(
+                query,
+                containsString("label [_timeseries] in call to function [label_replace] collides with a reserved column [_timeseries] [")
+            );
+        }
+        tsdb.error(
+            "PROMQL index=test step=5m topk without (host) (1, label_join(network.bytes_in, \"$prom_sig\", \"-\", \"host\"))",
+            containsString("label [$prom_sig] in call to function [label_join] collides with a reserved column")
+        );
+    }
+
     public void testRelabelOverAggregateCollidingWithStepColumnRejected() {
         // Over an aggregate the derived label becomes an output column of its own, so it must not reuse the name of the
         // built-in step column, which would surface as a duplicate output attribute in the optimizer.

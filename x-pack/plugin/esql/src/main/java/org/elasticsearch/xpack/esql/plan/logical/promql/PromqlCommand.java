@@ -761,10 +761,24 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         boolean containerFunctions
     ) {
         if (containerFunctions) {
+            String destination = PromqlLabels.labelName(relabel.destination().name());
             // Under a `by(...)` aggregation the derived label is grouped on or dropped; elsewhere it may reach the output.
             boolean underBy = consumer instanceof AcrossSeriesAggregate by && by.grouping() == AcrossSeriesAggregate.Grouping.BY;
             if (underBy == false) {
-                checkBuiltInColumnCollision(relabel, PromqlLabels.labelName(relabel.destination().name()), failures);
+                checkBuiltInColumnCollision(relabel, destination, failures);
+            }
+            // The destination is a column of the relabeled table, beside its label container and the keys derived from it.
+            if (TranslationContext.isReserved(destination)) {
+                failures.add(
+                    fail(
+                        relabel,
+                        "label [{}] in call to function [{}] collides with a reserved column [{}] [{}]",
+                        destination,
+                        relabel.definition().name(),
+                        destination,
+                        relabel.sourceText()
+                    )
+                );
             }
             return;
         }

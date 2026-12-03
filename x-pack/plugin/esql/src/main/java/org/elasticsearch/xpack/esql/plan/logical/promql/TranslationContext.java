@@ -133,6 +133,15 @@ public record TranslationContext(
     /** The name of the label container of all the labels of a series, under which the branches of a union line up. */
     private static final String LABELS = RESERVED + "labels";
 
+    /**
+     * Whether {@code name} is a column the translation keeps to itself where it uses the label container functions: the label
+     * container, or a column it derives. A label written as a column of that name, as a relabel writes its destination,
+     * would take its place.
+     */
+    public static boolean isReserved(String name) {
+        return MetadataAttribute.isTimeSeriesAttributeName(name) || name.startsWith(RESERVED);
+    }
+
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
         this(

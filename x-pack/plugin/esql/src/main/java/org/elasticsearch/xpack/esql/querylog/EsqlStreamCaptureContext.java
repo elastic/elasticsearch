@@ -7,15 +7,12 @@
 
 package org.elasticsearch.xpack.esql.querylog;
 
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
 
-import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -53,18 +50,6 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     @Override
     public int getResultCount() {
         return Math.clamp(publisher.rowsPublished(), 0, Integer.MAX_VALUE);
-    }
-
-    @Override
-    public String[] getIndices() {
-        return executionInfo.getClusters()
-            .values()
-            .stream()
-            .flatMap(
-                cluster -> Arrays.stream(Strings.splitStringByCommaToArray(cluster.getIndexExpression()))
-                    .map(ind -> RemoteClusterAware.buildRemoteIndexName(cluster.getClusterAlias(), ind))
-            )
-            .toArray(String[]::new);
     }
 
     @Override

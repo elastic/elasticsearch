@@ -41,14 +41,19 @@ $$$index-time-series-temporality-field$$$
 $$$index-look-ahead-time$$$
 
 `index.look_ahead_time`
-:   (Static, [time units](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Interval used to calculate the `index.time_series.end_time` for a TSDS’s write index. Defaults to `4m` (4 minutes). Accepts `1m` (one minute) to `2h` (two hours). Only indices with an `index.mode` of `time_series` support this setting. For more information, refer to [Look-ahead time](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#tsds-look-ahead-time). Additionally, this setting can not be less than `time_series.poll_interval` cluster setting.
+:   (Static, [time units](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Interval used to calculate the `index.time_series.end_time` for a TSDS’s write index. Accepts `1m` (one minute) to `2h` (two hours). Only indices with an `index.mode` of `time_series` support this setting. For more information, refer to [Look-ahead time](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#tsds-look-ahead-time). Additionally, this setting can not be less than `time_series.poll_interval` cluster setting.
+
+   Default value: 
+   * {applies_to}`stack: ga 9.7+` 4 minutes
+   * {applies_to}`stack: ga =9.6` 9 minutes
+   * {applies_to}`stack: ga 9.0-9.5` 30 minutes
 
 ::::{note}
-In previous releases, `look_ahead_time` had higher default value (30 minutes up to {applies_to}`stack: ga 9.5`, 9 minutes up to {applies_to}`stack: ga 9.6`).
+The write index of a time series data stream accepts documents with timestamps up to about 4 to 5 minutes ahead of the cluster clock. This window is the default `index.look_ahead_time` plus the default `time_series.poll_interval`. It can be larger if a data stream rolls over shortly after it is created.
 
-With the new defaults, the `end_time` of the write index is typically between 4 and 5 minutes ahead of the cluster clock. This is not a strict bound: if a data stream rolls over shortly after it is created, the `end_time` of the new write index can be further ahead. To keep accepting documents with timestamps further in the future after upgrading, set `index.look_ahead_time` explicitly in the index template to the value you need. The template change applies only to new backing indices, so roll over the data stream for it to take effect on the current write index.
+If your documents can have timestamps further in the future, set `index.look_ahead_time` explicitly in the index template. The change applies only to new backing indices, so roll over the data stream to apply it to the current write index.
 
-Note that increasing the `look_ahead_time` will also increase the amount of time {{ilm-cap}} waits before being able to proceed with executing the actions that expect the index to not receive any writes anymore. For more information, refer to [Time-bound indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-bound-indices).
+Increasing `index.look_ahead_time` also increases the time that {{ilm-cap}} waits before it runs actions that expect the index to receive no more writes. For more information, refer to [Time-bound indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-bound-indices).
 ::::
 
 

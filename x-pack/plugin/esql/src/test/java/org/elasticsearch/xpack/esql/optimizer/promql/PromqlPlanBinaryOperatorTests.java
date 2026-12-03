@@ -79,6 +79,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notANumber;
 
 public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -888,6 +889,41 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             long filters = plan.collect(Filter.class).stream().mapToLong(f -> f.condition().collect(GreaterThan.class).size()).sum();
             assertEquals(query.getKey(), (long) query.getValue(), filters);
         }
+    }
+
+    /**
+     * A vector that reads no source stays an expression of the step under a filter comparison too, so the query folds into
+     * the step relation and has an element at every step, whether the index holds a sample there or not.
+     */
+    public void testFilterComparisonOfConstantVectorDoesNotTouchIndex() {
+        for (String query : List.of("vector(1) > 0", "0 < vector(1)", "vector(time()) >= time() - 1")) {
+            var plan = planPromql(
+                "PROMQL index=k8s start=\"2025-01-01T00:00:00Z\" end=\"2025-01-01T00:02:00Z\" step=1m result=(" + query + ")",
+                false,
+                false
+            );
+            Row row = plan.collect(Row.class).getFirst();
+            assertThat(
+                query,
+                ((Literal) row.fields().getFirst().child()).value(),
+                equalTo(List.of(1735689600000L, 1735689660000L, 1735689720000L))
+            );
+            assertThat(query, plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step")));
+            assertNoIndexBackedPromqlPlan(plan);
+        }
+    }
+
+    /** scalar() of a constant vector that has no element, where its filter comparison fails, is NaN, as in Prometheus. */
+    public void testScalarOfFailedConstantComparisonIsNaN() {
+        assumeTrue("comparisons below the top level need the label container functions", containerFunctions());
+        assertConstantResult("scalar(vector(1) > 2)", notANumber());
+        assertConstantResult("scalar(vector(3) > 2)", equalTo(3.0));
+    }
+
+    /** Without a range to fold the steps of, the comparison of a constant vector folds to the value it keeps. */
+    public void testFilterComparisonOfConstantVectorFolds() {
+        assertConstantResult("vector(3) > 2", equalTo(3.0));
+        assertConstantResult("2 < vector(3)", equalTo(3.0));
     }
 
     private static void assertInstantConstFolded(LogicalPlan plan, List<Long> expectedSteps) {

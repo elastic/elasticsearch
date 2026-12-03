@@ -44,7 +44,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 **Supported**
 
-[Series](/reference/query-languages/promql/promql-http-api.md#promql-http-api-series), [label names](/reference/query-languages/promql/promql-http-api.md#promql-http-api-labels), and [label values](/reference/query-languages/promql/promql-http-api.md#promql-http-api-label-values) queries over a time range of up to one day, such as `GET /api/v1/labels?start=2026-01-01T00:00:00Z&end=2026-01-01T12:00:00Z`.
+[Series]({{es-apis}}operation/operation-prometheus-series), [label names]({{es-apis}}operation/operation-prometheus-labels), and [label values]({{es-apis}}operation/operation-prometheus-label-values) queries over a time range of up to one day, such as `GET /api/v1/labels?start=2026-01-01T00:00:00Z&end=2026-01-01T12:00:00Z`.
 
 **Behaves differently**
 

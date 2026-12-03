@@ -17,11 +17,13 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
@@ -34,7 +36,8 @@ import java.util.concurrent.CompletableFuture;
  * a wide byte range. For remote storage (S3, HTTP), issuing a single large GET is wasteful when
  * only a subset of columns is projected. Instead, this class computes the byte ranges for the
  * needed column chunks, merges nearby ranges (via {@link CoalescedRangeReader#mergeRanges}),
- * and fetches them using synchronous or asynchronous coalesced reads.
+ * and fetches them using synchronous or asynchronous coalesced reads. The holes of a merged
+ * range never exceed its useful bytes, so a read buffers at most twice what it needs.
  *
  * <p>The prefetched data is stored in a position-indexed map that
  * {@link ParquetStorageObjectAdapter} can consult before issuing its own I/O.
@@ -46,6 +49,9 @@ import java.util.concurrent.CompletableFuture;
 final class ColumnChunkPrefetcher {
 
     private static final Logger logger = LogManager.getLogger(ColumnChunkPrefetcher.class);
+
+    /** Data-column merges bound their holes like pre-warm, see {@link CoalescedRangeReader#mergeRanges(List, long, boolean)}. */
+    private static final boolean BOUND_WASTE = true;
 
     private ColumnChunkPrefetcher() {}
 
@@ -92,6 +98,31 @@ final class ColumnChunkPrefetcher {
         ParquetIoWatermark ioWatermark,
         @Nullable FooterByteCache footerBytes
     ) {
+        return fetchSync(storageObject, block, projectedColumns, breaker, ioWatermark, footerBytes, ParquetIoWatermark.ByteGate.UNGATED);
+    }
+
+    static PrefetchedChunks fetchSync(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<String> projectedColumns,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
+        return fetchSync(storageObject, block, projectedColumns, breaker, ioWatermark, footerBytes, byteGate, null);
+    }
+
+    static PrefetchedChunks fetchSync(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<String> projectedColumns,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold
+    ) {
         try {
             List<CoalescedRangeReader.ByteRange> ranges = computeColumnChunkRanges(block, projectedColumns);
             if (ranges.isEmpty()) {
@@ -111,7 +142,10 @@ final class ColumnChunkPrefetcher {
                     CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
                     breaker,
                     ioWatermark,
-                    footerBytes
+                    footerBytes,
+                    byteGate,
+                    admitHold,
+                    BOUND_WASTE
                 )
             );
         } catch (Exception e) {
@@ -162,6 +196,28 @@ final class ColumnChunkPrefetcher {
         ParquetIoWatermark.AdmitHold admitHold,
         @Nullable FooterByteCache footerBytes
     ) {
+        return prefetchAsync(
+            storageObject,
+            block,
+            projectedColumns,
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            admitHold != null ? ParquetIoWatermark.ByteGate.GROUP_HOLD : ParquetIoWatermark.ByteGate.UNGATED
+        );
+    }
+
+    static CompletableFuture<PrefetchedChunks> prefetchAsync(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<String> projectedColumns,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
         List<CoalescedRangeReader.ByteRange> ranges = computeColumnChunkRanges(block, projectedColumns);
         if (ranges.isEmpty()) {
             return CompletableFuture.completedFuture(new PrefetchedChunks(new TreeMap<>(), () -> {}));
@@ -174,21 +230,27 @@ final class ColumnChunkPrefetcher {
             block.getTotalByteSize()
         );
 
-        return prefetchCoalesced(storageObject, ranges, breaker, ioWatermark, admitHold, footerBytes);
+        return prefetchCoalesced(storageObject, ranges, breaker, ioWatermark, admitHold, footerBytes, byteGate);
     }
 
     /**
-     * Computes the total bytes that a prefetch would actually allocate for the given row group and
+     * Computes the heap that a prefetch would actually occupy for the given row group and
      * projection. This accounts for coalescing gaps between column chunks (up to
-     * {@link CoalescedRangeReader#DEFAULT_MAX_COALESCE_GAP} bytes per gap) so the estimate matches
-     * what {@link CoalescedRangeReader#readCoalesced} will allocate.
+     * {@link CoalescedRangeReader#DEFAULT_MAX_COALESCE_GAP} bytes per gap, and no more than the
+     * useful bytes per merged range) so the estimate matches
+     * what {@link CoalescedRangeReader#readCoalesced} will allocate. See
+     * {@link #computePrefetchBytes(List)} for the unit.
      */
     static long computePrefetchBytes(BlockMetaData block, Set<String> projectedColumns) {
         return computePrefetchBytes(computeColumnChunkRanges(block, projectedColumns));
     }
 
     /**
-     * Coalesced allocation size of {@code ranges}, matching {@link CoalescedRangeReader#readCoalesced}.
+     * Heap that the coalesced buffers of {@code ranges} will occupy, matching
+     * {@link CoalescedRangeReader#readCoalesced}: the sum of {@link HeapFootprint#byteArrayBytes} of each merged range,
+     * not of their payload lengths. Look-ahead admission reserves this figure, and the buffers it admits are charged
+     * and accounted by the same footprint, so a 6 MiB range admits the 8 MiB it occupies at 4 MiB G1 regions instead
+     * of overshooting the cap by the rounding.
      */
     static long computePrefetchBytes(List<CoalescedRangeReader.ByteRange> ranges) {
         if (ranges.isEmpty()) {
@@ -196,11 +258,14 @@ final class ColumnChunkPrefetcher {
         }
         List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
             ranges,
-            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP
+            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+            BOUND_WASTE
         );
         long totalBytes = 0;
         for (CoalescedRangeReader.MergedRange mr : merged) {
-            totalBytes += mr.length();
+            if (mr.length() > 0) {
+                totalBytes += HeapFootprint.byteArrayBytes(mr.length());
+            }
         }
         return totalBytes;
     }
@@ -231,7 +296,8 @@ final class ColumnChunkPrefetcher {
      *
      * <p>Dictionary pages are included via {@link #dictionaryPageRange} when encodings
      * advertise one and the OffsetIndex leaves a positive gap before the first data page.
-     * Adjacent page ranges are merged by the caller via {@link CoalescedRangeReader#mergeRanges}.
+     * Nothing is merged here: a hole would pass for useful bytes when the read bounds its waste, and
+     * a run of adjacent pages could no longer be split across reads at the merged-range cap.
      *
      * @param block metadata for the row group
      * @param rowRanges selected row ranges (null = fall back to whole chunks)
@@ -239,7 +305,7 @@ final class ColumnChunkPrefetcher {
      * @param rowGroupOrdinal ordinal of the row group in the file
      * @param projectedColumns column paths to include (null = all columns)
      * @param rowGroupRowCount total rows in the row group
-     * @return merged byte ranges covering only surviving pages
+     * @return the ranges to read: surviving pages, dictionary pages, whole chunks lacking an OffsetIndex
      */
     static List<CoalescedRangeReader.ByteRange> computeFilteredPageRanges(
         BlockMetaData block,
@@ -285,19 +351,7 @@ final class ColumnChunkPrefetcher {
                 }
             }
         }
-
-        if (ranges.isEmpty()) {
-            return ranges;
-        }
-        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
-            ranges,
-            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP
-        );
-        List<CoalescedRangeReader.ByteRange> result = new ArrayList<>(merged.size());
-        for (CoalescedRangeReader.MergedRange mr : merged) {
-            result.add(new CoalescedRangeReader.ByteRange(mr.offset(), mr.length()));
-        }
-        return result;
+        return ranges;
     }
 
     /**
@@ -380,6 +434,64 @@ final class ColumnChunkPrefetcher {
         ParquetIoWatermark ioWatermark,
         @Nullable FooterByteCache footerBytes
     ) {
+        return fetchSync(
+            storageObject,
+            block,
+            projectedColumns,
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            ParquetIoWatermark.ByteGate.UNGATED
+        );
+    }
+
+    static PrefetchedChunks fetchSync(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<String> projectedColumns,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
+        return fetchSync(
+            storageObject,
+            block,
+            projectedColumns,
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            byteGate,
+            null
+        );
+    }
+
+    static PrefetchedChunks fetchSync(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<String> projectedColumns,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold
+    ) {
         try {
             List<CoalescedRangeReader.ByteRange> ranges = computeFilteredPageRanges(
                 block,
@@ -407,7 +519,10 @@ final class ColumnChunkPrefetcher {
                     CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
                     breaker,
                     ioWatermark,
-                    footerBytes
+                    footerBytes,
+                    byteGate,
+                    admitHold,
+                    BOUND_WASTE
                 )
             );
         } catch (Exception e) {
@@ -493,8 +608,38 @@ final class ColumnChunkPrefetcher {
         ParquetIoWatermark.AdmitHold admitHold,
         @Nullable FooterByteCache footerBytes
     ) {
+        return prefetchAsync(
+            storageObject,
+            block,
+            projectedColumns,
+            rowRanges,
+            metadata,
+            rowGroupOrdinal,
+            rowGroupRowCount,
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            admitHold != null ? ParquetIoWatermark.ByteGate.GROUP_HOLD : ParquetIoWatermark.ByteGate.UNGATED
+        );
+    }
+
+    static CompletableFuture<PrefetchedChunks> prefetchAsync(
+        StorageObject storageObject,
+        BlockMetaData block,
+        Set<String> projectedColumns,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata metadata,
+        int rowGroupOrdinal,
+        long rowGroupRowCount,
+        CircuitBreaker breaker,
+        ParquetIoWatermark ioWatermark,
+        ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
         if (rowRanges == null || rowRanges.isAll()) {
-            return prefetchAsync(storageObject, block, projectedColumns, breaker, ioWatermark, admitHold, footerBytes);
+            return prefetchAsync(storageObject, block, projectedColumns, breaker, ioWatermark, admitHold, footerBytes, byteGate);
         }
 
         List<CoalescedRangeReader.ByteRange> ranges = computeFilteredPageRanges(
@@ -511,7 +656,7 @@ final class ColumnChunkPrefetcher {
 
         logger.debug("Async prefetching [{}] filtered page ranges for row group at [{}]", ranges.size(), block.getStartingPos());
 
-        return prefetchCoalesced(storageObject, ranges, breaker, ioWatermark, admitHold, footerBytes);
+        return prefetchCoalesced(storageObject, ranges, breaker, ioWatermark, admitHold, footerBytes, byteGate);
     }
 
     /**
@@ -523,7 +668,8 @@ final class ColumnChunkPrefetcher {
         CircuitBreaker breaker,
         ParquetIoWatermark ioWatermark,
         ParquetIoWatermark.AdmitHold admitHold,
-        @Nullable FooterByteCache footerBytes
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate
     ) {
         CompletableFuture<PrefetchedChunks> result = new CompletableFuture<>();
         Releasable cancelIo = CoalescedRangeReader.readCoalesced(
@@ -534,6 +680,8 @@ final class ColumnChunkPrefetcher {
             ioWatermark,
             admitHold,
             footerBytes,
+            byteGate,
+            BOUND_WASTE,
             Runnable::run,
             new ActionListener<>() {
                 @Override
@@ -601,22 +749,19 @@ final class ColumnChunkPrefetcher {
     }
 
     /**
-     * Assembles a {@link PrefetchedChunks} from the coalesced read result. Heap buffers stay heap;
-     * {@link ByteBuffer#slice()} normalizes position so {@code PrefetchedSource} can treat
-     * {@code offsetInChunk} as 0-based.
+     * Assembles a {@link PrefetchedChunks} with one indexed chunk per merged read. Heap buffers
+     * stay heap and the coalesced reader normalizes each buffer's position.
      */
     private static PrefetchedChunks buildPrefetched(CoalescedRangeReader.CoalescedRangeResult fetched) {
-        // Keyed by file offset. Column chunks in a valid Parquet file have unique start positions;
-        // duplicate offsets would indicate a corrupt or pathological file.
         NavigableMap<Long, PrefetchedChunk> prefetched = new TreeMap<>();
         try {
-            for (var entry : fetched.ranges().entrySet()) {
-                CoalescedRangeReader.ByteRange range = entry.getKey();
-                // CoalescedRangeReader delivers slices with position == relativeOffset within the
-                // merged range, not 0. PrefetchedSource.slice() treats offsetInChunk as a 0-based
-                // index into chunk.data(), so normalise position here via slice().
-                ByteBuffer data = entry.getValue().slice();
-                prefetched.put(range.offset(), new PrefetchedChunk(range.offset(), range.length(), data));
+            for (CoalescedRangeReader.MergedBuffer merged : fetched.mergedRanges()) {
+                CoalescedRangeReader.MergedRange range = merged.range();
+                PrefetchedChunk previous = prefetched.put(
+                    range.offset(),
+                    new PrefetchedChunk(range.offset(), range.length(), merged.data())
+                );
+                assert previous == null : "coalesced ranges must have unique start offsets";
             }
         } catch (Throwable t) {
             // Release the read result before re-throwing so the caller sees a clean failure with
@@ -634,11 +779,36 @@ final class ColumnChunkPrefetcher {
     }
 
     /**
+     * Finds the newest chunk that covers the requested range. Two-phase reads can combine
+     * overlapping Phase 1 and Phase 2 chunks, so the nearest entry is not always the covering one.
+     */
+    @Nullable
+    static PrefetchedChunk findCoveringChunk(NavigableMap<Long, PrefetchedChunk> chunks, long position, int requestedLength) {
+        Map.Entry<Long, PrefetchedChunk> entry = chunks.floorEntry(position);
+        while (entry != null) {
+            if (entry.getValue().covers(position, requestedLength)) {
+                return entry.getValue();
+            }
+            entry = chunks.lowerEntry(entry.getKey());
+        }
+        return null;
+    }
+
+    /**
      * A prefetched chunk of column data at a specific file position.
      */
     record PrefetchedChunk(long offset, long length, ByteBuffer data) {
         boolean covers(long position, int requestedLength) {
             return position >= offset && position + requestedLength <= offset + length;
+        }
+
+        ByteBuffer slice(long position, int requestedLength) {
+            int offsetInChunk = Math.toIntExact(position - offset);
+            ByteBuffer slice = data.duplicate();
+            int start = slice.position() + offsetInChunk;
+            slice.position(start);
+            slice.limit(start + requestedLength);
+            return slice.slice();
         }
     }
 }

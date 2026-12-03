@@ -80,17 +80,6 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
     public abstract void add(Page page, GroupingAggregatorFunction.AddInput addInput);
 
     /**
-     * Like {@link #add(Page, GroupingAggregatorFunction.AddInput)}, but called when the number of
-     * distinct keys has reached the output limit. Existing keys must return their group id; new keys
-     * may return {@code null} (skip insertion) or a new group id — both are valid, and a key may
-     * return {@code null} in one call and a group id in a later one. Skipping new keys is an
-     * optimization for queries like {@code STATS … BY … | LIMIT N}. Defaults to {@link #add}.
-     */
-    public void addAfterLimitReached(Page page, GroupingAggregatorFunction.AddInput addInput) {
-        add(page, addInput);
-    }
-
-    /**
      * Lookup all values for the "group by" columns in the page to the hash and return an
      * {@link Iterator} of the values. The sum of {@link IntBlock#getPositionCount} for
      * all blocks returned by the iterator will equal {@link Page#getPositionCount} but
@@ -263,7 +252,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
     /**
      * Temporary method to build a {@link PackedValuesBlockHash}.
      */
-    public static BlockHash buildPackedValuesBlockHash(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize) {
+    public static PackedValuesBlockHash buildPackedValuesBlockHash(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize) {
         return new PackedValuesBlockHash(groups, blockFactory, emitBatchSize);
     }
 
@@ -296,6 +285,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
      * Creates a specialized hash table that maps a {@link Block} of the given input element type to ids.
      */
     private static BlockHash newForElementType(int channel, ElementType type, BlockFactory blockFactory) {
+        // Exhaustive so a new element type does not compile until it has a grouping hash.
         return switch (type) {
             case NULL -> new NullBlockHash(channel, blockFactory);
             case BOOLEAN -> new BooleanBlockHash(channel, blockFactory);
@@ -304,7 +294,8 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
             case DOUBLE -> new DoubleBlockHash(channel, blockFactory);
             case DOUBLE_RANGE -> new DoubleRangeBlockHash(channel, blockFactory);
             case BYTES_REF -> new BytesRefBlockHash(channel, blockFactory);
-            default -> throw new IllegalArgumentException("unsupported grouping element type [" + type + "]");
+            case FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE ->
+                throw new IllegalArgumentException("unsupported grouping element type [" + type + "]");
         };
     }
 

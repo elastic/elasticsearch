@@ -7,7 +7,10 @@
 
 package org.elasticsearch.xpack.wildcard.mapper;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedSetDocValuesField;
@@ -33,11 +36,14 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.TopDocs;
@@ -46,12 +52,16 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.store.BaseDirectoryWrapper;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.IntsRef;
+import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
+import org.apache.lucene.util.automaton.FiniteStringsIterator;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -59,6 +69,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
@@ -91,7 +102,6 @@ import org.elasticsearch.index.mapper.NestedLookup;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.SearchExecutionContextHelper;
-import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -122,6 +132,10 @@ import java.util.function.Supplier;
 
 import static java.util.Collections.emptyMap;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -237,13 +251,17 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         iw.close();
 
         // The real trip path (child breaker -> parent real-heap sampling) cannot be triggered deterministically from a unit test, so we
-        // substitute a breaker that always trips to verify the confirmation query consults the request breaker and passes 0 bytes.
+        // substitute a breaker that trips on the confirmation query's doc-values checkpoint to verify it consults the request breaker
+        // and passes 0 bytes. Non-zero calls (e.g. the guarded wildcard automaton build) are let through: they are covered elsewhere and
+        // would otherwise trip before the checkpoint under test ever runs.
         AtomicLong checkpointedBytes = new AtomicLong(-1);
         CircuitBreaker breaker = new NoopCircuitBreaker("test") {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                checkpointedBytes.set(bytes);
-                throw new CircuitBreakingException("test trip", Durability.TRANSIENT);
+                if ("binary_doc_values_decode".equals(label)) {
+                    checkpointedBytes.set(bytes);
+                    throw new CircuitBreakingException("test trip", Durability.TRANSIENT);
+                }
             }
         };
 
@@ -319,6 +337,19 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     }
 
     // Test long query strings don't cause exceptions
+    /** With a request breaker in the context, the pattern is built step by step on it before any approximation is made. */
+    public void testRegexpQueryIsChargedToTheBreaker() {
+        // A mock context, because the field type reads only the breaker from it before the pattern trips.
+        SearchExecutionContext context = mock(SearchExecutionContext.class);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        when(context.getCircuitBreaker()).thenReturn(breaker);
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> wildcardFieldType.fieldType().regexpQuery("x?{500}{2}", RegExp.ALL, 0, 20000, null, context)
+        );
+        assertEquals(0L, breaker.getUsed());
+    }
+
     public void testTooBigQueryField() throws IOException {
         Directory dir = newDirectory();
         IndexWriterConfig iwc = newIndexWriterConfig(WildcardFieldMapper.WILDCARD_ANALYZER_7_10);
@@ -375,6 +406,32 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         expectPrefixMatch(searcher, "f*o", 1);
         expectPrefixMatch(searcher, "f*oo?", 1);
         expectPrefixMatch(searcher, "f??o", 0);
+
+        reader.close();
+        dir.close();
+    }
+
+    public void testCaseInsensitiveTermQueryOnEmptyString() throws IOException {
+        Directory dir = newDirectory();
+        IndexWriterConfig iwc = newIndexWriterConfig(WildcardFieldMapper.WILDCARD_ANALYZER_7_10);
+        iwc.setMergePolicy(newTieredMergePolicy(random()));
+        RandomIndexWriter iw = new RandomIndexWriter(random(), dir, iwc);
+
+        for (String value : List.of("", "a")) {
+            Document doc = new Document();
+            LuceneDocument parseDoc = new LuceneDocument();
+            addFields(parseDoc, doc, value);
+            indexDoc(parseDoc, doc, iw);
+        }
+
+        iw.forceMerge(1);
+        DirectoryReader reader = iw.getReader();
+        IndexSearcher searcher = newSearcher(reader);
+        iw.close();
+
+        expectTermMatch(searcher, "", 1);
+        Query q = wildcardFieldType.fieldType().termQueryCaseInsensitive("", MOCK_CONTEXT);
+        assertThat(searcher.count(q), equalTo(1));
 
         reader.close();
         dir.close();
@@ -440,7 +497,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 }
                 case 1 -> {
                     pattern = getRandomRegexPattern(values);
-                    int matchFlags = randomBoolean() ? 0 : RegExp.ASCII_CASE_INSENSITIVE;
+                    int matchFlags = randomBoolean() ? 0 : RegExp.CASE_INSENSITIVE;
                     wildcardFieldQuery = wildcardFieldType.fieldType()
                         .regexpQuery(pattern, RegExp.ALL, matchFlags, 20000, null, MOCK_CONTEXT);
                     keywordFieldQuery = keywordFieldType.fieldType()
@@ -534,6 +591,558 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         reader.close();
         dir.close();
+    }
+
+    /**
+     * Characters whose case folding differs from their lowercasing, e.g. a stored {@code ISPARTA} lowercases to {@code isparta}
+     * but is matched case-insensitively by {@code ısparta} (dotless i). The ngram approximation must not drop such documents
+     * before verification sees them.
+     */
+    public void testCaseInsensitiveQueriesFindCaseFoldingVariants() throws IOException {
+        // Look-alike characters are escaped so that it is clear which one each value uses
+        String dotlessI = "\u0131sparta";
+        String microSign = "10 \u00B5s";
+        String greekMu = "10 \u03BCs";
+        String lowerGreek = "\u03BF\u03B4\u03C5\u03C3\u03C3\u03B5\u03C5\u03C2"; // ends in final sigma
+        String upperGreek = "\u039F\u0394\u03A5\u03A3\u03A3\u0395\u03A5\u03A3";
+        String longS = "\u017Ftra\u00DFe";
+        String kelvinSign = "\u212Aelvin";
+        List<String> values = List.of("ISPARTA", dotlessI, microSign, greekMu, lowerGreek, upperGreek, longS, "STRASSE", kelvinSign);
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            for (String query : List.of(dotlessI, "ISPARTA", greekMu, microSign, upperGreek, lowerGreek, "stra\u00DFe", "kelvin")) {
+                for (Query[] queries : caseInsensitiveQueries(wc, query)) {
+                    assertSameHits(searcher, queries[0], queries[1]);
+                }
+            }
+            // The cases from the original report, where the wildcard field used to find only one of the two documents
+            assertThat(searcher.count(wc.termQueryCaseInsensitive(dotlessI, MOCK_CONTEXT)), equalTo(2));
+            assertThat(searcher.count(wc.termQueryCaseInsensitive(greekMu, MOCK_CONTEXT)), equalTo(2));
+            assertThat(searcher.count(wc.termQueryCaseInsensitive(upperGreek, MOCK_CONTEXT)), equalTo(2));
+            assertThat(searcher.count(wc.termQueryCaseInsensitive("stra\u00DFe", MOCK_CONTEXT)), equalTo(1));
+            assertThat(searcher.count(wc.termQueryCaseInsensitive("kelvin", MOCK_CONTEXT)), equalTo(1));
+        });
+    }
+
+    /**
+     * Some ngrams have more case variants that are indexed differently than are worth looking up, e.g. {@code тот} has 18 with
+     * Cyrillic small letter te having three. Over the limit an ngram is left unconstrained, and the query must still check every
+     * candidate against its stored value rather than match every document with a value.
+     */
+    public void testCaseInsensitiveNgramOverFormsLimitIsLeftToVerification() throws IOException {
+        WildcardFieldMapper.WildcardFieldType ft = wildcardFieldType.fieldType();
+        String pattern = "*\u0442\u043E\u0442*";
+
+        Query withinLimit = ft.wildcardQuery(pattern, null, true, MOCK_CONTEXT);
+        List<Query> termSets = new ArrayList<>();
+        ((BinaryDvConfirmedQuery) withinLimit).getApproximationQuery().visit(new QueryVisitor() {
+            @Override
+            public void consumeTermsMatching(Query query, String field, Supplier<ByteRunAutomaton> automaton) {
+                termSets.add(query);
+            }
+
+            @Override
+            public QueryVisitor getSubVisitor(Occur occur, Query parent) {
+                return this;
+            }
+        });
+        assertThat(termSets.size(), equalTo(1));
+        assertThat(((TermInSetQuery) termSets.get(0)).getTermsCount(), equalTo(18L));
+
+        Query overLimit = ft.buildWildcardQuery(pattern, ft.new CaseInsensitiveNgrams(16), MOCK_CONTEXT);
+        assertThat(formatQuery(overLimit), overLimit, instanceOf(BinaryDvConfirmedQuery.class));
+        assertThat(
+            getSimplifiedApproximationQuery(((BinaryDvConfirmedQuery) overLimit).getApproximationQuery()),
+            instanceOf(MatchAllDocsQuery.class)
+        );
+
+        List<String> values = List.of("\u0442\u043E\u0442", "\u0422\u041E\u0422", "\u1C84\u1C82\u1C85", "\u043A\u043E\u0442", "x");
+        withIndex(values, false, (searcher, wc) -> {
+            Query keywordQuery = keywordFieldType.fieldType().wildcardQuery(pattern, null, true, MOCK_CONTEXT);
+            assertSameHits(searcher, keywordQuery, overLimit);
+            assertSameHits(searcher, keywordQuery, withinLimit);
+            assertThat(searcher.count(overLimit), equalTo(3));
+        });
+    }
+
+    /**
+     * {@link WildcardFieldMapper#MAX_CASE_INSENSITIVE_NGRAM_FORMS} is a safety net that should never leave an ngram unconstrained
+     * with Lucene's current case folding. If this fails, a character has gained case variants, and the limit needs revisiting.
+     */
+    public void testCaseInsensitiveNgramFormsStayWithinLimit() {
+        for (WildcardFieldMapper mapper : List.of(wildcardFieldType, wildcardFieldType79)) {
+            int maxFormsPerChar = 1;
+            for (int codePoint : CaseVariantCodePoints.WITH_VARIANTS) {
+                maxFormsPerChar = Math.max(maxFormsPerChar, mapper.fieldType().caseVariantForms(codePoint).size());
+            }
+            long maxFormsPerNgram = (long) Math.pow(maxFormsPerChar, WildcardFieldMapper.NGRAM_SIZE);
+            assertThat(maxFormsPerNgram, lessThanOrEqualTo((long) WildcardFieldMapper.MAX_CASE_INSENSITIVE_NGRAM_FORMS));
+        }
+    }
+
+    /**
+     * Case-insensitive queries expand each character into the forms the index would store it under, which assumes that index
+     * analysis normalizes each character on its own. Check that it does, for every character and both index analyzers.
+     */
+    public void testCaseVariantFormsMatchIndexAnalysis() throws IOException {
+        for (WildcardFieldMapper mapper : List.of(wildcardFieldType, wildcardFieldType79)) {
+            WildcardFieldMapper.WildcardFieldType ft = mapper.fieldType();
+            Analyzer analyzer = mapper == wildcardFieldType
+                ? WildcardFieldMapper.WILDCARD_ANALYZER_7_10
+                : WildcardFieldMapper.WILDCARD_ANALYZER_7_9;
+            for (int codePoint = 0; codePoint <= Character.MAX_CODE_POINT; codePoint++) {
+                if (Character.getType(codePoint) == Character.SURROGATE) {
+                    continue;
+                }
+                String character = Character.toString(codePoint);
+                assertThat(analyze(analyzer, character.repeat(3)), equalTo(ft.normalizeFragment(character).repeat(3)));
+            }
+            for (int i = 0; i < 1000; i++) {
+                int[] codePoints = new int[3];
+                StringBuilder expected = new StringBuilder();
+                for (int c = 0; c < codePoints.length; c++) {
+                    do {
+                        codePoints[c] = between(0, Character.MAX_CODE_POINT);
+                    } while (Character.getType(codePoints[c]) == Character.SURROGATE);
+                    expected.append(ft.normalizeFragment(Character.toString(codePoints[c])));
+                }
+                assertThat(analyze(analyzer, new String(codePoints, 0, 3)), equalTo(expected.toString()));
+            }
+        }
+    }
+
+    /** Analyzes a three-character string, which index analysis turns into exactly one ngram. */
+    private static String analyze(Analyzer analyzer, String text) throws IOException {
+        try (TokenStream tokens = analyzer.tokenStream(WILDCARD_FIELD_NAME, text)) {
+            CharTermAttribute term = tokens.addAttribute(CharTermAttribute.class);
+            tokens.reset();
+            assertThat(text, tokens.incrementToken(), equalTo(true));
+            String ngram = term.toString();
+            assertThat(text, tokens.incrementToken(), equalTo(false));
+            tokens.end();
+            return ngram;
+        }
+    }
+
+    /**
+     * A case-insensitive query looks each ngram up with a single clause however many forms it has, so it must not count more
+     * clauses towards the boolean clause limit than the same query run case-sensitively. Long regexp literals are one worst case,
+     * as nothing caps how many ngrams a literal is broken into. A union of alternatives that differ only in case is another, as
+     * nothing caps how many alternatives a union keeps either: lowercasing merges them when case-sensitive, so case-insensitive
+     * approximation must merge them too rather than keep a branch for each.
+     */
+    public void testCaseInsensitiveQueryDoesNotAddClauses() {
+        List<Integer> alphabet = new ArrayList<>(List.of((int) 'a', (int) 'b', (int) 's', (int) 'S', (int) ' '));
+        for (int codePoint : randomSubsetOf(3, CaseVariantCodePoints.LOWERCASE_DIFFERENTLY)) {
+            alphabet.addAll(caseVariants(codePoint));
+        }
+        assertCaseInsensitiveDoesNotAddClauses(".*\"" + randomString(alphabet, 200) + "\".*");
+
+        // Dotted capital I and the Kelvin sign lowercase like i and k, but are case variants of them in one direction only
+        List<Integer> unionAlphabet = List.of((int) 'a', (int) 'b', (int) 's', (int) 'i', 0x0130, (int) 'k', 0x212A, (int) ' ');
+        String word = randomString(unionAlphabet, 30);
+        List<String> alternatives = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            alternatives.add("\"" + randomVariantLowercasingTheSame(word) + "\"");
+        }
+        assertCaseInsensitiveDoesNotAddClauses("(" + String.join("|", alternatives) + ")");
+
+        // A class of more characters than are worth looking up stays a single unconstrained clause, however many distinct
+        // characters its case variants come down to
+        assertCaseInsensitiveDoesNotAddClauses("[AaBbCcDdEeFf]");
+    }
+
+    /** Replaces characters with case variants that lowercase to the same character, e.g. {@code i} with {@code I} or {@code İ}. */
+    private static String randomVariantLowercasingTheSame(String text) {
+        StringBuilder variant = new StringBuilder();
+        text.codePoints().forEach(codePoint -> {
+            List<Integer> sameLowercase = caseVariants(codePoint).stream()
+                .filter(v -> Character.toLowerCase(v) == Character.toLowerCase(codePoint))
+                .toList();
+            variant.appendCodePoint(randomFrom(sameLowercase));
+        });
+        return variant.toString();
+    }
+
+    private void assertCaseInsensitiveDoesNotAddClauses(String regexp) {
+        MappedFieldType wc = wildcardFieldType.fieldType();
+        Query caseSensitive = wc.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+        Query caseInsensitive = wc.regexpQuery(regexp, RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT);
+        int caseSensitiveClauses = countClauses(((BinaryDvConfirmedQuery) caseSensitive).getApproximationQuery());
+        int caseInsensitiveClauses = countClauses(((BinaryDvConfirmedQuery) caseInsensitive).getApproximationQuery());
+        assertThat(regexp, caseSensitiveClauses, greaterThan(0));
+        assertThat(regexp, caseInsensitiveClauses, lessThanOrEqualTo(caseSensitiveClauses));
+    }
+
+    /** Counts clauses the way the boolean clause limit does, see {@code MaxClauseCountQueryVisitor}. */
+    private static int countClauses(Query query) {
+        int[] count = new int[1];
+        query.visit(new QueryVisitor() {
+            @Override
+            public void visitLeaf(Query q) {
+                count[0]++;
+            }
+
+            @Override
+            public void consumeTerms(Query q, Term... terms) {
+                count[0] += terms.length;
+            }
+
+            @Override
+            public void consumeTermsMatching(Query q, String field, Supplier<ByteRunAutomaton> automaton) {
+                count[0]++;
+            }
+
+            @Override
+            public QueryVisitor getSubVisitor(Occur occur, Query parent) {
+                return this;
+            }
+        });
+        return count[0];
+    }
+
+    /**
+     * Compares case-insensitive queries on the wildcard and keyword fields over text built from characters whose case variants,
+     * according to Lucene, do not all lowercase to the same character. Those characters are found by asking Lucene rather than
+     * listed here, so that the test keeps covering whatever Lucene's case folding does.
+     */
+    public void testCaseInsensitiveSearchResultsVersusKeywordFieldWithUnicode() throws IOException {
+        List<Integer> foldingCodePoints = randomSubsetOf(between(2, 6), CaseVariantCodePoints.LOWERCASE_DIFFERENTLY);
+        List<Integer> alphabet = new ArrayList<>();
+        for (int codePoint : foldingCodePoints) {
+            alphabet.addAll(caseVariants(codePoint));
+        }
+        alphabet.addAll(List.of((int) 'a', (int) 'B', (int) ' '));
+
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(1, 8)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            for (int i = 0; i < 100; i++) {
+                String query = randomCaseVariant(randomFrom(values));
+                for (Query[] queries : caseInsensitiveQueries(wc, query)) {
+                    assertSameHits(searcher, queries[0], queries[1]);
+                }
+            }
+        });
+    }
+
+    /**
+     * A transposition changes two adjacent characters, so it can break two of the disjoint ngrams that the approximation of a
+     * fuzzy query requires, when the characters are the last of one ngram and the first of the next.
+     */
+    public void testFuzzyTranspositionAcrossNgramBoundary() throws IOException {
+        withIndex(List.of("acgeik", "acegik", "xxxxxx"), randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            assertSameHits(
+                searcher,
+                kw.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT),
+                wc.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT)
+            );
+        });
+    }
+
+    /**
+     * Queries are an indexed value with two adjacent characters swapped, so the value is within one edit when transpositions are
+     * allowed. A wide alphabet keeps the ngrams that a swap breaks from matching by chance elsewhere in the value, which would
+     * hide a swap that breaks two of the ngrams the approximation requires.
+     */
+    public void testFuzzyTranspositionsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = "abcdefghijkl".codePoints().boxed().toList();
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(4, 12)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String value = randomFrom(values);
+                int prefixLength = between(0, 2);
+                int swapAt = between(prefixLength, value.length() - 2);
+                char[] chars = value.toCharArray();
+                char swapped = chars[swapAt];
+                chars[swapAt] = chars[swapAt + 1];
+                chars[swapAt + 1] = swapped;
+                String query = new String(chars);
+                // Keep the keyword field from stopping at its maximum number of expansions, which the wildcard field does not have
+                MultiTermQuery.RewriteMethod rewrite = MultiTermQuery.CONSTANT_SCORE_REWRITE;
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
+                    wc.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
+                );
+            }
+        });
+    }
+
+    /**
+     * Index analysis folds a supplementary character that is not a letter or digit into two characters, so ngrams and short
+     * fragments containing one have a different length than the characters they are made of.
+     */
+    public void testSupplementaryNonLettersSearchResultsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = List.of((int) 'a', (int) 'B', (int) ' ', 0x1F600, 0x1F680);
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(1, 8)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String text = randomFrom(values);
+                String prefix = text.substring(0, text.offsetByCodePoints(0, between(1, text.codePointCount(0, text.length()))));
+                assertSameHits(searcher, kw.termQuery(text, MOCK_CONTEXT), wc.termQuery(text, MOCK_CONTEXT));
+                assertSameHits(
+                    searcher,
+                    kw.prefixQuery(prefix, null, false, MOCK_CONTEXT),
+                    wc.prefixQuery(prefix, null, false, MOCK_CONTEXT)
+                );
+                assertSameHits(
+                    searcher,
+                    kw.wildcardQuery("*" + prefix + "*", null, false, MOCK_CONTEXT),
+                    wc.wildcardQuery("*" + prefix + "*", null, false, MOCK_CONTEXT)
+                );
+                String regexp = ".*\"" + prefix + "\".*";
+                assertSameHits(
+                    searcher,
+                    kw.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT),
+                    wc.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT)
+                );
+                for (Query[] queries : caseInsensitiveQueries(wc, text)) {
+                    assertSameHits(searcher, queries[0], queries[1]);
+                }
+            }
+        });
+    }
+
+    /**
+     * A fragment of supplementary non-letters is shorter than an ngram but folds to the length of one, and is only the start of
+     * the ngrams indexed at its position, so it must still constrain the query without being looked up as a whole ngram.
+     */
+    public void testSupplementaryNonLetterFragmentsSearchResultsVersusKeywordField() throws IOException {
+        String grin = new String(Character.toChars(0x1F600));
+        String rocket = new String(Character.toChars(0x1F680));
+        List<String> values = List.of(
+            "a" + grin + rocket + "b",
+            grin + rocket,
+            grin + rocket + "a",
+            rocket + grin + "a",
+            grin + "a",
+            "a" + grin,
+            "ab",
+            "a b",
+            "b"
+        );
+        withIndex(values, false, (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (boolean caseInsensitive : new boolean[] { false, true }) {
+                String wildcard = "*" + grin + rocket + "*";
+                assertSameHits(
+                    searcher,
+                    kw.wildcardQuery(wildcard, null, caseInsensitive, MOCK_CONTEXT),
+                    wc.wildcardQuery(wildcard, null, caseInsensitive, MOCK_CONTEXT)
+                );
+                assertSameHits(
+                    searcher,
+                    kw.prefixQuery(grin + rocket, null, caseInsensitive, MOCK_CONTEXT),
+                    wc.prefixQuery(grin + rocket, null, caseInsensitive, MOCK_CONTEXT)
+                );
+                int flags = caseInsensitive ? RegExp.CASE_INSENSITIVE : 0;
+                String regexp = ".*\"" + grin + rocket + "\".*";
+                assertSameHits(
+                    searcher,
+                    kw.regexpQuery(regexp, RegExp.ALL, flags, 20000, null, MOCK_CONTEXT),
+                    wc.regexpQuery(regexp, RegExp.ALL, flags, 20000, null, MOCK_CONTEXT)
+                );
+            }
+            for (int prefixLength = 0; prefixLength <= 3; prefixLength++) {
+                String fuzzy = grin + rocket + "a";
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(fuzzy, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT),
+                    wc.fuzzyQuery(fuzzy, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT)
+                );
+            }
+        });
+    }
+
+    /** Folding makes an ngram with a supplementary non-letter longer than an ngram, but it is still looked up as a whole term. */
+    public void testNgramWithSupplementaryNonLetterIsLookedUpAsTerm() {
+        String grin = new String(Character.toChars(0x1F600));
+        String folded = WildcardFieldMapper.PunctuationFoldingFilter.normalize("ab" + grin);
+        assertThat(folded.codePointCount(0, folded.length()), equalTo(4));
+        MappedFieldType wc = wildcardFieldType.fieldType();
+        List<Query> queries = List.of(
+            wc.wildcardQuery("*ab" + grin + "*", null, false, MOCK_CONTEXT),
+            wc.wildcardQuery("*ab" + grin + "*", null, true, MOCK_CONTEXT),
+            wc.regexpQuery(".*\"ab" + grin + "\".*", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT),
+            wc.regexpQuery(".*\"ab" + grin + "\".*", RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT)
+        );
+        for (Query query : queries) {
+            List<Query> leaves = new ArrayList<>();
+            collectLeaves(((BinaryDvConfirmedQuery) query).getApproximationQuery(), leaves);
+            assertThat(query.toString(), leaves, hasItem(new TermQuery(new Term(WILDCARD_FIELD_NAME, folded))));
+            assertThat(query.toString(), leaves.stream().anyMatch(leaf -> leaf instanceof PrefixQuery), equalTo(false));
+        }
+    }
+
+    private static void collectLeaves(Query query, List<Query> leaves) {
+        if (query instanceof BooleanQuery booleanQuery) {
+            booleanQuery.clauses().forEach(clause -> collectLeaves(clause.query(), leaves));
+        } else if (query instanceof ConstantScoreQuery constantScoreQuery) {
+            collectLeaves(constantScoreQuery.getQuery(), leaves);
+        } else {
+            leaves.add(query);
+        }
+    }
+
+    /** Pairs of keyword and wildcard field queries, of each case-insensitive query type, built from the given text. */
+    private List<Query[]> caseInsensitiveQueries(MappedFieldType wc, String text) {
+        int[] codePoints = text.codePoints().toArray();
+        String prefix = new String(codePoints, 0, between(1, codePoints.length));
+        StringBuilder wildcard = new StringBuilder();
+        StringBuilder regexp = new StringBuilder();
+        // Keep at least one literal character: patterns of only wildcards are matched without verification, a separate issue
+        int alwaysLiteral = between(0, codePoints.length - 1);
+        for (int i = 0; i < codePoints.length; i++) {
+            int codePoint = codePoints[i];
+            // Leave most characters as they are, and replace the others with a single- or multi-character wildcard
+            if (i == alwaysLiteral || rarely() == false) {
+                wildcard.appendCodePoint(codePoint);
+                appendRegexpLiteral(regexp, codePoint);
+            } else if (randomBoolean()) {
+                wildcard.append('?');
+                regexp.append('.');
+            } else {
+                wildcard.append('*');
+                regexp.append(".*");
+            }
+        }
+        MappedFieldType kw = keywordFieldType.fieldType();
+        return List.of(
+            new Query[] { kw.termQueryCaseInsensitive(text, MOCK_CONTEXT), wc.termQueryCaseInsensitive(text, MOCK_CONTEXT) },
+            new Query[] { kw.prefixQuery(prefix, null, true, MOCK_CONTEXT), wc.prefixQuery(prefix, null, true, MOCK_CONTEXT) },
+            new Query[] {
+                kw.wildcardQuery(wildcard.toString(), null, true, MOCK_CONTEXT),
+                wc.wildcardQuery(wildcard.toString(), null, true, MOCK_CONTEXT) },
+            new Query[] {
+                kw.regexpQuery(regexp.toString(), RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT),
+                wc.regexpQuery(regexp.toString(), RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT) }
+        );
+    }
+
+    /**
+     * Appends a character to a regexp in one of the forms Lucene parses differently: quoted, bare, as a single-character class,
+     * which case-insensitive parsing expands into a class of the character's case variants, or as a union with one of its case
+     * variants.
+     */
+    private static void appendRegexpLiteral(StringBuilder regexp, int codePoint) {
+        if (Character.isLetterOrDigit(codePoint) == false) {
+            regexp.append('"').appendCodePoint(codePoint).append('"');
+            return;
+        }
+        switch (between(0, 3)) {
+            case 0 -> regexp.append('"').appendCodePoint(codePoint).append('"');
+            case 1 -> regexp.appendCodePoint(codePoint);
+            case 2 -> regexp.append('[').appendCodePoint(codePoint).append(']');
+            case 3 -> regexp.append("(\"")
+                .appendCodePoint(codePoint)
+                .append("\"|\"")
+                .appendCodePoint(randomFrom(caseVariants(codePoint)))
+                .append("\")");
+            default -> throw new AssertionError();
+        }
+    }
+
+    /**
+     * Indexes the values into a wildcard field and a keyword field, using either the current index analysis or the one of
+     * indices created before 7.10, and passes the matching wildcard field type to the test.
+     */
+    private void withIndex(
+        List<String> values,
+        boolean preV710Analysis,
+        CheckedBiConsumer<IndexSearcher, MappedFieldType, IOException> test
+    ) throws IOException {
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig iwc = newIndexWriterConfig(
+                preV710Analysis ? WildcardFieldMapper.WILDCARD_ANALYZER_7_9 : WildcardFieldMapper.WILDCARD_ANALYZER_7_10
+            );
+            iwc.setMergePolicy(newTieredMergePolicy(random()));
+            try (RandomIndexWriter iw = new RandomIndexWriter(random(), dir, iwc)) {
+                for (String value : new HashSet<>(values)) {
+                    indexDoc(iw, value);
+                }
+                try (DirectoryReader reader = iw.getReader()) {
+                    MappedFieldType wc = preV710Analysis ? wildcardFieldType79.fieldType() : wildcardFieldType.fieldType();
+                    test.accept(newSearcher(reader), wc);
+                }
+            }
+        }
+    }
+
+    private void assertSameHits(IndexSearcher searcher, Query keywordFieldQuery, Query wildcardFieldQuery) throws IOException {
+        HashSet<Integer> expected = new HashSet<>();
+        for (ScoreDoc hit : searcher.search(keywordFieldQuery, 1000).scoreDocs) {
+            expected.add(hit.doc);
+        }
+        HashSet<Integer> actual = new HashSet<>();
+        for (ScoreDoc hit : searcher.search(wildcardFieldQuery, 1000).scoreDocs) {
+            actual.add(hit.doc);
+        }
+        assertThat(keywordFieldQuery + "\n" + wildcardFieldQuery, actual, equalTo(expected));
+    }
+
+    /** Scans every code point once, the first time a test needs the result. */
+    private static final class CaseVariantCodePoints {
+        /** Characters that Lucene matches case-insensitively with at least one other character. */
+        static final List<Integer> WITH_VARIANTS;
+        /** Characters whose case variants, according to Lucene, do not all lowercase to the same character. */
+        static final List<Integer> LOWERCASE_DIFFERENTLY;
+
+        static {
+            List<Integer> withVariants = new ArrayList<>();
+            List<Integer> lowercaseDifferently = new ArrayList<>();
+            for (int codePoint = 0; codePoint <= Character.MAX_CODE_POINT; codePoint++) {
+                if (Character.getType(codePoint) == Character.SURROGATE) {
+                    continue;
+                }
+                List<Integer> variants = caseVariants(codePoint);
+                if (variants.size() > 1) {
+                    withVariants.add(codePoint);
+                    if (variants.stream().map(Character::toLowerCase).distinct().count() > 1) {
+                        lowercaseDifferently.add(codePoint);
+                    }
+                }
+            }
+            WITH_VARIANTS = List.copyOf(withVariants);
+            LOWERCASE_DIFFERENTLY = List.copyOf(lowercaseDifferently);
+        }
+    }
+
+    /**
+     * The characters Lucene matches case-insensitively for the given one, including itself. Enumerated here rather than by the
+     * wildcard field's own code so that the inputs these tests generate do not depend on the code under test.
+     */
+    private static List<Integer> caseVariants(int codePoint) {
+        List<Integer> variants = new ArrayList<>();
+        FiniteStringsIterator iterator = new FiniteStringsIterator(Automata.makeCaseInsensitiveChar(codePoint));
+        for (IntsRef variant = iterator.next(); variant != null; variant = iterator.next()) {
+            variants.add(variant.ints[variant.offset]);
+        }
+        return variants;
+    }
+
+    private static String randomCaseVariant(String text) {
+        StringBuilder variant = new StringBuilder();
+        text.codePoints().forEach(codePoint -> variant.appendCodePoint(randomFrom(caseVariants(codePoint))));
+        return variant.toString();
+    }
+
+    private static String randomString(List<Integer> alphabet, int length) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < length; i++) {
+            sb.appendCodePoint(randomFrom(alphabet));
+        }
+        return sb.toString();
     }
 
     private void indexDoc(RandomIndexWriter iw, String value) throws IOException {
@@ -659,6 +1268,37 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             testExpectedAccelerationQuery(regex, wildcardFieldQuery, expectedAccelerationQueryString);
         }
 
+        // Case-insensitive parsing expands each class of case variants, so make sure they still join into contiguous ngrams:
+        // case-insensitively, [Pp][Oo][Ww][Ee][Rr] should be accelerated just like the case-sensitive power
+        // Likewise alternatives that differ only in case should merge and join their neighbours, as they do case-sensitively
+        String caseVariantAlternatives = "(Foo|foo)bar";
+        testExpectedAccelerationQuery(
+            caseVariantAlternatives,
+            wildcardFieldType.fieldType()
+                .regexpQuery(caseVariantAlternatives, RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT),
+            getSimplifiedApproximationQuery(
+                ((BinaryDvConfirmedQuery) wildcardFieldType.fieldType().regexpQuery("foobar", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT))
+                    .getApproximationQuery()
+            )
+        );
+        // Case-insensitive parsing lists every case variant of each character in a class, here 16 entries for 4 characters that
+        // are all variants of each other, so the class must not count as too large to represent
+        MappedFieldType wc = wildcardFieldType.fieldType();
+        testExpectedAccelerationQuery(
+            "[\u03B8\u0398\u03D1\u03F4]ower",
+            wc.regexpQuery("[\u03B8\u0398\u03D1\u03F4]ower", RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT),
+            getSimplifiedApproximationQuery(
+                ((BinaryDvConfirmedQuery) wc.regexpQuery("\u03B8ower", RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT))
+                    .getApproximationQuery()
+            )
+        );
+        String caseVariantClasses = "[Pp][Oo][Ww][Ee][Rr]";
+        testExpectedAccelerationQuery(
+            caseVariantClasses,
+            wildcardFieldType.fieldType().regexpQuery(caseVariantClasses, RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT),
+            "+_oo +oow +owe +weq +eq_ +q__".replaceAll("_", "" + WildcardFieldMapper.TOKEN_START_OR_END_CHAR)
+        );
+
         // All these expressions should rewrite to just the verification query (there's no ngram acceleration)
         // TODO we can possibly improve on some of these
         String matchAllButVerifyTests[] = {
@@ -754,18 +1394,46 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     public void testQueryCachingEqualityFromAutomaton() {
         String pattern = "A*b*B?a";
         // Case sensitivity matters when it comes to caching
-        Query csQ = BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "field", pattern, false, false);
-        Query ciQ = BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "field", pattern, true, false);
+        Query csQ = BinaryDvConfirmedQuery.fromWildcardQuery(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            pattern,
+            false,
+            false,
+            NoopCircuitBreaker.INSTANCE
+        );
+        Query ciQ = BinaryDvConfirmedQuery.fromWildcardQuery(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            pattern,
+            true,
+            false,
+            NoopCircuitBreaker.INSTANCE
+        );
         assertNotEquals(csQ, ciQ);
         assertNotEquals(csQ.hashCode(), ciQ.hashCode());
 
         // Same query should be equal
-        Query csQ2 = BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "field", pattern, false, false);
+        Query csQ2 = BinaryDvConfirmedQuery.fromWildcardQuery(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            pattern,
+            false,
+            false,
+            NoopCircuitBreaker.INSTANCE
+        );
         assertEquals(csQ, csQ2);
         assertEquals(csQ.hashCode(), csQ2.hashCode());
 
         // Different arrayOrder should not be equal
-        Query arrayOrderQ = BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "field", pattern, false, true);
+        Query arrayOrderQ = BinaryDvConfirmedQuery.fromWildcardQuery(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            pattern,
+            false,
+            true,
+            NoopCircuitBreaker.INSTANCE
+        );
         assertNotEquals(csQ, arrayOrderQ);
         assertNotEquals(csQ.hashCode(), arrayOrderQ.hashCode());
     }
@@ -834,6 +1502,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         String pattern;
         int prefixLength;
         Fuzziness fuzziness;
+        boolean transpositions;
         String expectedPrefixQuery;
         int expectedMinShouldMatch;
         String ngrams;
@@ -842,6 +1511,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             String pattern,
             int prefixLength,
             Fuzziness fuzziness,
+            boolean transpositions,
             String expectedPrefixQuery,
             int expectedMinShouldMatch,
             String ngrams
@@ -850,13 +1520,14 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             this.pattern = pattern;
             this.prefixLength = prefixLength;
             this.fuzziness = fuzziness;
+            this.transpositions = transpositions;
             this.expectedPrefixQuery = expectedPrefixQuery;
             this.expectedMinShouldMatch = expectedMinShouldMatch;
             this.ngrams = ngrams;
         }
 
         Query getFuzzyQuery() {
-            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, true, MOCK_CONTEXT);
+            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT);
         }
 
         Query getExpectedApproxQuery() throws ParseException {
@@ -897,17 +1568,25 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 nq.setMinimumNumberShouldMatch(expectedMinShouldMatch);
                 bq.add(nq.build(), Occur.MUST);
             }
+            if (expectedPrefixQuery == null && ngrams == null) {
+                return Queries.ALL_DOCS_INSTANCE;
+            }
             return bq.build();
         }
     }
 
     public void testFuzzyAcceleration() throws IOException, ParseException {
 
+        // With transpositions the ngrams are every 4th, not every 3rd, as a transposition could change two ngrams that follow each other
         FuzzyTest[] tests = {
-            new FuzzyTest("123456", 0, Fuzziness.ONE, null, 1, "113 355"),
-            new FuzzyTest("1234567890", 2, Fuzziness.ONE, "_11", 1, "335 577"),
-            new FuzzyTest("12345678901", 2, Fuzziness.ONE, "_11", 2, "335 577 901"),
-            new FuzzyTest("12345678", 4, Fuzziness.ONE, "_11 113 133", 0, null) };
+            new FuzzyTest("123456", 0, Fuzziness.ONE, false, null, 1, "113 355"),
+            new FuzzyTest("123456", 0, Fuzziness.ONE, true, null, 0, null),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, false, "_11", 1, "335 577"),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, false, "_11", 2, "335 577 901"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, false, "_11 113 133", 0, null),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, true, "_11 113 133", 0, null) };
         for (FuzzyTest test : tests) {
             Query wildcardFieldQuery = test.getFuzzyQuery();
             testExpectedAccelerationQuery(test.pattern, wildcardFieldQuery, getSimplifiedApproximationQuery(test.getExpectedApproxQuery()));
@@ -1044,7 +1723,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             return randomValue;
         }
 
-        if (randomValue.length() > prefixLength) {
+        // A transposition of two adjacent characters is one edit, but it changes two ngrams when they are on the boundary of two
+        if (randomValue.length() - prefixLength >= 2 && randomBoolean()) {
+            int swapAt = randomIntBetween(prefixLength, randomValue.length() - 2);
+            char[] chars = randomValue.toCharArray();
+            char swapped = chars[swapAt];
+            chars[swapAt] = chars[swapAt + 1];
+            chars[swapAt + 1] = swapped;
+            randomValue = new String(chars);
+            edits--;
+        }
+
+        if (edits > 0 && randomValue.length() > prefixLength) {
             randomValue = randomValue.substring(0, prefixLength) + "C" + randomValue.substring(prefixLength);
             edits--;
         }
@@ -1370,8 +2060,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             List<String> in = values.stream().map(Tuple::v1).toList();
             List<String> docValuesValues = new ArrayList<>();
             List<String> ignoredValues = new ArrayList<>();
+            boolean ignoreAboveIsNoOp = isColumnar;
             values.stream().map(Tuple::v2).forEach(v -> {
-                if (ignoreAbove != null && v.length() > ignoreAbove) {
+                if (ignoreAboveIsNoOp == false && ignoreAbove != null && v.length() > ignoreAbove) {
                     ignoredValues.add(v);
                 } else {
                     docValuesValues.add(v);
@@ -1586,10 +2277,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnBatchNgramWrappingShape() throws Exception {
-        Settings columnarSettings = Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         MapperService ms = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "wildcard")));
 
         final String value = "hello";
@@ -1631,10 +2319,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnBatchMultiValueArrayOrderShape() throws Exception {
-        Settings columnarSettings = Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         MapperService ms = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "wildcard")));
 
         withColumnBatch(ms, "field", columns -> {

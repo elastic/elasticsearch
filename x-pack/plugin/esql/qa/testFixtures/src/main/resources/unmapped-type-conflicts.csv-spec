@@ -48,6 +48,7 @@ SET unmapped_fields="load"\;
 FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date              | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -76,6 +77,7 @@ SET unmapped_fields="load"\;
 FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date              | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -216,6 +218,48 @@ no_mapping_sample_data | Connection error?
 no_mapping_sample_data | Connection error?
 ;
 
+typeConflictWithUnmappedKeywordAndMatchOnUnmappedValue
+required_capability: optional_fields_v5
+required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+required_capability: fn_match_unmapped_fields_pushdown_fix
+required_capability: match_function
+
+// The value only exists in the unmapped index, so a pushed-down Lucene query (which cannot see unmapped fields)
+// would wrongly return no rows at all
+SET unmapped_fields="load"\;
+FROM sample_data, no_mapping_sample_data METADATA _index
+| WHERE MATCH(message, "Connection error?")
+| KEEP _index, message
+;
+ignoreOrder:true
+
+_index:keyword         | message:keyword
+no_mapping_sample_data | Connection error?
+no_mapping_sample_data | Connection error?
+no_mapping_sample_data | Connection error?
+;
+
+typeConflictWithUnmappedKeywordAndMatchOperatorOnUnmappedValue
+required_capability: optional_fields_v5
+required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+required_capability: fn_match_unmapped_fields_pushdown_fix
+required_capability: match_operator_colon
+
+// The value only exists in the unmapped index, so a pushed-down Lucene query (which cannot see unmapped fields)
+// would wrongly return no rows at all
+SET unmapped_fields="load"\;
+FROM sample_data, no_mapping_sample_data METADATA _index
+| WHERE message:"Connection error?"
+| KEEP _index, message
+;
+ignoreOrder:true
+
+_index:keyword         | message:keyword
+no_mapping_sample_data | Connection error?
+no_mapping_sample_data | Connection error?
+no_mapping_sample_data | Connection error?
+;
+
 
 typeConflictWithUnmappedJustKeepWildcard
 required_capability: optional_fields_v5
@@ -257,6 +301,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 | KEEP *
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date              | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -286,6 +331,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 | KEEP *
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date              | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -345,6 +391,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 | KEEP @t*, cli*, ev*, me*, _in*
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date              | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -374,6 +421,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 | KEEP @t*, cli*, ev*, me*, _in*
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date              | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -748,9 +796,7 @@ c:long | last_name:keyword
 // employees_no_gender doesn't have the gender field in its mappings, so its values are null.
 // employees_gender_text has gender mapped as a TEXT field.
 typeConflictPartiallyUnmappedTextFieldNotLoaded
-required_capability: optional_fields_v5
-required_capability: optional_fields_fix_load_partially_mapped
-required_capability: optional_fields_warn_non_loadable_punk
+required_capability: optional_fields_warn_non_loadable_punk_combined
 
 SET unmapped_fields="load"\;
 FROM employees_gender_text, employees_no_gender METADATA _index
@@ -758,7 +804,7 @@ FROM employees_gender_text, employees_no_gender METADATA _index
 | SORT emp_no, _index
 | LIMIT 6
 ;
-warning:Field [gender] of type [text] is unmapped in some indices and has no implicit conversion from KEYWORD, so it will not be loaded from _source; values will be null in those indices
+warning:Field [gender] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
 
 emp_no:integer | gender:text           | _index:keyword
 10001          | M                     | employees_gender_text
@@ -771,9 +817,7 @@ emp_no:integer | gender:text           | _index:keyword
 
 
 typeConflictPartiallyUnmappedTextFieldNotLoadedWithDrop
-required_capability: optional_fields_v5
-required_capability: optional_fields_fix_load_partially_mapped
-required_capability: optional_fields_warn_non_loadable_punk
+required_capability: optional_fields_warn_non_loadable_punk_combined
 
 SET unmapped_fields="load"\;
 FROM employees_gender_text, employees_no_gender METADATA _index
@@ -782,7 +826,7 @@ FROM employees_gender_text, employees_no_gender METADATA _index
 | LIMIT 6
 ;
 
-warning:Field [gender] of type [text] is unmapped in some indices and has no implicit conversion from KEYWORD, so it will not be loaded from _source; values will be null in those indices
+warning:Field [gender] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
 emp_no:integer | gender:text           | _index:keyword
 10001          | M                     | employees_gender_text
 10001          | null                  | employees_no_gender
@@ -912,6 +956,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | SORT _index, message DESC
 | LIMIT 6
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date          | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -934,6 +979,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | SORT _index, message DESC
 | LIMIT 6
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 @timestamp:date          | client_ip:ip | event_duration:long | message:keyword        | _index:keyword
@@ -1156,6 +1202,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 | KEEP _index, event_duration
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 _index:keyword         | event_duration:long
@@ -1185,6 +1232,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | EVAL _index = CASE(STARTS_WITH(_index, "remote_cluster:"), SUBSTRING(_index, 16), _index)
 | KEEP _index, event_duration
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 _index:keyword         | event_duration:long
@@ -2657,6 +2705,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | SORT event_duration::long, _index
 | KEEP _index, event_duration
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword         | event_duration:long
 no_mapping_sample_data | 725447
@@ -2686,6 +2735,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | SORT event_duration::long, _index
 | KEEP _index, event_duration
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword         | event_duration:long
 no_mapping_sample_data | null
@@ -2745,6 +2795,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | SORT event_duration::keyword, _index
 | KEEP _index, event_duration
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword         | event_duration:long
 no_mapping_sample_data | 1232381
@@ -2774,6 +2825,7 @@ FROM sample_data, no_mapping_sample_data METADATA _index
 | SORT event_duration::keyword, _index
 | KEEP _index, event_duration
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword         | event_duration:long
 no_mapping_sample_data | null
@@ -3225,6 +3277,7 @@ FROM k8s, k8s_unmapped METADATA _index
 | KEEP _index, network.bytes_in
 | LIMIT 10
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword | network.bytes_in:long
 k8s            | 1021
@@ -3251,6 +3304,7 @@ FROM k8s, k8s_unmapped METADATA _index
 | KEEP _index, network.bytes_in
 | LIMIT 10
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword | network.bytes_in:long
 k8s            | 1021
@@ -3482,16 +3536,14 @@ addresses_no_continent  | Tokyo             | Milky Way
 // Same as above, but using addresses_text where galaxy is mapped as text (non-keyword).
 // Without a cast, galaxy is a regular text field: values from addresses_text, null from addresses_no_continent.
 deeplyNestedNonKeywordSubfieldUnderPartiallyUnmappedParentNotCast
-required_capability: optional_fields_v5
-required_capability: optional_fields_fix_load_partially_mapped
-required_capability: optional_fields_warn_non_loadable_punk
+required_capability: optional_fields_warn_non_loadable_punk_combined
 
 SET unmapped_fields="load"\;
 FROM addresses_text, addresses_no_continent METADATA _index
 | KEEP _index, city.country.continent.planet.galaxy
 | SORT _index
 ;
-warning:Field [city.country.continent.planet.galaxy] of type [text] is unmapped in some indices and has no implicit conversion from KEYWORD, so it will not be loaded from _source; values will be null in those indices
+warning:Field [city.country.continent.planet.galaxy] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
 
 _index:keyword           | city.country.continent.planet.galaxy:text
 addresses_no_continent   | null
@@ -3506,16 +3558,14 @@ addresses_text           | Milky Way
 // Without a cast, it's a regular field: values from addresses_text, null from addresses_no_continent.
 // Note: city.name has a type conflict (keyword vs text) across these indices, so we avoid referencing it.
 deeplyNestedNonKeywordSubfieldPartiallyUnmappedNotCast
-required_capability: optional_fields_v5
-required_capability: optional_fields_fix_load_partially_mapped
-required_capability: optional_fields_warn_non_loadable_punk
+required_capability: optional_fields_warn_non_loadable_punk_combined
 
 SET unmapped_fields="load"\;
 FROM addresses_text, addresses_no_continent METADATA _index
 | KEEP _index, city.country.continent.name
 | SORT _index
 ;
-warning:Field [city.country.continent.name] of type [text] is unmapped in some indices and has no implicit conversion from KEYWORD, so it will not be loaded from _source; values will be null in those indices
+warning:Field [city.country.continent.name] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
 ignoreOrder:true
 
 _index:keyword           | city.country.continent.name:text
@@ -3605,6 +3655,7 @@ FROM k8s_unmapped, k8s_retyped METADATA _index
     x = network.cost::double,
     y = sqrt(network.cost)
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 network.cost:long | x:double | y:double
 9                 | 9.0      | 3.0
@@ -3657,6 +3708,7 @@ FROM k8s_unmapped, k8s METADATA _index
     x = network.cost::double,
     y = sqrt(network.cost)
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 network.cost:double | x:double | y:double
 9.375               | 9.375    | 3.0618621784789726
@@ -3701,6 +3753,7 @@ FROM k8s_unmapped, k8s_retyped METADATA _index
 # for determinism and keeping output size in check
 | SORT @timestamp, _index | LIMIT 5 | KEEP network.cost
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 network.cost:long
 9
@@ -3745,6 +3798,7 @@ FROM k8s_unmapped, k8s_retyped METADATA _index
 | SORT @timestamp, _index | LIMIT 5 | KEEP network.cost
 | EVAL x = network.cost + 1
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 network.cost:long | x:long
 9                 | 10
@@ -3860,10 +3914,8 @@ null               | null
 ;
 
 issue-146074-reproducer
-required_capability: optional_fields_v5
-required_capability: optional_fields_unmapped_load_null_fallback
-required_capability: optional_fields_warn_non_loadable_punk
 required_capability: registered_domain_command
+required_capability: optional_fields_warn_non_loadable_punk_combined
 
 SET unmapped_fields="load"\;
 FROM airports, multi_column_joinable
@@ -3872,7 +3924,7 @@ FROM airports, multi_column_joinable
 | RENAME name AS x
 | REGISTERED_DOMAIN y = x
 ;
-warning:Field [name] of type [text] is unmapped in some indices and has no implicit conversion from KEYWORD, so it will not be loaded from _source; values will be null in those indices
+warning:Field [name] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
 warning:Line 6:3: evaluation of [REGISTERED_DOMAIN y = x] failed, treating result as null. Only first 20 failures recorded.
 warning:Line 6:3: java.lang.IllegalArgumentException: Invalid domain [Abidjan Port Bouet]
 

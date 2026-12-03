@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.spatial.index.mapper;
 import org.apache.lucene.document.LatLonShape;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.geo.LatLonGeometry;
+import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
@@ -23,6 +25,7 @@ import org.elasticsearch.common.geo.GeometryFormatterFactory;
 import org.elasticsearch.common.geo.GeometryParser;
 import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.geo.ShapeRelation;
+import org.elasticsearch.common.geo.SimpleVectorTileFormatter;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.utils.GeometryValidator;
@@ -49,11 +52,15 @@ import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.OnScriptError;
 import org.elasticsearch.index.mapper.StoredValueFetcher;
 import org.elasticsearch.index.mapper.ValueFetcher;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.GeoGridFromShapeDocValuesBlockLoader;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper;
 import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
+import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
 import org.elasticsearch.lucene.spatial.LatLonShapeDocValuesQuery;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.script.Script;
@@ -61,8 +68,10 @@ import org.elasticsearch.script.ScriptCompiler;
 import org.elasticsearch.script.field.AbstractScriptFieldFactory;
 import org.elasticsearch.script.field.DocValuesScriptFieldFactory;
 import org.elasticsearch.script.field.Field;
+import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
+import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.xpack.spatial.index.fielddata.GeoShapeValues;
 import org.elasticsearch.xpack.spatial.index.fielddata.plain.AbstractAtomicGeoShapeShapeFieldData;
 import org.elasticsearch.xpack.spatial.index.fielddata.plain.LatLonShapeIndexFieldData;
@@ -99,22 +108,18 @@ import java.util.function.Function;
 public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryFieldMapper<Geometry> {
     public static final String CONTENT_TYPE = "geo_shape";
 
-    private static Builder builder(FieldMapper in) {
-        return ((GeoShapeWithDocValuesFieldMapper) in).builder;
-    }
-
     public static final class Builder extends FieldMapper.Builder {
 
-        final Parameter<Boolean> indexed = Parameter.indexParam(m -> builder(m).indexed.get(), true);
-        final Parameter<Boolean> stored = Parameter.storeParam(m -> builder(m).stored.get(), false);
+        final Parameter<Boolean> indexed = Parameter.indexParam(true);
+        final Parameter<Boolean> stored = Parameter.storeParam(false);
         final Parameter<Boolean> hasDocValues;
 
         final Parameter<Explicit<Boolean>> ignoreMalformed;
-        final Parameter<Explicit<Boolean>> ignoreZValue = ignoreZValueParam(m -> builder(m).ignoreZValue.get());
+        final Parameter<Explicit<Boolean>> ignoreZValue = ignoreZValueParam();
         final Parameter<Explicit<Boolean>> coerce;
-        final Parameter<Explicit<Orientation>> orientation = orientationParam(m -> builder(m).orientation.get());
-        private final Parameter<Script> script = Parameter.scriptParam(m -> builder(m).script.get());
-        private final Parameter<OnScriptError> onScriptErrorParam = Parameter.onScriptErrorParam(m -> builder(m).onScriptError, script);
+        final Parameter<Explicit<Orientation>> orientation = orientationParam();
+        private final Parameter<Script> script = Parameter.scriptParam();
+        private final Parameter<OnScriptError> onScriptErrorParam = Parameter.onScriptErrorParam(script);
         final Parameter<Map<String, String>> meta = Parameter.metaParam();
         private final ScriptCompiler scriptCompiler;
         private final IndexVersion version;
@@ -132,9 +137,9 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             this.version = version;
             this.scriptCompiler = scriptCompiler;
             this.geoFormatterFactory = geoFormatterFactory;
-            this.ignoreMalformed = ignoreMalformedParam(m -> builder(m).ignoreMalformed.get(), ignoreMalformedByDefault);
-            this.coerce = coerceParam(m -> builder(m).coerce.get(), coerceByDefault);
-            this.hasDocValues = Parameter.docValuesParam(m -> builder(m).hasDocValues.get(), IndexVersions.V_7_8_0.onOrBefore(version));
+            this.ignoreMalformed = ignoreMalformedParam(ignoreMalformedByDefault);
+            this.coerce = coerceParam(coerceByDefault);
+            this.hasDocValues = Parameter.docValuesParam(IndexVersions.V_7_8_0.onOrBefore(version));
             addScriptValidation(script, indexed, hasDocValues);
         }
 
@@ -216,6 +221,7 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 geoFormatterFactory,
                 context.isSourceSynthetic(),
                 context.isStrictColumnar(),
+                version,
                 meta.get()
             );
             hasScript = script.get() != null;
@@ -233,6 +239,10 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
 
     public static final class GeoShapeWithDocValuesFieldType extends AbstractShapeGeometryFieldType<Geometry> implements GeoShapeQueryable {
 
+        /** Steps in degrees to which doc values quantize longitudes and latitudes. */
+        private static final double DOC_VALUES_LON_STEP = 360d / (1L << 32);
+        private static final double DOC_VALUES_LAT_STEP = 180d / (1L << 32);
+
         private final GeoFormatterFactory<Geometry> geoFormatterFactory;
         private final FieldValues<Geometry> scriptValues;
         private final boolean isSyntheticSource;
@@ -248,6 +258,7 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             FieldValues<Geometry> scriptValues,
             GeoFormatterFactory<Geometry> geoFormatterFactory,
             boolean isSyntheticSource,
+            IndexVersion indexCreatedVersion,
             Map<String, String> meta
         ) {
             this(
@@ -261,6 +272,7 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 geoFormatterFactory,
                 isSyntheticSource,
                 false,
+                indexCreatedVersion,
                 meta
             );
         }
@@ -276,9 +288,10 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             GeoFormatterFactory<Geometry> geoFormatterFactory,
             boolean isSyntheticSource,
             boolean isColumnar,
+            IndexVersion indexCreatedVersion,
             Map<String, String> meta
         ) {
-            super(name, IndexType.points(indexed, hasDocValues), isStored, parser, orientation, meta);
+            super(name, IndexType.points(indexed, hasDocValues), isStored, parser, orientation, indexCreatedVersion, meta);
             this.scriptValues = scriptValues;
             this.geoFormatterFactory = geoFormatterFactory;
             this.isSyntheticSource = isSyntheticSource;
@@ -295,6 +308,7 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             failIfNoDocValues();
             return (cache, breakerService) -> new LatLonShapeIndexFieldData(
                 name(),
+                docValueFormat(),
                 GeoShapeValuesSourceType.instance(),
                 GeoShapeDocValuesField::new
             );
@@ -319,11 +333,16 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             if (indexType.hasPoints()) {
                 query = LatLonShape.newGeometryQuery(fieldName, relation.getLuceneRelation(), geometries);
                 if (hasDocValues()) {
-                    final Query queryDocValues = new LatLonShapeDocValuesQuery(fieldName, relation.getLuceneRelation(), geometries);
+                    final Query queryDocValues = new LatLonShapeDocValuesQuery(
+                        fieldName,
+                        docValueFormat(),
+                        relation.getLuceneRelation(),
+                        geometries
+                    );
                     query = new IndexOrDocValuesQuery(query, queryDocValues);
                 }
             } else {
-                query = new LatLonShapeDocValuesQuery(fieldName, relation.getLuceneRelation(), geometries);
+                query = new LatLonShapeDocValuesQuery(fieldName, docValueFormat(), relation.getLuceneRelation(), geometries);
             }
             return query;
         }
@@ -353,7 +372,72 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 Function<List<Geometry>, List<Object>> formatter = getFormatter(format != null ? format : GeometryFormatterFactory.GEOJSON);
                 return FieldValues.valueListFetcher(scriptValues, formatter, context);
             }
+            if (format != null
+                && hasDocValues()
+                && supportsGeometryDocValueReconstruction()
+                && format.startsWith(SimpleVectorTileFormatter.MVT)
+                // Nested values are fetched with the doc id of the root document, which holds no doc values for the field
+                && context.nestedLookup().getNestedParent(name()) == null
+                // Without source the doc values are the only way to render the geometry, even if not at pixel precision
+                && (context.isSourceEnabled() == false || docValuesHavePixelPrecision(format))) {
+                // Vector tiles are rendered at pixel precision, so the quantized geometries in the doc values are good enough
+                return docValuesValueFetcher(getFormatter(format));
+            }
             return super.valueFetcher(context, format);
+        }
+
+        private static boolean docValuesHavePixelPrecision(String format) {
+            final int start = format.indexOf('(');
+            if (start == -1 || format.endsWith(")") == false) {
+                // Let the source path report the invalid format
+                return false;
+            }
+            return SimpleVectorTileFormatter.hasPixelPrecision(
+                format.substring(start + 1, format.length() - 1),
+                DOC_VALUES_LON_STEP,
+                DOC_VALUES_LAT_STEP
+            );
+        }
+
+        private ValueFetcher docValuesValueFetcher(Function<List<Geometry>, List<Object>> formatter) {
+            return new ValueFetcher() {
+                private final GeometryDocValueReader reader = new GeometryDocValueReader(docValueFormat());
+                private BinaryDocValues values;
+
+                @Override
+                public void setNextReader(LeafReaderContext context) {
+                    try {
+                        values = DocValues.getBinary(context.reader(), name());
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                }
+
+                @Override
+                public List<Object> fetchValues(Source source, int doc, List<Object> ignoredValues) throws IOException {
+                    if (values.advanceExact(doc) == false) {
+                        return List.of();
+                    }
+                    reader.reset(values.binaryValue());
+                    final Geometry geometry = reader.getGeometry(CoordinateEncoder.GEO);
+                    if (geometry == null) {
+                        throw new IllegalStateException("Unable to reconstruct geometry from doc values for field [" + name() + "]");
+                    }
+                    try {
+                        // geometries are already normalized
+                        return formatter.apply(List.of(geometry));
+                    } catch (IllegalArgumentException e) {
+                        // Geometries that cannot be rendered, e.g. out of the Mercator range, produce no features. Unlike fetching
+                        // from source they are not reported as ignored values, as there is no source value to report.
+                        return List.of();
+                    }
+                }
+
+                @Override
+                public StoredFieldsSpec storedFieldsSpec() {
+                    return StoredFieldsSpec.NO_REQUIREMENTS;
+                }
+            };
         }
 
         @Override
@@ -362,15 +446,38 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
         }
 
         @Override
+        public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
+            // Grid cells are computed from the indexed triangle tree in the doc values, whatever the extract preference asks for
+            // the shape itself.
+            return hasDocValues() && config instanceof BlockLoaderFunctionConfig.GeoGrid;
+        }
+
+        @Override
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
+            BlockLoaderFunctionConfig config = blContext.blockLoaderFunctionConfig();
+            if (config != null) {
+                // supportsBlockLoaderConfig gates which configs are accepted, so anything else here is a programming error
+                if (hasDocValues() == false) {
+                    throw new UnsupportedOperationException("function fusing only supported for doc values");
+                }
+                return switch (config.function()) {
+                    case ST_GEOHASH, ST_GEOTILE, ST_GEOHEX -> new GeoGridFromShapeDocValuesBlockLoader(
+                        name(),
+                        docValueFormat(),
+                        (BlockLoaderFunctionConfig.GeoGrid) config,
+                        blContext.warnings()
+                    );
+                    default -> throw new UnsupportedOperationException("unknown fusion config [" + config.function() + "]");
+                };
+            }
             if (blContext.fieldExtractPreference() == FieldExtractPreference.EXTRACT_SPATIAL_BOUNDS) {
-                return new GeoBoundsBlockLoader(name());
+                return new GeoBoundsBlockLoader(name(), docValueFormat());
             }
             if (blContext.fieldExtractPreference() == FieldExtractPreference.EXTRACT_SPATIAL_CENTROID) {
-                return new GeoCentroidBlockLoader(name());
+                return new GeoCentroidBlockLoader(name(), docValueFormat());
             }
             if (blContext.fieldExtractPreference() == FieldExtractPreference.EXTRACT_SPATIAL_BOUNDS_AND_CENTROID) {
-                return new GeoBoundsAndCentroidBlockLoader(name());
+                return new GeoBoundsAndCentroidBlockLoader(name(), docValueFormat());
             }
             if (isColumnar && blContext.parentField(name()) == null) {
                 // Columnar: read the geometry value (WKB) straight from the field-owned doc value. Multi fields are
@@ -387,23 +494,23 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
 
         static class GeoBoundsBlockLoader extends AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.BoundsBlockLoader {
 
-            GeoBoundsBlockLoader(String fieldName) {
-                super(fieldName);
+            GeoBoundsBlockLoader(String fieldName, GeometryDocValueFormat format) {
+                super(fieldName, format);
             }
         }
 
         static class GeoCentroidBlockLoader extends AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.CentroidBlockLoader {
 
-            GeoCentroidBlockLoader(String fieldName) {
-                super(fieldName, CoordinateEncoder.GEO);
+            GeoCentroidBlockLoader(String fieldName, GeometryDocValueFormat format) {
+                super(fieldName, CoordinateEncoder.GEO, format);
             }
         }
 
         static class GeoBoundsAndCentroidBlockLoader extends
             AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.BoundsAndCentroidBlockLoader {
 
-            GeoBoundsAndCentroidBlockLoader(String fieldName) {
-                super(fieldName, CoordinateEncoder.GEO);
+            GeoBoundsAndCentroidBlockLoader(String fieldName, GeometryDocValueFormat format) {
+                super(fieldName, CoordinateEncoder.GEO, format);
             }
         }
     }
@@ -455,7 +562,6 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
         }
     }
 
-    private final Builder builder;
     private final GeoShapeIndexer indexer;
     private final boolean indexed;
 
@@ -477,7 +583,6 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             builder.orientation.get(),
             parser
         );
-        this.builder = builder;
         this.indexer = indexer;
         this.indexed = mappedFieldType.indexType().hasPoints();
     }
@@ -497,11 +602,11 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             final String name = fieldType().name();
             BinaryShapeDocValuesField docValuesField = (BinaryShapeDocValuesField) context.doc().getByKey(name);
             if (docValuesField == null) {
-                docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO);
+                docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, fieldType().docValueFormat());
                 context.doc().addWithKey(name, docValuesField);
             }
-            // we need to pass the original geometry to compute more precisely the centroid, e.g if lon > 180
-            docValuesField.add(fields, geometry);
+            // the original geometry gives the precise centroid, and the normalized geometry is persisted for reconstruction
+            docValuesField.add(fields, geometry, normalizedGeometry);
 
             if (fieldType().isColumnar() && context.mappingLookup().isMultiField(name) == false) {
                 // Columnar rebuilds _source from doc values, so keep the original geometries verbatim in this field-owned
@@ -556,30 +661,8 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
     }
 
     @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(
-            leafName(),
-            builder.version,
-            builder.scriptCompiler,
-            builder.ignoreMalformed.getDefaultValue().value(),
-            builder.coerce.getDefaultValue().value(),
-            builder.geoFormatterFactory
-        ).init(this);
-    }
-
-    @Override
     public GeoShapeWithDocValuesFieldType fieldType() {
         return (GeoShapeWithDocValuesFieldType) super.fieldType();
-    }
-
-    @Override
-    protected void checkIncomingMergeType(FieldMapper mergeWith) {
-        if (mergeWith instanceof GeoShapeWithDocValuesFieldMapper == false && CONTENT_TYPE.equals(mergeWith.typeName())) {
-            throw new IllegalArgumentException(
-                "mapper [" + fullPath() + "] of type [geo_shape] cannot change strategy from [BKD] to [recursive]"
-            );
-        }
-        super.checkIncomingMergeType(mergeWith);
     }
 
     public static class GeoShapeDocValuesField extends AbstractScriptFieldFactory<GeoShapeValues.GeoShapeValue>

@@ -81,6 +81,17 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         "esql_timeseries_metadata_attribute"
     );
 
+    /**
+     * The name of an attribute under a parent is almost always {@code parentName + "." + leafName}. From this version on the
+     * name of such an attribute is sent as just the leaf name, which is usually shared with many other attributes and with the
+     * {@link EsField}, so it is cached. Sending the whole name repeated the parent's path for every attribute, which was close
+     * to half of the serialized size of plans over deeply nested mappings.
+     */
+    // Only public for testing
+    public static final TransportVersion ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT = TransportVersion.fromName(
+        "esql_field_attribute_name_without_parent"
+    );
+
     private final String parentName;
     private final EsField field;
     protected FieldName lazyFieldName;
@@ -135,7 +146,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         Source source = Source.readFrom((PlanStreamInput) in);
         String parentName = ((PlanStreamInput) in).readOptionalCachedString();
         String qualifier = readQualifier((PlanStreamInput) in, in.getTransportVersion());
-        String name = ((PlanStreamInput) in).readCachedString();
+        String name = readName((PlanStreamInput) in, parentName);
         if (in.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_DROP_TYPE) == false) {
             DataType.readFrom(in);
         }
@@ -143,7 +154,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         if (in.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_DROP_TYPE) == false) {
             in.readOptionalString();
         }
-        Nullability nullability = in.readEnum(Nullability.class);
+        Nullability nullability = Nullability.readFrom(in);
         NameId nameId = NameId.readFrom((PlanStreamInput) in);
         boolean synthetic = in.readBoolean();
 
@@ -182,7 +193,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             Source.EMPTY.writeTo(out);
             ((PlanStreamOutput) out).writeOptionalCachedString(parentName);
             checkAndSerializeQualifier((PlanStreamOutput) out, out.getTransportVersion());
-            ((PlanStreamOutput) out).writeCachedString(name());
+            writeName((PlanStreamOutput) out);
             if (out.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_DROP_TYPE) == false) {
                 dataType().writeTo(out);
             }
@@ -195,7 +206,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
                 // We used to write the qualifier here, even though it was always null.
                 out.writeOptionalString(null);
             }
-            out.writeEnum(nullable());
+            nullable().writeTo(out);
             id().writeTo(out);
             out.writeBoolean(synthetic());
             // Keep writing `_timeseries` as `FieldAttribute` and append the extra metadata only
@@ -216,6 +227,46 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         return ((PlanStreamInput) in).readAttributeWithCache(FieldAttribute::innerReadFrom);
     }
 
+    /**
+     * Writes the name of this attribute. If it is {@code parentName + "." + leafName} then only the leaf name is sent, see
+     * {@link #ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT}. Attributes without a parent are written exactly as before.
+     * <p>
+     *     A field that has subfields, like a {@code text} field with a {@code keyword} subfield, still sends its whole name.
+     *     That name is the parent name of the attributes for its subfields, so sending it through the string cache means it
+     *     is written once and both sides keep a single copy of it.
+     * </p>
+     */
+    private void writeName(PlanStreamOutput out) throws IOException {
+        String name = name();
+        if (parentName == null || out.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT) == false) {
+            out.writeCachedString(name);
+            return;
+        }
+        int leafStart = parentName.length() + 1;
+        boolean underParent = field.getProperties().isEmpty()
+            && name.length() > leafStart
+            && name.charAt(leafStart - 1) == '.'
+            && name.startsWith(parentName);
+        out.writeBoolean(underParent);
+        if (underParent == false) {
+            out.writeCachedString(name);
+            return;
+        }
+        // The leaf name is usually the name of the field, so prefer that instance to building a new string for every attribute.
+        String fieldName = field.getName();
+        boolean leafIsFieldName = name.length() == leafStart + fieldName.length() && name.endsWith(fieldName);
+        out.writeCachedString(leafIsFieldName ? fieldName : name.substring(leafStart));
+    }
+
+    private static String readName(PlanStreamInput in, @Nullable String parentName) throws IOException {
+        if (parentName == null || in.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT) == false) {
+            return in.readCachedString();
+        }
+        boolean underParent = in.readBoolean();
+        String name = in.readCachedString();
+        return underParent ? parentName + "." + name : name;
+    }
+
     @Override
     public String getWriteableName() {
         return ENTRY.name;
@@ -234,19 +285,21 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
      * The full name of the field in the index, including all parent fields. E.g. {@code parent.subfield.this_field}.
      */
     public FieldName fieldName() {
-        if (lazyFieldName == null) {
+        FieldName fieldName = lazyFieldName;
+        if (fieldName == null) {
             // Before 8.15, the field name was the same as the attribute's name.
             // On later versions, the attribute can be renamed when creating synthetic attributes.
             // Because until 8.15, we couldn't set `synthetic` to true due to a bug, in that version such FieldAttributes are marked by
             // their
             // name starting with `$$`.
             if ((synthetic() || name().startsWith(SYNTHETIC_ATTRIBUTE_NAME_PREFIX)) == false) {
-                lazyFieldName = new FieldName(name());
+                fieldName = new FieldName(name());
             } else {
-                lazyFieldName = new FieldName(Strings.hasText(parentName) ? parentName + "." + field.getName() : field.getName());
+                fieldName = new FieldName(Strings.hasText(parentName) ? parentName + "." + field.getName() : field.getName());
             }
+            lazyFieldName = fieldName;
         }
-        return lazyFieldName;
+        return fieldName;
     }
 
     public boolean hasTypeConflicts() {

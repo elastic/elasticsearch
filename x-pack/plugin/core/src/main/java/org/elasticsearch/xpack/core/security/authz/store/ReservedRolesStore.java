@@ -58,8 +58,8 @@ public class ReservedRolesStore implements BiConsumer<Set<String>, ActionListene
     public static final String ALERTING_V2_ALERT_VIEWS = "$.alert*";
     public static final String ALERTING_V2_RULE_VIEWS = "$.rule*";
 
-    /** Context Engine AI index retrieval views, one per AI index */
-    public static final String CONTEXT_ENGINE_AI_INDEX_VIEWS = "v-ai-index-*";
+    /** Nightshift source ES|QL views, named {@code $.nightshift.sources.<spaceId>.<slug>}; Kibana writes them as kibana_system */
+    public static final String NIGHTSHIFT_SOURCE_VIEWS = "$.nightshift.sources.*";
 
     /** Cases analytics indexes and aliases */
     public static final String CASES_ANALYTICS_INDEXES = ".internal.cases*";
@@ -116,6 +116,11 @@ public class ReservedRolesStore implements BiConsumer<Set<String>, ActionListene
      * including legacy {@code .entities.v2.metadata.security_*} compatibility aliases.
      */
     public static final String ENTITY_STORE_V2_METADATA_INDEX = ".entities.v2.metadata.*";
+    /**
+     * Entity Store v2 system data streams: task run history and engine lifecycle events,
+     * {@code .entities.v2.system.extraction_runs.{namespace}} and {@code .entities.v2.system.events.{namespace}}.
+     */
+    public static final String ENTITY_STORE_V2_SYSTEM_INDEX = ".entities.v2.system.*";
     public static final String ENTITY_STORE_HISTORY_INDEX = ".entities.*.history.*";
     public static final String ASSET_CRITICALITY_INDEX = ".asset-criticality.asset-criticality-*";
     public static final String PRIVILEGED_USER_MONITORING_INDEX = ".entity_analytics.monitoring*";
@@ -793,6 +798,16 @@ public class ReservedRolesStore implements BiConsumer<Set<String>, ActionListene
                     "Grants access to manage all enrich indices (.enrich-*) and all operations on ingest pipelines."
                 )
             ),
+            // AlertZero worker service accounts
+            entry("alertzero_alert_triage", KibanaOwnedReservedRoleDescriptors.alertZeroAlertTriage("alertzero_alert_triage")),
+            entry("alertzero_attack_discovery", KibanaOwnedReservedRoleDescriptors.alertZeroAttackDiscovery("alertzero_attack_discovery")),
+            entry(
+                "alertzero_endpoint_analysis",
+                KibanaOwnedReservedRoleDescriptors.alertZeroEndpointAnalysis("alertzero_endpoint_analysis")
+            ),
+            entry("alertzero_threat_hunt", KibanaOwnedReservedRoleDescriptors.alertZeroThreatHunt("alertzero_threat_hunt")),
+            entry("alertzero_rule_tuning", KibanaOwnedReservedRoleDescriptors.alertZeroRuleTuning("alertzero_rule_tuning")),
+            entry("alertzero_rule_coverage", KibanaOwnedReservedRoleDescriptors.alertZeroRuleCoverage("alertzero_rule_coverage")),
             entry("viewer", buildViewerRoleDescriptor()),
             entry("editor", buildEditorRoleDescriptor())
         );
@@ -828,6 +843,7 @@ public class ReservedRolesStore implements BiConsumer<Set<String>, ActionListene
                         ReservedRolesStore.ENTITY_STORE_V2_LATEST_INDEX,
                         ReservedRolesStore.ENTITY_STORE_V2_UPDATES_INDEX,
                         ReservedRolesStore.ENTITY_STORE_V2_METADATA_INDEX,
+                        ReservedRolesStore.ENTITY_STORE_V2_SYSTEM_INDEX,
                         ReservedRolesStore.ASSET_CRITICALITY_INDEX,
                         ReservedRolesStore.PRIVILEGED_USER_MONITORING_INDEX,
                         ReservedRolesStore.ENTITY_ANALYTICS_ENTITY_LEADS_INDEX,
@@ -916,6 +932,7 @@ public class ReservedRolesStore implements BiConsumer<Set<String>, ActionListene
                         ReservedRolesStore.ENTITY_STORE_V2_LATEST_INDEX,
                         ReservedRolesStore.ENTITY_STORE_V2_UPDATES_INDEX,
                         ReservedRolesStore.ENTITY_STORE_V2_METADATA_INDEX,
+                        ReservedRolesStore.ENTITY_STORE_V2_SYSTEM_INDEX,
                         ReservedRolesStore.PRIVILEGED_USER_MONITORING_INDEX,
                         ReservedRolesStore.ENTITY_ANALYTICS_ENTITY_LEADS_INDEX,
                         ReservedRolesStore.ENTITY_ANALYTICS_WATCHLISTS_INDEX,

@@ -9,10 +9,13 @@ package org.elasticsearch.xpack.esql.plan.logical.promql;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Scalar;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -60,7 +63,9 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         // The result has no labels, so the child's label set is irrelevant: it exposes none.
         IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
         if (child.value().foldable()) {
-            Expression value = new ToDouble(source(), child.value());
+            // A constant vector has no element where a filter comparison fails, and scalar() of no element is NaN.
+            Literal nan = new Literal(source(), Double.NaN, DataType.DOUBLE);
+            Expression value = new Coalesce(source(), new ToDouble(source(), child.value()), List.of(nan));
             return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());
         }
         var scalarExpr = new Scalar(source(), child.value());

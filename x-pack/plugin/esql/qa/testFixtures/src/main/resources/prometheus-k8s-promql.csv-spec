@@ -1388,6 +1388,87 @@ result:double | step:datetime            | v:keyword
 1.0           | 2024-05-10T00:20:00.000Z | 1709
 ;
 
+// vector(1) reads no series, so it has an element at every step, the first one included, which holds no sample.
+comparison_filtering_constant_vector
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(vector(1) > 0)
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;
+
+// Where the comparison fails the constant has no element either.
+comparison_filtering_constant_vector_out
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(vector(1) > 5);
+
+result:double | step:datetime
+;
+
+// The first branch of the or has an element at every step, so the second one never shows.
+comparison_filtering_constant_vector_or
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_set_operator_union
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(vector(1) > 0 or vector(2))
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;
+
+// scalar() of a constant vector that has no element, where its filter comparison fails, is NaN at every step.
+comparison_filtering_constant_vector_under_scalar
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(scalar(vector(1) > 2))
+| SORT step;
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:00:00.000Z
+NaN           | 2024-05-10T00:10:00.000Z
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
+// Every sample differs from NaN, so a comparison with that scalar() keeps all three qa series. Rows from Prometheus.
+comparison_filtering_against_scalar_of_empty_constant_vector
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(count(network.eth0.tx{cluster="qa"} != scalar(vector(1) > 2)))
+| SORT step;
+
+result:double | step:datetime
+3.0           | 2024-05-10T00:10:00.000Z
+3.0           | 2024-05-10T00:20:00.000Z
+;
+
 unmapped_metric_instant_vector
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2

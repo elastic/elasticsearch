@@ -29,6 +29,7 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.transport.RemoteClusterService;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
@@ -185,11 +186,22 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         assertRequestedTimeRange(appender.getLastEventAndReset(), "2026-01-01T00:00:00.000Z", "2026-01-01T04:00:00.000Z");
     }
 
+    public void testLoggingRequestedTimeRangeWithSingleBound() {
+        createTimestampIndex();
+        // A range in the query itself is logged too, and only the bounds it has.
+        try (var ignored = run(syncEsqlQueryRequest("FROM timestamp-index | WHERE @timestamp >= \"2026-01-01T00:00:00Z\" | LIMIT 1"))) {
+            assertRequestedTimeRange(appender.getLastEventAndReset(), "2026-01-01T00:00:00.000Z", null);
+        }
+        try (var ignored = run(syncEsqlQueryRequest("FROM timestamp-index | WHERE @timestamp <= \"2026-01-01T01:00:00Z\" | LIMIT 1"))) {
+            assertRequestedTimeRange(appender.getLastEventAndReset(), null, "2026-01-01T01:00:00.000Z");
+        }
+    }
+
     public void testLoggingNoRequestedTimeRange() {
         createTimestampIndex();
-        // A manual WHERE is deliberately not interpreted as the requested time range, and neither is a range with only one bound.
+        // A request filter range with only one bound is not interpreted.
         for (QueryBuilder filter : new QueryBuilder[] { null, new RangeQueryBuilder("@timestamp").gte("now-1h") }) {
-            var request = syncEsqlQueryRequest("FROM timestamp-index | WHERE @timestamp >= NOW() - 1 hour | LIMIT 1").filter(filter);
+            var request = syncEsqlQueryRequest("FROM timestamp-index | LIMIT 1").filter(filter);
             try (var ignored = run(request)) {
                 assertRequestedTimeRange(appender.getLastEventAndReset(), null, null);
             }
@@ -372,13 +384,17 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
             }
+            assertPlanningAndSplitDiscoveryLogged(message);
             if (hits > 0) {
                 // the drivers that read the shards charged them
                 assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));
             }
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo(Long.toString(hits)));
             if (filter != null) {
-                assertThat(message.get(QUERY_FIELD_FILTER), equalTo(QueryCaptureContext.filterToLogString(filter).get()));
+                assertThat(
+                    message.get(QUERY_FIELD_FILTER),
+                    equalTo(QueryCaptureContext.filterToLogString(filter, ToXContent.EMPTY_PARAMS).get())
+                );
             } else {
                 assertNull(message.get(QUERY_FIELD_FILTER));
             }
@@ -554,7 +570,10 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             assertNotNull(message.get(QUERY_FIELD_INDICES));
         }
         if (filter != null) {
-            assertThat(message.get(QUERY_FIELD_FILTER), equalTo(QueryCaptureContext.filterToLogString(filter).get()));
+            assertThat(
+                message.get(QUERY_FIELD_FILTER),
+                equalTo(QueryCaptureContext.filterToLogString(filter, ToXContent.EMPTY_PARAMS).get())
+            );
         } else {
             assertNull(message.get(QUERY_FIELD_FILTER));
         }
@@ -573,5 +592,13 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
             assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
         }
+        assertPlanningAndSplitDiscoveryLogged(message);
+    }
+
+    /** Planning CPU is always logged; an index-only query discovers no splits, so it logs no split discovery. */
+    private static void assertPlanningAndSplitDiscoveryLogged(Map<String, String> message) {
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
+        assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY));
+        assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU));
     }
 }

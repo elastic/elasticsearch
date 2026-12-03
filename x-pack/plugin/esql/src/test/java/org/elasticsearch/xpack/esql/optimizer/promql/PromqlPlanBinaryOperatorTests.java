@@ -543,6 +543,24 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A vector that reads no source, as {@code vector(1)}, has one element without labels. Beside a vector with labels it
+     * matches on labels like any vector, so it joins; beside a vector without labels it folds into that one's aggregate.
+     * Without the label container functions it folds into every vector, as a scalar does.
+     */
+    public void testConstantVectorMatchesOnLabels() {
+        for (String query : List.of(
+            "network.eth0.tx + vector(1)",
+            "vector(1) + network.eth0.tx",
+            "max_over_time(network.eth0.tx[5m]) * vector(time())"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(containerFunctions() ? 1 : 0));
+        }
+        var plan = planPromql("PROMQL index=k8s step=1m result=(sum(network.eth0.tx) + vector(1))");
+        assertThat(plan.collect(HashJoin.class), hasSize(0));
+    }
+
     private static List<Duration> instantBuckets(LogicalPlan plan) {
         return plan.collect(TimeSeriesAggregate.class)
             .stream()

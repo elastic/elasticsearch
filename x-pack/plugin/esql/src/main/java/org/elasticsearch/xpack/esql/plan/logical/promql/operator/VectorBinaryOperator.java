@@ -355,12 +355,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * Whether the operands cannot fold into one shared aggregate, which the verifier rejects without the label container
-     * functions: a source-backed scalar beside a vector with labels, which it broadcasts to on the step; operands
-     * disagreeing on {@code offset}, as one aggregate has one evaluation time, or in an instant query on the window they
-     * read, as it has one bucket; an operand aggregated across series beside a raw one, or nested aggregations, which no
-     * single aggregate computes; a {@code topk}-like reduction, which ranks after its own aggregate; and operands reading
-     * different metrics stored as separate series, which never share a series.
+     * Whether the operands cannot fold into one shared aggregate: a source-backed scalar beside a vector with labels, which
+     * it broadcasts to on the step; a vector reading no source beside a vector with labels, which it matches on its labels;
+     * operands disagreeing on {@code offset}, as one aggregate has one evaluation time, or in an instant query on the
+     * window they read, as it has one bucket; an operand aggregated across series beside a raw one, or nested
+     * aggregations, which no single aggregate computes; a {@code topk}-like reduction, which ranks after its own
+     * aggregate; and operands reading different metrics stored as separate series, which never share a series. Without
+     * the label container functions the verifier rejects most of these and the others fold.
      * <p>
      * Other operands keep sharing an aggregate: there a {@code scalar()} of a vector without an element at a step is
      * {@code NaN} as long as the other operand has samples, while a join drops the step.
@@ -376,7 +377,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return true;
         }
         if (hasSourceBackedExpression(left()) == false || hasSourceBackedExpression(right()) == false) {
-            return false;
+            // An operand reading no source folds into the other's aggregate as one value for every series, which is what a
+            // scalar is, and a vector without labels beside another. Beside labels such a vector matches like any other.
+            return PromqlPlan.returnsScalar(left()) == false
+                && PromqlPlan.returnsScalar(right()) == false
+                && (hasLabels(left()) || hasLabels(right()));
         }
         return PromqlCommand.collectAllOffsetsForBranch(left()).equals(PromqlCommand.collectAllOffsetsForBranch(right())) == false
             || readsDifferentWindows(context.cmd())
@@ -393,10 +398,12 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Whether {@code scalar} is a scalar read from the source and {@code vector} a vector whose series carry labels. */
     private static boolean broadcasts(LogicalPlan scalar, LogicalPlan vector) {
-        return PromqlPlan.returnsScalar(scalar)
-            && hasSourceBackedExpression(scalar)
-            && PromqlPlan.returnsScalar(vector) == false
-            && vector.output().isEmpty() == false;
+        return PromqlPlan.returnsScalar(scalar) && hasSourceBackedExpression(scalar) && hasLabels(vector);
+    }
+
+    /** Whether a vector's series carry labels: named label columns or a {@code _timeseries}. */
+    private static boolean hasLabels(LogicalPlan plan) {
+        return PromqlPlan.returnsScalar(plan) == false && plan.output().isEmpty() == false;
     }
 
     /**

@@ -523,6 +523,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         final var stats = new ICSSApplyStats();
         applyStats = stats;
+        stats.begin();
         try {
             // built lazily and memoized on the cluster state, so this is only expensive if no earlier applier needed it
             stats.routingNodesNanos = ICSSApplyStats.timeNanos(state::getRoutingNodes);
@@ -540,6 +541,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
             stats.createIndicesAndUpdateShardsNanos = ICSSApplyStats.timeNanos(() -> createIndicesAndUpdateShards(state));
         } finally {
+            stats.end();
             applyStats = null;
         }
         stats.log(event, slowApplyLoggingThreshold);

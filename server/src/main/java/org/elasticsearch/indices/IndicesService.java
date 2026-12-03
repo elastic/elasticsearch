@@ -151,6 +151,7 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.indices.cluster.IndexRemovalReason;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.fielddata.cache.IndicesFieldDataCache;
@@ -786,6 +787,7 @@ public class IndicesService extends AbstractLifecycleComponent
         finalListeners.add(oldShardsStats);
         finalListeners.add(beforeIndexShardRecovery);
         IndexService indexService;
+        final long indexServiceStartNanos = System.nanoTime();
         try (var ignored = threadPool.getThreadContext().newStoredContext()) {
             indexService = createIndexService(
                 CREATE_INDEX,
@@ -796,20 +798,25 @@ public class IndicesService extends AbstractLifecycleComponent
                 indexingMemoryController
             );
         }
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_INDEX_SERVICE, index, indexServiceStartNanos);
         indexService.getIndexSettings().warnIfMergeSchedulerMaxThreadCountClamped();
         boolean success = false;
         try {
             if (writeDanglingIndices && nodeWriteDanglingIndicesInfo) {
                 indexService.addMetadataListener(imd -> updateDanglingIndicesInfo(index));
             }
+            final long afterIndexCreatedStartNanos = System.nanoTime();
             indexService.getIndexEventListener().afterIndexCreated(indexService);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_INDEX_AFTER_INDEX_CREATED, index, afterIndexCreatedStartNanos);
             indices = Maps.copyMapWithAddedEntry(indices, index.getUUID(), indexService);
             if (writeDanglingIndices) {
+                final long danglingStartNanos = System.nanoTime();
                 if (nodeWriteDanglingIndicesInfo) {
                     updateDanglingIndicesInfo(index);
                 } else {
                     indexService.deleteDanglingIndicesInfo();
                 }
+                ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_INDEX_DANGLING_INDICES_INFO, index, danglingStartNanos);
             }
             success = true;
             return indexService;

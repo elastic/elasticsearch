@@ -22,11 +22,15 @@ import org.elasticsearch.core.TimeValue;
 import java.util.HashMap;
 
 /// Where the time of one [IndicesClusterStateService#doApplyClusterState] call went.
-final class ICSSApplyStats {
+public final class ICSSApplyStats {
 
     private static final Logger logger = LogManager.getLogger(ICSSApplyStats.class);
 
+    /// The apply in progress, if any. Only the applier thread that started it may record into it.
+    private static volatile ICSSApplyStats current;
+
     final long startNanos = System.nanoTime();
+    private final Thread applierThread = Thread.currentThread();
     long routingNodesNanos;
     long updatePendingAllocationTrackerNanos;
     long deleteIndicesNanos;
@@ -43,8 +47,8 @@ final class ICSSApplyStats {
         }
     }
 
-    /// Operations timed individually within the phases of [IndicesClusterStateService#doApplyClusterState]
-    enum Op {
+    /// Operations timed individually within the phases of [IndicesClusterStateService#doApplyClusterState].
+    public enum Op {
         REMOVE_DELETED_INDEX("delete_indices.remove_index"),
         DELETE_UNASSIGNED_INDEX("delete_indices.delete_unassigned_index"),
         VERIFY_INDEX_IS_DELETED("delete_indices.verify_index_is_deleted"),
@@ -54,7 +58,20 @@ final class ICSSApplyStats {
         UPDATE_MAPPING("update_indices.update_mapping"),
         CREATE_INDEX("create_indices_and_update_shards.create_index"),
         CREATE_INDEX_MAPPING("create_indices_and_update_shards.create_index_mapping"),
+        CREATE_INDEX_SERVICE("create_index.index_service"),
+        CREATE_INDEX_ANALYSIS_BUILD("create_index.index_service.analysis_build"),
+        CREATE_INDEX_MAPPER_SERVICE("create_index.index_service.mapper_service"),
+        CREATE_INDEX_SERVICE_CONSTRUCTOR("create_index.index_service.constructor"),
+        CREATE_INDEX_AFTER_INDEX_CREATED("create_index.after_index_created"),
+        CREATE_INDEX_DANGLING_INDICES_INFO("create_index.dangling_indices_info"),
+        MAPPING_PARSE("create_index_mapping.parse"),
+        MAPPING_BUILD("create_index_mapping.build"),
+        MAPPING_NEW_DOCUMENT_MAPPER("create_index_mapping.new_document_mapper"),
         CREATE_SHARD("create_indices_and_update_shards.create_shard"),
+        CREATE_SHARD_LOAD_SHARD_PATH("create_shard.load_shard_path"),
+        PERSIST_SHARD_STATE("shard_state.persist"),
+        SHARD_STATE_FILE_FSYNC("shard_state.file_fsync"),
+        SHARD_STATE_DIRECTORY_FSYNC("shard_state.directory_fsync"),
         UPDATE_SHARD("create_indices_and_update_shards.update_shard");
 
         private final String fieldName;
@@ -71,6 +88,24 @@ final class ICSSApplyStats {
         @Nullable
         Object slowestTarget;
         long slowestNanos;
+    }
+
+    /// Starts recording on the calling (applier) thread, until [#end]
+    void begin() {
+        current = this;
+    }
+
+    void end() {
+        current = null;
+    }
+
+    /// Records into the apply in progress on the calling thread, if there is one. Lets code outside of the cluster state service
+    /// contribute without having the stats passed down to it.
+    public static void recordIfApplying(Op op, Object target, long startNanos) {
+        final ICSSApplyStats stats = current;
+        if (stats != null && stats.applierThread == Thread.currentThread()) {
+            stats.record(op, target, startNanos);
+        }
     }
 
     static long timeNanos(Runnable runnable) {

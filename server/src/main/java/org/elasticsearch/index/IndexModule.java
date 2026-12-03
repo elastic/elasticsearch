@@ -64,6 +64,7 @@ import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.indices.IndicesQueryCache;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.indices.fielddata.cache.IndicesFieldDataCache;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.IndexStorePlugin;
@@ -551,8 +552,15 @@ public final class IndexModule {
                 queryCache = DisabledQueryCache.INSTANCE;
             }
             if (IndexService.needsMapperService(indexSettings, indexCreationContext)) {
+                final long analysisStartNanos = System.nanoTime();
                 indexAnalyzers = analysisRegistry.build(indexCreationContext, indexSettings);
+                ICSSApplyStats.recordIfApplying(
+                    ICSSApplyStats.Op.CREATE_INDEX_ANALYSIS_BUILD,
+                    indexSettings.getIndex(),
+                    analysisStartNanos
+                );
             }
+            final long constructorStartNanos = System.nanoTime();
             final IndexService indexService = new IndexService(
                 indexSettings,
                 indexCreationContext,
@@ -594,6 +602,11 @@ public final class IndexModule {
                 mergeMetrics,
                 flushMetrics,
                 metricHolder
+            );
+            ICSSApplyStats.recordIfApplying(
+                ICSSApplyStats.Op.CREATE_INDEX_SERVICE_CONSTRUCTOR,
+                indexSettings.getIndex(),
+                constructorStartNanos
             );
             success = true;
             return indexService;

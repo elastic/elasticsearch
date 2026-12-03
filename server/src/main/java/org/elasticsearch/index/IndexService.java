@@ -92,6 +92,7 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.indices.cluster.IndexRemovalReason;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.fielddata.cache.IndicesFieldDataCache;
@@ -244,6 +245,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
         if (needsMapperService(indexSettings, indexCreationContext)) {
             assert indexAnalyzers != null;
             this.bitsetFilterCache = new BitsetFilterCache(indexSettings, new BitsetCacheListener(this));
+            final long mapperServiceStartNanos = System.nanoTime();
             this.mapperService = new MapperService(
                 clusterService,
                 featureService,
@@ -262,6 +264,11 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 () -> client.projectResolver().hasProject(clusterService.state())
                     ? client.projectResolver().getProjectMetadata(clusterService.state())
                     : null
+            );
+            ICSSApplyStats.recordIfApplying(
+                ICSSApplyStats.Op.CREATE_INDEX_MAPPER_SERVICE,
+                indexSettings.getIndex(),
+                mapperServiceStartNanos
             );
             this.indexFieldData = new IndexFieldDataService(indexSettings, indicesFieldDataCache, circuitBreakerService);
             boolean sourceOnly = indexSettings.getSettings().getAsBoolean("index.source_only", false);
@@ -521,7 +528,9 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             lock = nodeEnv.shardLock(shardId, "starting shard");
             ShardPath path;
             try {
+                final long loadShardPathStartNanos = System.nanoTime();
                 path = ShardPath.loadShardPath(logger, nodeEnv, shardId, this.indexSettings.customDataPath());
+                ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.CREATE_SHARD_LOAD_SHARD_PATH, shardId, loadShardPathStartNanos);
             } catch (IllegalStateException ex) {
                 logger.warn("{} failed to load shard path, trying to remove leftover", shardId);
                 try {

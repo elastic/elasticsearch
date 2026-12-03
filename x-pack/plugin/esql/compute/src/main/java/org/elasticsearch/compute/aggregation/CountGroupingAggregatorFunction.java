@@ -465,6 +465,9 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
 
     @Override
     public IntVector selectTopN(IntVector selected, int limit, boolean asc) {
+        if (limit == 0) {
+            return driverContext.blockFactory().newIntArrayVector(new int[0], 0);
+        }
         int positionCount = selected.getPositionCount();
         if (positionCount <= limit) {
             selected.incRef();
@@ -498,6 +501,9 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
                 for (int i = 0; i < positionCount; i++) {
                     final int groupId = selected.getInt(i);
                     final long count = groupId < capacity ? pages[groupId >>> INT_PAGE_SHIFT][groupId & INT_PAGE_MASK] : 0L;
+                    if (pq.size() == limit && (asc ? count >= pq.top().count : count <= pq.top().count)) {
+                        continue;
+                    }
                     pq.insertWithOverflow(new GroupIdAndCount(groupId, count));
                 }
             } else {
@@ -506,6 +512,9 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
                 for (int i = 0; i < positionCount; i++) {
                     final int groupId = selected.getInt(i);
                     final long count = groupId < capacity ? longs[groupId >>> LONG_PAGE_SHIFT][groupId & LONG_PAGE_MASK] : 0L;
+                    if (pq.size() == limit && (asc ? count >= pq.top().count : count <= pq.top().count)) {
+                        continue;
+                    }
                     pq.insertWithOverflow(new GroupIdAndCount(groupId, count));
                 }
             }

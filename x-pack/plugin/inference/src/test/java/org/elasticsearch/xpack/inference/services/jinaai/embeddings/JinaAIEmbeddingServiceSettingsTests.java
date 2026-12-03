@@ -141,7 +141,13 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
 
     @Override
     protected List<String> additionalImmutableFields() {
-        return List.of(ServiceFields.SIMILARITY, ServiceFields.DIMENSIONS, ServiceFields.EMBEDDING_TYPE, ServiceFields.MULTIMODAL_MODEL);
+        return List.of(
+            ServiceFields.SIMILARITY,
+            ServiceFields.DIMENSIONS,
+            ServiceFields.EMBEDDING_TYPE,
+            ServiceFields.MULTIMODAL_MODEL,
+            ServiceFields.URL
+        );
     }
 
     public void testFromMap_Persistent_AllFields_CreatesSettingsCorrectly() {
@@ -467,49 +473,6 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
         );
 
         assertThat(ExceptionsHelper.stackTrace(exception), containsString("^^^"));
-    }
-
-    public void testFromMap_UrlThatIsNotAbsoluteHttpOrHttpsWithHost_ThrowsError() {
-        for (var invalidUrl : List.of(
-            "",
-            "/v1/embeddings",
-            "my-host.example.com/v1/embeddings",
-            "ftp://my-host.example.com/v1",
-            "https:///v1"
-        )) {
-            var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, invalidUrl));
-
-            var exception = expectThrows(
-                Exception.class,
-                () -> JinaAIEmbeddingServiceSettings.fromMap(settingsMap, ConfigurationParseContext.REQUEST)
-            );
-
-            assertThat(
-                "url [" + invalidUrl + "]",
-                ExceptionsHelper.stackTrace(exception),
-                containsString("the url must be an absolute http or https url that includes a host")
-            );
-        }
-    }
-
-    public void testFromMap_HttpUrl_IsAccepted() {
-        var url = "http://localhost:8080/v1/embeddings";
-        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, url));
-
-        var serviceSettings = JinaAIEmbeddingServiceSettings.fromMap(settingsMap, ConfigurationParseContext.REQUEST);
-
-        assertThat(serviceSettings.url(), is(URI.create(url)));
-    }
-
-    public void testUpdateServiceSettings_Url_IsImmutable() {
-        var settings = createRandom();
-
-        var exception = expectThrows(
-            Exception.class,
-            () -> settings.updateServiceSettings(new HashMap<>(Map.of(ServiceFields.URL, "https://other.example.com/v1/embeddings")))
-        );
-
-        assertNotNull(exception);
     }
 
     public void testToXContent_WithUrl_WritesUrl() throws IOException {

@@ -812,6 +812,45 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A query that reads a metric no index maps, or holds a constant vector, is not matched on label containers yet: a join
+     * cannot take an operand over an unmapped metric as its build side, and a constant vector folds into the aggregate of
+     * the operand beside it as a scalar does. With the label container functions such a query keeps the limits it has
+     * without them.
+     */
+    public void testQueryOverUnmappedMetricOrConstantVectorKeepsItsLimits() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        String concreteLabels = "vector matching requires operands with concrete label sets";
+        String without = "binary expressions with WITHOUT are not supported at this time";
+        Map<String, String> limits = Map.of(
+            "network.eth0.tx * on (cluster) nonexistent_metric",
+            concreteLabels,
+            "nonexistent_metric * on (cluster) group_left () network.eth0.tx",
+            concreteLabels,
+            "network.eth0.tx * on (cluster) sum by (cluster) (nonexistent_metric)",
+            concreteLabels,
+            "sum without (pod) (network.eth0.tx) * scalar(nonexistent_metric)",
+            without,
+            "sum without (pod) (network.eth0.tx) * vector(1)",
+            without,
+            "network.eth0.tx * on (cluster, pod, region) (network.eth0.tx + vector(1))",
+            concreteLabels,
+            "(network.eth0.tx * on (cluster, pod, region) network.eth0.rx) or vector(0)",
+            concreteLabels
+        );
+        for (var limit : limits.entrySet()) {
+            String query = "PROMQL index=k8s step=5m result=(" + limit.getKey() + ")";
+            VerificationException e = assertThrows(query, VerificationException.class, () -> planPromql(query));
+            assertThat(query, e.getMessage(), containsString(limit.getValue()));
+        }
+        String promql = "node_memory_MemAvailable_bytes / nonexistent_metric";
+        VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
+        assertThat(
+            e.getMessage(),
+            containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
+        );
+    }
+
     public void testVectorMatchOpaqueWithoutOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "

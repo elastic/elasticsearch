@@ -69,6 +69,10 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
         context.getQueryProfile().ifPresent(profile -> {
             for (TimeSpanMarker timeSpanMarker : profile.timeSpanMarkers()) {
                 TimeValue timeTook = timeSpanMarker.timeTook();
+                // A failure leaves the phase it failed in running: it is logged with the time it ran until now, without stopping it.
+                if (timeTook == null && context.isSuccess() == false && timeSpanMarker.wasStarted()) {
+                    timeTook = timeSpanMarker.timeSinceStarted();
+                }
                 if (timeTook != null) {
                     String namePrefix = PROFILE_PREFIX + timeSpanMarker.name();
                     msg.field(namePrefix + ".took", timeTook.nanos());

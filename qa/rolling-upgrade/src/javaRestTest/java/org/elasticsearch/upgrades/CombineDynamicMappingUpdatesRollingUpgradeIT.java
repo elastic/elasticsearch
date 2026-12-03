@@ -49,7 +49,7 @@ public class CombineDynamicMappingUpdatesRollingUpgradeIT extends AbstractRollin
      * The setting is enabled as soon as every node supports it: on the old cluster if it already does, otherwise once all the
      * nodes are upgraded. Every bulk request maps a new field per document, and fields that the other requests map too.
      */
-    public void testBulkRequestsMapNewFields() throws IOException {
+    public void testBulkRequestsMapNewFields() throws Exception {
         final String index = "combine-dynamic-updates";
         if (isOldCluster()) {
             final Request createIndex = new Request("PUT", "/" + index);
@@ -103,7 +103,7 @@ public class CombineDynamicMappingUpdatesRollingUpgradeIT extends AbstractRollin
     /**
      * The backing indices of time series data streams get the setting once every node supports it.
      */
-    public void testTimeSeriesDataStreamDefault() throws IOException {
+    public void testTimeSeriesDataStreamDefault() throws Exception {
         if (isOldCluster()) {
             return;
         }

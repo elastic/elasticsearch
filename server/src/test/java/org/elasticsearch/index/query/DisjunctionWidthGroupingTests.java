@@ -47,10 +47,8 @@ import java.util.TreeSet;
  * disjunction of the alternatives (what we built before grouping), when the disjunctions are nested in ordered,
  * unordered and {@code max_gaps} sources. Adapted from Lucene's {@code TestRandomDisjunctionEquivalence}.
  * <p>
- * Lucene's test compares against the full cross product of alternatives. We cannot: Lucene 10 already groups every
- * alternative with a minimum extent of one, including some that are not fixed-width (e.g. {@code containing}), so a
- * plain disjunction does not always match the full cross product either. We only check that grouping by width does
- * not change results.
+ * All alternatives have a fixed width: that is the only case in which the intervals query groups them, see
+ * {@link IntervalsSourceProvider.Combine#getSizedSource}. With a variable-width sub-source, grouping can lose matches.
  */
 public class DisjunctionWidthGroupingTests extends ESTestCase {
 
@@ -109,7 +107,8 @@ public class DisjunctionWidthGroupingTests extends ESTestCase {
     }
 
     /**
-     * Builds the kinds of sources the intervals query builds, with the width that the providers report for them.
+     * Builds the kinds of fixed-width sources the intervals query builds, with the width that the providers report
+     * for them.
      */
     private static SizedSource randomAlternative(int clause) {
         int length = randomIntBetween(1, 3);
@@ -118,20 +117,14 @@ public class DisjunctionWidthGroupingTests extends ESTestCase {
             terms[i] = VOCAB[clause * TERMS_PER_CLAUSE + randomInt(TERMS_PER_CLAUSE - 1)];
         }
         IntervalsSource source = length == 1 ? Intervals.term(terms[0]) : Intervals.phrase(terms);
-        return switch (randomInt(7)) {
+        return switch (randomInt(2)) {
             // a phrase made of a term and a prefix, as an ordered all_of without gaps
             case 0 -> {
                 IntervalsSource prefix = Intervals.prefix(new BytesRef(terms[0]), 128);
                 yield new SizedSource(length == 1 ? prefix : Intervals.phrase(source, prefix), length == 1 ? 1 : length + 1);
             }
-            // a filtered match
-            case 1 -> SizedSource.variable(Intervals.containing(source, Intervals.term(terms[0])));
-            // a phrase with a removed stop word
-            case 2 -> SizedSource.variable(Intervals.extend(source, 1, 0));
-            // a match with gaps
-            case 3 -> SizedSource.variable(length == 1 ? source : Intervals.ordered(termsOf(terms)));
             // a disjunction of single-term synonyms in a phrase
-            case 4 -> {
+            case 1 -> {
                 IntervalsSource[] parts = termsOf(terms);
                 parts[0] = Intervals.or(parts[0], Intervals.term(VOCAB[clause * TERMS_PER_CLAUSE + randomInt(TERMS_PER_CLAUSE - 1)]));
                 yield new SizedSource(length == 1 ? parts[0] : Intervals.phrase(parts), length);

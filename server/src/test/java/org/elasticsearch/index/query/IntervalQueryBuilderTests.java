@@ -1380,10 +1380,11 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
-     * A {@code not_contained_by} filter over a group of fixed-width alternatives is a single exclusion, as in Lucene 11
-     * and as Lucene already does for single-term alternatives: an interval contained by any alternative is excluded.
+     * A filter does not group alternatives: Lucene splits a {@code not_contained_by} filter over phrase alternatives
+     * into one exclusion per alternative, and keeps an interval that any of them does not exclude. Lucene 11 groups
+     * them into a single exclusion.
      */
-    public void testNotContainedByGroupExcludesAnyAlternative() throws IOException {
+    public void testNotContainedByFilterIsNotGrouped() throws IOException {
         String json = Strings.format("""
             {
               "intervals": {
@@ -1406,7 +1407,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         IntervalsSource source = builder.getSourceProvider().getSource(context, textFieldType(context));
         IntervalsSource expected = Intervals.notContainedBy(
             Intervals.term("red"),
-            Intervals.or(Intervals.or(false, Intervals.phrase("red", "apple"), Intervals.phrase("green", "pear")))
+            Intervals.or(Intervals.phrase("red", "apple"), Intervals.phrase("green", "pear"))
         );
         assertEquals(expected, source);
 
@@ -1418,8 +1419,8 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                     iw.addDocument(doc);
                 }
                 try (IndexReader reader = iw.getReader()) {
-                    // the "red" in "red apple" is excluded
-                    assertEquals(2, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                    // the "red" in "red apple" is not contained by "green pear"
+                    assertEquals(3, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
                 }
             }
         }
@@ -1476,10 +1477,71 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
-     * Groups nested anywhere in the sub-sources of an {@code all_of} with {@code max_gaps} and a variable-width
-     * sub-source are not grouped either, see {@link #testMaxGapsWithVariableWidthSiblingIsNotGrouped}.
+     * Sources that need an interval that grouping hides in an enclosed source keep matching. In
+     * {@code prefix red apple marker green pear pie}, an ordered {@code any_of("red apple", "green pear")} followed by
+     * {@code pie} matches {@code [1,6]} when the alternatives are split, but only {@code [4,6]} when they are grouped.
      */
-    public void testMaxGapsWithVariableWidthSiblingDoesNotGroupNestedAlternatives() throws IOException {
+    public void testEnclosingSourcesKeepMatchesHiddenByGrouping() throws IOException {
+        IntervalsSourceProvider group = new IntervalsSourceProvider.Disjunction(
+            List.of(
+                new IntervalsSourceProvider.Match("red apple", 0, true, null, null, null),
+                new IntervalsSourceProvider.Match("green pear", 0, true, null, null, null)
+            ),
+            null
+        );
+        IntervalsSourceProvider pie = new IntervalsSourceProvider.Match("pie", -1, false, null, null, null);
+        IntervalsSourceProvider marker = new IntervalsSourceProvider.Match("marker", -1, false, null, null, null);
+        IntervalsSourceProvider redOrGreenPie = new IntervalsSourceProvider.Combine(List.of(group, pie), true, -1, null);
+        String text = "prefix red apple marker green pear pie";
+        // in a phrase
+        IntervalsSourceProvider prefix = new IntervalsSourceProvider.Match("prefix", -1, false, null, null, null);
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(prefix, redOrGreenPie), true, 0, null), text);
+        // filtered by what it contains
+        IntervalsSourceProvider.IntervalFilter containing = new IntervalsSourceProvider.IntervalFilter(marker, "containing");
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(group, pie), true, -1, containing), text);
+        // filtering what it contains
+        IntervalsSourceProvider.IntervalFilter containedBy = new IntervalsSourceProvider.IntervalFilter(redOrGreenPie, "contained_by");
+        assertMatches(new IntervalsSourceProvider.Match("marker", -1, false, null, containedBy, null), text);
+
+        // a filter with alternatives under max_gaps: split, "e f" overlapping "e b" only returns [0,3], which makes
+        // [0,6] with "b" and "c". Grouped, the filter also returns [4,5], which makes the shorter [1,6] with more gaps
+        // and hides [0,6]
+        IntervalsSourceProvider.IntervalFilter overlapping = new IntervalsSourceProvider.IntervalFilter(
+            new IntervalsSourceProvider.Disjunction(
+                List.of(
+                    new IntervalsSourceProvider.Match("e b", 0, true, null, null, null),
+                    new IntervalsSourceProvider.Match("e f", 0, true, null, null, null)
+                ),
+                null
+            ),
+            "overlapping"
+        );
+        IntervalsSourceProvider filteredEf = new IntervalsSourceProvider.Match("e f", -1, true, null, overlapping, null);
+        IntervalsSourceProvider b = new IntervalsSourceProvider.Match("b", -1, false, null, null, null);
+        IntervalsSourceProvider c = new IntervalsSourceProvider.Match("c", -1, false, null, null, null);
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(b, c, filteredEf), false, 1, null), "e b x f e f c");
+    }
+
+    private void assertMatches(IntervalsSourceProvider provider, String text) throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        IntervalsSource source = provider.getSource(context, textFieldType(context));
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
+                Document doc = new Document();
+                doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
+                iw.addDocument(doc);
+                try (IndexReader reader = iw.getReader()) {
+                    assertEquals(provider.toString(), 1, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                }
+            }
+        }
+    }
+
+    /**
+     * Alternatives nested anywhere in the sub-sources of an {@code all_of} with a variable-width sub-source, or with a
+     * filter, are not grouped either, see {@link IntervalsSourceProvider.Combine#getSizedSource}.
+     */
+    public void testVariableWidthSiblingDoesNotGroupNestedAlternatives() throws IOException {
         SearchExecutionContext context = createSearchExecutionContext();
         TextFamilyFieldType fieldType = textFieldType(context);
         List<IntervalsSourceProvider> alternatives = List.of(
@@ -1504,7 +1566,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             IntervalsSourceProvider withVariableSibling = new IntervalsSourceProvider.Combine(
                 List.of(clause, variableSibling),
                 randomBoolean(),
-                randomIntBetween(1, 5),
+                randomIntBetween(-1, 5),
                 null
             );
             assertEquals(
@@ -1512,6 +1574,13 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                 withVariableSibling.getUngroupedSource(context, fieldType),
                 withVariableSibling.getSource(context, fieldType)
             );
+            IntervalsSourceProvider filtered = new IntervalsSourceProvider.Combine(
+                List.of(clause, fixedSibling),
+                randomBoolean(),
+                randomIntBetween(-1, 5),
+                new IntervalsSourceProvider.IntervalFilter(pie, randomFrom("containing", "not_containing", "contained_by"))
+            );
+            assertEquals(clause.toString(), filtered.getUngroupedSource(context, fieldType), filtered.getSource(context, fieldType));
         }
         // with only fixed-width pieces, the alternatives stay grouped
         IntervalsSourceProvider withFixedSibling = new IntervalsSourceProvider.Combine(

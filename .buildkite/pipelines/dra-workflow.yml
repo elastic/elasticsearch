@@ -4,4 +4,5 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2204
-      machineType: n2-standard-2
+      machineType: n4-standard-2
+      diskType: hyperdisk-balanced

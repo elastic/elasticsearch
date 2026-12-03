@@ -705,21 +705,111 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * Matching on {@code __name__} is rejected with the label container functions, where operands can match on their label
-     * containers. Without them operands name their labels and match on those columns, which plans as it did before them.
+     * Operands that carry no metric name match on {@code __name__} as Prometheus does. It is absent on both sides, so each
+     * side keys a null for it beside the other labels of the list, a group modifier copies nothing for it, and the match
+     * is the one without it. That is how such a match planned before the label container functions, and it plans so with
+     * them too, on a source that stores the name as on one that does not.
      */
-    public void testMatchingOnMetricNameIsRejectedWithTheLabelContainerFunctions() {
+    public void testMatchingOnMetricNameBetweenOperandsWithoutOne() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        String query = "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) "
-            + "/ on (__name__, cluster) sum by (cluster) (network.eth0.rx))";
-        if (containerFunctions()) {
-            VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
-            assertThat(e.getMessage(), containsString("matching on __name__ is not supported at this time"));
+        String oneToOne = "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)";
+        LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + oneToOne + ")");
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", "cluster")));
+        HashJoin join = translatedJoin(oneToOne);
+        for (LogicalPlan side : List.of(join.left(), join.right())) {
+            assertThat(keyedLabels(side), containsInAnyOrder(LabelMatcher.NAME, "cluster"));
+            assertThat(nullFilled(side), equalTo(List.of(LabelMatcher.NAME)));
+        }
+
+        // The one side has no name to copy: the join adds its value alone, and the result has the many side's labels.
+        for (String comparison : List.of("*", ">")) {
+            String grouped = "sum by (cluster, pod) (network.eth0.tx) "
+                + comparison
+                + " on (cluster) group_left (__name__) sum by (cluster) (network.eth0.rx)";
+            join = translatedJoin(grouped);
+            assertThat(grouped, join.addedFields(), hasSize(1));
+            assertThat(grouped, keyedLabels(join.left()), equalTo(List.of("cluster")));
+        }
+
+        for (String promql : List.of(
+            "sum by (instance) (node_memory_MemAvailable_bytes) / on (__name__, instance) sum by (instance) (node_memory_MemTotal_bytes)",
+            "sum by (instance, job) (node_memory_MemAvailable_bytes) * on (instance) group_left (__name__) "
+                + "sum by (instance) (node_memory_MemTotal_bytes)"
+        )) {
+            assertThat(promql, planPrometheusLayout(promql).collect(HashJoin.class), hasSize(1));
+        }
+    }
+
+    /** The one {@link HashJoin} of {@code promql} as the translation plans it, before the optimizer. */
+    private HashJoin translatedJoin(String promql) {
+        List<HashJoin> joins = planPromql("PROMQL index=k8s step=5m result=(" + promql + ")", false).collect(HashJoin.class);
+        assertThat(promql, joins, hasSize(1));
+        return joins.getFirst();
+    }
+
+    /** The key labels a join side defines as nulls, as it lacks them. */
+    private static List<String> nullFilled(LogicalPlan joinSide) {
+        List<String> labels = new ArrayList<>();
+        joinSide.forEachDown(Eval.class, eval -> {
+            for (Alias field : eval.fields()) {
+                if (field.child() instanceof Literal literal && literal.value() == null) {
+                    labels.add(field.name());
+                }
+            }
+        });
+        return labels;
+    }
+
+    /**
+     * Matching on {@code __name__} stays rejected with the label container functions wherever an operand may carry a metric
+     * name: its labels stay packed in a label container, which holds the name wherever the source stores it, or one of its
+     * nodes names {@code __name__}. An aggregate grouping {@code by (__name__)} names it also where the source maps no such
+     * label, as here, and so does whatever passes its labels on. Without the functions operands name their labels and
+     * match on those columns, which plans as it did before them.
+     */
+    public void testMatchingOnMetricNameIsRejectedWhereAnOperandMayCarryOne() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        List<String> named = List.of(
+            "sum by (__name__, cluster) (network.eth0.tx) / on (__name__, cluster) sum by (__name__, cluster) (network.eth0.rx)",
+            "sum by (__name__, cluster) (network.eth0.tx) / on (__name__, cluster) sum by (__name__, cluster) (network.eth0.tx)",
+            "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) sum by (__name__, cluster) (network.eth0.rx)",
+            "sum by (cluster, pod) (network.eth0.tx) * on (cluster) group_left (__name__) sum by (__name__, cluster) (network.eth0.rx)"
+        );
+        if (containerFunctions() == false) {
+            for (String query : named) {
+                assertThat(query, planPromql("PROMQL index=k8s step=5m result=(" + query + ")").collect(HashJoin.class), hasSize(1));
+            }
             return;
         }
-        LogicalPlan plan = planPromql(query);
-        assertThat(plan.collect(HashJoin.class), hasSize(1));
-        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", "cluster")));
+        List<String> queries = new ArrayList<>(named);
+        queries.addAll(
+            List.of(
+                "network.eth0.tx * on (__name__, cluster, pod, region) network.eth0.tx",
+                "network.eth0.tx == on (__name__, cluster, pod, region) network.eth0.tx",
+                "network.eth0.tx * on (cluster, pod, region) group_left (__name__) network.eth0.rx",
+                "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) network.eth0.rx",
+                "sum without (pod, region) (network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)",
+                "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) "
+                    + "topk by (cluster) (1, sum by (__name__, cluster) (network.eth0.rx))",
+                "count_values by (cluster) (\"__name__\", network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)"
+            )
+        );
+        for (String query : queries) {
+            VerificationException e = assertThrows(
+                query,
+                VerificationException.class,
+                () -> planPromql("PROMQL index=k8s step=5m result=(" + query + ")")
+            );
+            assertThat(query, e.getMessage(), containsString("matching on __name__ is not supported at this time"));
+        }
+        for (String promql : List.of(
+            "node_memory_MemAvailable_bytes / on (__name__, instance, job) node_memory_MemTotal_bytes",
+            "sum by (__name__, instance) (node_memory_MemTotal_bytes) / on (__name__, instance) "
+                + "sum by (__name__, instance) (node_memory_MemTotal_bytes)"
+        )) {
+            VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
+            assertThat(promql, e.getMessage(), containsString("matching on __name__ is not supported at this time"));
+        }
     }
 
     public void testVectorMatchOpaqueWithoutOperand() {

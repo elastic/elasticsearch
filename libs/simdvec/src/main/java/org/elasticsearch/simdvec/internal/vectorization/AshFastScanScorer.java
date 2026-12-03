@@ -20,7 +20,8 @@ import java.io.IOException;
 
 /**
  * Scores blocks of ASH document codes in the {@link AshFastScan} layout against a query's lookup tables, returning the raw
- * integer sum of the looked-up entries per document.
+ * integer sum of the looked-up entries per document. This is the scalar implementation; {@link NativeAshFastScanScorer}
+ * scores blocks with native kernels.
  * <p>
  * The layout interleaves the vectors of a block, so masked scoring scores the whole block. A block is stored with a stride
  * of its own size, so {@code blockSize} must be the count the block was packed with.

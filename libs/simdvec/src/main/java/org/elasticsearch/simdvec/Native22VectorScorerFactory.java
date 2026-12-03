@@ -34,10 +34,10 @@ import org.elasticsearch.simdvec.internal.Int8VectorScorer;
 import org.elasticsearch.simdvec.internal.Int8VectorScorerSupplier;
 import org.elasticsearch.simdvec.internal.MemorySegmentES92NativeInt7VectorsScorer;
 import org.elasticsearch.simdvec.internal.PanamaFlatVectorScorer;
-import org.elasticsearch.simdvec.internal.vectorization.AshFastScanScorer;
-import org.elasticsearch.simdvec.internal.vectorization.AshInt4RowScorer;
 import org.elasticsearch.simdvec.internal.vectorization.ESNextAshBBQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES940OSQVectorsScorer;
+import org.elasticsearch.simdvec.internal.vectorization.NativeAshFastScanScorer;
+import org.elasticsearch.simdvec.internal.vectorization.NativeAshInt4RowScorer;
 import org.elasticsearch.simdvec.internal.vectorization.NativeBBQDotProduct;
 import org.elasticsearch.simdvec.internal.vectorization.NativeBinaryQuantizedVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.PanamaAshSphericalScalarQuantizer;
@@ -117,12 +117,16 @@ final class Native22VectorScorerFactory implements VectorScorerFactory {
 
     @Override
     public AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) {
-        return new AshFastScanScorer(input, nDims, bitsPerDim);
+        IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(input);
+        unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
+        return NativeAshFastScanScorer.create(unwrappedInput, nDims, bitsPerDim);
     }
 
     @Override
     public AshBlockScorer newAshInt4RowScorer(IndexInput input, int nDims) {
-        return new AshInt4RowScorer(input, nDims);
+        IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(input);
+        unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
+        return NativeAshInt4RowScorer.create(unwrappedInput, nDims);
     }
 
     @Override

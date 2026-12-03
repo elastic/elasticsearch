@@ -1046,6 +1046,51 @@ public abstract class SimdVecLibrary {
         dotProductD4Q4BulkMasked_raw(dataset, query, documentBytes, pitch, mask, count, scores);
     }
 
+    // --- ASH FastScan ---
+    //
+    // A block of codes in the AshFastScan layout, with a full block's stride of 32 bytes per pair of 4-bit groups, scored
+    // against 32 bytes of lookup tables per pair. Only the first `count` (at most 32) scores are written.
+
+    @Function("vec_ash_fastscan_bulk")
+    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+    public abstract void ashFastScanBulk(
+        @RawAddress @VectorSegment(countParam = "pairs", elementBits = 32 * Byte.SIZE) MemorySegment codes,
+        @VectorSegment(countParam = "pairs", elementBits = 32 * Byte.SIZE) MemorySegment tables,
+        int pairs,
+        int count,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
+    );
+
+    // --- ASH int4 rows x int8 query ---
+    //
+    // `count` consecutive vectors in the AshInt4Row layout, `dims` (a multiple of 64) nibbles each, scored against an int8
+    // query of `dims` bytes. The masked variant scores only the vectors whose bit is set in `mask`, at their positions.
+
+    @Function("vec_ash_d4q8_bulk")
+    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+    public abstract void ashD4Q8Bulk(
+        @RawAddress @MatrixSegment(rowsParam = "count", colsParam = "dims", elementBits = 4) MemorySegment dataset,
+        @VectorSegment(countParam = "dims", elementBits = Byte.SIZE) MemorySegment query,
+        int dims,
+        int count,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
+    );
+
+    @Function("vec_ash_d4q8_bulk_masked")
+    protected abstract void ashD4Q8BulkMasked_raw(
+        @RawAddress @MatrixSegment(rowsParam = "count", colsParam = "dims", elementBits = 4) MemorySegment dataset,
+        @VectorSegment(countParam = "dims", elementBits = Byte.SIZE) MemorySegment query,
+        int dims,
+        int mask,
+        int count,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE, aligned = true) MemorySegment scores
+    );
+
+    public void ashD4Q8BulkMasked(MemorySegment dataset, MemorySegment query, int dims, int mask, int count, MemorySegment scores) {
+        assert BulkMask.validate(mask, count);
+        ashD4Q8BulkMasked_raw(dataset, query, dims, mask, count, scores);
+    }
+
     // --- Corrections (DiskBBQ) ---
     //
     // The corrections kernels read a caller-described layout rather than a plain vector, so they carry

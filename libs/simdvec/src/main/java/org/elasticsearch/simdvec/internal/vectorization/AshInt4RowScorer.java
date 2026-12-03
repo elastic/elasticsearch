@@ -20,6 +20,7 @@ import java.io.IOException;
 
 /**
  * Scores 4-bit ASH codes in the {@link AshInt4Row} layout against an int8 query, returning {@code sum_j q8[j] * level[j]}.
+ * This is the scalar implementation; {@link NativeAshInt4RowScorer} scores rows with native kernels.
  */
 public final class AshInt4RowScorer implements AshBlockScorer {
 

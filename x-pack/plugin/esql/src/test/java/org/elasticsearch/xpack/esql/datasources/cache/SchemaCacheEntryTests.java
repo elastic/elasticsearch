@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -307,6 +308,27 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals(List.of(), SchemaCacheEntry.from(new SimpleSourceMetadata(meta.schema(), "csv", "file:///a.csv")).widenedColumns());
         SchemaCacheEntry bare = SchemaCacheEntry.from(new SimpleSourceMetadata(meta.schema(), "csv", "file:///a.csv"));
         assertTrue("a cached widening record must count against the cache budget", entry.estimatedBytes() > bare.estimatedBytes());
+    }
+
+    /** A file's nested-column record counts against the cache budget whole, every element field included. */
+    public void testNestedRecordCountsAgainstTheCacheBudgetWhole() {
+        List<Attribute> schema = List.of(attr("answers", DataType.UNSUPPORTED));
+        Map<String, Object> narrow = NestedColumns.of(
+            List.of(new NestedColumns.NestedColumn("answers", Map.of("ttl", DataType.LONG), null))
+        ).writeTo(null);
+        Map<String, Object> wide = NestedColumns.of(
+            List.of(new NestedColumns.NestedColumn("answers", Map.of("ttl", DataType.LONG, "x".repeat(1_000), DataType.KEYWORD), null))
+        ).writeTo(null);
+        SchemaCacheEntry narrowEntry = SchemaCacheEntry.from(
+            new SimpleSourceMetadata(schema, "parquet", "file:///a.parquet", null, null, narrow, null)
+        );
+        SchemaCacheEntry wideEntry = SchemaCacheEntry.from(
+            new SimpleSourceMetadata(schema, "parquet", "file:///a.parquet", null, null, wide, null)
+        );
+        assertEquals(
+            NestedColumns.estimatedBytes(wide) - NestedColumns.estimatedBytes(narrow),
+            wideEntry.estimatedBytes() - narrowEntry.estimatedBytes()
+        );
     }
 
 }

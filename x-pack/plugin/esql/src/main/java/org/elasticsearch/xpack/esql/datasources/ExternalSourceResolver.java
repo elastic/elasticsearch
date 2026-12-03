@@ -65,6 +65,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -3028,6 +3029,8 @@ public class ExternalSourceResolver {
         }
         if ((meta instanceof CacheBackedMetadata cached && cached.sharesCachedSourceMetadata()) == false) {
             bytes += HeapEstimates.mapBytes(meta.sourceMetadata());
+            // The nested-column record is a map of maps, deeper than mapBytes reaches
+            bytes += NestedColumns.estimatedBytes(meta.sourceMetadata());
         }
         // Slim records Map.copyOf the config, and cache-backed metadata may merge connector config into a fresh map,
         // so each file owns its entries. Both copies are shallow: the setting strings (endpoint, region, ...) are the

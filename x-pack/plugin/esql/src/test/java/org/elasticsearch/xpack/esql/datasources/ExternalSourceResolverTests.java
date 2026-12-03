@@ -88,6 +88,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -8910,6 +8911,24 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(
             ExternalSourceResolver.gatheredFileBytes(noConfig, true) + HeapEstimates.mapShapeBytes(shortConfig),
             ExternalSourceResolver.gatheredFileBytes(shortMeta, true)
+        );
+    }
+
+    /** A file's nested-column record is charged whole, every element field included, not only its top two levels. */
+    public void testGatheredFileBytesChargesTheNestedRecordWhole() {
+        String location = "s3://bucket/data/f0.parquet";
+        List<Attribute> schema = List.of(attr("answers", DataType.UNSUPPORTED));
+        Map<String, Object> narrow = NestedColumns.of(
+            List.of(new NestedColumns.NestedColumn("answers", Map.of("ttl", DataType.LONG), null))
+        ).writeTo(null);
+        Map<String, Object> wide = NestedColumns.of(
+            List.of(new NestedColumns.NestedColumn("answers", Map.of("ttl", DataType.LONG, "x".repeat(1_000), DataType.KEYWORD), null))
+        ).writeTo(null);
+        SourceMetadata narrowMeta = new SimpleSourceMetadata(schema, "parquet", location, null, null, narrow, null);
+        SourceMetadata wideMeta = new SimpleSourceMetadata(schema, "parquet", location, null, null, wide, null);
+        assertEquals(
+            NestedColumns.estimatedBytes(wide) - NestedColumns.estimatedBytes(narrow),
+            ExternalSourceResolver.gatheredFileBytes(wideMeta, true) - ExternalSourceResolver.gatheredFileBytes(narrowMeta, true)
         );
     }
 

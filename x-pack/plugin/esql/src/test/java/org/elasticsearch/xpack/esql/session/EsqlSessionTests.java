@@ -12,7 +12,10 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.metadata.DataSourceReference;
+import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
+import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -110,14 +113,32 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class EsqlSessionTests extends ESTestCase {
+
+    private static final ProjectMetadata PROJECT = ProjectMetadata.builder(ProjectId.DEFAULT)
+        .putCustom(
+            DatasetMetadata.TYPE,
+            new DatasetMetadata(
+                Map.of(
+                    "sales",
+                    new Dataset("sales", new DataSourceReference("s3_main"), "*", null, Map.of()),
+                    "returns",
+                    new Dataset("returns", new DataSourceReference("s3_main"), "*", null, Map.of()),
+                    "clicks",
+                    new Dataset("clicks", new DataSourceReference("gcs_web"), "*", null, Map.of())
+                )
+            )
+        )
+        .build();
 
     public void testUnknownFirstFileWinsRenamePreservesNativeCacheStats() throws Exception {
         assertPinnedRenamePreservesNativeCacheStats(false, false);
@@ -1740,23 +1761,28 @@ public class EsqlSessionTests extends ESTestCase {
     public void testClosedDatasetRefusalFlagsTheQueryAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            PROJECT,
             executionInfo
         );
 
-        Exception refusal = new DatasetClosedException("logs");
+        Exception refusal = new DatasetClosedException("sales");
         listener.onFailure(refusal);
 
         assertTrue(executionInfo.externalSource());
+        // only the refused dataset, not the others in the project
+        assertThat(executionInfo.datasets(), contains("sales"));
+        assertThat(executionInfo.dataSources(), contains("s3_main"));
         assertThat(failure.get(), sameInstance(refusal));
     }
 
     public void testOtherFailuresAreNotFlaggedAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
             executionInfo
         );
 
@@ -1764,6 +1790,7 @@ public class EsqlSessionTests extends ESTestCase {
         listener.onFailure(other);
 
         assertFalse(executionInfo.externalSource());
+        assertThat(executionInfo.datasets(), empty());
         assertThat(failure.get(), sameInstance(other));
     }
 
@@ -1783,7 +1810,11 @@ public class EsqlSessionTests extends ESTestCase {
             }
         };
 
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(throwing, executionInfo);
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            throwing,
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+            executionInfo
+        );
 
         expectThrows(IllegalStateException.class, () -> listener.onResponse("ok"));
         assertThat(failures.get(), equalTo(0));
@@ -1870,5 +1901,30 @@ public class EsqlSessionTests extends ESTestCase {
 
     private static EsRelation relationOver(Map<String, List<String>> concreteIndices) {
         return new EsRelation(Source.EMPTY, "idx", IndexMode.STANDARD, Map.of(), concreteIndices, Map.of(), List.of());
+    }
+
+    private static UnresolvedExternalRelation relation(String datasetName) {
+        return new UnresolvedExternalRelation(
+            Source.EMPTY,
+            Literal.keyword(Source.EMPTY, "s3://bucket/data.parquet"),
+            Map.of(),
+            List.of(),
+            datasetName
+        );
+    }
+
+    /** Each dataset the plan resolved is recorded once, with its data source, and a relation from no dataset is not. */
+    public void testDatasetsAndTheirDataSourcesAreRecorded() {
+        LogicalPlan plan = new UnionAll(
+            Source.EMPTY,
+            List.of(relation("sales"), relation("clicks"), relation("returns"), relation("sales"), relation(null)),
+            List.of()
+        );
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+
+        EsqlSession.recordDatasetNames(plan, PROJECT, executionInfo);
+
+        assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
+        assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
     }
 }

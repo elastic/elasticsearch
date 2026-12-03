@@ -3277,7 +3277,7 @@ public class FileSplitProviderTests extends ESTestCase {
     public void testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile() throws Exception {
         long stride = 2 * CSV_MIN_SEGMENT_BYTES;
         byte[] head = oneRecordSpanning(2 * stride);
-        byte[] tail = repeatingCsv(40L * stride);
+        byte[] tail = repeatingCsv(10L * stride);
         byte[] payload = new byte[head.length + tail.length];
         System.arraycopy(head, 0, payload, 0, head.length);
         System.arraycopy(tail, 0, payload, head.length, tail.length);

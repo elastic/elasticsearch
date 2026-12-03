@@ -75,7 +75,8 @@ import java.util.function.Consumer;
  *       requested name is unresolved the extractor returns those nulls without I/O.
  *       {@link CoalescedRangeReader} merges adjacent column-chunk ranges <em>within</em> the row
  *       group (column chunks in one row group are written contiguously, so the multi-column
- *       projection coalesces naturally) and dispatches the merged ranges to
+ *       projection coalesces naturally, unless split by unprojected columns larger than the
+ *       projected ones around them) and dispatches the merged ranges to
  *       {@link StorageObject#readBytesAsync}. Look-ahead buckets take a non-blocking
  *       {@link ParquetIoWatermark#tryAdmit} hold. A required bucket that cannot fit parks on
  *       {@link ParquetIoWatermark#admitAsync} inside {@code materialize}, so TopN extraction

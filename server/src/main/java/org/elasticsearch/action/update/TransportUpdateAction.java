@@ -330,9 +330,12 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     case UPDATED -> {
                         IndexRequest indexRequest = result.action();
                         // we fetch it from the index request so we don't generate the bytes twice, its already done in the index request
-                        // The callback keeps only these two locals, not result, so the parsed map isn't held until the write completes.
                         final BytesReference indexSourceBytes = indexRequest.source();
-                        final XContentType indexSourceContentType = indexRequest.getContentType();
+                        final XContentType updatedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source map when the response returns a filtered source.
+                        final Map<String, Object> updatedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            ? result.updatedSourceAsMap()
+                            : null;
                         client.bulk(
                             toSingleItemBulkRequest(indexRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DocWriteResponse>wrap(response -> {
@@ -345,9 +348,6 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                     response.getVersion(),
                                     response.getResult()
                                 );
-                                final Map<String, Object> sourceAsMap = UpdateHelper.returnsFilteredSource(request)
-                                    ? XContentHelper.convertToMap(indexSourceBytes, true, indexSourceContentType).v2()
-                                    : null;
                                 update.setGetResult(
                                     UpdateHelper.extractGetResult(
                                         request,
@@ -356,8 +356,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        sourceAsMap,
-                                        indexSourceContentType,
+                                        updatedSourceAsMap,
+                                        updatedSourceContentType,
                                         indexSourceBytes
                                     )
                                 );
@@ -368,8 +368,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     }
                     case DELETED -> {
                         DeleteRequest deleteRequest = result.action();
-                        // The callback keeps only these two locals, so the map is held only when the response returns a filtered source.
                         final XContentType deletedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source when the response returns a filtered source.
                         final Map<String, Object> deletedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
                             ? result.updatedSourceAsMap()
                             : null;

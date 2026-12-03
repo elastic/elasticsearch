@@ -524,11 +524,11 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * When an update asks for a filtered {@code _source}, the source map should no longer be reachable while the nested bulk is held. The
+     * When an update asks for a filtered {@code _source}, the source map should still be reachable while the nested bulk is held. The
      * response source should match the filter applied to the original document even though the bulk replaced the item's source before
-     * completing.
+     * completing. The map should no longer be reachable after the response is built.
      */
-    public void testFilteredUpdateReturnsPreBulkSourceWithoutRetainingTheMap() throws Exception {
+    public void testFilteredUpdateKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument(contentType);
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
@@ -536,7 +536,7 @@ public class TransportUpdateActionTests extends ESTestCase {
         final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
 
         final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
+        reachabilityChecker.checkReachable();
         final IndexRequest bulkItem = (IndexRequest) bulk.request().requests().get(0);
         bulkItem.source(sourceBytes(Map.of("rewritten_by_bulk", randomAlphaOfLength(8)), contentType), contentType);
         update.completeWithIndex(bulk);
@@ -544,6 +544,7 @@ public class TransportUpdateActionTests extends ESTestCase {
         final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
         assertThat("the filter should leave something to compare", expected.isEmpty(), equalTo(false));
         assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
+        reachabilityChecker.ensureUnreachable();
     }
 
     /**

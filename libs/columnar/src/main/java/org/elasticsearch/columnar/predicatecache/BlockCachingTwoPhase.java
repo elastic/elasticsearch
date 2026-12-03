@@ -132,27 +132,60 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
             final int block = doc >>> shift;
             final int segmentEnd = Math.min(states.blockEnd(block), upTo);
             switch (states.get(block)) {
-                case BlockStates.ALL -> bitSet.set(doc - offset, segmentEnd - offset);
-                case BlockStates.UNKNOWN, BlockStates.MIXED -> readBlock(doc, segmentEnd, bitSet, offset);
+                case BlockStates.ALL -> {
+                    bitSet.set(doc - offset, segmentEnd - offset);
+                    doc = approximation.advance(segmentEnd);
+                }
                 // Another search may have decided the block since this one stopped on a candidate in it.
-                case BlockStates.NONE -> {
+                case BlockStates.NONE -> doc = approximation.advance(segmentEnd);
+                case BlockStates.UNKNOWN, BlockStates.MIXED -> {
+                    // The blocks that have to be read are read together, in one call: a wrapped iterator that can hop over
+                    // a stretch it has no use for does so once, and not once a block, and a call a block is most of what
+                    // the cache would cost on a column the wrapped iterator scans for next to nothing.
+                    int lastBlock = block;
+                    int end = segmentEnd;
+                    boolean undecided = states.get(block) == BlockStates.UNKNOWN;
+                    while (end < upTo) {
+                        final byte next = states.get(lastBlock + 1);
+                        if (next == BlockStates.ALL || next == BlockStates.NONE) {
+                            break;
+                        }
+                        undecided |= next == BlockStates.UNKNOWN;
+                        lastBlock++;
+                        end = Math.min(states.blockEnd(lastBlock), upTo);
+                    }
+                    readRun(doc, end, block, lastBlock, undecided, bitSet, offset);
+                    doc = approximation.advance(end);
                 }
                 default -> throw new AssertionError("unknown block state");
             }
-            doc = approximation.advance(segmentEnd);
         }
     }
 
-    /** Has the wrapped iterator fill {@code [doc, segmentEnd)} and records what it found. */
-    private void readBlock(int doc, int segmentEnd, FixedBitSet bitSet, int offset) throws IOException {
-        // A count is only the answer for this query if nothing else had set a bit there already.
-        final boolean clean = bitSet.nextSetBit(doc - offset, segmentEnd - offset) == DocIdSetIterator.NO_MORE_DOCS;
-        inner.intoBitSet(segmentEnd, bitSet, offset);
-        if (clean) {
-            recorder.evaluated(doc, segmentEnd, bitSet.cardinality(doc - offset, segmentEnd - offset));
-            // It stopped on the first candidate at or after segmentEnd; none between was one.
-            final int next = innerApproximation.docID();
-            recorder.evaluated(segmentEnd, next == DocIdSetIterator.NO_MORE_DOCS ? maxDoc : next, 0);
+    /**
+     * Has the wrapped iterator fill {@code [doc, end)}, which runs over blocks {@code firstBlock} to {@code lastBlock}, and
+     * records what it found for the blocks not yet decided.
+     */
+    private void readRun(int doc, int end, int firstBlock, int lastBlock, boolean undecided, FixedBitSet bitSet, int offset)
+        throws IOException {
+        // A count is only the answer for this query if nothing else had set a bit there already, and only a block not yet
+        // decided needs one.
+        final boolean count = undecided && bitSet.nextSetBit(doc - offset, end - offset) == DocIdSetIterator.NO_MORE_DOCS;
+        inner.intoBitSet(end, bitSet, offset);
+        // It stopped on the first candidate at or after end; none between was one.
+        final int next = innerApproximation.docID();
+        final int passedTo = next == DocIdSetIterator.NO_MORE_DOCS ? maxDoc : next;
+        if (count) {
+            for (int block = firstBlock; block <= lastBlock; block++) {
+                if (states.get(block) == BlockStates.UNKNOWN) {
+                    final int from = Math.max(doc, states.blockStart(block));
+                    final int to = Math.min(end, states.blockEnd(block));
+                    recorder.evaluated(from, to, bitSet.cardinality(from - offset, to - offset));
+                }
+            }
+        }
+        if (passedTo > end) {
+            recorder.evaluated(end, passedTo, 0);
         }
     }
 

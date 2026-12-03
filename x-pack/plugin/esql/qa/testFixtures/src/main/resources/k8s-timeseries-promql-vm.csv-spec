@@ -1409,6 +1409,22 @@ result:double | cluster:keyword
 5756040.0     | staging
 ;
 
+// scalar() of a vector without an element is NaN, so the steps the other operand has an element at stay in the result:
+// the operands share one aggregate, which has the step whichever operand has samples at it.
+binary_scalar_of_empty_vector_is_nan
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  sum(network.eth0.tx) + scalar(network.eth0.tx{cluster="nope"})
+)
+| SORT step;
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:10:00.000Z
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
 // Opaque topk x raw selector (default match): joins on the label containers. Labels stay in _timeseries.
 binary_independent_opaque_topk_times_raw
 required_capability: promql_command_v0

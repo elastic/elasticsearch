@@ -28,6 +28,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
@@ -56,10 +57,10 @@ public class MarkDownsampleShardCompletedAction extends ActionType<AcknowledgedR
     }
 
     public static class Request extends MasterNodeRequest<Request> {
-        private final String targetIndex;
+        private final Index targetIndex;
         private final int shardId;
 
-        public Request(TimeValue masterNodeTimeout, String targetIndex, int shardId) {
+        public Request(TimeValue masterNodeTimeout, Index targetIndex, int shardId) {
             super(masterNodeTimeout);
             this.targetIndex = Objects.requireNonNull(targetIndex);
             this.shardId = shardId;
@@ -67,14 +68,14 @@ public class MarkDownsampleShardCompletedAction extends ActionType<AcknowledgedR
 
         public Request(StreamInput in) throws IOException {
             super(in);
-            this.targetIndex = in.readString();
+            this.targetIndex = new Index(in);
             this.shardId = in.readVInt();
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             super.writeTo(out);
-            out.writeString(targetIndex);
+            targetIndex.writeTo(out);
             out.writeVInt(shardId);
         }
 
@@ -88,7 +89,7 @@ public class MarkDownsampleShardCompletedAction extends ActionType<AcknowledgedR
             return null;
         }
 
-        public String targetIndex() {
+        public Index targetIndex() {
             return targetIndex;
         }
 

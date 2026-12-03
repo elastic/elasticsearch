@@ -22,6 +22,7 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
@@ -34,6 +35,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
@@ -204,7 +206,12 @@ public class DownsampleShardPersistentTaskExecutor extends PersistentTasksExecut
         DownsampleShardTaskParams params,
         BytesRef lastDownsampledTsid
     ) {
-        if (isRecordedAsCompleted(clusterService.state(), params)) {
+        ClusterState state = clusterService.state();
+        IndexMetadata targetIndexMetadata = state.metadata()
+            .lookupProject(params.shardId().getIndex())
+            .map(project -> project.index(params.downsampleIndex()))
+            .orElse(null);
+        if (targetIndexMetadata != null && DownsampleCompletedShards.completedShards(targetIndexMetadata).contains(params.shardId().id())) {
             LOGGER.info(
                 "Marking downsampling task [{}] as completed, shard [{}] already completed downsampling into [{}]",
                 task.getPersistentTaskId(),
@@ -214,6 +221,8 @@ public class DownsampleShardPersistentTaskExecutor extends PersistentTasksExecut
             task.markAsCompleted();
             return;
         }
+        var targetIndex = targetIndexMetadata == null ? null : targetIndexMetadata.getIndex();
+        // The identity of the target is captured before any work starts, so the completion is only ever recorded on this very index.
         client.threadPool().executor(Downsample.DOWNSAMPLE_TASK_THREAD_POOL_NAME).execute(new AbstractRunnable() {
             @Override
             public void onFailure(Exception e) {
@@ -242,7 +251,7 @@ public class DownsampleShardPersistentTaskExecutor extends PersistentTasksExecut
                         initialState
                     );
                     downsampleShardIndexer.execute();
-                    recordCompletionAndComplete(client, clusterService, featureService, task, params);
+                    recordCompletionAndComplete(client, clusterService, featureService, task, params, targetIndex);
                 } catch (final DownsampleShardIndexerException e) {
                     if (e.isRetriable()) {
                         LOGGER.warn("Downsampling task [" + task.getPersistentTaskId() + " retriable failure [" + e.getMessage() + "]");
@@ -265,29 +274,19 @@ public class DownsampleShardPersistentTaskExecutor extends PersistentTasksExecut
     }
 
     /**
-     * @return whether the target index records the shard of {@code params} as completed. This is false when the source or the target index
-     * cannot be found, the task then runs and reports the missing index the usual way.
-     */
-    static boolean isRecordedAsCompleted(ClusterState clusterState, DownsampleShardTaskParams params) {
-        return clusterState.metadata()
-            .lookupProject(params.shardId().getIndex())
-            .map(project -> project.index(params.downsampleIndex()))
-            .map(targetIndex -> DownsampleCompletedShards.completedShards(targetIndex).contains(params.shardId().id()))
-            .orElse(false);
-    }
-
-    /**
      * Persist the completion of the downsample shard task to the target index metadata. If the index metadata update fails, a
-     * warning is logged and the task is completed nonetheless.
+     * warning is logged and the task is completed nonetheless. Nothing is recorded when the target index was not found at
+     * the start of the task.
      */
     private static void recordCompletionAndComplete(
         Client client,
         ClusterService clusterService,
         FeatureService featureService,
         DownsampleShardTask task,
-        DownsampleShardTaskParams params
+        DownsampleShardTaskParams params,
+        @Nullable Index targetIndex
     ) {
-        if (featureService.clusterHasFeature(clusterService.state(), DownsampleFeatures.COMPLETED_SHARDS) == false) {
+        if (targetIndex == null || featureService.clusterHasFeature(clusterService.state(), DownsampleFeatures.COMPLETED_SHARDS) == false) {
             task.markAsCompleted();
             return;
         }
@@ -295,7 +294,7 @@ public class DownsampleShardPersistentTaskExecutor extends PersistentTasksExecut
         // started the downsampling.
         new OriginSettingClient(client, ClientHelper.ROLLUP_ORIGIN).execute(
             MarkDownsampleShardCompletedAction.INSTANCE,
-            new MarkDownsampleShardCompletedAction.Request(TimeValue.THIRTY_SECONDS, params.downsampleIndex(), params.shardId().id()),
+            new MarkDownsampleShardCompletedAction.Request(TimeValue.THIRTY_SECONDS, targetIndex, params.shardId().id()),
             ActionListener.wrap(response -> task.markAsCompleted(), e -> {
                 LOGGER.warn(
                     () -> Strings.format(

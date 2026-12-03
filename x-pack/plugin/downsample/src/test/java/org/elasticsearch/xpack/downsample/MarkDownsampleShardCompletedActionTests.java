@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.downsample;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
@@ -43,16 +44,37 @@ public class MarkDownsampleShardCompletedActionTests extends ESSingleNodeTestCas
     }
 
     public void testMissingIndexFails() {
-        expectThrows(IndexNotFoundException.class, () -> markCompleted(randomIdentifier(), 0));
+        expectThrows(IndexNotFoundException.class, () -> markCompleted(new Index(randomIdentifier(), randomUUID()), 0));
+    }
+
+    public void testRecreatedTargetIsNotMarked() {
+        final String index = randomIdentifier();
+        createIndex(index, Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3).build());
+        final String staleUuid = indexUuid(index);
+
+        // The target is deleted and recreated under the same name, so a late completion for the old one must not apply
+        assertAcked(indicesAdmin().prepareDelete(index));
+        createIndex(index, Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3).build());
+
+        expectThrows(IndexNotFoundException.class, () -> markCompleted(new Index(index, staleUuid), 1));
+        assertThat(completedShards(index), equalTo(Set.of()));
     }
 
     private void markCompleted(String index, int shardId) {
+        markCompleted(new Index(index, indexUuid(index)), shardId);
+    }
+
+    private void markCompleted(Index index, int shardId) {
         assertAcked(
             client().execute(
                 MarkDownsampleShardCompletedAction.INSTANCE,
                 new MarkDownsampleShardCompletedAction.Request(TEST_REQUEST_TIMEOUT, index, shardId)
             )
         );
+    }
+
+    private String indexUuid(String index) {
+        return getInstanceFromNode(ClusterService.class).state().metadata().getProject().index(index).getIndexUUID();
     }
 
     private Set<Integer> completedShards(String index) {

@@ -1522,7 +1522,51 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         assertMatches(new IntervalsSourceProvider.Combine(List.of(b, c, filteredEf), false, 1, null), "e b x f e f c");
     }
 
+    /**
+     * Lucene replaces equal sub-sources of an ordered or unordered source with one source that needs a separate
+     * occurrence for each, so alternatives next to an equal sub-source, or in sub-sources that are only equal without
+     * grouping, are not grouped, see {@link IntervalsSourceProvider.Combine#getSizedSource}.
+     */
+    public void testEqualSubSourcesAreNotGrouped() throws IOException {
+        // two a's at [0,1] and "a a" at [0,1] make [0,6] with "c", which has 2 gaps. Grouped, "a b" at [1,2] hides it
+        // behind [1,6], which has 3
+        IntervalsSourceProvider aOrDd = new IntervalsSourceProvider.Disjunction(List.of(phrase("a"), phrase("d d")), null);
+        IntervalsSourceProvider aaOrAb = new IntervalsSourceProvider.Disjunction(List.of(phrase("a a"), phrase("a b")), null);
+        IntervalsSourceProvider c = phrase("c");
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(aOrDd, aOrDd, aaOrAb, c), false, 2, null), "a a b d d d c", 1);
+
+        // both sub-sources are any_of("red pear red", "green apple red") without grouping, so their occurrences may
+        // overlap. Grouped, the second has to start after the first
+        IntervalsSourceProvider phrases = new IntervalsSourceProvider.Disjunction(
+            List.of(phrase("red pear red"), phrase("green apple red")),
+            null
+        );
+        IntervalsSourceProvider prefixes = new IntervalsSourceProvider.Disjunction(
+            List.of(phrase("red pear"), phrase("green apple")),
+            null
+        );
+        IntervalsSourceProvider prefixesThenRed = new IntervalsSourceProvider.Combine(List.of(prefixes, phrase("red")), true, 0, null);
+        assertMatches(
+            new IntervalsSourceProvider.Combine(List.of(phrases, prefixesThenRed), true, -1, null),
+            "green apple red pear red",
+            1
+        );
+
+        // equal without grouping, so they need two occurrences. Grouped, one occurrence would match both
+        IntervalsSourceProvider unordered = new IntervalsSourceProvider.Combine(List.of(phrases, prefixesThenRed), false, -1, null);
+        assertMatches(unordered, "green apple red", 0);
+        assertMatches(unordered, "green apple red x red pear red", 1);
+    }
+
+    private static IntervalsSourceProvider phrase(String text) {
+        return new IntervalsSourceProvider.Match(text, 0, true, null, null, null);
+    }
+
     private void assertMatches(IntervalsSourceProvider provider, String text) throws IOException {
+        assertMatches(provider, text, 1);
+    }
+
+    private void assertMatches(IntervalsSourceProvider provider, String text, int expected) throws IOException {
         SearchExecutionContext context = createSearchExecutionContext();
         IntervalsSource source = provider.getSource(context, textFieldType(context));
         try (Directory directory = newDirectory()) {
@@ -1531,7 +1575,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                 doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
                 iw.addDocument(doc);
                 try (IndexReader reader = iw.getReader()) {
-                    assertEquals(provider.toString(), 1, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                    assertEquals(provider.toString(), expected, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
                 }
             }
         }

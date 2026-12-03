@@ -1,8 +1,5 @@
 area: Search
 issues: []
 pr: 168246
-summary: >-
-  Group fixed-width `any_of` alternatives in intervals queries to avoid expanding them
-  into a cross product. As in Lucene 11, unordered `all_of` clauses sharing phrase
-  alternatives of equal length can now match a single occurrence
+summary: Group fixed-width `any_of` alternatives in intervals queries to avoid expanding them into a cross product
 type: enhancement

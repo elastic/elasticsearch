@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168664
+summary: Reject a PromQL `without` aggregate over `topk`, `bottomk`, `limitk`, `limit_ratio` or a histogram function with a 400 instead of a 500
+type: bug

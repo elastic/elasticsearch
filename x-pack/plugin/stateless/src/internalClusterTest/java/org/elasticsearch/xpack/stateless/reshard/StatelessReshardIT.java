@@ -1189,6 +1189,16 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         });
         assertFalse(notificationReleased.isDone());
 
+        final var reshardingMetadata = clusterService().state().projectState().metadata().index(indexName).getReshardingMetadata();
+        assertNotNull(reshardingMetadata);
+        final var split = reshardingMetadata.getSplit();
+        assertFalse(
+            "shard reached DONE while its cleanup was blocked",
+            split.isTargetShard(shardId.id())
+                ? split.targetStateAtLeast(shardId.id(), IndexReshardingState.Split.TargetShardState.DONE)
+                : split.sourceStateAtLeast(shardId.id(), IndexReshardingState.Split.SourceShardState.DONE)
+        );
+
         notificationReleased.onResponse(null);
         waitForReshardCompletion(indexName);
         ensureGreen(indexName);

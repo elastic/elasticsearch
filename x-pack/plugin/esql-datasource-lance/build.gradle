@@ -1,0 +1,47 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+apply plugin: 'elasticsearch.internal-es-plugin'
+apply plugin: 'elasticsearch.esql-release'
+
+esplugin {
+  name = 'esql-datasource-lance'
+  description = 'Read-only Lance snapshots for ES|QL'
+  classname = 'org.elasticsearch.xpack.esql.datasource.lance.LanceDataSourcePlugin'
+  extendedPlugins = ['x-pack-esql']
+}
+
+dependencies {
+  compileOnly project(xpackModule('esql'))
+  compileOnly project(xpackModule('esql-core'))
+  compileOnly project(xpackModule('core'))
+  compileOnly project(':server')
+  compileOnly project(xpackModule('esql:compute'))
+  implementation 'com.google.protobuf:protobuf-java:4.33.6'
+  testImplementation project(':test:framework')
+  testImplementation project(xpackModule('esql'))
+  testImplementation project(xpackModule('esql:compute'))
+  testImplementation project(xpackModule('esql-datasource-http'))
+}
+
+tasks.named('forbiddenPatterns').configure {
+  // Binary Lance datasets produced by the official writers.
+  exclude '**/*.lance', '**/*.manifest'
+}
+
+tasks.named('thirdPartyAudit').configure {
+  // protobuf-java uses the same optional sun.misc.Unsafe paths as the GCS data source.
+  ignoreViolations(
+    'com.google.protobuf.MessageSchema',
+    'com.google.protobuf.UnsafeUtil',
+    'com.google.protobuf.UnsafeUtil$1',
+    'com.google.protobuf.UnsafeUtil$Android32MemoryAccessor',
+    'com.google.protobuf.UnsafeUtil$Android64MemoryAccessor',
+    'com.google.protobuf.UnsafeUtil$JvmMemoryAccessor',
+    'com.google.protobuf.UnsafeUtil$MemoryAccessor'
+  )
+}

@@ -1,0 +1,212 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.lance;
+
+import org.elasticsearch.test.ESTestCase;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class LanceScanTests extends ESTestCase {
+    static LanceInput resource(String name) throws IOException {
+        try (InputStream stream = LanceScanTests.class.getResourceAsStream("/lance/" + name)) {
+            if (stream == null) {
+                throw new IOException("Missing test fixture [" + name + "]");
+            }
+            return memory(stream.readAllBytes());
+        }
+    }
+
+    static LanceInput memory(byte[] bytes) {
+        return new LanceInput() {
+            public long length() {
+                return bytes.length;
+            }
+
+            public void read(long position, ByteBuffer target) {
+                target.put(bytes, Math.toIntExact(position), target.remaining());
+            }
+        };
+    }
+
+    static LanceManifest version(int version) throws IOException {
+        return LanceManifest.open(resource("sample.lance/_versions/" + version + ".manifest"));
+    }
+
+    static LanceInput fragment(String name) throws IOException {
+        return resource("sample.lance/data/" + name);
+    }
+
+    public void testProjectionAcrossFragmentsAndNulls() throws Exception {
+        var snapshot = version(2);
+        assertEquals(2L, snapshot.version());
+        assertEquals(2, snapshot.fragments().size());
+        var rows = new ArrayList<List<Object>>();
+        try (
+            var scan = new LanceScan(
+                snapshot,
+                LanceScanTests::fragment,
+                List.of("model", "seq", "id", "active", "score", "amount", "missing", "_rowPosition"),
+                2,
+                -1
+            )
+        ) {
+            while (scan.hasNext()) {
+                var batch = scan.next();
+                assertTrue(batch.rows() <= 2);
+                for (int i = 0; i < batch.rows(); i++) {
+                    Object[][] c = batch.columns();
+                    String model = c[0][i] == null ? null : new String((byte[]) c[0][i], StandardCharsets.UTF_8);
+                    rows.add(Arrays.asList(model, c[1][i], c[2][i], c[3][i]));
+                    assertEquals(((Integer) c[1][i]) * 0.5, (double) c[4][i], 0.0);
+                    assertEquals(((Integer) c[1][i]) * 0.25, (double) c[5][i], 0.0);
+                    assertNull(c[6][i]);
+                    assertEquals(rows.size() - 1L, c[7][i]);
+                }
+            }
+        }
+        assertEquals(
+            List.of(
+                List.of("v1", 1, 10L, true),
+                Arrays.asList(null, 2, null, false),
+                Arrays.asList("", 3, 12L, null),
+                List.of("中文", 4, 13L, true),
+                Arrays.asList("v1", 5, 14L, null),
+                List.of("v2", 6, 15L, true),
+                List.of("v2", 7, 16L, false)
+            ),
+            rows
+        );
+    }
+
+    public void testPinnedSnapshotAndCountWithoutOpeningData() throws Exception {
+        for (int version = 1; version <= 2; version++) {
+            try (var scan = new LanceScan(version(version), name -> { throw new AssertionError(name); }, List.of(), 3, -1)) {
+                int count = 0;
+                while (scan.hasNext()) {
+                    var batch = scan.next();
+                    assertEquals(0, batch.columns().length);
+                    count += batch.rows();
+                }
+                assertEquals(version == 1 ? 4 : 7, count);
+            }
+        }
+        var empty = LanceManifest.open(resource("empty.manifest"));
+        try (var scan = new LanceScan(empty, name -> { throw new AssertionError(name); }, List.of("id"), 1, -1)) {
+            assertFalse(scan.hasNext());
+        }
+    }
+
+    public void testLimitAndClosedScanDoNotReadNextFragment() throws Exception {
+        var opened = new AtomicInteger();
+        try (var scan = new LanceScan(version(2), name -> {
+            opened.incrementAndGet();
+            return fragment(name);
+        }, List.of("id"), 100, 1)) {
+            assertArrayEquals(new Object[] { 10L }, scan.next().columns()[0]);
+            assertFalse(scan.hasNext());
+            assertEquals(1, opened.get());
+        }
+    }
+
+    public void testColumnsWithDifferentPhysicalPageBoundaries() throws Exception {
+        var file = new LanceDataFile(resource("multipage.lance"), 0, 24);
+        var ids = file.column(0, 0, "int32");
+        var labels = file.column(1, 1, "string");
+        var flags = file.column(2, 2, "bool");
+        assertThrows(IOException.class, () -> file.column(0, 0, "float"));
+        for (int first = 0; first < 24; first += 7) {
+            int count = Math.min(7, 24 - first);
+            Object[] id = ids.read(first, count);
+            Object[] label = labels.read(first, count);
+            Object[] flag = flags.read(first, count);
+            for (int i = 0; i < count; i++) {
+                int value = first + i;
+                assertEquals(value, id[i]);
+                assertArrayEquals(("item" + value).getBytes(StandardCharsets.UTF_8), (byte[]) label[i]);
+                assertEquals(Arrays.asList(true, false, null, true).get(value % 4), flag[i]);
+            }
+        }
+    }
+
+    public void testStructuralScalarsAndNulls() throws Exception {
+        checkStructural("v21.lance", "1.manifest");
+    }
+
+    public void testDefaultFormatWrittenByLance15() throws Exception {
+        checkStructural("v22.lance", "18446744073709551614.manifest");
+    }
+
+    private void checkStructural(String dataset, String fileName) throws Exception {
+        var manifest = LanceManifest.open(resource(dataset + "/_versions/" + fileName));
+        var models = new ArrayList<String>();
+        var ids = new ArrayList<Object>();
+        var active = new ArrayList<Object>();
+        try (
+            var scan = new LanceScan(
+                manifest,
+                file -> resource(dataset + "/data/" + file),
+                List.of("model", "id", "seq", "active", "missing", "score", "amount"),
+                3,
+                -1
+            )
+        ) {
+            while (scan.hasNext()) {
+                var batch = scan.next();
+                for (int i = 0; i < batch.rows(); i++) {
+                    Object[][] c = batch.columns();
+                    models.add(c[0][i] == null ? null : new String((byte[]) c[0][i], StandardCharsets.UTF_8));
+                    ids.add(c[1][i]);
+                    active.add(c[3][i]);
+                    assertEquals(models.size(), c[2][i]);
+                    assertNull(c[4][i]);
+                    assertEquals(models.size() * 0.5, (double) c[5][i], 0.0);
+                    assertEquals(models.size() * 0.25, (double) c[6][i], 0.0);
+                }
+            }
+        }
+        assertEquals(Arrays.asList("v1", null, "", "中文"), models);
+        assertEquals(Arrays.asList(10L, null, 12L, 13L), ids);
+        assertEquals(Arrays.asList(true, false, null, true), active);
+    }
+
+    public void testMultiChunkProjectionAndUnsupportedCompressedColumns() throws Exception {
+        String root = "large22.lance/";
+        var manifest = LanceManifest.open(resource(root + "_versions/18446744073709551614.manifest"));
+        LanceScan.OpenFile open = file -> resource(root + "data/" + file);
+        long seen = 0;
+        try (var scan = new LanceScan(manifest, open, List.of("tag", "wide"), 319, -1)) {
+            while (scan.hasNext()) {
+                var batch = scan.next();
+                for (int row = 0; row < batch.rows(); row++) {
+                    assertEquals(17, batch.columns()[0][row]);
+                    assertEquals((++seen) * 0x9e3779b97f4a7c15L, batch.columns()[1][row]);
+                }
+            }
+        }
+        assertEquals(8192, seen);
+        for (String name : List.of("id", "model")) {
+            try (var scan = new LanceScan(manifest, open, List.of(name), 319, -1)) {
+                assertTrue(assertThrows(IOException.class, scan::next).getMessage().contains("Unsupported"));
+            }
+        }
+    }
+
+    public void testRejectUnsupportedDataInsteadOfReturningRows() throws Exception {
+        assertThrows(IOException.class, () -> LanceManifest.open(resource("deleted.manifest")));
+        assertThrows(IOException.class, () -> new LanceScan(version(1), LanceScanTests::fragment, List.of("embedding"), 16, -1));
+        assertThrows(IOException.class, () -> LanceManifest.open(memory(new byte[40])));
+        assertThrows(IOException.class, () -> LanceManifest.open(memory(new byte[1])));
+    }
+}

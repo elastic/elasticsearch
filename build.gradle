@@ -654,6 +654,7 @@ tasks.register("checkBuildLogic").configure {
     ':x-pack:plugin:esql-datasource-gzip',
     ':x-pack:plugin:esql-datasource-http',
     ':x-pack:plugin:esql-datasource-iceberg',
+    ':x-pack:plugin:esql-datasource-lance',
     ':x-pack:plugin:esql-datasource-lz4',
     ':x-pack:plugin:esql-datasource-ndjson',
     ':x-pack:plugin:esql-datasource-netty-commons',
@@ -662,6 +663,7 @@ tasks.register("checkBuildLogic").configure {
   releaseTestCheckEsqlDatasourceQa: [
     ':x-pack:plugin:esql-datasource-csv:qa',
     ':x-pack:plugin:esql-datasource-iceberg:qa',
+    ':x-pack:plugin:esql-datasource-lance:qa',
     ':x-pack:plugin:esql-datasource-ndjson:qa',
     ':x-pack:plugin:esql-datasource-orc:qa',
     ':x-pack:plugin:esql-datasource-parquet',

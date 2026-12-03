@@ -64,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -1409,6 +1410,24 @@ public class ExternalSourceResolver {
         // A query cancelled before resolution starts must do no storage I/O at all: bail before glob
         // expansion, cache listing, or any footer read.
         throwIfCancelled();
+
+        String format = FormatNameResolver.resolve(config, "");
+        FormatSpec.SnapshotResolver snapshots = dataSourceModule == null ? null : dataSourceModule.snapshotResolver(format);
+        if (snapshots != null) {
+            StoragePath resource = StoragePath.of(path);
+            dataSourceModule.storageProviderRegistry().checkLocalAccess(resource);
+            StorageProvider storage = resolveProvider(resource, config).value();
+            try {
+                StoragePath pinned = snapshots.resolve(resource, storage, config, this::throwIfCancelled);
+                if (DatasetConfigResolver.isWithin(pinned, resource) == false) {
+                    throw new IOException("Snapshot manifest is outside the registered dataset resource");
+                }
+                path = pinned.toString();
+            } finally {
+                StorageProviderCache.closeLease(storage);
+            }
+            throwIfCancelled();
+        }
 
         if (GlobExpander.isMultiFile(path)) {
             resolveMultiFileSource(path, config, hints, folderRange, declaredMapping, demand, schemaInterner, listener);

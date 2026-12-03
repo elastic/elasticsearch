@@ -223,6 +223,10 @@ public class StorageProviderRegistry implements Closeable {
         );
     }
 
+    void checkLocalAccess(StoragePath path) {
+        localFileAccess.check(path);
+    }
+
     public boolean hasProvider(String scheme) {
         if (Strings.isNullOrEmpty(scheme)) {
             return false;

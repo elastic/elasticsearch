@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
+import org.elasticsearch.xpack.esql.datasources.spi.RelatedFileReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
@@ -696,6 +697,14 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     storage = budgeted;
                     Closeable lease = onClose;
                     onClose = lease == null ? budgeted : () -> IOUtils.close(budgeted, lease);
+                }
+
+                if (format instanceof RelatedFileReader related) {
+                    StorageProvider readStorage = storage;
+                    format = related.withRelatedObjects(child -> {
+                        localFileAccess.check(child);
+                        return readStorage.newObject(child);
+                    });
                 }
 
                 // Read/parse pool: the dedicated esql_external_io pool (blocking opens + parser workers), falling back to

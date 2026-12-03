@@ -67,6 +67,7 @@ public final class DataSourceModule implements Closeable {
 
     private final StorageProviderRegistry storageProviderRegistry;
     private final FormatReaderRegistry formatReaderRegistry;
+    private final Map<String, FormatSpec.SnapshotResolver> snapshotResolvers = new HashMap<>();
     private final Map<String, ExternalSourceFactory> sourceFactories;
     /**
      * Pre-built delegating probes for types whose PUT name differs from the URI scheme
@@ -408,6 +409,9 @@ public final class DataSourceModule implements Closeable {
                     return real.create(s, bf);
                 };
                 formatReaderRegistry.registerLazy(format, delegating, settings, blockFactory);
+                if (spec.snapshotResolver() != null) {
+                    snapshotResolvers.put(format, spec.snapshotResolver());
+                }
                 for (String ext : spec.extensions()) {
                     formatReaderRegistry.registerExtension(ext, format);
                 }
@@ -548,6 +552,10 @@ public final class DataSourceModule implements Closeable {
 
     public StorageProviderRegistry storageProviderRegistry() {
         return storageProviderRegistry;
+    }
+
+    FormatSpec.SnapshotResolver snapshotResolver(String format) {
+        return snapshotResolvers.get(format);
     }
 
     public FormatReaderRegistry formatReaderRegistry() {

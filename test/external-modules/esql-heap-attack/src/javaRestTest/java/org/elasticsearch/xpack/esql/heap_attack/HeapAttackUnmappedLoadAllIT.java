@@ -465,6 +465,9 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
             for (HttpHost host : getClusterHosts()) {
                 nodes.add(buildClient(restClientSettings(), new HttpHost[] { host }));
             }
+            // A node that stops answering while the queries run is dropped from the cluster, and the test then fails with a 502 that says
+            // nothing else, see #168351. The sampler leaves a record of what each node was doing, which is shown when the test fails.
+            clientsOfNodes.diagnostics = new NodeStallDiagnostics(nodes, logger);
             boolean broke = false;
             ExecutorService clientsPool = Executors.newFixedThreadPool(clients);
             AtomicBoolean abandoned = new AtomicBoolean();
@@ -475,11 +478,36 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
                 boolean allSubmitted = false;
                 try {
                     for (int c = 0; c < clients; c++) {
-                        RestClient node = nodes.get(c % nodes.size());
+                        int client = c;
+                        int nodeNumber = c % nodes.size();
+                        RestClient node = nodes.get(nodeNumber);
                         outcomes.add(clientsPool.submit(() -> {
                             go.await();
                             // A worker that was still at the gate when another could not be submitted does not start its query.
-                            return abandoned.get() == false && loadAllBrokeTheCircuit(node, index, docs);
+                            if (abandoned.get()) {
+                                return false;
+                            }
+                            long begin = System.nanoTime();
+                            try {
+                                boolean circuitBroke = loadAllBrokeTheCircuit(node, index, docs);
+                                logger.info(
+                                    "client {} of node[{}] finished after {} ms, circuit broke: {}",
+                                    client,
+                                    nodeNumber,
+                                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin),
+                                    circuitBroke
+                                );
+                                return circuitBroke;
+                            } catch (Throwable e) {
+                                logger.warn(
+                                    "client {} of node[{}] failed after {} ms: {}",
+                                    client,
+                                    nodeNumber,
+                                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin),
+                                    e.toString()
+                                );
+                                throw e;
+                            }
                         }));
                     }
                     allSubmitted = true;
@@ -519,9 +547,14 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
      */
     private static final class NodeClients implements Closeable {
         private final List<RestClient> clients = new ArrayList<>();
+        /** Sampling the nodes through their clients, which are closed after it. */
+        private NodeStallDiagnostics diagnostics;
 
         @Override
         public void close() throws IOException {
+            if (diagnostics != null) {
+                diagnostics.close();
+            }
             IOUtils.close(clients);
         }
     }

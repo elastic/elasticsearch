@@ -65,7 +65,11 @@ public class ServerLuceneForkTests extends ESTestCase {
         permanent("org.elasticsearch.lucene.comparators.XNumericComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XLongComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XUpdateableDocIdSetIterator", "Elasticsearch-specific sort skipping behaviour"),
-        permanent("org.elasticsearch.common.lucene.search.XMoreLikeThis", "Elasticsearch-specific more-like-this behaviour")
+        permanent("org.elasticsearch.common.lucene.search.XMoreLikeThis", "Elasticsearch-specific more-like-this behaviour"),
+        permanent(
+            "org.elasticsearch.lucene.search.XTopFieldWithTiesCollector",
+            "Top N that keeps the documents that tie with the last one, which TopFieldCollector can't do"
+        )
     );
 
     public void testForks() {

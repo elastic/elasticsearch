@@ -9,6 +9,8 @@
 
 package org.elasticsearch.foreign;
 
+import org.elasticsearch.core.SuppressForbidden;
+
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -43,6 +45,7 @@ public class LinkerHelper {
     }
 
     @SuppressWarnings("restricted") // SymbolLookup.libraryLookup is a restricted native-access method; kernel32 is an OS library.
+    @SuppressForbidden(reason = "the binding framework's lookup of kernel32, which the default lookup does not cover")
     private static SymbolLookup kernel32Lookup() {
         return SymbolLookup.libraryLookup("kernel32.dll", Arena.global());
     }
@@ -60,11 +63,13 @@ public class LinkerHelper {
     }
 
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this helper exists to call it.
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandle(String function, FunctionDescriptor functionDescriptor, Linker.Option... options) {
         return LINKER.downcallHandle(functionAddress(function), functionDescriptor, options);
     }
 
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this helper exists to call it.
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandle(
         MemorySegment functionAddress,
         FunctionDescriptor functionDescriptor,
@@ -146,6 +151,7 @@ public class LinkerHelper {
      * leading argument.
      */
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this helper exists to call it.
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandleWithSystemError(
         String function,
         FunctionDescriptor functionDescriptor,

@@ -92,6 +92,7 @@ import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.ValueFetcher;
@@ -119,6 +120,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.index.mapper.Mapper.IgnoreAbove.getIgnoreAboveDefaultValue;
@@ -442,18 +444,18 @@ public class WildcardFieldMapper extends FieldMapper {
 
         private Integer getApproxWildCardQuery(String wildcardPattern, BooleanQuery.Builder rewritten, QueryNgrams ngrams) {
             // Break search term into tokens
-            Set<Set<String>> tokens = new LinkedHashSet<>();
+            Set<QueryNgram> tokens = new LinkedHashSet<>();
             boolean matchAll = breakIntoTokens(wildcardPattern, tokens, ngrams::addTokens);
             if (matchAll) {
                 // We have no concrete characters and we're not a pure length query e.g. ???
                 return null;
             }
             int clauseCount = 0;
-            for (Set<String> forms : tokens) {
+            for (QueryNgram ngram : tokens) {
                 if (clauseCount >= MAX_CLAUSES_IN_APPROXIMATION_QUERY) {
                     break;
                 }
-                addFormsClause(forms, rewritten, Occur.MUST);
+                addFormsClause(ngram, rewritten, Occur.MUST);
                 clauseCount++;
             }
             return clauseCount;
@@ -800,11 +802,11 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
 
                 // Break term into tokens
-                Set<Set<String>> tokens = new LinkedHashSet<>();
+                Set<QueryNgram> tokens = new LinkedHashSet<>();
                 ngrams.addTokens(tokens, s);
                 BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
-                for (Set<String> forms : tokens) {
-                    addFormsClause(forms, rewritten, Occur.FILTER);
+                for (QueryNgram ngram : tokens) {
+                    addFormsClause(ngram, rewritten, Occur.FILTER);
                 }
                 return rewritten.build();
             }
@@ -814,21 +816,42 @@ public class WildcardFieldMapper extends FieldMapper {
             throw new IllegalStateException("Invalid query type found parsing regex query:" + approxQuery);
         }
 
+        /** Collects the folded ngrams of a fragment, without saying which of them are partial ngrams. */
         private void getNgramTokens(Set<String> tokens, String fragment) {
+            if (fragment.equals(TOKEN_START_STRING) || fragment.equals(TOKEN_END_STRING)) {
+                return;
+            }
+            if (analyzeNgrams(fragment, tokens::add) == 0 && fragment.length() > 0) {
+                tokens.add(normalizeFragment(fragment));
+            }
+        }
+
+        /**
+         * Breaks a fragment of a query into the ngrams it is matched against. A fragment shorter than {@link #NGRAM_SIZE} is a
+         * partial ngram: its text is only the start of the indexed ngrams, so it is matched by prefix and not looked up as an exact
+         * term.
+         */
+        private void getQueryNgrams(Set<QueryNgram> ngrams, String fragment) {
             if (fragment.equals(TOKEN_START_STRING) || fragment.equals(TOKEN_END_STRING)) {
                 // If a regex is a form of match-all e.g. ".*" we only produce the token start/end markers as search
                 // terms which can be ignored.
                 return;
             }
-            // Break fragment into multiple Ngrams
+            if (analyzeNgrams(fragment, ngram -> ngrams.add(new QueryNgram(Set.of(ngram), false))) == 0 && fragment.length() > 0) {
+                // fragment must have been less than NGRAM_SIZE - add a placeholder which may be used in a prefix query e.g. ab*
+                ngrams.add(new QueryNgram(Set.of(normalizeFragment(fragment)), true));
+            }
+        }
+
+        /** Passes each ngram that index analysis breaks the fragment into to the consumer, and returns how many there were. */
+        private int analyzeNgrams(String fragment, Consumer<String> ngrams) {
             TokenStream tokenizer = analyzer.tokenStream(name(), fragment);
             CharTermAttribute termAtt = tokenizer.addAttribute(CharTermAttribute.class);
             int foundTokens = 0;
             try {
                 tokenizer.reset();
                 while (tokenizer.incrementToken()) {
-                    String tokenValue = termAtt.toString();
-                    tokens.add(tokenValue);
+                    ngrams.accept(termAtt.toString());
                     foundTokens++;
                 }
                 tokenizer.end();
@@ -836,11 +859,7 @@ public class WildcardFieldMapper extends FieldMapper {
             } catch (IOException ioe) {
                 throw new ElasticsearchParseException("Error parsing wildcard regex pattern fragment [" + fragment + "]");
             }
-
-            if (foundTokens == 0 && fragment.length() > 0) {
-                // fragment must have been less than NGRAM_SIZE - add a placeholder which may be used in a prefix query e.g. ab*
-                tokens.add(normalizeFragment(fragment));
-            }
+            return foundTokens;
         }
 
         /**
@@ -857,7 +876,7 @@ public class WildcardFieldMapper extends FieldMapper {
          * have been indexed under.
          */
         interface QueryNgrams {
-            void addTokens(Set<Set<String>> tokens, String fragment);
+            void addTokens(Set<QueryNgram> tokens, String fragment);
 
             /**
              * Normalizes literal text of a regular expression before it is assembled into an approximation, so that alternatives
@@ -871,12 +890,8 @@ public class WildcardFieldMapper extends FieldMapper {
         /** Each ngram of a case-sensitive query has a single form, which is how the index analysis normalizes it. */
         private final class CaseSensitiveNgrams implements QueryNgrams {
             @Override
-            public void addTokens(Set<Set<String>> tokens, String fragment) {
-                Set<String> ngrams = new LinkedHashSet<>();
-                getNgramTokens(ngrams, fragment);
-                for (String ngram : ngrams) {
-                    tokens.add(Set.of(ngram));
-                }
+            public void addTokens(Set<QueryNgram> tokens, String fragment) {
+                getQueryNgrams(tokens, fragment);
             }
 
             @Override
@@ -987,16 +1002,16 @@ public class WildcardFieldMapper extends FieldMapper {
              * leaves it unconstrained so that only verification checks it.
              */
             @Override
-            public void addTokens(Set<Set<String>> tokens, String fragment) {
+            public void addTokens(Set<QueryNgram> tokens, String fragment) {
                 if (fragment.equals(TOKEN_START_STRING) || fragment.equals(TOKEN_END_STRING)) {
                     return;
                 }
                 List<Set<String>> charForms = fragment.codePoints().mapToObj(this::forms).toList();
                 if (charForms.size() < NGRAM_SIZE) {
-                    tokens.add(ngramForms(charForms));
+                    tokens.add(new QueryNgram(ngramForms(charForms), true));
                 } else {
                     for (int i = 0; i + NGRAM_SIZE <= charForms.size(); i++) {
-                        tokens.add(ngramForms(charForms.subList(i, i + NGRAM_SIZE)));
+                        tokens.add(new QueryNgram(ngramForms(charForms.subList(i, i + NGRAM_SIZE)), false));
                     }
                 }
             }
@@ -1029,25 +1044,33 @@ public class WildcardFieldMapper extends FieldMapper {
          * Forms of one token are case variants of the same text, so they all have the same length. Full-length forms are matched
          * with a single {@link TermInSetQuery}, which unlike a disjunction counts as one clause towards the boolean clause limit.
          */
-        private void addFormsClause(Set<String> forms, BooleanQuery.Builder bqBuilder, Occur occur) {
+        private void addFormsClause(QueryNgram ngram, BooleanQuery.Builder bqBuilder, Occur occur) {
+            Set<String> forms = ngram.forms();
             if (forms.isEmpty()) {
                 bqBuilder.add(new BooleanClause(Queries.ALL_DOCS_INSTANCE, occur));
             } else if (forms.size() == 1) {
-                addClause(forms.iterator().next(), bqBuilder, occur);
-            } else if (forms.stream().allMatch(form -> form.codePointCount(0, form.length()) == NGRAM_SIZE)) {
+                addClause(forms.iterator().next(), ngram.partial(), bqBuilder, occur);
+            } else if (ngram.partial() == false) {
                 List<BytesRef> terms = forms.stream().map(BytesRef::new).toList();
                 bqBuilder.add(new BooleanClause(new TermInSetQuery(name(), terms), occur));
             } else {
                 BooleanQuery.Builder anyForm = new BooleanQuery.Builder();
                 for (String form : forms) {
-                    addClause(form, anyForm, Occur.SHOULD);
+                    addClause(form, true, anyForm, Occur.SHOULD);
                 }
                 bqBuilder.add(new BooleanClause(anyForm.build(), occur));
             }
         }
 
-        private void addClause(String token, BooleanQuery.Builder bqBuilder, Occur occur) {
-            assert token.codePointCount(0, token.length()) <= NGRAM_SIZE;
+        /**
+         * An ngram of a query and all the forms that it may be indexed as.
+         * <p>
+         * A partial ngram is a query fragment shorter than {@link #NGRAM_SIZE}. Its text is only the start of the indexed ngrams, so
+         * it is matched by prefix and not looked up as an exact term.
+         */
+        record QueryNgram(Set<String> forms, boolean partial) {}
+
+        private void addClause(String token, boolean partial, BooleanQuery.Builder bqBuilder, Occur occur) {
             int tokenSize = token.codePointCount(0, token.length());
             if (tokenSize < 2 || token.equals(WildcardFieldMapper.TOKEN_END_STRING)) {
                 // there's something concrete to be searched but it's too short
@@ -1055,7 +1078,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 bqBuilder.add(new BooleanClause(Queries.ALL_DOCS_INSTANCE, occur));
                 return;
             }
-            if (tokenSize == NGRAM_SIZE) {
+            if (partial == false) {
                 TermQuery tq = new TermQuery(new Term(name(), token));
                 bqBuilder.add(new BooleanClause(tq, occur));
             } else {
@@ -1097,16 +1120,16 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
 
                 if (commonPrefix.length() > 0) {
-                    Set<String> tokens = new HashSet<>();
-                    getNgramTokens(tokens, commonPrefix.toString());
+                    Set<QueryNgram> ngrams = new LinkedHashSet<>();
+                    getQueryNgrams(ngrams, commonPrefix.toString());
                     BooleanQuery.Builder bqBuilder = new BooleanQuery.Builder();
-                    for (String token : tokens) {
+                    for (QueryNgram ngram : ngrams) {
+                        String token = ngram.forms().iterator().next();
                         int tokenSize = token.codePointCount(0, token.length());
                         if (tokenSize < 2 || token.equals(WildcardFieldMapper.TOKEN_END_STRING)) {
                             continue;
                         }
-
-                        if (tokenSize == NGRAM_SIZE) {
+                        if (ngram.partial() == false) {
                             TermQuery tq = new TermQuery(new Term(name(), token));
                             bqBuilder.add(new BooleanClause(tq, Occur.FILTER));
                         } else {
@@ -1164,12 +1187,17 @@ public class WildcardFieldMapper extends FieldMapper {
 
                 // Add all content prior to prefixLength as a MUST clause to the ngram index query
                 if (prefixLength > 0) {
-                    Set<String> prefixTokens = new LinkedHashSet<>();
-                    postPrefixString = searchTerm.substring(prefixLength);
-                    String prefixCandidate = TOKEN_START_OR_END_CHAR + searchTerm.substring(0, prefixLength);
-                    getNgramTokens(prefixTokens, prefixCandidate);
-                    for (String prefixToken : prefixTokens) {
-                        addClause(prefixToken, approxBuilder, Occur.MUST);
+                    Set<QueryNgram> prefixNgrams = new LinkedHashSet<>();
+                    // The prefix length counts code points, so must not split a character that takes two chars
+                    int prefixEnd = searchTerm.offsetByCodePoints(
+                        0,
+                        Math.min(prefixLength, searchTerm.codePointCount(0, searchTerm.length()))
+                    );
+                    postPrefixString = searchTerm.substring(prefixEnd);
+                    String prefixCandidate = TOKEN_START_OR_END_CHAR + searchTerm.substring(0, prefixEnd);
+                    getQueryNgrams(prefixNgrams, prefixCandidate);
+                    for (QueryNgram prefixNgram : prefixNgrams) {
+                        addFormsClause(prefixNgram, approxBuilder, Occur.MUST);
                     }
                 }
                 // Tokenize all content after the prefix
@@ -1200,7 +1228,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 BooleanQuery.Builder ngramBuilder = new BooleanQuery.Builder();
                 int numClauses = 0;
                 for (String token : postPrefixTokens) {
-                    addClause(token, ngramBuilder, Occur.SHOULD);
+                    addClause(token, false, ngramBuilder, Occur.SHOULD);
                     numClauses++;
                 }
 
@@ -1538,7 +1566,7 @@ public class WildcardFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return fieldType().usesArrayOrderBinaryDocValues() && (storeIgnored == false || storeIgnoredFieldsInBinaryDocValues);
     }
 

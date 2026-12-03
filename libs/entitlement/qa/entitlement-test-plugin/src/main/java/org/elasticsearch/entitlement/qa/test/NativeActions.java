@@ -9,6 +9,7 @@
 
 package org.elasticsearch.entitlement.qa.test;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.entitlement.qa.entitled.EntitledPlugin;
 
 import java.lang.foreign.AddressLayout;
@@ -61,12 +62,14 @@ class NativeActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on Linker.downcallHandle")
     static void linkerDowncallHandle() {
         Linker linker = Linker.nativeLinker();
         linker.downcallHandle(FunctionDescriptor.of(JAVA_LONG, ADDRESS));
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on Linker.downcallHandle")
     static void linkerDowncallHandleWithAddress() {
         Linker linker = Linker.nativeLinker();
         linker.downcallHandle(linker.defaultLookup().find("strlen").get(), FunctionDescriptor.of(JAVA_LONG, ADDRESS));
@@ -113,6 +116,7 @@ class NativeActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on SymbolLookup.libraryLookup")
     static void symbolLookupWithPath() {
         try {
             SymbolLookup.libraryLookup(FileCheckActions.readDir().resolve("libFoo.so"), Arena.ofAuto());
@@ -122,6 +126,7 @@ class NativeActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on SymbolLookup.libraryLookup")
     static void symbolLookupWithName() {
         try {
             SymbolLookup.libraryLookup("foo", Arena.ofAuto());

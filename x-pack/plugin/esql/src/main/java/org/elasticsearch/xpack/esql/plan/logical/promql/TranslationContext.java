@@ -243,6 +243,17 @@ public record TranslationContext(
         return stepBucketAlias != null ? stepBucketAlias.toAttribute() : cmd.stepAttribute();
     }
 
+    /**
+     * The step a function of the evaluation time, as {@code time()}, reads. A branch translated on its own defines its step
+     * under an id of its own, so with the label container functions it is the step of this branch; without them it is the
+     * command's, which only the top branch defines. The reference is typed whether or not the step is bound yet, as the
+     * functions reading it ask for its type.
+     */
+    public Attribute evaluationStep() {
+        Attribute step = cmd.stepAttribute();
+        return enableTsMetaFunctions() && stepBucketAlias != null ? step.withId(stepBucketAlias.id()) : step;
+    }
+
     /** Translates one merge branch with its own step bucket and evaluation time. */
     public IntermediateResult translateIntermediate(LogicalPlan branch, NameId stepId, NameId valueId) {
         Expression branchTime = cmd.collectEvaluationTimestampForBranch(branch);
@@ -528,7 +539,7 @@ public record TranslationContext(
 
     /** Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. */
     private IntermediateResult doTranslateTryInline(IntermediateResult result) {
-        Attribute stepAttr = cmd.stepAttribute();
+        Attribute stepAttr = evaluationStep();
         if (result.kind().constant
             || cmd.start().value() == null
             || result.value().references().stream().allMatch(ref -> ref.semanticEquals(stepAttr)) == false) {

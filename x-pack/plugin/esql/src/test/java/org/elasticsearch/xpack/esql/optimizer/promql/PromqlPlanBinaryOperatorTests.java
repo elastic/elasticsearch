@@ -528,6 +528,21 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A branch translated on its own defines its step under an id of its own. {@code time()} in such a branch reads that
+     * step: the optimizer fails a plan reading a step no child defines.
+     */
+    public void testTimeInAnOperandTranslatedOnItsOwn() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        for (String query : List.of(
+            "(network.eth0.tx + time()) - network.eth0.tx offset 5m",
+            "sum by (cluster) (network.eth0.tx + time()) / on(cluster) sum by (cluster) (network.eth0.rx)",
+            "(network.eth0.tx + time()) or network.cost"
+        )) {
+            planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+        }
+    }
+
     private static List<Duration> instantBuckets(LogicalPlan plan) {
         return plan.collect(TimeSeriesAggregate.class)
             .stream()

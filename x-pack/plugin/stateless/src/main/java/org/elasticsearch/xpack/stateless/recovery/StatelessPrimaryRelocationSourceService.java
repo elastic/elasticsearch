@@ -448,9 +448,9 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         indexShard.relocated(request.targetNode().getId(), request.targetAllocationId(), (primaryContext, handoffResultListener) -> {
             try {
                 handoffPrimaryContext(
+                    parentClient,
                     request,
                     indexShard,
-                    parentClient,
                     primaryContext,
                     relocationSourceMetricsBuilder,
                     beforeRelocation,
@@ -470,9 +470,9 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
     }
 
     private void handoffPrimaryContext(
+        Client parentClient,
         StatelessPrimaryRelocationAction.Request request,
         IndexShard indexShard,
-        Client parentClient,
         ReplicationTracker.PrimaryContext primaryContext,
         RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
         long beforeRelocation,
@@ -584,8 +584,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 parentClient,
                 request,
                 indexShard,
-                statelessCommitService,
                 primaryContext,
+                statelessCommitService,
                 localCheckpoints,
                 retentionLeases,
                 hasRecentIdLookup,
@@ -715,8 +715,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         Client parentClient,
         StatelessPrimaryRelocationAction.Request request,
         IndexShard indexShard,
-        StatelessCommitService statelessCommitService,
         ReplicationTracker.PrimaryContext primaryContext,
+        StatelessCommitService statelessCommitService,
         Map<String, ReplicationTracker.CheckpointState> localCheckpoints,
         RetentionLeases retentionLeases,
         boolean hasRecentIdLookup,

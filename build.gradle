@@ -408,10 +408,6 @@ allprojects {
   }
 
   plugins.withId('lifecycle-base') {
-    apply plugin: 'elasticsearch.ci-parts'
-    withReleaseBuild {
-      ciParts.includeAssemble = true
-    }
     if (project.path.startsWith(":x-pack:")) {
       if (project.path.contains("security") || project.path.contains(":ml")) {
         splitForCI(project, "Part4")

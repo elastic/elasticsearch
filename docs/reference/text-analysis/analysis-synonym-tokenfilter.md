@@ -144,7 +144,12 @@ Use `synonyms` to define inline rules. In {{serverless-full}}, use inline rules 
 
 ### Additional settings
 
-* `updateable` (defaults to `false`). Set to `true` on a token filter used in a search analyzer to allow synonym rules to reload. By default, updating a managed synonym set or rule reloads the associated search analyzers. In {{serverless-full}} and in {{stack}} 9.1 or later, if you pass `refresh=false` as a query parameter to the synonyms API, existing analyzers use the previous rules until the next reload. For file-based rules, call the [reload search analyzers API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-reload-search-analyzers) after updating the file.
+* `updateable` (defaults to `false`). Set to `true` on a token filter used in a search analyzer to allow synonym rules to reload.
+
+    For managed synonym sets, updating a set or rule through the synonyms API reloads the associated search analyzers by default. In {{serverless-full}} and in {{stack}} 9.1 or later, pass `refresh=false` as a query parameter to defer the reload. On the final update to the same set, pass `refresh=true` or omit `refresh` to apply the changes.
+
+    For file-based rules, call the [reload search analyzers API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-reload-search-analyzers) after updating the file.
+
 * `expand` (defaults to `true`). Expands definitions for equivalent synonym rules. See [expand equivalent synonyms](#synonym-tokenizer-expand-equivalent-synonyms).
 * `lenient` (defaults to the value of the `updateable` setting). If `true` ignores errors while parsing the synonym rules. It is important to note that only those synonym rules which cannot get parsed are ignored. See [synonyms and stop token filters](#synonym-tokenizer-stop-token-filter) for an example of `lenient` behaviour for invalid synonym rules.
 

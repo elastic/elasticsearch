@@ -16,10 +16,8 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
-import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.MappedField;
 
 import java.util.List;
-import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
@@ -34,12 +32,9 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "plain");
 
-        assertThat(
-            mapping.field("k"),
-            equalTo(new MappedField("keyword", Map.of("type", "keyword", "ignore_malformed", false, "coerce", true)))
-        );
-        assertThat(mapping.field("l").type(), equalTo("long"));
-        assertThat(mapping.field("missing"), nullValue());
+        assertThat(mapping.isMapped("k"), equalTo(true));
+        assertThat(mapping.isMapped("l"), equalTo(true));
+        assertThat(mapping.isMapped("missing"), equalTo(false));
         assertThat(mapping.dataStream(), equalTo(false));
         assertThat(mapping.dynamicFor("missing"), equalTo(Dynamic.TRUE));
     }
@@ -47,11 +42,12 @@ public class IntoDestinationMappingTests extends ESTestCase {
     public void testAliasResolvesToItsWriteIndex() {
         ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
         builder.put(index("old", "{\"properties\": {\"k\": {\"type\": \"keyword\"}}}").putAlias(aliasTo("both", false)));
-        builder.put(index("new", "{\"properties\": {\"k\": {\"type\": \"long\"}}}").putAlias(aliasTo("both", true)));
+        builder.put(index("new", "{\"properties\": {\"n\": {\"type\": \"long\"}}}").putAlias(aliasTo("both", true)));
 
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "both");
 
-        assertThat(mapping.field("k").type(), equalTo("long"));
+        assertThat(mapping.isMapped("n"), equalTo(true));
+        assertThat(mapping.isMapped("k"), equalTo(false));
     }
 
     public void testAliasWithoutWriteIndexDoesNotResolve() {
@@ -76,8 +72,8 @@ public class IntoDestinationMappingTests extends ESTestCase {
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-ds");
 
         assertThat(mapping.dataStream(), equalTo(true));
-        assertThat(mapping.field("@timestamp").type(), equalTo("date"));
-        assertThat(mapping.field("msg").type(), equalTo("keyword"));
+        assertThat(mapping.isMapped("@timestamp"), equalTo(true));
+        assertThat(mapping.isMapped("msg"), equalTo(true));
     }
 
     public void testDataStreamDueToRollOverDoesNotResolve() {
@@ -121,7 +117,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
             ).build()
         );
 
-        assertThat(IntoDestinationMapping.resolve(builder.build(), BACKING_INDEX).field("@timestamp").type(), equalTo("date"));
+        assertThat(IntoDestinationMapping.resolve(builder.build(), BACKING_INDEX).isMapped("@timestamp"), equalTo(true));
     }
 
     public void testNoMatchDoesNotResolve() {
@@ -139,13 +135,11 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "plain");
 
-        assertThat(mapping.field("o.inner.leaf").type(), equalTo("long"));
-        assertThat(mapping.field("n.x").type(), equalTo("keyword"));
-        assertThat(mapping.field("o"), nullValue());
-        assertThat(mapping.isObject("o"), equalTo(true));
-        assertThat(mapping.isObject("o.inner"), equalTo(true));
-        assertThat(mapping.isObject("n"), equalTo(true));
-        assertThat(mapping.isObject("o.inner.leaf"), equalTo(false));
+        assertThat(mapping.isMapped("o.inner.leaf"), equalTo(true));
+        assertThat(mapping.isMapped("n.x"), equalTo(true));
+        assertThat(mapping.isMapped("o.inner"), equalTo(true));
+        assertThat(mapping.isMapped("n"), equalTo(true));
+        assertThat(mapping.isMapped("o.other"), equalTo(false));
     }
 
     public void testDateMathName() {
@@ -154,7 +148,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "<dated-{now/d}>");
 
-        assertThat(mapping.field("k").type(), equalTo("ip"));
+        assertThat(mapping.isMapped("k"), equalTo(true));
     }
 
     private static ProjectMetadata project(IndexMetadata.Builder index) {

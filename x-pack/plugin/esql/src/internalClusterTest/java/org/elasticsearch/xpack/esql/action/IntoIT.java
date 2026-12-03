@@ -526,7 +526,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             () -> run("ROW k = [\"a\", \"b\"], m = TO_LONG(1) | MV_EXPAND k | INTO " + metrics).close()
         );
         refresh(metrics);
-        assertThat(countDestinationDocuments(metrics), equalTo(0L));
+        assertResponse(prepareSearch(metrics).setSize(0), r -> assertThat(r.getHits().getTotalHits().value(), equalTo(0L)));
     }
 
     public void testUnknownColumnUnderFalseDynamicIsWrittenWithAWarning() throws Exception {
@@ -771,11 +771,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private long countDestinationDocuments() {
-        return countDestinationDocuments(DESTINATION);
-    }
-
-    private long countDestinationDocuments(String index) {
-        try (EsqlQueryResponse response = run("FROM " + index + " | STATS c = COUNT(*)")) {
+        try (EsqlQueryResponse response = run("FROM " + DESTINATION + " | STATS c = COUNT(*)")) {
             return (long) getValuesList(response).getFirst().getFirst();
         }
     }

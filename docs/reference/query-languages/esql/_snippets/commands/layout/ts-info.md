@@ -95,7 +95,7 @@ The output contains the following columns, all of type `keyword`:
 
 Return every (metric, time series) pair that has data in the selected time range of the targeted data
 stream, sorted by metric name and dimension values. The time picker in {{kib}} can supply the time range.
-With no time range selected, the command looks back one day by default, refer to
+With no time range selected, the command looks back one day by default. For details, refer to
 [Time range](/reference/query-languages/esql/commands/ts-info.md#esql-ts-info-time-range):
 
 :::{include} ../examples/ts-info.csv-spec/tsInfoBasic.md

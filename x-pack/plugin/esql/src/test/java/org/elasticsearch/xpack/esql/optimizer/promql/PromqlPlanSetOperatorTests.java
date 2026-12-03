@@ -53,11 +53,13 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
     }
 
     /**
-     * Where results drop the metric name, an {@code or} matches its operands without it and keeps one row per label set,
-     * so an operand outputting {@code __name__}, which may hold several series of one label set, is rejected. With a node
-     * that predates the label container functions the {@code or} matches on the name, as before.
+     * Where results drop the metric name, an {@code or} chain flattens into one union that matches its operands without it
+     * and keeps one row per label set. An operand outputting {@code __name__} may hold several series of one label set, all
+     * of which Prometheus keeps, so its chain is not flattened: each {@code or} keeps its left operand whole beside the right
+     * series no left one matches, and reads its left operand twice. With a node that predates the label container functions
+     * the {@code or} matches on the name, as before.
      */
-    public void testUnionRejectsAnOperandOutputtingTheMetricName() {
+    public void testUnionKeepsAnOperandOutputtingTheMetricName() {
         TransportVersion current = TransportVersion.current();
         TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
         boolean enabled = PromqlCommand.enableTsMetaFunctions(current);
@@ -70,17 +72,24 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
             "sum by (__name__, job) (node_memory_MemTotal_bytes) or vector(1)",
             "vector(1) or sum by (__name__) (node_memory_MemTotal_bytes)"
         )) {
+            LogicalPlan plan = planPrometheusLayout(promql, current);
             if (enabled) {
-                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql, current));
-                assertThat(
-                    promql,
-                    e.getMessage(),
-                    containsString("set operator [or] over an operand with a [__name__] label is not supported at this time")
-                );
+                assertThat(promql, plan.collect(UnionAll.class), hasSize(1));
+                assertThat(promql, joinKinds(plan), equalTo(List.of(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER)));
             } else {
-                assertThat(promql, planPrometheusLayout(promql, current).collect(TopNBy.class), hasSize(1));
+                assertThat(promql, plan.collect(TopNBy.class), hasSize(1));
             }
             assertThat(promql, planPrometheusLayout(promql, old).collect(TopNBy.class), hasSize(1));
+        }
+        if (enabled) {
+            // Each or of the chain doubles the copies of the operands on its left, which are capped like its branches.
+            String chain = "sum by (__name__) (node_memory_MemTotal_bytes) or vector(1) or vector(2) or vector(3)";
+            assertThat(joinKinds(planPrometheusLayout(chain, current)), hasItem(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                () -> planPrometheusLayout(chain + " or vector(4)", current)
+            );
+            assertThat(e.getMessage(), containsString("PromQL set operator [or] reads an operand up to [8] times, got [16]"));
         }
     }
 

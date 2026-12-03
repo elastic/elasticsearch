@@ -3513,3 +3513,41 @@ PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-1
 
 result:double | cluster:keyword
 ;
+
+// An or matches its operands without the metric name. An operand outputting __name__ keeps the name on its series,
+// and the right series of a label set the left operand holds, under whatever name, is not added: rx of qa.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_over_operands_outputting_metric_name
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__, cluster) (network.eth0.tx{cluster="qa"}) or sum by (__name__, cluster) (network.eth0.rx{cluster!="prod"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, __name__, cluster
+| SORT cluster;
+
+result:double | __name__:keyword | cluster:keyword
+1914.0        | network.eth0.tx  | qa
+1355.0        | network.eth0.rx  | staging
+;
+
+// The left operand holds three series of the label set cluster=qa, one per __name__, and an or keeps them all.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_keeps_every_series_of_operand_outputting_metric_name
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_count_values
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(count_values by (cluster) ("__name__", network.eth0.tx{cluster="qa"}) or sum by (cluster) (network.eth0.rx{cluster!="prod"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, __name__, cluster
+| SORT cluster, __name__;
+
+result:double | __name__:keyword | cluster:keyword
+1.0           | 500              | qa
+1.0           | 506              | qa
+1.0           | 908              | qa
+1355.0        | null             | staging
+;

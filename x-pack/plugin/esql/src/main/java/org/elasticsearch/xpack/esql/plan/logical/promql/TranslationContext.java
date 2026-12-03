@@ -307,26 +307,15 @@ public record TranslationContext(
         // cannot compose as a single-value sub-expression.
         // PromQL `or` is left-associative, so flatten the top-level chain into independent branches.
         var branches = new ArrayList<LogicalPlan>();
-        flattenUnion(cmd.promqlPlan(), branches);
+        if (cmd.flattensUnion(enableTsMetaFunctions())) {
+            flattenUnion(cmd.promqlPlan(), branches);
+        }
 
-        if (branches.size() == 1) {
+        if (branches.size() <= 1) {
             IntermediateResult intermediateResult = translateIntermediate(cmd.promqlPlan(), cmd.stepId(), cmd.valueId());
             // A fresh id: the command projection binds the declared _timeseries to it by name.
             LogicalPlan plan = emitTimeSeriesAlias(intermediateResult, new NameId());
             return doTranslateFinal(plan, intermediateResult.kind().constant);
-        }
-        if (dropsMetricName()) {
-            for (LogicalPlan branch : branches) {
-                // An or matches its operands without the name, keeping one series per label set: an operand outputting __name__,
-                // as by (__name__) or count_values("__name__", ...) does, may hold several, all of which Prometheus keeps.
-                if (branch.output().stream().anyMatch(attribute -> LabelMatcher.NAME.equals(mapFinite(attribute)))) {
-                    throw new VerificationException(
-                        "set operator [or] over an operand with a [{}] label is not supported at this time [{}]",
-                        LabelMatcher.NAME,
-                        branch.sourceText()
-                    );
-                }
-            }
         }
         // Compile every branch as its own module (own step/value ids, own shifted evaluation timestamp), then link.
         var intermediateResultPlan = doTranslateUnion(

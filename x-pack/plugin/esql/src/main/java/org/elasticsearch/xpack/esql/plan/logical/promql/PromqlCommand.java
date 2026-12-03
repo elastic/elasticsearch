@@ -459,7 +459,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         // Validate entire plan
         // UNION set operators that form a contiguous chain from the root (e.g. `(a or b) or c`) are all
         // considered "top-level": they are flattened into a single UnionAll during translation.
-        Set<VectorBinarySet> topLevelUnions = collectTopLevelUnionChain(p);
+        Set<VectorBinarySet> topLevelUnions = flattensUnion(containerFunctions) ? collectTopLevelUnionChain(p) : Set.of();
         if (topLevelUnions.isEmpty() == false) {
             // A connected chain of U union nodes has U+1 leaf operands (branches), which the translator combines
             // into a single UnionAll. Reject chains exceeding the UnionAll branch limit with a clear message here
@@ -1181,6 +1181,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         Set<String> left = metricNames(op.left());
         Set<String> right = metricNames(op.right());
         return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false && storesMetricName();
+    }
+
+    /**
+     * Whether the {@code or} chain at the top of the query flattens into one union that keeps one series per label set. With
+     * the label container functions the union matches without the metric name where results drop it, so a chain with an operand
+     * outputting {@code __name__}, as {@code by (__name__)} or {@code count_values("__name__", ...)} does, is not flattened:
+     * such an operand may hold several series of one label set, all of which Prometheus keeps. Each {@code or} of the chain
+     * then matches on its own, like one below the top level.
+     */
+    public boolean flattensUnion(boolean containerFunctions) {
+        return containerFunctions == false
+            || storesMetricName() == false
+            || promqlPlan().output().stream().noneMatch(label -> LabelMatcher.NAME.equals(PromqlLabels.labelName(label)));
     }
 
     /** Whether the source stores the metric name as a {@code __name__} dimension, as Prometheus remote write does. */

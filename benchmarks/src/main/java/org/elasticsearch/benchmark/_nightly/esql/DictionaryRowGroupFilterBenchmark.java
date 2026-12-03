@@ -8,12 +8,18 @@
 package org.elasticsearch.benchmark._nightly.esql;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.InputFile;
+import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -35,10 +41,13 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetFilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetFormatReader;
+import org.elasticsearch.xpack.esql.datasource.parquet.PlainCompressionCodecFactory;
+import org.elasticsearch.xpack.esql.datasource.parquet.PlainParquetReadOptions;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.planner.Layout;
@@ -56,14 +65,20 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Cost of dictionary row-group pruning. {@code rangeOnLargeDict} is a distinct int64 per row under a
- * range predicate: the dictionary cannot prune and must not be expanded. {@code keywordEquals} is a
- * two-value keyword under equality, which does probe a small dictionary.
+ * Row-group dictionary cost of a large numeric dictionary beside a range.
+ *
+ * <p>{@code rangeOnLargeDict} is {@code bytes >= N AND action == "a"}. Each row group repeats
+ * {@link #DISTINCT} int64s so the writer keeps a pure dictionary (unique values are larger than the
+ * plain page and are not dictionary-encoded) that straddles {@code N}. Statistics cannot drop it, and
+ * the equality keeps the dictionary level alive, so the previous reader expanded {@code bytes}.
+ * {@code keywordEquals} is only {@code action == "a"} on the same file.
  */
 @Fork(2)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -73,12 +88,23 @@ import java.util.concurrent.TimeUnit;
 @State(Scope.Thread)
 public class DictionaryRowGroupFilterBenchmark {
 
-    private static final int ROWS = 200_000;
+    static final int ROWS_PER_GROUP = 50_000;
+    static final int GROUPS = 4;
+    /**
+     * Cardinality of {@code bytes}. Repeated across the row group so dictionary-plus-ids stays smaller
+     * than the plain page (the writer otherwise falls back and never stores the dictionary) while the
+     * dictionary itself stays above the 64KiB size gate.
+     */
+    static final int DISTINCT = 20_000;
+    private static final int DICTIONARY_PAGE_BYTES = 4 * 1024 * 1024;
+    private static final int PAGE_BYTES = 8 * 1024 * 1024;
+
     private static final ReferenceAttribute BYTES = new ReferenceAttribute(Source.EMPTY, "bytes", DataType.LONG);
     private static final ReferenceAttribute ACTION = new ReferenceAttribute(Source.EMPTY, "action", DataType.KEYWORD);
 
-    /** {@link #ROWS} when measured; the self-test shrinks it. */
-    int rows = ROWS;
+    /** Measured run uses {@link #ROWS_PER_GROUP}; the self-test shrinks it. */
+    int rowsPerGroup = ROWS_PER_GROUP;
+    int groups = GROUPS;
 
     @Param({ "rangeOnLargeDict", "keywordEquals" })
     public String mode;
@@ -86,20 +112,18 @@ public class DictionaryRowGroupFilterBenchmark {
     private BlockFactory blockFactory;
     private StorageObject storageObject;
     private Object pushedFilter;
-    private Expression predicate;
     private ExpressionEvaluator retainedFilter;
-    private DriverContext driverContext;
+    private List<String> projected;
 
     @Setup(Level.Trial)
     public void setup() throws IOException {
         BenchmarkLogging.configure();
         blockFactory = DatasourceBenchmarks.newBlockFactory();
-        predicate = switch (mode) {
-            case "rangeOnLargeDict" -> new GreaterThanOrEqual(
+        Expression predicate = switch (mode) {
+            case "rangeOnLargeDict" -> new And(
                 Source.EMPTY,
-                BYTES,
-                new Literal(Source.EMPTY, rows / 2L, DataType.LONG),
-                null
+                new GreaterThanOrEqual(Source.EMPTY, BYTES, new Literal(Source.EMPTY, (long) (distinct() / 2), DataType.LONG), null),
+                new Equals(Source.EMPTY, ACTION, new Literal(Source.EMPTY, new BytesRef("a"), DataType.KEYWORD), null)
             );
             case "keywordEquals" -> new Equals(Source.EMPTY, ACTION, new Literal(Source.EMPTY, new BytesRef("a"), DataType.KEYWORD), null);
             default -> throw new IllegalArgumentException("unknown mode: " + mode);
@@ -108,11 +132,23 @@ public class DictionaryRowGroupFilterBenchmark {
         if (pushedFilter == null) {
             throw new IllegalStateException("[" + mode + "] did not push");
         }
-        storageObject = DatasourceBenchmarks.inMemoryStorageObject(write(), "memory://dict-filter-bench.parquet");
+        byte[] file = write();
+        if (rowsPerGroup >= ROWS_PER_GROUP) {
+            assertLargePureDictionary(file);
+        }
+        storageObject = DatasourceBenchmarks.inMemoryStorageObject(file, "memory://dict-filter-bench.parquet");
+        projected = "keywordEquals".equals(mode) ? List.of("action") : List.of("bytes", "action");
+        driverContext(predicate);
+    }
+
+    private DriverContext driverContext;
+
+    private void driverContext(Expression predicate) {
         driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
         Layout.Builder layout = new Layout.Builder();
-        layout.append(List.of(BYTES));
-        layout.append(List.of(ACTION));
+        for (String name : projected) {
+            layout.append(List.of("bytes".equals(name) ? BYTES : ACTION));
+        }
         retainedFilter = EvalMapper.toEvaluator(FoldContext.small(), predicate, layout.build()).get(driverContext);
     }
 
@@ -120,8 +156,8 @@ public class DictionaryRowGroupFilterBenchmark {
     public int filteredScan() throws IOException {
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(pushedFilter);
         FormatReadContext ctx = FormatReadContext.builder()
-            .projectedColumns(List.of("bytes", "action"))
-            .batchSize(1000)
+            .projectedColumns(projected)
+            .batchSize(4096)
             .rowLimit(FormatReader.NO_LIMIT)
             .build();
         int survivors = 0;
@@ -136,14 +172,15 @@ public class DictionaryRowGroupFilterBenchmark {
     }
 
     static void selfTest() {
+        DictionaryRowGroupFilterBenchmark bench = new DictionaryRowGroupFilterBenchmark();
+        bench.rowsPerGroup = 2_000;
+        bench.groups = 1;
         for (String mode : new String[] { "rangeOnLargeDict", "keywordEquals" }) {
-            DictionaryRowGroupFilterBenchmark bench = new DictionaryRowGroupFilterBenchmark();
-            bench.rows = DatasourceBenchmarks.SELF_TEST_ROW_COUNT;
             bench.mode = mode;
             try {
                 bench.setup();
                 int actual = bench.filteredScan();
-                int expected = expected(mode, bench.rows);
+                int expected = expected(mode, bench.rowsPerGroup, bench.groups);
                 if (actual != expected) {
                     throw new AssertionError("DictionaryRowGroupFilterBenchmark[" + mode + "] kept " + actual + ", expected " + expected);
                 }
@@ -153,19 +190,25 @@ public class DictionaryRowGroupFilterBenchmark {
         }
     }
 
-    private static int expected(String mode, int rows) {
-        int n = 0;
-        for (int i = 0; i < rows; i++) {
+    /** Fewer distinct values than rows, so each value repeats and the dictionary stays smaller than plain. */
+    private int distinct() {
+        return Math.min(DISTINCT, rowsPerGroup);
+    }
+
+    private static int expected(String mode, int rowsPerGroup, int groups) {
+        int distinct = Math.min(DISTINCT, rowsPerGroup);
+        int perGroup = 0;
+        for (int i = 0; i < rowsPerGroup; i++) {
             boolean keep = switch (mode) {
-                case "rangeOnLargeDict" -> i >= rows / 2;
+                case "rangeOnLargeDict" -> (i % distinct) >= distinct / 2 && i % 2 == 0;
                 case "keywordEquals" -> i % 2 == 0;
                 default -> throw new IllegalArgumentException("unknown mode: " + mode);
             };
             if (keep) {
-                n++;
+                perGroup++;
             }
         }
-        return n;
+        return perGroup * groups;
     }
 
     private byte[] write() throws IOException {
@@ -177,21 +220,65 @@ public class DictionaryRowGroupFilterBenchmark {
             .named("action")
             .named("row");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        SimpleGroupFactory groups = new SimpleGroupFactory(schema);
+        SimpleGroupFactory rows = new SimpleGroupFactory(schema);
         try (
             ParquetWriter<Group> writer = ExampleParquetWriter.builder(DatasourceBenchmarks.byteArrayOutputFile(out))
                 .withConf(new PlainParquetConfiguration())
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
                 .withRowGroupSize(64L * 1024 * 1024)
+                .withPageSize(PAGE_BYTES)
+                // The default page holds 20k rows. That first page is all distinct, so the writer rejects
+                // the dictionary. One page per row group lets the repeats win the size check.
+                .withPageRowCountLimit(rowsPerGroup)
+                .withRowGroupRowCountLimit(rowsPerGroup)
+                .withDictionaryPageSize(DICTIONARY_PAGE_BYTES)
                 .withDictionaryEncoding(true)
                 .build()
         ) {
-            for (int i = 0; i < rows; i++) {
-                writer.write(groups.newGroup().append("bytes", (long) i).append("action", i % 2 == 0 ? "a" : "b"));
+            int distinct = distinct();
+            for (int g = 0; g < groups; g++) {
+                for (int i = 0; i < rowsPerGroup; i++) {
+                    writer.write(rows.newGroup().append("bytes", (long) (i % distinct)).append("action", i % 2 == 0 ? "a" : "b"));
+                }
             }
         }
         return out.toByteArray();
+    }
+
+    /** The measured fixture must keep a pure dictionary of {@link #DISTINCT} int64s, above the 64KiB gate. */
+    private void assertLargePureDictionary(byte[] file) throws IOException {
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (ParquetFileReader reader = new ParquetFileReader(new ByteArrayInputFile(file), options)) {
+            if (reader.getRowGroups().size() != groups) {
+                throw new IllegalStateException("row groups " + reader.getRowGroups().size() + ", expected " + groups);
+            }
+            for (BlockMetaData block : reader.getRowGroups()) {
+                ColumnChunkMetaData bytes = null;
+                for (ColumnChunkMetaData column : block.getColumns()) {
+                    if (column.getPath().toDotString().equals("bytes")) {
+                        bytes = column;
+                        break;
+                    }
+                }
+                if (bytes == null) {
+                    throw new IllegalStateException("bytes column missing");
+                }
+                long dictStart = bytes.getDictionaryPageOffset() > 0 ? bytes.getDictionaryPageOffset() : bytes.getStartingPos();
+                long dictBytes = bytes.getFirstDataPageOffset() - dictStart;
+                boolean plain = bytes.getEncodingStats() != null && bytes.getEncodingStats().hasNonDictionaryEncodedPages();
+                if (plain || dictBytes < 64L * 1024) {
+                    throw new IllegalStateException(
+                        "bytes dictionary is not a large pure dictionary: plain="
+                            + plain
+                            + " bytes="
+                            + dictBytes
+                            + " encodings="
+                            + bytes.getEncodings()
+                    );
+                }
+            }
+        }
     }
 
     private int countSurvivors(Page page) {
@@ -204,6 +291,94 @@ public class DictionaryRowGroupFilterBenchmark {
                 }
             }
             return n;
+        }
+    }
+
+    private static final class ByteArrayInputFile implements InputFile {
+        private final byte[] data;
+
+        ByteArrayInputFile(byte[] data) {
+            this.data = data;
+        }
+
+        @Override
+        public long getLength() {
+            return data.length;
+        }
+
+        @Override
+        public SeekableInputStream newStream() {
+            return new ByteArraySeekable(data);
+        }
+    }
+
+    private static final class ByteArraySeekable extends SeekableInputStream {
+        private final byte[] data;
+        private int pos;
+
+        ByteArraySeekable(byte[] data) {
+            this.data = data;
+        }
+
+        @Override
+        public long getPos() {
+            return pos;
+        }
+
+        @Override
+        public void seek(long newPos) {
+            pos = (int) newPos;
+        }
+
+        @Override
+        public int read() {
+            return pos >= data.length ? -1 : data[pos++] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) {
+            if (pos >= data.length) {
+                return -1;
+            }
+            int n = Math.min(len, data.length - pos);
+            System.arraycopy(data, pos, b, off, n);
+            pos += n;
+            return n;
+        }
+
+        @Override
+        public int read(ByteBuffer buf) {
+            if (pos >= data.length) {
+                return -1;
+            }
+            int n = Math.min(buf.remaining(), data.length - pos);
+            buf.put(data, pos, n);
+            pos += n;
+            return n;
+        }
+
+        @Override
+        public void readFully(byte[] bytes) throws IOException {
+            readFully(bytes, 0, bytes.length);
+        }
+
+        @Override
+        public void readFully(byte[] bytes, int start, int len) throws IOException {
+            if (pos + len > data.length) {
+                throw new EOFException();
+            }
+            System.arraycopy(data, pos, bytes, start, len);
+            pos += len;
+        }
+
+        @Override
+        public void readFully(ByteBuffer buf) throws IOException {
+            int len = buf.remaining();
+            if (pos + len > data.length) {
+                throw new EOFException();
+            }
+            buf.put(data, pos, len);
+            pos += len;
         }
     }
 

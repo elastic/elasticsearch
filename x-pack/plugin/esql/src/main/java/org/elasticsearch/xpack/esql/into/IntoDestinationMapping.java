@@ -14,9 +14,11 @@ import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.mapper.FieldMapper;
 
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -65,12 +67,24 @@ public final class IntoDestinationMapping {
 
     /** The mapping type of each leaf field by full dotted path, or {@code runtime} for a runtime field. Both take sub-fields below. */
     private final Map<String, String> leaves;
+    /** The leaves that drop a value they cannot parse, whether the field says so or the index does for it. */
+    private final Set<String> ignoringMalformed;
     private final Map<String, ObjectInfo> objectPaths;
+    /** The paths in {@link #objectPaths} that only carry settings: a leaf of the same name may sit next to their sub-fields. */
+    private final Set<String> prefixPaths;
     private final boolean dataStream;
 
-    private IntoDestinationMapping(Map<String, String> leaves, Map<String, ObjectInfo> objectPaths, boolean dataStream) {
+    private IntoDestinationMapping(
+        Map<String, String> leaves,
+        Set<String> ignoringMalformed,
+        Map<String, ObjectInfo> objectPaths,
+        Set<String> prefixPaths,
+        boolean dataStream
+    ) {
         this.leaves = Map.copyOf(leaves);
+        this.ignoringMalformed = Set.copyOf(ignoringMalformed);
         this.objectPaths = Map.copyOf(objectPaths);
+        this.prefixPaths = Set.copyOf(prefixPaths);
         this.dataStream = dataStream;
     }
 
@@ -86,7 +100,12 @@ public final class IntoDestinationMapping {
 
     /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
     static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
-        Walk walk = new Walk();
+        return fromMapping(root, dataStream, false);
+    }
+
+    /** As {@link #fromMapping(Map, boolean)}, for an index whose {@code index.mapping.ignore_malformed} is {@code ignoreMalformed}. */
+    static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream, boolean ignoreMalformed) {
+        Walk walk = new Walk(ignoreMalformed);
         walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true));
         if (root.get(PREFIX_PROPERTIES) instanceof Map<?, ?> prefixes) {
             walk.prefixes(prefixes);
@@ -94,7 +113,7 @@ public final class IntoDestinationMapping {
         if (root.get(RUNTIME) instanceof Map<?, ?> runtime) {
             runtime.keySet().forEach(name -> walk.leaves.put(name.toString(), RUNTIME));
         }
-        return new IntoDestinationMapping(walk.leaves, walk.objects, dataStream);
+        return new IntoDestinationMapping(walk.leaves, walk.ignoringMalformed, walk.objects, walk.prefixPaths, dataStream);
     }
 
     /**
@@ -112,6 +131,16 @@ public final class IntoDestinationMapping {
             }
         }
         return false;
+    }
+
+    /** Whether {@code path} is an object, which takes an object and nothing else. */
+    public boolean isObject(String path) {
+        return objectPaths.containsKey(path) && prefixPaths.contains(path) == false;
+    }
+
+    /** Whether the leaf field at {@code path} drops a value it cannot parse, instead of refusing it. */
+    public boolean ignoresMalformed(String path) {
+        return ignoringMalformed.contains(path);
     }
 
     /** The mapping type of the leaf field at {@code path}, or {@code null} when there is none. */
@@ -179,7 +208,8 @@ public final class IntoDestinationMapping {
         IndexMetadata index = project.index(writeIndex);
         MappingMetadata mapping = index == null ? null : index.mapping();
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
-        return fromMapping(source, abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null);
+        boolean ignoreMalformed = index != null && FieldMapper.IGNORE_MALFORMED_SETTING.get(index.getSettings());
+        return fromMapping(source, abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null, ignoreMalformed);
     }
 
     /** Whether a mapping parameter says {@code false}, as either a boolean or a string, which the mapper accepts alike. */
@@ -187,10 +217,21 @@ public final class IntoDestinationMapping {
         return Boolean.FALSE.equals(setting) || "false".equals(setting);
     }
 
+    private static boolean isExplicitlyTrue(Object setting) {
+        return Boolean.TRUE.equals(setting) || "true".equals(setting);
+    }
+
     /** Flattens a mapping into the collections of an {@link IntoDestinationMapping}. */
     private static final class Walk {
         final Map<String, String> leaves = new HashMap<>();
+        final Set<String> ignoringMalformed = new HashSet<>();
         final Map<String, ObjectInfo> objects = new HashMap<>();
+        final Set<String> prefixPaths = new HashSet<>();
+        private final boolean ignoreMalformedByDefault;
+
+        Walk(boolean ignoreMalformedByDefault) {
+            this.ignoreMalformedByDefault = ignoreMalformedByDefault;
+        }
 
         /**
          * A strict columnar index keeps the {@code dynamic} and {@code enabled} of its objects in {@code prefix_properties}, keyed by
@@ -200,6 +241,7 @@ public final class IntoDestinationMapping {
             prefixes.entrySet().stream().sorted(Comparator.comparingInt(entry -> entry.getKey().toString().length())).forEach(entry -> {
                 if (entry.getValue() instanceof Map<?, ?> facets) {
                     String prefix = entry.getKey().toString();
+                    prefixPaths.add(prefix);
                     objects.put(prefix, objectInfo(facets, enclosingObject(objects, prefix)));
                 }
             });
@@ -223,6 +265,10 @@ public final class IntoDestinationMapping {
                 object(path, field, enclosing);
             } else {
                 leaves.put(path, type.toString());
+                Object ignoreMalformed = field.get("ignore_malformed");
+                if (ignoreMalformed == null ? ignoreMalformedByDefault : isExplicitlyTrue(ignoreMalformed)) {
+                    ignoringMalformed.add(path);
+                }
             }
         }
 

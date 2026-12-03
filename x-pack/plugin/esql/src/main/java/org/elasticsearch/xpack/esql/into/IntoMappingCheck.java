@@ -35,8 +35,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * not apply to them.
  * <p>
  * Only what is certain without knowing how a mapper parses its values is checked: a column that a {@code dynamic: strict}
- * mapping does not map, a column that is not an object written to a field that only parses objects, and the timestamp of a
- * data stream. Whether a value fits its field is left to the destination.
+ * mapping does not map, a column that is not an object written to an object or to a field that only parses objects, and the
+ * timestamp of a data stream. Whether a value fits its field is left to the destination.
  */
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
@@ -130,11 +130,18 @@ public final class IntoMappingCheck {
         if (mapping.isInDisabledObject(name)) {
             return;
         }
-        String fieldType = mapping.fieldType(name);
-        if (fieldType != null && OBJECT_VALUED_TYPES.contains(fieldType) && column.dataType() != DataType.SOURCE) {
+        if (column.dataType() != DataType.SOURCE) {
             Attribute at = column.withLocation(into.source());
-            failures.add(fail(at, CANNOT_WRITE_TO_FIELD, name, column.dataType().typeName(), name, fieldType, into.destination()));
-            return;
+            String fieldType = mapping.fieldType(name);
+            if (mapping.isObject(name)) {
+                failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));
+                return;
+            }
+            // Such a field that ignores malformed values drops the scalar instead of refusing it
+            if (fieldType != null && OBJECT_VALUED_TYPES.contains(fieldType) && mapping.ignoresMalformed(name) == false) {
+                failures.add(fail(at, CANNOT_WRITE_TO_FIELD, name, column.dataType().typeName(), name, fieldType, into.destination()));
+                return;
+            }
         }
         if (mapping.isMapped(name)) {
             return;
@@ -154,6 +161,7 @@ public final class IntoMappingCheck {
     }
 
     private static final String CANNOT_WRITE_TO_FIELD = "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}]";
+    private static final String CANNOT_WRITE_TO_OBJECT = "INTO cannot write column [{}] of type [{}] to object field [{}] in [{}]";
     private static final String STRICT_UNMAPPED =
         "INTO cannot write column [{}]: [{}] does not map it and its mapping is [dynamic: strict]";
     private static final String TIMESTAMP_IS_MISSING = "INTO destination [{}] is a data stream and needs a [{}] column";

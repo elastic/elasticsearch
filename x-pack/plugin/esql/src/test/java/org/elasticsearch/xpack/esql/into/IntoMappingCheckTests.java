@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
@@ -60,6 +61,37 @@ public class IntoMappingCheckTests extends ESTestCase {
             {"dynamic": "strict", "subobjects": false, "runtime": {"rt": {"type": "composite", "script": "emit(1)",
               "fields": {"value": {"type": "long"}}}}}""");
         assertThat(failures(mapping, column("rt.value", LONG)), empty());
+    }
+
+    public void testScalarIntoAFieldThatIgnoresMalformedValuesIsLeftToTheDestination() {
+        IntoDestinationMapping field = mapping("""
+            {"properties": {"m": {"type": "aggregate_metric_double", "ignore_malformed": true}}}""");
+        assertThat(failures(field, column("m", LONG)), empty());
+        IntoDestinationMapping index = mapping(
+            "{\"properties\": {\"m\": {\"type\": \"aggregate_metric_double\"}}}",
+            Settings.builder().put("index.mapping.ignore_malformed", true).build()
+        );
+        assertThat(failures(index, column("m", LONG)), empty());
+    }
+
+    public void testScalarIntoAnObjectIsRejected() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"o": {"properties": {"x": {"type": "keyword"}}}, "n": {"type": "nested"}}}""");
+        assertThat(
+            failures(mapping, column("o", KEYWORD), column("n", LONG)),
+            containsInAnyOrder(
+                "INTO cannot write column [o] of type [keyword] to object field [o] in [dest]",
+                "INTO cannot write column [n] of type [long] to object field [n] in [dest]"
+            )
+        );
+        assertThat(failures(mapping, column("o", SOURCE), column("o.x", KEYWORD)), empty());
+    }
+
+    // A prefix only carries the settings of the flattened fields below it, so a leaf of the same name may sit next to them
+    public void testScalarNamedAsAPrefixIsNotWrittenToAnObject() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "true"}}}""");
+        assertThat(failures(mapping, column("a", LONG)), empty());
     }
 
     public void testMetadataColumnsAreRecognized() {
@@ -250,8 +282,12 @@ public class IntoMappingCheckTests extends ESTestCase {
     }
 
     private static IntoDestinationMapping mapping(String json) {
+        return mapping(json, Settings.EMPTY);
+    }
+
+    private static IntoDestinationMapping mapping(String json, Settings indexSettings) {
         IndexMetadata.Builder index = IndexMetadata.builder("dest")
-            .settings(settings(IndexVersion.current()))
+            .settings(settings(IndexVersion.current()).put(indexSettings))
             .numberOfShards(1)
             .numberOfReplicas(0)
             .putMapping(json);

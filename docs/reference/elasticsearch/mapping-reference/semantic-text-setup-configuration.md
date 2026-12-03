@@ -51,7 +51,7 @@ PUT my-index-000001
 
 
 
-The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs. **Index version** is the version of the index when it was created, not the current version of the cluster. Upgrading the cluster does not change the default model stored on an existing index.
+The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs. **Index version** is the version of the index when it was created, not the current version of the cluster. {{es}} selects the default when you map a `semantic_text` field and stores it in the field mapping, so upgrading the cluster doesn't change the endpoint of an existing field. A field you add later to an existing index gets the default for the current cluster version, except that `.jina-embeddings-v5-text-small` is only selected for indices created on 9.4 or later. Older indices get `.elser-2-elastic` instead when it's available.
 
 :::::{applies-switch}
 

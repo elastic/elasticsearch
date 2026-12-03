@@ -88,7 +88,8 @@ On {{ece}}, {{eck}}, and self-managed clusters, the default depends on whether t
 :::::
 
 :::{note}
-To set a different default than the one in the tables, set `index.semantic_text.default_inference_id` on the index or in an index template.
+:applies_to: {"stack": "ga 9.4+", "serverless": "ga"}
+To set a different default than the one in the tables, set `index.semantic_text.default_inference_id` when you create the index or in an index template. You can't change this setting on an existing index.
 :::
 
 If you use the default {{infer}} endpoint, it might be updated to a newer version and use a different embedding model than the previous default endpoints. Queries that target these indices together can produce unexpected ranking results.

@@ -60,6 +60,14 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
             [(":lib:bcUpgradeTest"): new Split(2, SplitBy.CLASS)],
             [(":lib:bcUpgradeTest#0"): 1, (":lib:bcUpgradeTest#1"): 2]
         ).toJson()
+        new File(workspace, ".ci/test-parts/esql-release").mkdirs()
+        new File(workspace, CiPartsPlugin.ESQL_RELEASE_ASSIGNMENT_FILE).text = new CiPartAssignment(
+            2,
+            [(":lib"): 2],
+            [:],
+            [:],
+            [(":lib"): ["releaseTestCheckRest", "releaseTestCheckGone"]]
+        ).toJson()
         rootProject = buildProject("elasticsearch", null, workspace)
         project = buildProject("lib", rootProject)
         project.pluginManager.apply(JavaPlugin)
@@ -256,6 +264,32 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
         expect:
         (1..2).findAll { dependencies(other, it, "bcUpgradeTestPart").contains(":other:bcUpgradeTest") } == [home]
+    }
+
+    def "a suite that lists its projects runs their listed tasks, leaving out ones that do not exist"() {
+        given:
+        project.tasks.register("releaseTestCheckRest") { dependsOn "yamlRestTest" }
+        def other = buildProject("other", rootProject)
+        applyPluginUnderTest(project)
+        applyPluginUnderTest(other)
+
+        expect:
+        dependencies("releaseTestCheckEsqlPart", 2) == [":lib:releaseTestCheckRest"] as Set
+        dependencies("releaseTestCheckEsqlPart", 1) == [] as Set
+        // projects outside the suite run nothing in it
+        (1..2).every { dependencies(other, it, "releaseTestCheckEsqlPart").isEmpty() }
+    }
+
+    def "projects outside a suite that lists its projects keep their test tasks when its parts are requested"() {
+        given:
+        // e.g. a test task of :other that a listed project's release checks depend on
+        def other = buildProject("other", rootProject)
+        other.tasks.register("javaRestTest", Test)
+        other.gradle.startParameter.taskNames = ["releaseTestCheckEsqlPart1", "releaseTestCheckEsqlPart2"]
+        applyPluginUnderTest(other)
+
+        expect:
+        runs(other.tasks.getByName("javaRestTest"))
     }
 
     def "part tasks of two suites cannot be requested in one build"() {

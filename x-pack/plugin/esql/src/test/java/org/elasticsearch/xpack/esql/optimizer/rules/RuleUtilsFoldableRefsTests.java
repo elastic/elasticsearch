@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -29,6 +30,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -84,6 +86,32 @@ public class RuleUtilsFoldableRefsTests extends ESTestCase {
             assertThat(merge.nodeName(), foldable.get(renamed.toAttribute()), nullValue());
             assertThat(merge.nodeName(), foldable.get(above.toAttribute()), notNullValue());
         }
+    }
+
+    /**
+     * A column can be defined again above the node that combines the branches, under the id a constant of one branch has:
+     * a PromQL command projects its result under the ids of its output, and {@code absent} gives its constant labels those
+     * ids in its own branch, which does not pass them to the merge.
+     */
+    public void testColumnDefinedAgainIsNotFoldable() {
+        Attribute key = new ReferenceAttribute(Source.EMPTY, "key", DataType.INTEGER);
+        Alias constant = new Alias(Source.EMPTY, "c", new Literal(Source.EMPTY, 1, DataType.INTEGER));
+        LogicalPlan first = new Project(Source.EMPTY, new Eval(Source.EMPTY, relation(key), List.of(constant)), List.of(key));
+        LogicalPlan second = relation(key);
+        Attribute merged = new ReferenceAttribute(Source.EMPTY, "key", DataType.INTEGER);
+        LogicalPlan union = new UnionAll(Source.EMPTY, List.of(first, second), List.of(merged));
+        // The merge does not output the constant, so nothing drops it there.
+        assertThat(foldable(union).get(constant.toAttribute()), notNullValue());
+
+        // Defined again from the merge's column, it takes the values of every branch.
+        Alias again = new Alias(Source.EMPTY, "c", merged, constant.id());
+        assertThat(foldable(new Project(Source.EMPTY, union, List.of(again))).get(constant.toAttribute()), nullValue());
+        assertThat(foldable(new Eval(Source.EMPTY, union, List.of(again))).get(constant.toAttribute()), nullValue());
+
+        // Defined again as another constant, it is that constant.
+        Literal two = new Literal(Source.EMPTY, 2, DataType.INTEGER);
+        Alias other = new Alias(Source.EMPTY, "c", two, constant.id());
+        assertThat(foldable(new Eval(Source.EMPTY, union, List.of(other))).get(constant.toAttribute()), equalTo(two));
     }
 
     private static LogicalPlan relation(Attribute attribute) {

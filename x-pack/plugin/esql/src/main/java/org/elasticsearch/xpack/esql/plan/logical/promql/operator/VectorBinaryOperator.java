@@ -580,7 +580,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * translation requires read out of them. A scalar operand joins on the step alone.
      */
     private IntermediateResult translateContainerJoin(TranslationContext context) {
-        return finish(context, joinOnLabels(context));
+        return finish(context, joinOnLabels(context, context.stepAttr().id()));
     }
 
     /** A finished table of the operator's result, its labels {@code null} for a scalar. */
@@ -619,8 +619,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return context.fromLabels(table.plan(), table.labels(), wanted, declared, table.value(), table.step());
     }
 
-    /** The join of the operands on their label containers, projected to the result value, step and labels. */
-    private LabeledTable joinOnLabels(TranslationContext context) {
+    /**
+     * The join of the operands on their label containers, projected to the result value, step and labels. The step takes the
+     * identity {@code stepId}: the enclosing frame's where the join is the frame's table.
+     */
+    private LabeledTable joinOnLabels(TranslationContext context, NameId stepId) {
         PromqlCommand cmd = context.cmd();
         TranslationContext operands = context.withRequired(open());
         IntermediateResult left = operands.translateIntermediate(left(), new NameId(), new NameId());
@@ -629,7 +632,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         boolean rightScalar = returnsScalar(right());
         if (leftScalar && rightScalar && cmd.start().value() != null) {
             // A command without a time range lists no steps: there the right scalar probes, as a vector would.
-            return joinOnSteps(context, left, right);
+            return joinOnSteps(context, left, right, stepId);
         }
         // Orientation: the many side probes and keeps its identities; the one side builds and is re-identified, so a
         // self-join of structurally identical operands has distinct attributes on each side. A scalar always builds.
@@ -735,7 +738,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             );
             labels = resultLabels(context, probeLabels, oneLabels, buildOperand);
         }
-        return emitResult(context, join, leftValue, rightValue, probe.step(), labels);
+        return emitResult(context, join, leftValue, rightValue, probe.step(), stepId, labels);
     }
 
     /**
@@ -744,7 +747,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * it has no row, or keep it, depending on the side the operand stands on. The command's steps probe instead, and each
      * operand joins them as a build side.
      */
-    private LabeledTable joinOnSteps(TranslationContext context, IntermediateResult left, IntermediateResult right) {
+    private LabeledTable joinOnSteps(TranslationContext context, IntermediateResult left, IntermediateResult right, NameId stepId) {
         PromqlCommand cmd = context.cmd();
         LogicalPlan plan = PromqlLogicalPlanBuilder.buildLocalRelation(cmd);
         Attribute step = plan.output().getFirst();
@@ -752,7 +755,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         plan = joinScalar(cmd, plan, step, leftBuild);
         IntermediateResult rightBuild = sampled(cmd, reidentify(context, right));
         plan = joinScalar(cmd, plan, step, rightBuild);
-        return emitResult(context, plan, scalarRead(cmd, leftBuild.value()), scalarRead(cmd, rightBuild.value()), step, null);
+        return emitResult(context, plan, scalarRead(cmd, leftBuild.value()), scalarRead(cmd, rightBuild.value()), step, stepId, null);
     }
 
     /** The build side's value as a double column under a name of its own, which the join adds to the probe's rows. */
@@ -801,7 +804,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /**
      * The operator's value computed on the joined rows, with its step and result labels, and nothing else: {@code labels} is
-     * {@code null} for a scalar.
+     * {@code null} for a scalar. The step takes the identity {@code stepId}.
      */
     private LabeledTable emitResult(
         TranslationContext context,
@@ -809,6 +812,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression leftValue,
         Expression rightValue,
         Attribute step,
+        NameId stepId,
         Expression labels
     ) {
         PromqlCommand cmd = context.cmd();
@@ -833,7 +837,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         // Expose the step under the enclosing frame's step identity so enclosing translations (union branches, parent
         // aggregates) resolve it by id, not just by name.
-        Alias stepAlias = new Alias(step.source(), step.name(), step, context.stepAttr().id());
+        Alias stepAlias = new Alias(step.source(), step.name(), step, stepId);
         Alias valueAlias = new Alias(source(), cmd.valueColumnName(), value, new NameId());
         Alias labelsAlias = labels == null ? null : new Alias(source(), RESULT_LABELS, labels, new NameId());
         LogicalPlan plan = join;
@@ -883,7 +887,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         leftPlan = new Eval(source, leftPlan, List.of(labels));
         leftLabels = labels.toAttribute();
         VectorBinaryOperator unmatched = new VectorBinarySet(source(), right(), left(), match(), VectorBinarySet.SetOp.SUBTRACT);
-        LabeledTable right = unmatched.joinOnLabels(context);
+        // A branch of the union, not the frame's table: its step takes an identity of its own.
+        LabeledTable right = unmatched.joinOnLabels(context, new NameId());
         var branches = new ArrayList<LogicalPlan>();
         for (var branch : List.of(new LabeledTable(leftPlan, left.valueColumn(), left.step(), leftLabels), right)) {
             // Each branch as the same columns: value, step and labels, without the rows that have no sample.
@@ -913,9 +918,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Attribute step = new ReferenceAttribute(source, UNION_STEP, stepType);
         Attribute unionLabels = new ReferenceAttribute(source, RESULT_LABELS, DataType.KEYWORD);
         LogicalPlan union = new UnionAll(source, branches, List.of(value, step, unionLabels));
-        // The step under an identity of its own: an enclosing join keeps a union's identities as they are (see reidentify), so
-        // it must not share the enclosing frame's.
-        Alias stepAlias = new Alias(source, cmd.stepColumnName(), step, new NameId());
+        // The step under the enclosing frame's identity, as a join exposes it: what else the frame holds reads the step by
+        // that id - time(), a scalar beside the union, the aggregate over it. Every branch defines its step under another.
+        Alias stepAlias = new Alias(source, cmd.stepColumnName(), step, context.stepAttr().id());
         // The value under a column of its own: the analyzer pushes a conversion of a union's output into its branches as a
         // column of their own, which a join over the union would not carry.
         Alias valueAlias = new Alias(source, cmd.valueColumnName(), value, new NameId());

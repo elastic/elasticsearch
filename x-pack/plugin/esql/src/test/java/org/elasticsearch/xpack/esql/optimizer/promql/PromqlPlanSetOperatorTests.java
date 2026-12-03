@@ -155,6 +155,33 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
         assertTrue("the rows a right series matched must be filtered: " + plan, filtersMatched);
     }
 
+    /**
+     * A union below the top level is the table of the frame it is translated in, so it exposes its step under the frame's
+     * identity, as a join does. A scalar on either side of an operator over it, {@code time()}, an aggregate or a reduction
+     * over that and a match beside it read the step by that identity: under another, their plan had a reference nothing
+     * defined, which the optimizer fails.
+     */
+    public void testNodesOverNestedUnionReadItsStep() {
+        assumeTrue("an or below the top level requires the label container functions", containerFunctions());
+        String union = "(node_memory_MemTotal_bytes or node_memory_MemAvailable_bytes)";
+        for (String promql : List.of(
+            union + " / 2",
+            "2 * " + union,
+            union + " / time()",
+            "time() - " + union,
+            union + " >= time()",
+            "sum(" + union + " * 2)",
+            "sum(2 * " + union + ")",
+            "sum(-" + union + ")",
+            "sum by (job) (100 < bool " + union + ")",
+            "topk(3, 2 * " + union + ")",
+            "(1000 * " + union + ") and node_memory_MemTotal_bytes{job=\"a\"}",
+            "(1000 * " + union + ") + on (job, instance) node_memory_MemTotal_bytes"
+        )) {
+            assertThat(promql, planPrometheusLayout(promql).collect(UnionAll.class), hasSize(1));
+        }
+    }
+
     private static List<HashJoin.Kind> joinKinds(LogicalPlan plan) {
         return plan.collect(HashJoin.class).stream().map(HashJoin::kind).toList();
     }

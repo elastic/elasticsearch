@@ -3606,3 +3606,75 @@ result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
 1.0           | 2024-05-10T00:20:00.000Z
 ;
+
+// An or below the top level exposes its step as a join does, so a scalar on its left and the aggregate over that read it.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_with_scalar_on_the_left_under_aggregate
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum(2 * (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+6538.0        | 2024-05-10T00:10:00.000Z
+13140.0       | 2024-05-10T00:20:00.000Z
+;
+
+// time() reads the step of the table it stands beside: here an or.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_beside_time
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}) * (time() > bool 0))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+500.0         | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+908.0         | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+364.0         | "{""labels"":{""cluster"":""staging"",""pod"":""one"",""region"":""us""}}"
+388.0         | "{""labels"":{""cluster"":""staging"",""pod"":""three"",""region"":""us""}}"
+603.0         | "{""labels"":{""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
+// A reduction over a scalar times an or ranks within the step of the or.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_with_scalar_on_the_left_under_topk
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_topk
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk(1, 2 * (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})))
+| KEEP result, step, _timeseries
+| SORT step;
+
+result:double | step:datetime            | _timeseries:keyword
+1816.0        | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+3418.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+;
+
+// A scalar times an or as the left operand of a match.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_with_scalar_on_the_left_beside_match
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((2 * (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})) and on (cluster) network.eth0.tx{cluster="qa", pod="one"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1012.0        | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+1000.0        | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+1816.0        | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+;

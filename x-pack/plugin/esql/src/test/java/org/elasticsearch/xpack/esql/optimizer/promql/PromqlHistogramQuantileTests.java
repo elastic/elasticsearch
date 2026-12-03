@@ -57,6 +57,20 @@ public class PromqlHistogramQuantileTests extends AbstractPromqlPlanOptimizerTes
         assertWarnings("histogram_quantile: input vector has no le label; no buckets to evaluate");
     }
 
+    /**
+     * A vector without labels, as {@code vector(1)} is, has no buckets even where the index maps an {@code le} field: like
+     * Prometheus, the function warns and gives no element.
+     */
+    public void testHistogramQuantileOverVectorWithoutLeReturnsWarning() {
+        for (String vector : List.of("vector(1)", "abs(vector(1))", "vector(time())", "vector(1) * 2", "vector(1) + vector(2)")) {
+            LogicalPlan plan = planHistogramPromql("PROMQL index=prom_hist step=1m result=(histogram_quantile(0.9, " + vector + "))");
+            assertTrue(vector, plan.resolved());
+            assertThat(vector, collectQuantiles(plan), empty());
+            assertThat(vector, outputColumns(plan), equalTo(List.of("result", "step")));
+            assertWarnings("histogram_quantile: input vector has no le label; no buckets to evaluate");
+        }
+    }
+
     public void testHistogramQuantileDropsLeFromExplicitGroupingOutput() {
         assertThat(
             outputColumns(

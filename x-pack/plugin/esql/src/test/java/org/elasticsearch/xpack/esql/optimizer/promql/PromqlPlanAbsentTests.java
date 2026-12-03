@@ -111,7 +111,12 @@ public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
             "network.cost and on () absent(no_such_metric)",
             "network.cost unless on () absent(no_such_metric)",
             "absent(no_such_metric) or on () network.cost",
-            "absent(no_such_metric) and absent(no_such_metric{pod=\"nope\"})"
+            "absent(no_such_metric) or on (pod) network.cost",
+            "absent(no_such_metric) and absent(no_such_metric{pod=\"nope\"})",
+            "sum by (pod) (network.cost) unless on (pod) absent(no_such_metric{pod=\"one\"})",
+            "vector(1) and on () absent(no_such_metric)",
+            // an or below the top level matches its right operand against the left one
+            "(absent(no_such_metric) or network.cost) == 1"
         )) {
             LogicalPlan plan = analyze("PROMQL index=k8s " + RANGE + " result=(" + promql + ")");
             assertTrue(promql, plan.resolved());

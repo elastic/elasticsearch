@@ -4233,3 +4233,38 @@ result:double | step:datetime            | _timeseries:keyword
 1.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
 1.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
 ;
+
+// absent takes its labels from the equality matchers of its selector, and unless on (cluster) matches them: qa is removed.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+unless_on_label_absent_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"}) unless on (cluster) absent(no_such_metric{cluster="qa"}))
+| KEEP result, step, cluster
+| SORT step;
+
+result:double | step:datetime            | cluster:keyword
+1266.0        | 2024-05-10T00:10:00.000Z | staging
+2516.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// An or below the top level matches its right operand against the absent: the sum has its label set, so it adds nothing.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_absent_of_unmapped_metric_under_comparison
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((absent(no_such_metric) or sum(network.eth0.tx{cluster="qa"})) == 1)
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;

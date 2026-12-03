@@ -1,0 +1,104 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.gradle.internal.ci;
+
+import org.junit.Test;
+
+import java.util.Map;
+import java.util.Set;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
+
+public class CiPartPlannerTests {
+
+    @Test
+    public void testPlacesEveryProjectWithTestsOrOtherWork() {
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(
+            Map.of(":a:test", 60.0, ":b:test", 60.0, ":test", 10.0),
+            Map.of(":c", 5.0, ":a", 1.0)
+        );
+
+        CiPartAssignment assignment = CiPartPlanner.plan(new CiPartPlanner.Config(3, 4, false), durations);
+
+        assertThat(assignment.projects().keySet(), equalTo(Set.of(":", ":a", ":b", ":c")));
+    }
+
+    @Test
+    public void testKeepsTheLongestProjectsApart() {
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(
+            Map.of(":a:test", 600.0, ":a:internalClusterTest", 300.0, ":b:test", 800.0, ":c:test", 80.0, ":d:test", 90.0),
+            Map.of()
+        );
+
+        CiPartAssignment assignment = CiPartPlanner.plan(new CiPartPlanner.Config(2, 1, false), durations);
+
+        // longest first: :a (900) and :b (800) take a part each, then :d and :c fill the shorter one
+        assertThat(assignment.homePart(":a"), not(equalTo(assignment.homePart(":b"))));
+        assertThat(assignment.homePart(":c"), equalTo(assignment.homePart(":b")));
+        assertThat(assignment.homePart(":d"), equalTo(assignment.homePart(":b")));
+    }
+
+    @Test
+    public void testAProjectRunsItsTasksOneAfterAnotherUnlessTheyRunInParallel() {
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(
+            Map.of(":a:test", 600.0, ":a:internalClusterTest", 600.0, ":b:test", 60.0),
+            Map.of(":a", 60.0)
+        );
+        CiPartAssignment assignment = new CiPartAssignment(1, Map.of(":a", 1, ":b", 1));
+
+        // one at a time, :a takes all of its 1260s even with many workers
+        assertThat(CiPartPlanner.estimatedMinutes(assignment, new CiPartPlanner.Config(1, 100, false), durations)[0], closeTo(21.0, 1e-9));
+        // in parallel, its longest test task is what cannot be shortened
+        assertThat(CiPartPlanner.estimatedMinutes(assignment, new CiPartPlanner.Config(1, 100, true), durations)[0], closeTo(10.0, 1e-9));
+        // with few workers, the total work divided by the workers dominates
+        assertThat(CiPartPlanner.estimatedMinutes(assignment, new CiPartPlanner.Config(1, 1, true), durations)[0], closeTo(22.0, 1e-9));
+    }
+
+    @Test
+    public void testIsDeterministic() {
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(
+            Map.of(":a:test", 100.0, ":b:test", 100.0, ":c:test", 100.0, ":d:test", 100.0),
+            Map.of()
+        );
+        CiPartPlanner.Config config = new CiPartPlanner.Config(2, 1, true);
+
+        assertThat(CiPartPlanner.plan(config, durations), equalTo(CiPartPlanner.plan(config, durations)));
+        // ties go to the lower part, so equal projects alternate
+        assertThat(CiPartPlanner.plan(config, durations).projects(), equalTo(Map.of(":a", 1, ":b", 2, ":c", 1, ":d", 2)));
+    }
+
+    @Test
+    public void testParsesInputsAndIgnoresUnknownFields() {
+        CiPartPlanner.Config config = CiPartPlanner.parseConfig("""
+            { "parts": 3, "workers": 8, "parallelProjectTasks": true, "somethingNew": 1 }
+            """);
+        CiPartPlanner.Durations durations = CiPartPlanner.parseDurations("""
+            { "source": "x", "tests": { ":a:test": 12.5 }, "items": { ":a:test": { "by": "class", "seconds": {} } } }
+            """);
+
+        assertThat(config, equalTo(new CiPartPlanner.Config(3, 8, true)));
+        assertThat(durations.tests(), equalTo(Map.of(":a:test", 12.5)));
+        assertThat(durations.projects(), equalTo(Map.of()));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRejectsNonPositiveWorkers() {
+        new CiPartPlanner.Config(2, 0, false);
+    }
+
+    @Test
+    public void testProjectOf() {
+        assertThat(CiPartPlanner.projectOf(":server:test"), equalTo(":server"));
+        assertThat(CiPartPlanner.projectOf(":test"), equalTo(":"));
+    }
+}

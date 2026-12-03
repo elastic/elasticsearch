@@ -780,7 +780,8 @@ public record TranslationContext(
      * names reads its values out of it, and its finest packing, the table's one label container, leaves its labels out of
      * it in place of {@code labels}. The {@code promoted} labels, the ones a node declares as its own columns, stand beside
      * the packing of every other label, which takes the place of a whole-label-set packing, so a label shows once. Where
-     * another packing is asked for too, the container keeps the labels that one holds.
+     * another packing is asked for too, the container keeps the labels that one holds. Where {@code wanted} asks for no
+     * packing the table carries no label container, only its label columns.
      */
     public IntermediateResult fromLabels(
         LogicalPlan plan,
@@ -796,15 +797,14 @@ public record TranslationContext(
         for (Set<String> skip : wanted.skips()) {
             skips.add(skip.isEmpty() ? promoted : skip);
         }
-        if (skips.isEmpty()) {
-            skips.add(promoted);
+        if (skips.isEmpty() == false) {
+            // The one label container serves every packing asked for, each leaving more labels out of it: it leaves out only
+            // the labels all of them do. A topk without over a match asks for two that neither holds the labels of the other.
+            Set<String> finest = new TreeSet<>(skips.iterator().next());
+            skips.forEach(finest::retainAll);
+            skips.add(finest);
+            columns.add(new Alias(source, packingName(finest), unset(labels, finest.stream())));
         }
-        // The one label container serves every packing asked for, each leaving more labels out of it: it leaves out only the
-        // labels all of them do. A topk without over a match asks for two that neither holds the labels of the other.
-        Set<String> finest = new TreeSet<>(skips.iterator().next());
-        skips.forEach(finest::retainAll);
-        skips.add(finest);
-        columns.add(new Alias(source, packingName(finest), unset(labels, finest.stream())));
         for (String label : wanted.labels()) {
             columns.add(
                 new Alias(source, label, new TimeSeriesMetadataPath(source, labels, Literal.keyword(source, labelName(label)), roots))

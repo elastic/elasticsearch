@@ -399,7 +399,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /**
      * The result table, exposing the labels the operator declares, and whatever the enclosing translation requires, read out
-     * of the result labels.
+     * of the result labels. An operator naming every label of its result, as a one-to-one {@code on(...)} does, leaves none
+     * to pack: like a {@code by} its table is its label columns, whatever packing the enclosing translation asks for.
      */
     private IntermediateResult finish(TranslationContext context, LabeledTable table) {
         var declared = new TreeSet<String>();
@@ -410,7 +411,12 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         var columns = new LinkedHashSet<String>(context.required().labels());
         columns.addAll(declared);
-        TranslationSchema wanted = new TranslationSchema(columns, context.required().skips());
+        Set<Set<String>> skips = Set.of();
+        if (hasPackedLabels(output())) {
+            // The packings the enclosing translation asks for, or the one of every label where it asks for none.
+            skips = context.required().isOpen() ? context.required().skips() : open().skips();
+        }
+        TranslationSchema wanted = new TranslationSchema(columns, skips);
         return context.fromLabels(table.plan(), table.labels(), wanted, declared, table.value(), table.step());
     }
 

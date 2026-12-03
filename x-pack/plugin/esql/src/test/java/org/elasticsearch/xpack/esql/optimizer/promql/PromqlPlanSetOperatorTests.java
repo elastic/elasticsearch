@@ -42,6 +42,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Golden plan tests for the top-level PromQL {@code or} (UNION) set operator. They assert the
@@ -179,6 +180,42 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
             "(1000 * " + union + ") + on (job, instance) node_memory_MemTotal_bytes"
         )) {
             assertThat(promql, planPrometheusLayout(promql).collect(UnionAll.class), hasSize(1));
+        }
+    }
+
+    /**
+     * With the label container functions a union of branches of which one carries a label container lines them up as their
+     * value, step and one container of all labels, and reads the labels the command declares out of it for every row: a
+     * series has the same columns whichever branch it comes from, so over a range it is one series where the branches
+     * alternate. Without the functions the branches line up under their own columns, as before.
+     */
+    public void testUnionOverContainerBranchHasOneRepresentation() {
+        TransportVersion current = TransportVersion.current();
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (String promql : List.of(
+            "sum by (job) (node_memory_MemTotal_bytes) or node_memory_MemAvailable_bytes * 2",
+            "node_memory_MemAvailable_bytes * 2 or sum by (job) (node_memory_MemTotal_bytes)",
+            "abs(node_memory_MemTotal_bytes) or vector(7)"
+        )) {
+            if (PromqlCommand.enableTsMetaFunctions(current)) {
+                LogicalPlan plan = planPrometheusLayout(promql, current);
+                List<UnionAll> unions = plan.collect(UnionAll.class);
+                assertThat(promql, unions, hasSize(1));
+                assertThat(promql, Expressions.names(unions.getFirst().output()), hasItem("$prom_labels"));
+                assertThat(promql, Expressions.names(unions.getFirst().output()), not(hasItem("_timeseries")));
+                TopNBy dedup = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
+                assertThat(promql, Expressions.names(dedup.groupings()), containsInAnyOrder("step", TranslationContext.SIGNATURE));
+                // the columns the command declares are read out of that container above the union
+                assertThat(promql, Expressions.names(plan.output()), hasItem("_timeseries"));
+            }
+            LogicalPlan released = planPrometheusLayout(promql, old);
+            List<UnionAll> unions = released.collect(UnionAll.class);
+            assertThat(promql, unions, hasSize(1));
+            assertThat(promql, Expressions.names(unions.getFirst().output()), hasItem("_timeseries"));
+            assertThat(promql, Expressions.names(unions.getFirst().output()), not(hasItem("$prom_labels")));
+            TopNBy dedup = as(released.collect(TopNBy.class).getFirst(), TopNBy.class);
+            assertThat(promql, Expressions.names(dedup.groupings()), hasItem("_timeseries"));
+            assertThat(promql, Expressions.names(dedup.groupings()), not(hasItem(TranslationContext.SIGNATURE)));
         }
     }
 

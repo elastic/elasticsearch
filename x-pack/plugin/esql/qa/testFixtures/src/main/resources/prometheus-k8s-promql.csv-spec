@@ -2319,8 +2319,9 @@ set_union:double | step:datetime            | cluster:keyword | pod:keyword
 10277.0          | 2024-05-10T01:00:00.000Z | null            | two
 ;
 
-// A raw operand holds its labels in _timeseries alone, so the cluster column the grouped operand adds is null in its rows
-// and _timeseries keeps the cluster label.
+// The union reads the label the grouped operand declares out of the labels of every series: cluster is a column of the raw
+// operand's series too, and _timeseries holds the labels left, none of them for the grouped operand's series. A series has
+// the same columns whichever operand it comes from.
 set_operator_union_raw_and_grouped
 required_capability: promql_command_v0
 required_capability: promql_set_operator_union
@@ -2330,11 +2331,11 @@ required_capability: promql_timeseries_metadata_functions
 PROMQL index=prometheus-k8s step=1h set_union=(network.total_bytes_in{cluster="prod"} or max by (cluster) (network.total_bytes_in{cluster="qa"}))
 | SORT cluster, _timeseries;
 
-set_union:double | step:datetime            | _timeseries:keyword | cluster:keyword
-10797.0          | 2024-05-10T01:00:00.000Z | null                | qa
-947.0            | 2024-05-10T01:00:00.000Z | "{""labels"":{""__name__"":""network.total_bytes_in"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"   | null
-9969.0           | 2024-05-10T01:00:00.000Z | "{""labels"":{""__name__"":""network.total_bytes_in"",""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}}" | null
-10277.0          | 2024-05-10T01:00:00.000Z | "{""labels"":{""__name__"":""network.total_bytes_in"",""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}}"   | null
+set_union:double | step:datetime            | _timeseries:keyword                                                                                   | cluster:keyword
+947.0            | 2024-05-10T01:00:00.000Z | "{""labels"":{""__name__"":""network.total_bytes_in"",""pod"":""one"",""region"":[""eu"",""us""]}}"   | prod
+9969.0           | 2024-05-10T01:00:00.000Z | "{""labels"":{""__name__"":""network.total_bytes_in"",""pod"":""three"",""region"":[""eu"",""us""]}}" | prod
+10277.0          | 2024-05-10T01:00:00.000Z | "{""labels"":{""__name__"":""network.total_bytes_in"",""pod"":""two"",""region"":[""eu"",""us""]}}"   | prod
+10797.0          | 2024-05-10T01:00:00.000Z | "{}"                                                                                                  | qa
 ;
 
 // Three-branch left-associative chain `a or b or c`. Each branch contributes its own cluster with left
@@ -3417,13 +3418,13 @@ required_capability: promql_binary_independent_join
 required_capability: promql_timeseries_metadata_functions
 PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.rx{cluster="qa"} * 2 or sum by (cluster, pod) (network.eth0.tx{cluster="qa"}))
 | WHERE step == "2024-05-10T00:10:00.000Z"
-| KEEP result, _timeseries
-| SORT _timeseries;
+| KEEP result, cluster, pod
+| SORT pod;
 
-result:double | _timeseries:keyword
-1636.0        | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
-1058.0        | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
-1240.0        | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+result:double | cluster:keyword | pod:keyword
+1636.0        | qa              | one
+1058.0        | qa              | three
+1240.0        | qa              | two
 ;
 
 // An aggregate by cluster and one without every other label output the same label sets, one as a column, one in a container.
@@ -3677,4 +3678,65 @@ result:double | _timeseries:keyword
 1012.0        | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
 1000.0        | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
 1816.0        | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+;
+
+// The aggregate carries cluster and pod as columns and has pods one and three at 00:20 only; the arithmetic carries them in
+// its label container and feeds those series at 00:10. The union reads both labels out of one container, so each series has
+// the same columns at both steps and is one series: TS_COLLAPSE, which the Prometheus API runs, returns one row for it.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_series_fed_by_both_branches
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_comparisons_anywhere
+required_capability: ts_collapse
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster, pod) (network.eth0.tx{cluster="qa"} > 600) or network.eth0.rx{cluster="qa"} * 0)
+| TS_COLLAPSE
+| KEEP result, step, cluster, pod
+| SORT pod;
+
+result:double   | step:datetime                                        | cluster:keyword | pod:keyword
+[0.0, 1248.0]   | [2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z] | qa              | one
+[0.0, 1200.0]   | [2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z] | qa              | three
+[908.0, 1709.0] | [2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z] | qa              | two
+;
+
+// The same rows before the collapse: cluster and pod are columns of every row, whichever branch it comes from.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_series_fed_by_both_branches_rows
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_comparisons_anywhere
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster, pod) (network.eth0.tx{cluster="qa"} > 600) or network.eth0.rx{cluster="qa"} * 0)
+| KEEP result, step, cluster, pod
+| SORT pod, step;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+0.0           | 2024-05-10T00:10:00.000Z | qa              | one
+1248.0        | 2024-05-10T00:20:00.000Z | qa              | one
+0.0           | 2024-05-10T00:10:00.000Z | qa              | three
+1200.0        | 2024-05-10T00:20:00.000Z | qa              | three
+908.0         | 2024-05-10T00:10:00.000Z | qa              | two
+1709.0        | 2024-05-10T00:20:00.000Z | qa              | two
+;
+
+// The sum without every label is a series without labels in a label container, which has a sample at 00:20 only;
+// vector(7) has no labels and no container and feeds the other steps. One series, as one collapsed row shows.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_vector_beside_series_without_labels
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_comparisons_anywhere
+required_capability: ts_collapse
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(sum without (cluster, pod, region) (network.eth0.tx{cluster="qa"} > 1300)) or vector(7))
+| TS_COLLAPSE
+| KEEP result, step;
+
+result:double      | step:datetime
+[7.0, 7.0, 1709.0] | [2024-05-10T00:00:00.000Z, 2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z]
 ;

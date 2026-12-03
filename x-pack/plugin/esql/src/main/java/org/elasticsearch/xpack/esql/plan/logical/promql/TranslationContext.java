@@ -130,6 +130,9 @@ public record TranslationContext(
      */
     public static final String SIGNATURE = RESERVED + "sig";
 
+    /** The name of the label container of all the labels of a series, under which the branches of a union line up. */
+    private static final String LABELS = RESERVED + "labels";
+
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
         this(
@@ -374,7 +377,7 @@ public record TranslationContext(
         if (enableTsMetaFunctions()) {
             // A label the table outputs as a column of its own is left out of _timeseries, so each label shows once; a
             // sort_by_label key is a column only to sort by. A label the command outputs that the table holds in its packing
-            // alone stays there: a union fills its column with null in this branch.
+            // alone stays there.
             var sortKeys = new HashSet<String>();
             for (SortByLabelFunction sort : cmd.promqlPlan().collect(SortByLabelFunction.class)) {
                 sort.usableSortLabels().forEach(label -> sortKeys.add(mapFinite(label)));
@@ -416,6 +419,9 @@ public record TranslationContext(
                 + maxBranches
                 + "]";
 
+        if (enableTsMetaFunctions() && intermediateResults.stream().anyMatch(branch -> branch.schema().isOpen())) {
+            return doTranslateContainerUnion(intermediateResults);
+        }
         var source = cmd.source();
         var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
         var columnNamesByLabel = new HashMap<String, String>();
@@ -431,8 +437,8 @@ public record TranslationContext(
                 }
             }
             if (enableTsMetaFunctions()) {
-                // Branches carry their labels in different ways - an aggregate by labels as columns, a selector in its label
-                // container - so each matches on the container of all its labels, without the metric name where results drop it.
+                // No branch carries a label container here: each matches on the container of its label columns, where an
+                // empty label is an absent one, without the metric name where results drop it.
                 Expression labels = labels(ir);
                 Alias signature = new Alias(source, SIGNATURE, dropsMetricName() ? unset(labels, Stream.of(LabelMatcher.NAME)) : labels);
                 ir = ir.with(new Eval(source, ir.plan(), List.of(signature)), ir.schema(), ir.value());
@@ -473,6 +479,49 @@ public record TranslationContext(
         }
         var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
         return new TopNBy(source, union, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+    }
+
+    /**
+     * The union of branches of which one carries labels in a label container, with the label container functions. Its branches
+     * carry the labels of one series in different ways: an aggregate by labels as columns, a selector in its container, a
+     * {@code vector(...)} in neither. Lined up as they are, the same series would be two rows that differ in their columns,
+     * and over a range two series, one for the steps each branch feeds. So every branch lines up as its value, its step and one
+     * container of all its labels, and the result reads the labels the command declares out of that container and leaves the
+     * others in {@code _timeseries}, as a join does: a series has the same columns whichever branch it comes from.
+     */
+    private LogicalPlan doTranslateContainerUnion(List<IntermediateResult> intermediateResults) {
+        var source = cmd.source();
+        var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
+        for (int i = 0; i < intermediateResults.size(); i++) {
+            var ir = intermediateResults.get(i);
+            Alias labels = new Alias(source, LABELS, labels(ir));
+            Alias branchTag = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
+            // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
+            LogicalPlan plan = new Eval(source, emitNullsFilter(source, ir.plan(), ir.valueColumn()), List.of(labels, branchTag));
+            // An explicit projection pins the page layout to the branch output (see #158164).
+            branchPlans.add(new Project(source, plan, List.of(ir.valueColumn(), ir.step(), labels.toAttribute(), branchTag.toAttribute())));
+        }
+        List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
+        Attribute value = unionOutput.get(0);
+        Attribute step = unionOutput.get(1);
+        Attribute labels = unionOutput.get(2);
+        Attribute branchAttr = unionOutput.get(3);
+        // Left-preferring dedup: a series groups by its step and its signature, every label it has without the metric name
+        // where results drop it, and the lowest branch stays.
+        Alias signature = new Alias(source, SIGNATURE, dropsMetricName() ? unset(labels, Stream.of(LabelMatcher.NAME)) : labels);
+        LogicalPlan plan = new Eval(source, new UnionAll(source, branchPlans, unionOutput), List.of(signature));
+        var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        List<Expression> groupings = List.of(step, signature.toAttribute());
+        plan = new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        plan = new Project(source, plan, List.of(value, step, labels));
+        var declared = new TreeSet<String>();
+        for (Attribute attribute : cmd.promqlPlan().output()) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name()) == false) {
+                declared.add(mapFinite(attribute));
+            }
+        }
+        TranslationSchema wanted = new TranslationSchema(declared, required.skips());
+        return emitTimeSeriesAlias(fromLabels(plan, labels, wanted, declared, value, step), new NameId());
     }
 
     /**

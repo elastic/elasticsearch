@@ -3479,3 +3479,37 @@ result:double | _timeseries:keyword
 1012.0        | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
 1816.0        | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
 ;
+
+// absent over a metric no index maps has an element at every step, which and on () matches every left series against.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+and_on_nothing_absent_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa"} and on () absent(no_such_metric))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}}"
+500.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}}"
+908.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+;
+
+// And unless on () removes every left series at every step.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+unless_on_nothing_absent_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"}) unless on () absent(no_such_metric))
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+;

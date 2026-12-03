@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
@@ -97,6 +98,25 @@ public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
     /** The inner {@code absent} is empty at every step, so the outer one keeps every step. */
     public void testNestedAbsentOfConstant() {
         singleAntiJoin(analyze("PROMQL index=k8s " + RANGE + " result=(absent(absent(vector(1))))"));
+    }
+
+    /**
+     * The operand a set operator matches against is a table of its own, whose value moves under a name of its own. An
+     * {@code absent} over a metric no index maps counts a value the analyzer binds only after the translation, which must
+     * still bind where the {@code absent} is that operand.
+     */
+    public void testUnmappedMetricAsMatchedOperandOfSetOperator() {
+        assumeTrue("and, unless and an or with matching require the label container functions", containerFunctions());
+        for (String promql : List.of(
+            "network.cost and on () absent(no_such_metric)",
+            "network.cost unless on () absent(no_such_metric)",
+            "absent(no_such_metric) or on () network.cost",
+            "absent(no_such_metric) and absent(no_such_metric{pod=\"nope\"})"
+        )) {
+            LogicalPlan plan = analyze("PROMQL index=k8s " + RANGE + " result=(" + promql + ")");
+            assertTrue(promql, plan.resolved());
+            assertThat(promql, plan.collect(HashJoin.class), hasSize(1));
+        }
     }
 
     private LogicalPlan analyze(String query) {

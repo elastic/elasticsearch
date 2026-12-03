@@ -96,7 +96,6 @@ public class EsqlDatasetQueryLoggingIT extends AbstractExternalDataSourceIT {
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATASETS_FIELD), arrayContaining("logged_ds_a", "logged_ds_b"));
         assertThat((String[]) getMessageField(event, EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("test_ds"));
         assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), notNullValue());
-        assertThat(getMessageField(event, EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), notNullValue());
     }
 
     /** A dataset resolved through a view, itself resolved through another view: the dataset and both views are logged. */

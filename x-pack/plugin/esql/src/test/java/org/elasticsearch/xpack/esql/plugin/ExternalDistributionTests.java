@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
@@ -26,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
+import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -681,6 +683,28 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, distributed, List.of())));
     }
 
+    public void testDatasetLoadKeysPhysicalSourceName() {
+        ExternalSourceExec source = createExternalSourceExec().withDatasetReference(new DatasetReference.Named("csv_load"));
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, source);
+        assertEquals(ProjectId.DEFAULT, load.projectId());
+        assertEquals(Set.of("csv_load"), load.datasets());
+        load.charge(10, 3, 1);
+        assertEquals("charge is a no-op until datasets have stats", Set.of("csv_load"), load.datasets());
+    }
+
+    public void testDatasetLoadKeysFragmentRelationName() {
+        ExternalRelation relation = createExternalRelationWithDatasetName("logs");
+        FragmentExec fragment = new FragmentExec(relation);
+        ExchangeSinkExec sink = new ExchangeSinkExec(SRC, relation.output(), false, fragment);
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, sink);
+        assertEquals(Set.of("logs"), load.datasets());
+    }
+
+    public void testDatasetLoadSkipsUnnamedSources() {
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, createExternalSourceExec());
+        assertEquals(Set.of(), load.datasets());
+    }
+
     public void testRunsExternalScanLocally() {
         ExternalSourceExec source = createExternalSourceExec();
         List<ExternalSplit> splits = List.of(
@@ -831,7 +855,15 @@ public class ExternalDistributionTests extends ESTestCase {
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
-        return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of(), datasetName);
+        return new ExternalRelation(
+            SRC,
+            "s3://bucket/data/*.parquet",
+            metadata,
+            output,
+            null,
+            Map.of(),
+            new DatasetReference.Named(datasetName)
+        );
     }
 
     private static EsRelation createEsRelation() {

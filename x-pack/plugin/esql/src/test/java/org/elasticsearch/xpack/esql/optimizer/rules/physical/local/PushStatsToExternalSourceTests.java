@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -51,6 +52,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -73,6 +75,7 @@ import java.util.OptionalLong;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.equalsOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.lessThanOrEqualOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.of;
@@ -713,6 +716,44 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(1000L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
     }
 
+    /**
+     * Stage 1 refuses hybrid fold: a MATCH interior plus an AMBIGUOUS edge must keep
+     * {@code AggregateExec}. Hybrid (fold MATCH from metadata, scan the rest) would
+     * replace this with {@code LocalSourceExec}. These fixtures are the follow-up gate.
+     */
+    public void testDoesNotHybridFoldMatchPlusAmbiguousRange() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
+        assertDoesNotHybridFold(greaterThanOf(AGE, of(20)), match, ambiguous);
+        assertDoesNotHybridFold(new MvInRange(Source.EMPTY, AGE, of(20), of(90)), match, ambiguous);
+    }
+
+    public void testDoesNotHybridFoldMatchPlusAmbiguousEquals() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 1, 100, 100L, 0L);
+        assertDoesNotHybridFold(equalsOf(AGE, of(42)), match, ambiguous);
+        assertDoesNotHybridFold(new In(Source.EMPTY, AGE, List.of(of(42), of(99))), match, ambiguous);
+    }
+
+    public void testDoesNotHybridFoldMatchPlusAmbiguousIsNotNull() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 30, 50, 100L, 10L);
+        assertDoesNotHybridFold(new IsNotNull(Source.EMPTY, AGE), match, ambiguous);
+    }
+
+    public void testEqualsAndInFoldWhenEverySplitIsConstantMatch() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 42, 42, 50L, 0L);
+        assertMinMaxCountFolded(equalsOf(AGE, of(42)), a, b, 42, 42, 150L);
+        assertMinMaxCountFolded(new In(Source.EMPTY, AGE, List.of(of(42), of(99))), a, b, 42, 42, 150L);
+    }
+
+    public void testIsNotNullFoldsWhenEverySplitHasZeroNulls() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 50L, 0L);
+        assertMinMaxCountFolded(new IsNotNull(Source.EMPTY, AGE), a, b, 30, 80, 150L);
+    }
+
     public void testCountFoldsThroughMixedRecheckWithRewrittenPushedBound() {
         // #1950 headline: FilterExec keeps mixed i < 5.5; pushed side is rewritten i <= 5.
         // Classifier rewrites the FilterExec condition — MATCH only via conversion.
@@ -831,6 +872,39 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
     }
 
     // --- helpers ---
+
+    private static void assertDoesNotHybridFold(Expression filter, SplitStats match, SplitStats ambiguous) {
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), match, ambiguous);
+        var agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+        as(applyRule(agg), AggregateExec.class);
+    }
+
+    private static void assertMinMaxCountFolded(
+        Expression filter,
+        SplitStats first,
+        SplitStats second,
+        int expectedMin,
+        int expectedMax,
+        long expectedCount
+    ) {
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), first, second);
+        var agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(expectedMin, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(expectedMax, as(page.getBlock(1), IntBlock.class).getInt(0));
+        assertEquals(expectedCount, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
 
     @SafeVarargs
     @SuppressWarnings("varargs")
@@ -1002,6 +1076,13 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
                 }
                 // Only direct field comparisons — Abs(age) > 0 is EsqlBinaryComparison but must stay NO.
                 if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof ReferenceAttribute) {
+                    return Pushability.RECHECK;
+                }
+                // Request-filter ranges become mv_in_range; real Parquet RECHECKs that too.
+                if (expr instanceof MvInRange) {
+                    return Pushability.RECHECK;
+                }
+                if (expr instanceof In || expr instanceof IsNull || expr instanceof IsNotNull) {
                     return Pushability.RECHECK;
                 }
                 return Pushability.NO;

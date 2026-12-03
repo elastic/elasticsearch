@@ -128,6 +128,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.core.Strings.format;
@@ -1591,25 +1592,17 @@ public final class KeywordFieldMapper extends FieldMapper {
         }
     }
 
-    private final boolean indexed;
     private final DocValuesParameter.Values docValuesParameters;
     private final DocValuesFieldFactory dvFactory;
-    private final String indexOptions;
     private final FieldType fieldType;
     private final int maxValueLength;
     private final String normalizerName;
     private final boolean normalizerSkipStoreOriginalValue;
-    private final boolean splitQueriesOnWhitespace;
-    private final Script script;
-    private final ScriptCompiler scriptCompiler;
-    private final SourceKeepMode sourceKeepMode;
 
-    private final IndexAnalyzers indexAnalyzers;
     private final IndexSettings indexSettings;
     /** Whether a value of {@code ""} is read as {@code null}; see {@link FieldMapper#EMPTY_KEYWORD_STRING_AS_NULL_SETTING}. */
     private final boolean emptyStringAsNull;
     private final boolean writeDimensionRouting;
-    private final boolean forceDocValuesSkipper;
     private final boolean storeIgnoredFieldsInBinaryDocValues;
     private final String offsetsFieldName;
     // The type the doc-values payload reports for a document that holds no value, or null when the field is not indexed;
@@ -1628,30 +1621,23 @@ public final class KeywordFieldMapper extends FieldMapper {
     ) {
         super(simpleName, mappedFieldType, builderParams);
         assert fieldType.indexOptions().compareTo(IndexOptions.DOCS_AND_FREQS) <= 0;
-        this.indexed = builder.indexed.getValue();
         this.docValuesParameters = builder.docValuesParameters.getValue();
         this.dvFactory = new DocValuesFieldFactory(
             docValuesParameters.multiValue(),
             fieldType().indexType.hasDocValuesSkipper(),
             builder.indexCreatedVersion
         );
-        this.indexOptions = builder.indexOptions.getValue();
         this.fieldType = freezeAndDeduplicateFieldType(fieldType);
         boolean useLuceneMaxTermLength = this.fieldType.indexOptions() != IndexOptions.NONE
             || mappedFieldType.usesBinaryDocValues() == false;
         this.maxValueLength = builder.indexSettings.maxValueLength(useLuceneMaxTermLength);
         this.normalizerName = builder.normalizer.getValue();
         this.normalizerSkipStoreOriginalValue = builder.normalizerSkipStoreOriginalValue.getValue();
-        this.splitQueriesOnWhitespace = builder.splitQueriesOnWhitespace.getValue();
-        this.script = builder.script.get();
-        this.indexAnalyzers = builder.indexAnalyzers;
-        this.scriptCompiler = builder.scriptCompiler;
         this.indexSettings = builder.indexSettings;
         this.emptyStringAsNull = EMPTY_KEYWORD_STRING_AS_NULL_SETTING.get(builder.indexSettings.getSettings());
         this.writeDimensionRouting = builder.dimension.getValue()
             && builder.indexSettings.getIndexRouting() instanceof IndexRouting.ExtractFromSource efs
             && efs.extractDimensionsWhileMapping();
-        this.forceDocValuesSkipper = builder.forceDocValuesSkipper;
         this.storeIgnoredFieldsInBinaryDocValues = builder.storeIgnoredFieldsInBinaryDocValues;
         this.offsetsFieldName = offsetsFieldName;
         this.indexCreatedVersion = builder.indexCreatedVersion;
@@ -1660,7 +1646,6 @@ public final class KeywordFieldMapper extends FieldMapper {
         this.payloadTypeWhenValueless = this.fieldType.indexOptions() != IndexOptions.NONE
             ? ColumnarBinaryDocValuesField.typeWhenValueless(this.fieldType)
             : null;
-        sourceKeepMode = builder.sourceKeepMode.orElse(indexSettings.sourceKeepMode());
     }
 
     @Override
@@ -1700,6 +1685,12 @@ public final class KeywordFieldMapper extends FieldMapper {
         return docValuesParameters.multiValue() == false && (token != XContentParser.Token.VALUE_NULL || fieldType().nullValue != null);
     }
 
+    /** A {@code null} element is a value only when {@code null_value} replaces it. */
+    @Override
+    protected boolean nullCountsAsValueBatch() {
+        return fieldType().nullValue != null;
+    }
+
     @Override
     protected DocValuesParameter.Values.OnFailure onFailureBehavior() {
         return docValuesParameters.onFailure();
@@ -1722,13 +1713,12 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         final IndexMode mode = indexSettings.getMode();
         return (mode.isStrictColumnar() || mode.isTsdb())
             && supportsColumnarDocValues(mode)
             && hasScript() == false
             && copyTo().copyToFields().isEmpty()
-            && normalizerName == null
             && getOffsetFieldName() == null
             && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting)
             && ignoreAboveFallbackIsColumnar(indexSettings);
@@ -1868,6 +1858,8 @@ public final class KeywordFieldMapper extends FieldMapper {
         // A columnar field's payload carries its own count, so it needs no companion column.
         final boolean columnar = fieldType().diskFormat() == KeywordFieldType.DocValuesDiskFormat.BINARY_COLUMNAR_PAYLOAD;
         final BytesRef nullValueBytes = fieldType().nullUtf8Value;
+        // Each consumer below copies the value, so one buffer can hold every normalized value in turn.
+        final BytesRefBuilder normalized = fieldType().hasNormalizer() ? new BytesRefBuilder() : null;
 
         // TODO: make the batch return these column builders to wire up recycling
         try (
@@ -1990,6 +1982,11 @@ public final class KeywordFieldMapper extends FieldMapper {
                     continue;
                 }
 
+                // After ignore_above, which reads the raw value, and before the length check, as the row path does in indexValue.
+                if (normalized != null) {
+                    binaryValue = normalizeValue(binaryValue, normalized);
+                }
+
                 if (binaryValue.length > maxValueLength) {
                     throw largeTermException(binaryValue);
                 }
@@ -2073,11 +2070,14 @@ public final class KeywordFieldMapper extends FieldMapper {
         final boolean multiValue = docValuesParameters().multiValue();
         final boolean emitSharedColumn = emitTerms || (emitDvs && columnarPayload == false);
         final BytesRef nullValueBytes = fieldType().nullUtf8Value;
+        // Each consumer below copies the value, so one buffer can hold every normalized value in turn.
+        final BytesRefBuilder normalized = fieldType().hasNormalizer() ? new BytesRefBuilder() : null;
 
         // `values` is created lazily when the zero-copy plan is abandoned mid-loop, so it cannot sit in the
         // try-with-resources header; the group releases whichever builders were actually created.
         try (GroupedReleasables pending = new GroupedReleasables(4)) {
-            EscfColumnBuilder values = source.leafValueKind() != EscfColumnKind.STRING && emitSharedColumn
+            // A normalizer rewrites the values, so the output can never be the source column itself.
+            EscfColumnBuilder values = (source.leafValueKind() != EscfColumnKind.STRING || normalized != null) && emitSharedColumn
                 ? pending.add(mergeStringColumn(ctx.recycler()))
                 : null;
             final EscfColumnBuilder payloadDvs = emitDvs && columnarPayload ? pending.add(mergeStringColumn(ctx.recycler())) : null;
@@ -2158,6 +2158,10 @@ public final class KeywordFieldMapper extends FieldMapper {
                         }
                     }
                     continue;
+                }
+                // After ignore_above, which reads the raw value, and before the length check, as the row path does in indexValue.
+                if (normalized != null) {
+                    binaryValue = normalizeValue(binaryValue, normalized);
                 }
                 if (binaryValue.length > maxValueLength) {
                     throw largeTermException(binaryValue);
@@ -2448,6 +2452,19 @@ public final class KeywordFieldMapper extends FieldMapper {
         if (normalizer == Lucene.KEYWORD_ANALYZER) {
             return value;
         }
+        return normalizeValue(normalizer, field, value, CharTermAttribute::toString);
+    }
+
+    /** Batch path variant of {@link #normalizeValue}. The result is in {@code scratch}, and is valid until the next call. */
+    private BytesRef normalizeValue(BytesRef value, BytesRefBuilder scratch) {
+        return normalizeValue(fieldType().normalizer(), fullPath(), value.utf8ToString(), term -> {
+            scratch.copyChars(term.buffer(), 0, term.length());
+            return scratch.get();
+        });
+    }
+
+    /** Runs the normalizer on {@code value} and reads its single token with {@code tokenReader}. */
+    private static <T> T normalizeValue(NamedAnalyzer normalizer, String field, String value, Function<CharTermAttribute, T> tokenReader) {
         try (TokenStream ts = normalizer.tokenStream(field, value)) {
             final CharTermAttribute termAtt = ts.addAttribute(CharTermAttribute.class);
             ts.reset();
@@ -2457,7 +2474,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                     but got 0 for analyzer %s and input "%s"
                     """, normalizer, value));
             }
-            final String newValue = termAtt.toString();
+            final T newValue = tokenReader.apply(termAtt);
             if (ts.incrementToken()) {
                 throw new IllegalStateException(String.format(Locale.ROOT, """
                     The normalization token stream is expected to produce exactly 1 token, \

@@ -16,6 +16,7 @@ import org.elasticsearch.common.Rounding;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.query.TsidPrefixRange;
 import org.elasticsearch.compute.operator.InsertEmptyBucketsOperator.DefaultValue;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
@@ -47,12 +48,14 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.tree.SourceTests;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedAttributeTests;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
@@ -64,6 +67,7 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlBuiltinFunc
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
@@ -76,7 +80,6 @@ import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
@@ -85,6 +88,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramFraction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramQuantile;
@@ -98,8 +102,8 @@ import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionArgument;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionInvocation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.mockito.exceptions.base.MockitoException;
 
 import java.io.IOException;
@@ -140,6 +144,7 @@ import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomEsIndex;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomIndexProperties;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomRemotesWithIndices;
 import static org.elasticsearch.xpack.esql.plan.AbstractNodeSerializationTests.randomFieldAttributes;
+import static org.elasticsearch.xpack.esql.plan.logical.IntoSerializationTests.randomIntoOptions;
 import static org.elasticsearch.xpack.esql.plan.physical.LookupJoinExecSerializationTests.randomJoinOnExpression;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomEsField;
 import static org.mockito.Mockito.mock;
@@ -206,6 +211,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
 
     // List of classes that are "unresolved" NamedExpression subclasses, therefore not suitable for use with logical/physical plan nodes.
     private static final List<Class<?>> UNRESOLVED_EXPRESSIONS = List.of(
+        AnyParam.class,
         UnresolvedAttribute.class,
         UnresolvedException.class,
         UnresolvedFunction.class,
@@ -426,11 +432,12 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             return JoinTypes.ANTI;
         } else if (toBuildClass == MarkJoin.class) {
             return JoinTypes.MARK;
-        } else if (toBuildClass == HashJoin.class) {
-            return JoinTypes.INNER;
-        } else if (toBuildClass == Join.class || toBuildClass == LookupJoin.class || toBuildClass == InlineJoin.class) {
-            return JoinTypes.LEFT;
-        }
+        } else if (toBuildClass == Join.class
+            || toBuildClass == LookupJoin.class
+            || toBuildClass == InlineJoin.class
+            || toBuildClass == SubqueryJoin.class) {
+                return JoinTypes.LEFT;
+            }
         throw new IllegalArgumentException("Unknown join plan node [" + toBuildClass.getName() + "]; no JoinType mapping defined");
     }
 
@@ -524,6 +531,8 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Grok.Parser.class) {
             // Grok.Parser is a record / final, cannot be mocked
             return Grok.pattern(Source.EMPTY, randomGrokPattern());
+        } else if (argClass == IntoOptions.class) {
+            return randomIntoOptions();
         } else if (argClass == FileList.class) {
             // FileList implementations are package-private; use coordinator sentinel.
             return FileList.UNRESOLVED;
@@ -535,21 +544,21 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             return new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of()), null, null);
         } else if (argClass == ExternalSchema.class) {
             return new ExternalSchema(List.of());
-        } else if (argClass == TableFunctionArgument.class) {
+        } else if (argClass == SourceFunctionArgument.class) {
             // Sealed, so unmockable; and there is nothing to mock — the two shapes are small records.
             return randomBoolean()
-                ? new TableFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(8))
-                : new TableFunctionArgument.NamedValues(Source.EMPTY, Map.of(randomAlphaOfLength(4), randomAlphaOfLength(6)));
-        } else if (argClass == TableFunctionInvocation.class) {
+                ? new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(8))
+                : new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of(randomAlphaOfLength(4), randomAlphaOfLength(6)));
+        } else if (argClass == SourceFunctionInvocation.class) {
             // Record carrying a folded payload, so final and unmockable. Varied per call, because
             // testReplaceChildren and testTransform need randomValueOtherThan to find a second distinct instance.
-            return new TableFunctionInvocation(
+            return new SourceFunctionInvocation(
                 Source.EMPTY,
                 "a_function",
                 List.of(
-                    new TableFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(8)),
-                    new TableFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(12)),
-                    new TableFunctionArgument.NamedValues(Source.EMPTY, Map.of("settings", Map.of()))
+                    new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(8)),
+                    new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(12)),
+                    new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("settings", Map.of()))
                 )
             );
         } else if (argClass == DeclaredReadSpec.class) {
@@ -559,6 +568,23 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 Map.of(randomAlphaOfLength(4), randomAlphaOfLength(5)),
                 Map.of(randomAlphaOfLength(4), "yyyy-MM-dd"),
                 Set.of(randomAlphaOfLength(4), randomAlphaOfLength(5))
+            );
+        } else if (argClass == DatasetReference.class) {
+            // A sealed interface of two records, so unmockable. The inline arm is the richer one: its definition
+            // nests, so a transform that dropped a nested level would show.
+            if (randomBoolean()) {
+                return new DatasetReference.Named(randomAlphaOfLength(6));
+            }
+            return new DatasetReference.Inline(
+                randomAlphaOfLength(6),
+                Map.of(
+                    "resource",
+                    "s3://" + randomAlphaOfLength(6) + "/*.csv",
+                    "settings",
+                    Map.of("format", "csv"),
+                    "mappings",
+                    Map.of("properties", Map.of(randomAlphaOfLength(4), Map.of("type", "keyword")))
+                )
             );
         } else if (argClass == MatchConfig.class) {
             // MatchConfig is final, cannot be mocked
@@ -680,11 +706,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == SliceSelection.class) {
             // a record, which cannot be mocked
-            return randomFrom(
-                SliceSelection.UNSPECIFIED,
-                SliceSelection.ALL,
-                SliceSelection.of(randomList(1, 3, () -> randomAlphaOfLengthBetween(1, 8)))
-            );
+            return randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.of(randomList(1, 3, () -> randomAlphaOfLengthBetween(1, 8))));
+        }
+        if (argClass == TsidPrefixRange.class) {
+            return new TsidPrefixRange(between(8, 18), between(0, 100), between(101, 200));
         }
         if (argClass == IndexProperties.class) {
             IndexMode mode = randomFrom(IndexMode.availableModes());

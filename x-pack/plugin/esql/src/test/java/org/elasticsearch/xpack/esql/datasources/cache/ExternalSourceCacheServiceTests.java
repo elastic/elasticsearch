@@ -127,6 +127,39 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     /**
+     * Split discovery does not always record the listing key resolution used, so a missing-object retry addresses the
+     * dataset by its location and storage identity. Every hint variant of that store is dropped; another dataset and
+     * another endpoint stay.
+     */
+    public void testInvalidateListingsAtDropsEveryHintVariantOfThatLocation() throws Exception {
+        Settings settings = Settings.builder().put("esql.external.cache.listing.ttl", "1h").build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings)) {
+            AtomicInteger loads = new AtomicInteger();
+            ListingCacheKey recorded = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+            ListingCacheKey hinted = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "year=2024");
+            ListingCacheKey other = ListingCacheKey.build("s3", "other", "/data/*.parquet", "", "", Map.of(), "");
+            ListingCacheKey otherStore = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "other-endpoint", "", Map.of(), "");
+            for (ListingCacheKey key : List.of(recorded, hinted, other, otherStore)) {
+                service.getOrComputeListing(key, k -> {
+                    loads.incrementAndGet();
+                    return testCompactFileList();
+                });
+            }
+            assertEquals(4, loads.get());
+
+            service.invalidateListingsAt(StoragePath.of("s3://bucket/data/*.parquet"), "");
+
+            for (ListingCacheKey key : List.of(recorded, hinted, other, otherStore)) {
+                service.getOrComputeListing(key, k -> {
+                    loads.incrementAndGet();
+                    return testCompactFileList();
+                });
+            }
+            assertEquals("hint variants of that store are read again; another dataset and another endpoint are not", 6, loads.get());
+        }
+    }
+
+    /**
      * A failed query drops only the listings and file-metadata entries it read. Another dataset's listing, which was not part of the
      * failed query, stays cached, so one rewritten object does not cost every dataset a re-listing.
      */
@@ -422,6 +455,64 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             leaderCompletion.get().onResponse(result);
             assertSame(result, leader.actionGet());
             assertSame(result, follower.actionGet());
+        }
+    }
+
+    /**
+     * A complete listing offered under a second address is served there without a second compute.
+     * Discriminators {@code bound} / {@code unbounded} are synthetic: this test is the cache primitive,
+     * not {@code GlobExpander.listingCacheDiscriminator}.
+     */
+    public void testPublishListingIfAbsentFillsOnlyAnEmptyAddress() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey bounded = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "bound");
+            ListingCacheKey unbounded = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "unbounded");
+            FileList first = testCompactFileList();
+            FileList second = testCompactFileList();
+            assertNotSame(first, second);
+
+            service.getOrComputeListing(bounded, k -> first);
+            service.publishListingIfAbsent(unbounded, first);
+            assertSame(first, service.getOrComputeListing(unbounded, k -> {
+                fail("the unbounded address must be served from the alias");
+                return second;
+            }));
+
+            service.publishListingIfAbsent(unbounded, second);
+            assertSame("a resident entry is not replaced", first, service.listingCache().get(unbounded));
+        }
+    }
+
+    public void testPublishListingIfAbsentIsNoopWhenTheCacheIsDisabled() {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            service.setEnabled(false);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "unbounded");
+            service.publishListingIfAbsent(key, testCompactFileList());
+            assertNull("disabled cache must not retain the alias", service.listingCache().get(key));
+            assertEquals(0, service.usageStats().get("listing_cache.count"));
+        }
+    }
+
+    /**
+     * An in-flight unbounded compute keeps its waiters; the alias fills the cache for a later arrival
+     * without completing the leader's future.
+     */
+    public void testPublishListingIfAbsentDoesNotCompleteInFlightWaiters() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey unbounded = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "unbounded");
+            AtomicReference<ActionListener<FileList>> leaderCompletion = new AtomicReference<>();
+            PlainActionFuture<FileList> waiter = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(unbounded, leaderCompletion::set, waiter);
+
+            FileList alias = testCompactFileList();
+            service.publishListingIfAbsent(unbounded, alias);
+            assertFalse("the waiter belongs to the in-flight leader", waiter.isDone());
+            assertSame(alias, service.listingCache().get(unbounded));
+
+            FileList fromLeader = testCompactFileList();
+            assertNotSame(alias, fromLeader);
+            leaderCompletion.get().onResponse(fromLeader);
+            assertSame("waiters receive the leader's listing", fromLeader, waiter.actionGet());
         }
     }
 
@@ -1795,7 +1886,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             licensed.put(ExternalStats.MTIME_MILLIS_KEY, mtime);
             licensed.put(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp");
             licensed.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-declared");
-            licensed.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+            licensed.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
             licensed.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 42L);
             licensed.put(SourceStatisticsSerializer.columnMinKey("id"), 7L);
             service.reconcileSourceStatsFromContributions(Map.of(path, List.of(licensed)));
@@ -3303,6 +3394,64 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService:DEBUG",
+        reason = "the refusal is a debug line, and this asserts it names the column without its extrema"
+    )
+    public void testTheRefusalDoesNotLogColumnExtrema() throws Exception {
+        // A column minimum or maximum is a value out of the data itself, so the gate that refuses on one names the
+        // column and stops there. The sibling gates above disagree on row counts, mtimes and fingerprints, none of
+        // which is data, and those do name both sides.
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "file:///data/employees.csv";
+            long mtime = 1000L;
+            SchemaCacheKey key = SchemaCacheKey.build(
+                path,
+                mtime,
+                TestDatasetIdentities.identity(".csv", "", Map.of("format", "csv")),
+                false
+            );
+            seedSchemaCacheWithReadConfig(service, key, path, "fp1", "config-own");
+
+            String minimum = "aaron.aaronson@example.com";
+            String otherMinimum = "zoe.zimmerman@example.com";
+            Map<String, Object> first = wholeFileWithShape(mtime, "fp1", "config-own", 100L);
+            first.put(SourceStatisticsSerializer.columnMinKey("email"), minimum);
+            Map<String, Object> second = wholeFileWithShape(mtime, "fp1", "config-own", 100L);
+            second.put(SourceStatisticsSerializer.columnMinKey("email"), otherMinimum);
+
+            try (MockLog mockLog = MockLog.capture(ExternalSourceCacheService.class)) {
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "the refusal, naming the column statistic",
+                        ExternalSourceCacheService.class.getCanonicalName(),
+                        Level.DEBUG,
+                        "*disagree on column statistic [" + SourceStatisticsSerializer.columnMinKey("email") + "]*"
+                    )
+                );
+                // Paired with the expectation above, so this cannot pass by the line never being logged at all.
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation(
+                        "neither extremum on any line",
+                        ExternalSourceCacheService.class.getCanonicalName(),
+                        Level.DEBUG,
+                        "*" + minimum + "*"
+                    )
+                );
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation(
+                        "nor the other one",
+                        ExternalSourceCacheService.class.getCanonicalName(),
+                        Level.DEBUG,
+                        "*" + otherMinimum + "*"
+                    )
+                );
+                service.reconcileSourceStatsFromContributions(Map.of(path, List.of(first, second)));
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+    }
+
     public void testReconcileWholeFileContributionsWithDisagreeingColumnStatIsASafeMiss() throws Exception {
         // Equal row count and equal mtime do not establish one file: a replica copied with its timestamp preserved
         // measures the same rows under the same name and can still disagree on a column. So the last gate is
@@ -4081,7 +4230,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             harvest.put(ExternalStats.MTIME_MILLIS_KEY, mtime);
             harvest.put(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp");
             harvest.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "read-anchor");
-            harvest.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, true);
+            harvest.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
             harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
             harvest.put(SourceStatisticsSerializer.STATS_COL_PREFIX + "a.max", 7L);
             service.reconcileSourceStats(Map.of(path, harvest));

@@ -2,21 +2,33 @@ area: TSDB
 breaking:
   area: TSDB
   details: >-
-    New backing indices of time series data streams (TSDS) that use the pre-installed `metrics` index lifecycle policy
-    now prefer the data stream lifecycle over index lifecycle management (ILM). This
-    applies only when the `metrics` policy is unmodified, meaning it is still on its first version and consists solely
-    of a hot phase with a rollover action. It is achieved by defaulting `index.lifecycle.prefer_ilm` to `false` on these
-    indices at creation time. An explicit `index.lifecycle.prefer_ilm` value in the index template or create index request
-    always takes precedence. Existing backing indices are not affected.
+    New backing indices of a time series data stream (TSDS) that still uses the unmodified deprecated `metrics`
+    index lifecycle policy now prefer the data stream lifecycle over index lifecycle management (ILM). Elasticsearch
+    defaults `index.lifecycle.prefer_ilm` to `false` on those indices at creation time only when all of the following
+    are true: the index is a TSDS backing index; the template resolves `index.lifecycle.name` to `metrics`; that
+    policy is still the pre-installed one (the first version that consists solely of a hot phase with a rollover
+    action); nothing in the index template, the data stream settings, or the create index request sets
+    `index.lifecycle.prefer_ilm`; and `data_streams.lifecycle.prefer_by_default.metrics_enabled` is `true`. An
+    explicit `index.lifecycle.prefer_ilm` value always takes precedence. Existing backing indices stay under ILM.
+    The switch happens the next time Elasticsearch creates a backing index, which is the next rollover after the
+    upgrade. If the data stream already has its own data stream lifecycle, that lifecycle manages the new index.
+    If it doesn't, the minimum data stream lifecycle does.
   impact: >-
-    Time series data streams that use the default `metrics` ILM policy have their new backing indices rolled over and
-    managed according to the data stream lifecycle, not the ILM policy. To keep ILM management, set `index.lifecycle.prefer_ilm`
-    to `true` in the respective component template, or set the dynamic cluster setting `data_streams.lifecycle.prefer_by_default.metrics_enabled`
-    to `false`. Backing indices already created with `prefer_ilm: false` after upgrading stay under DLM until you change this index setting
-    via `PUT /_data_stream/my-time-series/_settings { "index.lifecycle.prefer_ilm": true}`.
+    ILM stops managing new backing indices of time series data streams that still use the unmodified deprecated
+    `metrics` policy. The unmodified policy only rolled the write index over; it did not delete or downsample data.
+    The data stream lifecycle takes over rollover, and tail merging starts. If the data stream already has its own
+    data stream lifecycle, that lifecycle manages the new index; otherwise the minimum data stream lifecycle does.
+    To keep ILM managing new backing indices cluster-wide, set the dynamic cluster setting
+    `data_streams.lifecycle.prefer_by_default.metrics_enabled` to `false`. That cluster setting does not change
+    backing indices that already have `index.lifecycle.prefer_ilm` set to `false`. To keep ILM for new backing
+    indices of specific data streams, set `index.lifecycle.prefer_ilm` to `true` in the component or index
+    template. To put existing backing indices of a data stream back under ILM, update the data stream settings
+    with `PUT /_data_stream/my-time-series/_settings { "index.lifecycle.prefer_ilm": true }`.
   notable: false
-  title: Time series data streams on the default `metrics` policy now prefer the data stream lifecycle
+  title: New TSDS backing indices on the unmodified deprecated `metrics` policy prefer the data stream lifecycle
 issues: []
 pr: 161501
-summary: Migrate metrics data streams' default lifecycle management to DLM
+summary: >-
+  New backing indices of time series data streams that use the unmodified deprecated `metrics` policy are managed
+  by data stream lifecycle instead of index lifecycle management. Refer to [troubleshooting documentation](docs-content://troubleshoot/elasticsearch/metrics-policy-not-managed-by-ilm.md).
 type: breaking

@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
@@ -16,29 +18,32 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 
 /**
- * Creates extractors for an ES|QL datafeed. {@code timeBucketMillis} is the length of the interval the query floors its time column
- * to, or 0 when the query emits source timestamps.
+ * Creates extractors for an ES|QL datafeed. {@code timeColumn} is the time column as {@code DESCRIBE} reported it when the task
+ * started: extractors filter the source on its name and size chunks by its bucket interval. {@code extraFilters}, when not null,
+ * is added to the request filter of every extractor query, as the DSL extractors add it to the search query.
  */
 public record EsqlDataExtractorFactory(
     Client client,
     DatafeedConfig datafeed,
     Job job,
     DatafeedTimingStatsReporter timingStatsReporter,
-    long timeBucketMillis
+    TimeColumn timeColumn,
+    @Nullable QueryBuilder extraFilters
 ) implements DataExtractorFactory {
 
     /**
-     * Runs the master's {@code DESCRIBE} checks again and reads the time column's bucket interval, for {@link #timeBucketMillis}. The
-     * remote sources are extracted on the master only. A failure of this {@code DESCRIBE} fails the task.
+     * Runs the master's {@code DESCRIBE} checks again and keeps the time column it reports, for {@link #timeColumn}. The remote
+     * sources are extracted on the master only. A failure of this {@code DESCRIBE} fails the task.
      */
     public static void create(
         Client client,
         DatafeedConfig datafeed,
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
+        @Nullable QueryBuilder extraFilters,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
-        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, factoryHandler);
+        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
     }
 
     static void create(
@@ -47,10 +52,11 @@ public record EsqlDataExtractorFactory(
         DatafeedConfig datafeed,
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
+        @Nullable QueryBuilder extraFilters,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
         String timeField = job.getDataDescription().getTimeField();
-        String summaryCountField = EsqlDatafeedQueryValidator.requiredSummaryCountField(datafeed, job);
+        String summaryCountField = EsqlDatafeedQueryValidator.requiredSummaryCountField(job);
         EsqlDatafeedQueryValidator.describeRequiredColumns(
             queryRunner,
             client,
@@ -60,15 +66,22 @@ public record EsqlDataExtractorFactory(
             timeField,
             summaryCountField,
             factoryHandler.delegateFailureAndWrap((handler, response) -> {
-                long timeBucketMillis = EsqlDatafeedQueryValidator.checkResponse(response, timeField, summaryCountField, datafeed.getId());
-                handler.onResponse(new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeBucketMillis));
+                TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkResponse(
+                    response,
+                    timeField,
+                    summaryCountField,
+                    job.getAnalysisConfig().getBucketSpan(),
+                    datafeed.getFrequency(),
+                    datafeed.getId()
+                );
+                handler.onResponse(new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters));
             })
         );
     }
 
     @Override
     public long timeBucketMillis() {
-        return timeBucketMillis;
+        return timeColumn.bucketMillis();
     }
 
     @Override
@@ -76,13 +89,13 @@ public record EsqlDataExtractorFactory(
         EsqlDataExtractorContext ctx = new EsqlDataExtractorContext(
             job.getId(),
             datafeed.getEsqlQuery(),
-            datafeed.getSourceTimeField(),
-            job.getDataDescription().getTimeField(),
+            timeColumn.name(),
             start,
             end,
             datafeed.getHeaders(),
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(datafeed, job),
-            datafeed.getProjectRouting()
+            EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
+            datafeed.getProjectRouting(),
+            extraFilters
         );
         return new EsqlDataExtractor(client, ctx, timingStatsReporter);
     }

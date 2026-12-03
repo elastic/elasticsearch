@@ -23,6 +23,7 @@ import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
@@ -616,7 +617,7 @@ public class SearchContextStats implements SearchStats {
                     return null;
                 }
                 var indexType = type.indexType();
-                if (indexType.hasDocValuesSkipper() == false && indexType.hasPoints() == false) {
+                if (indexType.hasSkipIndex() == false && indexType.hasPoints() == false) {
                     return null;
                 }
                 if (dataType == null) {
@@ -631,7 +632,7 @@ public class SearchContextStats implements SearchStats {
                         return null;
                     }
                     // the segments hold the field under its own name, which differs from the one asked for when that is an alias
-                    long[] leafBounds = leafBounds(indexType.hasDocValuesSkipper(), reader, type.name());
+                    long[] leafBounds = leafBounds(indexType.hasSkipIndex(), reader, type.name());
                     if (leafBounds == null) {
                         return null;
                     }
@@ -675,7 +676,7 @@ public class SearchContextStats implements SearchStats {
     private static long[] leafBounds(boolean skipper, LeafReader reader, String name) throws IOException {
         final long[] noValues = new long[0];
         if (skipper) {
-            DocValuesSkipper docValuesSkipper = reader.getDocValuesSkipper(name);
+            DocValuesSkipper docValuesSkipper = DocValuesSkippers.get(reader, name);
             if (docValuesSkipper == null) {
                 return reader.getFieldInfos().fieldInfo(name) == null ? noValues : null;
             }
@@ -769,9 +770,10 @@ public class SearchContextStats implements SearchStats {
                 final PointValues values = reader.getPointValues(name);
                 return values == null || values.size() == values.getDocCount();
             }
-            if (fieldType.indexType().hasDocValuesSkipper()) {
-                final DocValuesSkipper skipper = reader.getDocValuesSkipper(name);
-                return skipper == null || skipper.maxValueCount() == 1;
+            if (fieldType.indexType().hasSkipIndex()) {
+                final DocValuesSkipper skipper = DocValuesSkippers.get(reader, name);
+                // Without a skipper, the segment is only known to have no values if it doesn't have the field
+                return skipper == null ? reader.getFieldInfos().fieldInfo(name) == null : skipper.maxValueCount() == 1;
             }
             return false;
         }

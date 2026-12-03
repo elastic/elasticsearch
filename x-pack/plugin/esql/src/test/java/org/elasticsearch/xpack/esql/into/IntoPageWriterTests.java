@@ -20,6 +20,7 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -38,6 +39,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -49,6 +51,8 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
+import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
@@ -57,18 +61,29 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.INDEX;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.DEST;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.IN_FLIGHT;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.CONFLICT;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.CREATED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.FAILED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.FORBIDDEN;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.MAPPER_REJECTED;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED_WITHOUT_MESSAGE;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED_WITH_LONG_MESSAGE;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REJECTED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REMOTE_MAPPER_REJECTED;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.bulks;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.mockBigArrays;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.noFailures;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -76,8 +91,11 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 
 public class IntoPageWriterTests extends ComputeTestCase {
     private static final List<Attribute> COLUMNS = List.of(
@@ -87,7 +105,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     private ThreadPool threadPool;
     private IntoTestUtils.CapturingClient client;
-    private BlockFactory blockFactory;
+    private BlockFactory factory;
     private DriverContext driverContext;
     private IntoPageWriter.Factory sink;
     private IntoPageWriter writer;
@@ -96,9 +114,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
     public void setUpWriter() {
         threadPool = new TestThreadPool(getTestName());
         client = new IntoTestUtils.CapturingClient(threadPool);
-        blockFactory = blockFactory();
-        driverContext = new DriverContext(mockBigArrays(), blockFactory, null);
-        sink = IntoPageWriter.Factory.createFactory(bulks(), client, blockFactory.breaker(), DEST, COLUMNS, INDEX);
+        factory = blockFactory();
+        driverContext = new DriverContext(mockBigArrays(), factory, null);
+        sink = newSink(factory.breaker());
         writer = sink.create(driverContext);
     }
 
@@ -125,10 +143,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testPageToSourceConversion() throws IOException {
-        try (
-            BytesRefBlock.Builder host = blockFactory.newBytesRefBlockBuilder(2);
-            LongBlock.Builder ts = blockFactory.newLongBlockBuilder(2)
-        ) {
+        try (BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(2); LongBlock.Builder ts = factory.newLongBlockBuilder(2)) {
             host.beginPositionEntry().appendBytesRef(new BytesRef("h1")).appendBytesRef(new BytesRef("h2")).endPositionEntry();
             ts.appendLong(1_750_000_000_000L);
             host.appendNull();
@@ -149,12 +164,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testEscfBatchProperties() throws IOException {
-        var escfSink = IntoPageWriter.Factory.createFactory(bulks(), client, blockFactory.breaker(), DEST, COLUMNS, INDEX);
-        IntoPageWriter escfWriter = escfSink.create(new DriverContext(mockBigArrays(), blockFactory, null));
-        try (
-            BytesRefBlock.Builder host = blockFactory.newBytesRefBlockBuilder(2);
-            LongBlock.Builder ts = blockFactory.newLongBlockBuilder(2)
-        ) {
+        var escfSink = newSink(factory.breaker());
+        IntoPageWriter escfWriter = escfSink.create(new DriverContext(mockBigArrays(), factory, null));
+        try (BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(2); LongBlock.Builder ts = factory.newLongBlockBuilder(2)) {
             host.beginPositionEntry().appendBytesRef(new BytesRef("h1")).appendBytesRef(new BytesRef("h2")).endPositionEntry();
             ts.appendLong(1_750_000_000_000L);
             host.appendNull();
@@ -173,13 +185,13 @@ public class IntoPageWriterTests extends ComputeTestCase {
             )
         );
         client.answer(CREATED, CREATED);
-        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
     public void testEscfBatchBytesIncludeRecyclerOverhead() {
         BlockFactory limited = blockFactory();
         DriverContext escfContext = new DriverContext(mockBigArrays(), limited, null);
-        var escfSink = IntoPageWriter.Factory.createFactory(bulks(), client, limited.breaker(), DEST, COLUMNS, INDEX);
+        var escfSink = newSink(limited.breaker());
         IntoPageWriter escfWriter = escfSink.create(escfContext);
         escfWriter.consume(page("h1"));
         long charged = escfContext.breaker().getUsed();
@@ -193,7 +205,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         // One row charges more than a page. The trip must release that charge and send nothing.
         long pageSize = driverContext.bigArrays().bytesRefRecycler().pageSize();
         BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(pageSize + 100));
-        var escfSink = IntoPageWriter.Factory.createFactory(bulks(), client, limited.breaker(), DEST, COLUMNS, INDEX);
+        var escfSink = newSink(limited.breaker());
         IntoPageWriter escfWriter = escfSink.create(new DriverContext(mockBigArrays(), limited, null));
         expectThrows(CircuitBreakingException.class, () -> escfWriter.consume(page("h1")));
         assertThat(limited.breaker().getUsed(), equalTo(0L));
@@ -236,7 +248,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(oneRow, greaterThan(0L));
 
         BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(oneRow));
-        var factory = IntoPageWriter.Factory.createFactory(bulks(), client, limited.breaker(), DEST, COLUMNS, INDEX);
+        var factory = newSink(limited.breaker());
         var limitedWriter = factory.create(new DriverContext(mockBigArrays(), limited, null));
         expectThrows(CircuitBreakingException.class, () -> limitedWriter.consume(page("h1", "h2")));
         assertThat(client.bulks, empty());
@@ -245,7 +257,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
         BlockFactory crankyFactory = crankyBlockFactory();
-        var crankySink = IntoPageWriter.Factory.createFactory(bulks(), client, crankyFactory.breaker(), DEST, COLUMNS, INDEX);
+        var crankySink = newSink(crankyFactory.breaker());
         IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
         int written = 0;
         boolean tripped = false;
@@ -264,7 +276,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertTrue(tripped);
         assertThat(client.bulks, empty());
         assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
-        assertThat(crankyWriter.stats(), equalTo(new IntoStats(written, written)));
+        assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 
     public void testFinishWaitsForOutstandingBulks() {
@@ -283,7 +295,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertTrue(blocked.listener().isDone());
         assertFalse(driverContext.hasPendingAsyncActions());
         assertThat(sink.failure(), nullValue());
-        assertThat(writer.stats(), equalTo(new IntoStats(2, 2)));
+        assertThat(writer.stats(), equalTo(noFailures(2, 2)));
     }
 
     public void testCloseAfterFinishKeepsTheAsyncActionUntilBulksSettle() {
@@ -326,10 +338,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     public void testCloseAfterFailureReleasesTheAsyncAction() {
         Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var exactWriter = IntoPageWriter.Factory.createFactory(bulks(), client, driverContext.breaker(), DEST, List.of(column), INDEX)
-            .create(driverContext);
+        var exactWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
         expectThrows(EsqlIllegalArgumentException.class, () -> {
-            try (LongBlock.Builder values = blockFactory.newLongBlockBuilder(1)) {
+            try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
                 values.appendLong(NumericUtils.asLongUnsigned(BigInteger.TWO.pow(63).add(BigInteger.ONE)));
                 exactWriter.consume(new Page(values.build()));
             }
@@ -361,6 +372,147 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(client.bulks, empty());
     }
 
+    public void testKeepGoingCountsRefusedRowsAndKeepsWriting() {
+        keepGoingSink();
+        writer.consume(page("ok", "bad", "ok"));
+        client.answer(CREATED, REFUSED, CREATED);
+        assertThat(sink.failure(), nullValue());
+
+        writer.consume(page("later"));
+        client.answer(CREATED);
+        writer.finish();
+
+        assertTrue(writer.isFinished());
+        assertThat(writer.failure(), nullValue());
+        assertThat(
+            writer.stats(),
+            equalTo(
+                IntoStats.builder().total(4).created(3).failures(1).failureDetails(List.of("[400] mapper_parsing_exception[1]")).build()
+            )
+        );
+    }
+
+    public void testKeepGoingCapsFailureDetailsKeepingTheFirstOnes() {
+        keepGoingSink();
+        int refused = IntoStats.MAX_FAILURE_DETAILS + between(1, 10);
+        String[] hosts = new String[refused];
+        Arrays.fill(hosts, "bad");
+        writer.consume(page(hosts));
+        IntoTestUtils.Outcome[] outcomes = new IntoTestUtils.Outcome[refused];
+        Arrays.fill(outcomes, REFUSED);
+        client.answer(outcomes);
+        writer.finish();
+
+        IntoStats stats = writer.stats();
+        assertThat(stats.total(), equalTo((long) refused));
+        assertThat(stats.failures(), equalTo((long) refused));
+        assertThat(stats.created(), equalTo(0L));
+        assertThat(
+            stats.failureDetails(),
+            equalTo(IntStream.range(0, IntoStats.MAX_FAILURE_DETAILS).mapToObj(i -> "[400] mapper_parsing_exception[" + i + "]").toList())
+        );
+    }
+
+    public void testKeepGoingDetailFallsBackToTheExceptionNameWithoutAMessage() {
+        keepGoingSink();
+        writer.consume(page("bad"));
+        client.answer(REFUSED_WITHOUT_MESSAGE);
+        writer.finish();
+
+        assertThat(writer.stats().failureDetails(), equalTo(List.of("[400] IllegalArgumentException")));
+    }
+
+    public void testKeepGoingTruncatesLongFailureDetails() {
+        keepGoingSink();
+        writer.consume(page("bad"));
+        client.answer(REFUSED_WITH_LONG_MESSAGE);
+        writer.finish();
+
+        List<String> details = writer.stats().failureDetails();
+        assertThat(details, hasSize(1));
+        assertThat(details.getFirst().length(), lessThanOrEqualTo(1024));
+        assertThat(details.getFirst(), startsWith("[400] xxx"));
+    }
+
+    public void testKeepGoingStillFailsOnTransientItemFailure() {
+        keepGoingSink();
+        writer.consume(page("ok", "busy"));
+        client.answer(CREATED, REJECTED);
+        writer.finish();
+
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertThat(writer.stats().failures(), equalTo(0L));
+
+        writer.consume(page("dropped"));
+        assertThat(client.bulks, empty());
+    }
+
+    /** A caller who may not write has not sent a row the destination dislikes, so the query fails, whatever {@code keep_going} says. */
+    public void testKeepGoingStillFailsOnForbiddenItem() {
+        keepGoingSink();
+        writer.consume(page("ok", "denied"));
+        client.answer(CREATED, FORBIDDEN);
+        writer.finish();
+
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(writer.stats().failures(), equalTo(0L));
+    }
+
+    /** A row that the mapping rejects is a refusal even when its exception has no status of its own, and so is reported as a 500. */
+    public void testKeepGoingCountsAMapperExceptionAsARefusal() {
+        keepGoingSink();
+        writer.consume(page("ok", "clashes"));
+        client.answer(CREATED, MAPPER_REJECTED);
+        writer.finish();
+
+        assertNull(sink.failure());
+        IntoStats stats = writer.stats();
+        assertThat(stats.created(), equalTo(1L));
+        assertThat(stats.failures(), equalTo(1L));
+        assertThat(stats.failureDetails(), hasSize(1));
+        assertThat(stats.failureDetails().getFirst(), startsWith("[500] Pass-through source [a] has a conflicting param"));
+    }
+
+    /** The mapping update can be handled by another node, so the rejection arrives in a transport exception to look through. */
+    public void testKeepGoingCountsARemoteMapperExceptionAsARefusalWithoutTheTransportHop() {
+        keepGoingSink();
+        writer.consume(page("ok", "clashes"));
+        client.answer(CREATED, REMOTE_MAPPER_REJECTED);
+        writer.finish();
+
+        assertNull(sink.failure());
+        IntoStats stats = writer.stats();
+        assertThat(stats.created(), equalTo(1L));
+        assertThat(stats.failures(), equalTo(1L));
+        assertThat(
+            stats.failureDetails(),
+            equalTo(List.of("[500] Pass-through source [a] has a conflicting param [priority=1] with source [b]"))
+        );
+    }
+
+    public void testKeepGoingStillFailsOnServerErrorItem() {
+        keepGoingSink();
+        writer.consume(page("ok", "broken"));
+        client.answer(CREATED, FAILED);
+        writer.finish();
+
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
+        assertThat(writer.stats().failures(), equalTo(0L));
+    }
+
+    public void testKeepGoingStillFailsOnWholeBulkFailure() {
+        keepGoingSink();
+        writer.consume(page("h1"));
+        Exception rejected = new EsRejectedExecutionException("rejected");
+        client.fail(rejected);
+        writer.finish();
+
+        assertThat(writer.failure(), sameInstance(rejected));
+    }
+
     public void testWholeBulkFailureIsRecordedAndSettles() {
         writer.consume(page("h1"));
         Exception rejected = new EsRejectedExecutionException("rejected");
@@ -386,16 +538,387 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
         assertThat(client.bulks, empty());
         assertTrue(writer.isFinished());
-        assertThat(writer.stats(), equalTo(new IntoStats(0, 0)));
+        assertThat(writer.stats(), equalTo(noFailures(0, 0)));
+    }
+
+    public void testMultiValuedIdIsRejected() {
+        IntoPageWriter idWriter = writerWithIds(Collisions.ABORT);
+        Page page;
+        try (
+            BytesRefBlock.Builder id = factory.newBytesRefBlockBuilder(2);
+            BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(2)
+        ) {
+            id.appendBytesRef(new BytesRef("ok"));
+            host.appendBytesRef(new BytesRef("h1"));
+            id.beginPositionEntry().appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).endPositionEntry();
+            host.appendBytesRef(new BytesRef("h2"));
+            page = new Page(id.build(), host.build());
+        }
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            containsString("must be single-valued, found [[a, b]]"),
+            () -> idWriter.consume(page)
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(client.bulks, empty());
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertThat(sink.failure(), sameInstance(e));
+    }
+
+    /** A row whose {@code _id} has several values is refused on its own under {@code keep_going}, like an empty or an over-long one. */
+    public void testKeepGoingRefusesOnlyTheRowsWithAMultiValuedId() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        Page page;
+        try (
+            BytesRefBlock.Builder id = factory.newBytesRefBlockBuilder(3);
+            BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(3)
+        ) {
+            id.appendBytesRef(new BytesRef("a"));
+            id.beginPositionEntry().appendBytesRef(new BytesRef("x")).appendBytesRef(new BytesRef("y")).endPositionEntry();
+            id.appendBytesRef(new BytesRef("c"));
+            host.appendBytesRef(new BytesRef("h1")).appendBytesRef(new BytesRef("h2")).appendBytesRef(new BytesRef("h3"));
+            page = new Page(id.build(), host.build());
+        }
+        idWriter.consume(page);
+
+        assertThat(client.bulks.getFirst().requests().stream().map(DocWriteRequest::id).toList(), equalTo(List.of("a", "c")));
+        client.answer(CREATED, CREATED);
+        idWriter.finish();
+
+        assertThat(sink.failure(), nullValue());
+        assertThat(
+            idWriter.stats(),
+            equalTo(
+                IntoStats.builder()
+                    .total(3)
+                    .created(2)
+                    .failures(1)
+                    .failureDetails(List.of("[400] [_id] must be single-valued, found [x, y]"))
+                    .build()
+            )
+        );
+    }
+
+    /** The values of a multi-valued {@code _id} can be large, and are only there to point at the row, so only a preview is decoded. */
+    public void testTheReasonForAMultiValuedIdOnlyPreviewsItsValues() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        Page page;
+        try (
+            BytesRefBlock.Builder id = factory.newBytesRefBlockBuilder(1);
+            BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(1)
+        ) {
+            id.beginPositionEntry();
+            for (int i = 0; i < 5; i++) {
+                id.appendBytesRef(new BytesRef("x".repeat(600)));
+            }
+            id.endPositionEntry();
+            host.appendBytesRef(new BytesRef("h1"));
+            page = new Page(id.build(), host.build());
+        }
+        idWriter.consume(page);
+        idWriter.finish();
+
+        assertThat(client.bulks, empty());
+        assertThat(
+            idWriter.stats().failureDetails(),
+            equalTo(List.of("[400] [_id] must be single-valued, found [" + "x".repeat(256) + "..., ... 4 more]"))
+        );
+    }
+
+    /** Values that take no bytes, like empty ones, are not shown without limit either. */
+    public void testTheReasonForAMultiValuedIdPreviewsAtMostTenValues() {
+        assertThat(
+            multiValuedIdReason(Collections.nCopies(100, "")),
+            equalTo("[400] [_id] must be single-valued, found [" + ", ".repeat(10) + "... 90 more]")
+        );
+    }
+
+    /** The preview is cut where a character starts, as the bytes of half of one would read as a character that is not in the id. */
+    public void testThePreviewOfAMultiValuedIdDoesNotCutACharacter() {
+        // The 256 bytes of the preview end between the two bytes of the first é
+        String value = "x".repeat(255) + "éé";
+        assertThat(
+            multiValuedIdReason(List.of(value, "b")),
+            equalTo("[400] [_id] must be single-valued, found [" + "x".repeat(255) + "..., b]")
+        );
+    }
+
+    private String multiValuedIdReason(List<String> values) {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        Page page;
+        try (
+            BytesRefBlock.Builder id = factory.newBytesRefBlockBuilder(1);
+            BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(1)
+        ) {
+            id.beginPositionEntry();
+            for (String value : values) {
+                id.appendBytesRef(new BytesRef(value));
+            }
+            id.endPositionEntry();
+            host.appendBytesRef(new BytesRef("h1"));
+            page = new Page(id.build(), host.build());
+        }
+        idWriter.consume(page);
+        idWriter.finish();
+        return idWriter.stats().failureDetails().getFirst();
+    }
+
+    public void testMultiValuedIdStopsSiblingWriters() {
+        IntoPageWriter idWriter = writerWithIds(Collisions.ABORT);
+        IntoPageWriter sibling = sink.create(new DriverContext(mockBigArrays(), factory, null));
+        Page bad;
+        try (
+            BytesRefBlock.Builder id = factory.newBytesRefBlockBuilder(1);
+            BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(1)
+        ) {
+            id.beginPositionEntry().appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).endPositionEntry();
+            host.appendBytesRef(new BytesRef("h1"));
+            bad = new Page(id.build(), host.build());
+        }
+        expectThrows(ElasticsearchStatusException.class, () -> idWriter.consume(bad));
+
+        sibling.consume(idPage(new String[] { "c" }, "dropped"));
+        assertThat(client.bulks, empty());
+    }
+
+    public void testKeepCountsCollisionsAndContinues() {
+        IntoPageWriter idWriter = writerWithIds(Collisions.KEEP);
+        idWriter.consume(idPage(new String[] { "a", "b", "c" }, "h1", "h2", "h3"));
+        client.answer(CREATED, CONFLICT, CONFLICT);
+        assertThat(sink.failure(), nullValue());
+
+        idWriter.consume(idPage(new String[] { "d" }, "h4"));
+        client.answer(CREATED);
+        idWriter.finish();
+        assertTrue(idWriter.isFinished());
+        assertThat(idWriter.stats(), equalTo(IntoStats.builder().total(4).created(2).versionConflicts(2).build()));
+    }
+
+    public void testKeepStillFailsOnARefusedRow() {
+        IntoPageWriter idWriter = writerWithIds(Collisions.KEEP);
+        idWriter.consume(idPage(new String[] { "a", "b" }, "h1", "h2"));
+        client.answer(CONFLICT, REFUSED);
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(failure.getMessage(), containsString("mapper_parsing_exception"));
+    }
+
+    /** Only {@code keep} tolerates a conflict. An index request has no version check, so a 409 under replace is not a collision. */
+    public void testOnlyKeepToleratesAConflict() {
+        for (Collisions collisions : List.of(Collisions.ABORT, Collisions.REPLACE)) {
+            IntoPageWriter idWriter = writerWithIds(collisions);
+            idWriter.consume(idPage(new String[] { "a" }, "h1"));
+            client.answer(CONFLICT);
+            ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+            assertThat(collisions.toString(), failure.status(), equalTo(RestStatus.CONFLICT));
+            // Only abort has the option to point to: under replace a conflict is not a collision
+            Matcher<String> hint = containsString("use \"collisions\": \"keep\" or \"collisions\": \"replace\"");
+            assertThat(collisions.toString(), failure.getMessage(), collisions == Collisions.ABORT ? hint : not(hint));
+        }
+    }
+
+    /** Neither policy that the hint points to works on a data stream, so it is not given there. */
+    public void testNoHintForAConflictOnADataStream() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().collisions(Collisions.ABORT).build(), true);
+        idWriter.consume(idPage(new String[] { "a" }, "h1"));
+        client.answer(CONFLICT);
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.CONFLICT));
+        assertThat(failure.getMessage(), not(containsString("collisions")));
+    }
+
+    /** An empty or over-long {@code _id} would fail the whole bulk, so the run fails before anything is sent. */
+    public void testInvalidIdFailsTheRunWithoutKeepGoing() {
+        for (String invalid : List.of("", "x".repeat(IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES + 1))) {
+            IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(false).build());
+            ElasticsearchStatusException e = expectThrows(
+                ElasticsearchStatusException.class,
+                () -> idWriter.consume(idPage(new String[] { "a", invalid }, "h1", "h2"))
+            );
+            assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+            assertThat(client.bulks, empty());
+            assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+            assertThat(sink.failure(), sameInstance(e));
+        }
+    }
+
+    /** The rows next to an invalid {@code _id} are still written, and each invalid one is counted as refused, with its reason. */
+    public void testKeepGoingRefusesOnlyTheRowsWithAnInvalidId() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        String tooLong = "x".repeat(IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES + 1);
+        idWriter.consume(idPage(new String[] { "a", "", tooLong, "d" }, "h1", "h2", "h3", "h4"));
+
+        BulkRequest bulk = client.bulks.getFirst();
+        assertThat(bulk.requests().stream().map(DocWriteRequest::id).toList(), equalTo(List.of("a", "d")));
+        client.answer(CREATED, CREATED);
+        idWriter.finish();
+
+        assertThat(sink.failure(), nullValue());
+        assertThat(
+            idWriter.stats(),
+            equalTo(
+                IntoStats.builder()
+                    .total(4)
+                    .created(2)
+                    .failures(2)
+                    .failureDetails(
+                        List.of(
+                            "[400] if _id is specified it must not be empty",
+                            "[400] _id is too long, must be no longer than 512 bytes but was: 513"
+                        )
+                    )
+                    .build()
+            )
+        );
+    }
+
+    /** The limit is in bytes of UTF-8, not in characters: it takes 512 bytes to be sent and 513 to be refused. */
+    public void testIdLengthLimitIsInUtf8Bytes() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        int limit = IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES;
+        String ascii512 = "x".repeat(limit);
+        String twoByteChars512 = "é".repeat(limit / 2);
+        String twoByteChars600 = "é".repeat(300);
+        String twoByteChars513 = "é".repeat(limit / 2) + "x";
+        idWriter.consume(idPage(new String[] { ascii512, twoByteChars512, twoByteChars600, twoByteChars513 }, "h1", "h2", "h3", "h4"));
+
+        assertThat(
+            client.bulks.getFirst().requests().stream().map(DocWriteRequest::id).toList(),
+            equalTo(List.of(ascii512, twoByteChars512))
+        );
+        client.answer(CREATED, CREATED);
+        idWriter.finish();
+        assertThat(
+            idWriter.stats(),
+            equalTo(
+                IntoStats.builder()
+                    .total(4)
+                    .created(2)
+                    .failures(2)
+                    .failureDetails(
+                        List.of(
+                            "[400] _id is too long, must be no longer than 512 bytes but was: 600",
+                            "[400] _id is too long, must be no longer than 512 bytes but was: 513"
+                        )
+                    )
+                    .build()
+            )
+        );
+    }
+
+    /** Every refused row is counted, but only a sample of the reasons is reported, and it is the first reasons. */
+    public void testKeepGoingCountsEveryInvalidIdButKeepsTheFirstDetails() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        int cap = IntoStats.MAX_FAILURE_DETAILS;
+        int beyondCap = 5;
+        String tooLong = "x".repeat(IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES + 1);
+        // The empty ones fill the sample, and the ones that come after it have another reason, so that keeping the last ones shows
+        String[] ids = new String[cap + beyondCap + 2];
+        Arrays.fill(ids, 1, 1 + cap, "");
+        Arrays.fill(ids, 1 + cap, 1 + cap + beyondCap, tooLong);
+        ids[0] = "first";
+        ids[ids.length - 1] = "last";
+        String[] hosts = new String[ids.length];
+        Arrays.setAll(hosts, i -> "h" + i);
+        idWriter.consume(idPage(ids, hosts));
+
+        assertThat(client.bulks.getFirst().requests().stream().map(DocWriteRequest::id).toList(), equalTo(List.of("first", "last")));
+        client.answer(CREATED, CREATED);
+        idWriter.finish();
+
+        IntoStats stats = idWriter.stats();
+        assertThat(stats.total(), equalTo((long) ids.length));
+        assertThat(stats.created(), equalTo(2L));
+        assertThat(stats.failures(), equalTo((long) cap + beyondCap));
+        assertThat(stats.failureDetails(), equalTo(Collections.nCopies(cap, "[400] if _id is specified it must not be empty")));
+    }
+
+    public void testKeepGoingSendsNothingWhenEveryIdIsInvalid() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().keepGoing(true).build());
+        idWriter.consume(idPage(new String[] { "", "" }, "h1", "h2"));
+        idWriter.finish();
+
+        assertThat(client.bulks, empty());
+        assertTrue(idWriter.isFinished());
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertThat(
+            idWriter.stats(),
+            equalTo(
+                IntoStats.builder()
+                    .total(2)
+                    .failures(2)
+                    .failureDetails(
+                        List.of("[400] if _id is specified it must not be empty", "[400] if _id is specified it must not be empty")
+                    )
+                    .build()
+            )
+        );
+    }
+
+    private IntoPageWriter writerWithIds(Collisions collisions) {
+        return writerWithIds(IntoOptions.builder().collisions(collisions).build());
+    }
+
+    private IntoPageWriter writerWithIds(IntoOptions options) {
+        return writerWithIds(options, false);
+    }
+
+    private IntoPageWriter writerWithIds(IntoOptions options, boolean writesToDataStream) {
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, IdFieldMapper.NAME, DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, "host", DataType.KEYWORD)
+        );
+        sink = IntoPageWriter.Factory.createFactory(bulks(), client, factory.breaker(), DEST, columns, INDEX, options, writesToDataStream);
+        return sink.create(driverContext);
+    }
+
+    /** One row per host, with {@code ids[i]} as the {@code _id} of row {@code i}; a {@code null} id is a null {@code _id}. */
+    private Page idPage(String[] ids, String... hosts) {
+        assertThat(ids.length, equalTo(hosts.length));
+        try (
+            BytesRefBlock.Builder id = factory.newBytesRefBlockBuilder(ids.length);
+            BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(hosts.length)
+        ) {
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == null) {
+                    id.appendNull();
+                } else {
+                    id.appendBytesRef(new BytesRef(ids[i]));
+                }
+                host.appendBytesRef(new BytesRef(hosts[i]));
+            }
+            return new Page(id.build(), host.build());
+        }
+    }
+
+    private IntoPageWriter.Factory newSink(CircuitBreaker breaker) {
+        return newSink(breaker, COLUMNS, IntoOptions.DEFAULT);
+    }
+
+    private IntoPageWriter.Factory newSink(CircuitBreaker breaker, List<Attribute> columns) {
+        return newSink(breaker, columns, IntoOptions.DEFAULT);
+    }
+
+    private IntoPageWriter.Factory newSink(CircuitBreaker breaker, IntoOptions options) {
+        return newSink(breaker, COLUMNS, options);
+    }
+
+    private IntoPageWriter.Factory newSink(CircuitBreaker breaker, List<Attribute> columns, IntoOptions options) {
+        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, false);
+    }
+
+    /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */
+    private void keepGoingSink() {
+        sink = newSink(factory.breaker(), IntoOptions.builder().keepGoing(true).build());
+        writer = sink.create(driverContext);
     }
 
     public void testUnsignedLongAboveLongMaxIsRejected() {
         BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
         Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var exactWriter = IntoPageWriter.Factory.createFactory(bulks(), client, driverContext.breaker(), DEST, List.of(column), INDEX)
-            .create(driverContext);
+        var exactWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
         EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> {
-            try (LongBlock.Builder values = blockFactory.newLongBlockBuilder(1)) {
+            try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
                 values.appendLong(NumericUtils.asLongUnsigned(big));
                 exactWriter.consume(new Page(values.build()));
             }
@@ -413,6 +936,29 @@ public class IntoPageWriterTests extends ComputeTestCase {
             () -> IntoPageWriter.Factory.requireBatchDestination(true, project, "dest")
         );
         assertThat(e.getMessage(), containsString("ingest pipelines"));
+    }
+
+    public void testNodeDoesNotSayWhyTheDestinationIsNoLongerEligible() {
+        IndexMetadata index = IndexMetadata.builder("dest")
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexSettings.DEFAULT_PIPELINE.getKey(), "my-pipeline"))
+            .build();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, true).build();
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> IntoPageWriter.Factory.requireBatchDestinationUnchanged(true, project, "dest")
+        );
+        assertThat(e.status(), equalTo(RestStatus.CONFLICT));
+        assertThat(e.getMessage(), not(containsString("pipeline")));
+    }
+
+    public void testNodeStillSaysThatBatchIndexingWasDisabled() {
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> IntoPageWriter.Factory.requireBatchDestinationUnchanged(false, project, "dest")
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(e.getMessage(), containsString("requires batch indexing"));
     }
 
     public void testBatchIndexingDisabledIsRejected() {
@@ -534,11 +1080,11 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     private Page page(String... hosts) {
-        try (BytesRefBlock.Builder host = blockFactory.newBytesRefBlockBuilder(hosts.length)) {
+        try (BytesRefBlock.Builder host = factory.newBytesRefBlockBuilder(hosts.length)) {
             for (String value : hosts) {
                 host.appendBytesRef(new BytesRef(value));
             }
-            return new Page(host.build(), blockFactory.newConstantLongBlockWith(0L, hosts.length));
+            return new Page(host.build(), factory.newConstantLongBlockWith(0L, hosts.length));
         }
     }
 

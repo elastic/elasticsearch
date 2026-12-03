@@ -4966,14 +4966,14 @@ public class FieldNameUtilsTests extends ESTestCase {
     }
 
     private void assertParentPaths(String query, Set<String> expected) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields);
         assertThat("Parent paths", preAnalysisResult.parentPaths(), equalTo(expected));
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
     }
 
     private boolean nestedScope(String query) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields).nestedScope();
     }
 
@@ -4986,7 +4986,7 @@ public class FieldNameUtilsTests extends ESTestCase {
     }
 
     private void assertFieldNames(String query, boolean hasEnriches, Set<String> expected, Set<String> wildCardIndices) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, hasEnriches, includePrefixFields);
         assertThat("Query-wide field names", preAnalysisResult.fieldNames(), equalTo(expected));
         assertThat("Lookup Indices that expect wildcard lookups", preAnalysisResult.wildcardJoinIndices(), equalTo(wildCardIndices));

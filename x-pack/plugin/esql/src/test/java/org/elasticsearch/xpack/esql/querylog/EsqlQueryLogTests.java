@@ -412,17 +412,20 @@ public class EsqlQueryLogTests extends ESTestCase {
             .orElseThrow();
     }
 
-    /** The datasets and data sources a query resolved are logged sorted, each once. */
-    public void testProducerLogsDatasetsAndDataSources() {
+    /** The datasets, data sources and views a query resolved are logged sorted, each once. */
+    public void testProducerLogsDatasetsDataSourcesAndViews() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         executionInfo.addDataset("sales", "s3_main");
         executionInfo.addDataset("clicks", "gcs_web");
         executionInfo.addDataset("returns", "s3_main");
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM sales_view, clicks, returns");
+        request.setViewSettings(Map.of("sales_view", ViewQuerySettings.DEFAULTS, "inner_view", ViewQuerySettings.DEFAULTS));
 
-        ESLogMessage msg = produce(executionInfo, syncEsqlQueryRequest("FROM sales, clicks, returns"));
+        ESLogMessage msg = produce(executionInfo, request);
 
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.VIEWS_FIELD), arrayContaining("inner_view", "sales_view"));
     }
 
     public void testSinkDescriptionNamesTheProducer() {

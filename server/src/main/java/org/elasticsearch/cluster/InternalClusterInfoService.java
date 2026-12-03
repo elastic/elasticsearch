@@ -300,14 +300,16 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                             nodeThreadPoolUsageStatsPerNode = Map.of();
                             averageShardWriteLoads = Map.of();
                         }
-                    }, l -> nodeUsageStatsForThreadPoolsCollector.collectUsageStats(
-                        client,
-                        clusterStateSupplier.get(),
-                        // Per-shard write loads from this action are only needed when the write loads are not fetched via the indices
-                        // stats.
-                        writeLoadDeciderShardWriteLoadType == WriteLoadDeciderShardWriteLoadType.AVERAGE,
-                        l
-                    ));
+                    },
+                        l -> nodeUsageStatsForThreadPoolsCollector.collectUsageStats(
+                            client,
+                            clusterStateSupplier.get(),
+                            // Per-shard write loads from this action are only needed when the write loads are not fetched via the indices
+                            // stats.
+                            writeLoadDeciderShardWriteLoadType == WriteLoadDeciderShardWriteLoadType.AVERAGE,
+                            l
+                        )
+                    );
                 }
             } else {
                 logger.trace("skipping collecting shard/node write load estimates from cluster, feature currently disabled");
@@ -498,9 +500,10 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                     }
                     indicesStatsSummary = IndicesStatsSummary.EMPTY;
                 }
-            }, l -> client.admin()
-                .indices()
-                .stats(indicesStatsRequest, new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.MANAGEMENT), l))
+            },
+                l -> client.admin()
+                    .indices()
+                    .stats(indicesStatsRequest, new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.MANAGEMENT), l))
             );
         }
 

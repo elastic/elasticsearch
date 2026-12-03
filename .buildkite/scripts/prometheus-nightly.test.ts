@@ -82,7 +82,7 @@ esac
     const r = run();
     expect(r.status, r.stdout + r.stderr).toBe(0);
     const result = JSON.parse(readFileSync(join(dir, "upload.json"), "utf8"));
-    expect(JSON.parse(readFileSync(join(dir, "output", "counts.json"), "utf8"))).toEqual({ ...COUNTS, errors: 3 });
+    expect(JSON.parse(readFileSync(join(dir, "output", "counts.json"), "utf8"))).toEqual({ ...COUNTS, not_runnable: 0, both_rejected: 0, errors: 3 });
     expect(result).toMatchObject({
       status: "ok", dataset: "compliance-tester", dashboard: "",
       data_stream: { type: "synthetics", dataset: "promql.support", namespace: "experimental" },

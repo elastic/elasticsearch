@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.function.BiConsumer;
 
@@ -231,6 +232,57 @@ public class ArrowBlockImplementationsTests extends ESTestCase {
         @Override
         Block constant(BlockFactory factory, Object value, int positions) {
             return factory.newConstantBooleanBlockWith((Boolean) value, positions);
+        }
+    }, new TypeOps("ip", DataType.IP) {
+        /**
+         * Rows hold the 16 bytes of an address as hex. Half of the addresses are IPv4-mapped, which Arrow shortens to 4 bytes, and
+         * some differ from a mapped address by a single byte, to check that only exact matches are shortened.
+         */
+        @Override
+        Object randomValue() {
+            byte[] address = new byte[16];
+            if (randomInt(3) == 2) {
+                random().nextBytes(address);
+            } else {
+                address[10] = (byte) 0xff;
+                address[11] = (byte) 0xff;
+                for (int i = 12; i < 16; i++) {
+                    address[i] = (byte) randomInt(255);
+                }
+                if (randomInt(3) == 3) {
+                    address[randomInt(11)] ^= (byte) (1 << randomInt(7));
+                }
+            }
+            return HexFormat.of().formatHex(address);
+        }
+
+        @Override
+        Block.Builder newBuilder(BlockFactory factory, int positions) {
+            return factory.newBytesRefBlockBuilder(positions);
+        }
+
+        @Override
+        void append(Block.Builder builder, Object value) {
+            ((BytesRefBlock.Builder) builder).appendBytesRef(new BytesRef(HexFormat.of().parseHex((String) value)));
+        }
+
+        @Override
+        Block constant(BlockFactory factory, Object value, int positions) {
+            return factory.newConstantBytesRefBlockWith(new BytesRef(HexFormat.of().parseHex((String) value)), positions);
+        }
+
+        /** Arrow has 4 bytes for IPv4 addresses, and 16 bytes for the others. */
+        @Override
+        Object fromArrow(Object value) {
+            byte[] bytes = (byte[]) value;
+            if (bytes.length == 4) {
+                byte[] mapped = new byte[16];
+                mapped[10] = (byte) 0xff;
+                mapped[11] = (byte) 0xff;
+                System.arraycopy(bytes, 0, mapped, 12, 4);
+                bytes = mapped;
+            }
+            return HexFormat.of().formatHex(bytes);
         }
     }, new TypeOps("keyword", DataType.KEYWORD) {
         @Override

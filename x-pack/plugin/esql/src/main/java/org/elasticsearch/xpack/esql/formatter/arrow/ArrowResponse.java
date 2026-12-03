@@ -449,12 +449,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             // ip are represented as 16-byte ipv6 addresses. We shorten mapped ipv4 addresses to 4 bytes.
             // Another option would be to use a fixed size binary to avoid the offset array. But with mostly
             // ipv4 addresses it would still be twice as big.
-            case IP -> state -> new BytesRefArrowFormatter.TransformedBytesRef(
-                state,
-                type,
-                MinorType.VARBINARY,
-                ValueConversions::shortenIpV4Addresses
-            );
+            case IP -> state -> new BytesRefArrowFormatter.AsIp(state, type);
 
             // Geo types: keep the WKB format (JSON converts to WKT), tagged with the geoarrow.wkb extension type
             case GEO_POINT, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE -> state -> new BytesRefArrowFormatter.AsGeoArrowWkb(state, type);

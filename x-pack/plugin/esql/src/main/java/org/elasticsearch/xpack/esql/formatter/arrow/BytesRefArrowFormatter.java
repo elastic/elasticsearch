@@ -112,14 +112,18 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
                 block.get(valueIndex, cursor);
-                // Copy straight from the storage pages, a value can span several.
-                while (cursor.remaining() > 0) {
-                    cursor.readPageChunk(chunk);
-                    out.writeBytes(chunk.bytes, chunk.offset, chunk.length);
-                }
+                writeRemaining(out, cursor, chunk);
             }
         }
         return out.position() - startPosition;
+    }
+
+    /** Copies what is left of a value straight from the storage pages, as it can span several. */
+    private static void writeRemaining(RecyclerBytesStreamOutput out, PagedBytesCursor cursor, BytesRef chunk) {
+        while (cursor.remaining() > 0) {
+            cursor.readPageChunk(chunk);
+            out.writeBytes(chunk.bytes, chunk.offset, chunk.length);
+        }
     }
 
     private long dataVectorByteSize(BytesRefBlock block) {
@@ -139,6 +143,128 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             }
         }
         return length;
+    }
+
+    /**
+     * IP addresses, stored as 16 bytes, as variable-size binary values where IPv4-mapped addresses are shortened to their 4
+     * bytes. Values are shortened as they are written, so a column never needs more than the two small holders it reads them
+     * through, whatever the number of rows.
+     * <p>
+     * The data buffer length and the offsets need every value's length before the data is written, so a value is looked at
+     * up to three times. Recognizing a mapped address only reads its first 12 bytes, which is cheaper than keeping the
+     * shortened values around.
+     */
+    static class AsIp extends BytesRefArrowFormatter {
+
+        private static final int IPV6_LENGTH = 16;
+        private static final int IPV4_LENGTH = 4;
+        /** The last 4 bytes of the 12 bytes in front of an IPv4 address that is mapped to IPv6: two bytes of 0, two of 0xFF. */
+        private static final int IPV4_MAPPED_MARKER = 0x0000FFFF;
+
+        /** What to do with the length of every value, in one of the passes over the block that Arrow's layout requires. */
+        private enum Pass {
+            /** Add up the lengths, to know the size of the data buffer. */
+            SIZE,
+            /** Write the end offset of every value. */
+            OFFSETS,
+            /** Write the values. */
+            DATA
+        }
+
+        AsIp(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.VARBINARY);
+        }
+
+        @Override
+        public void convert(
+            Block b,
+            boolean asList,
+            List<ArrowFieldNode> nodes,
+            List<ArrowBuf> bufs,
+            List<BufWriter> bufWriters,
+            List<Releasable> releasables
+        ) {
+            BytesRefBlock block = (BytesRefBlock) b;
+            addSimpleFieldNodes(block, asList, nodes);
+
+            if (asList) {
+                addListOffsets(bufs, bufWriters, block);
+            }
+            accumulateVectorValidity(bufs, bufWriters, block, asList);
+
+            bufs.add(dummyArrowBuf(offsetVectorByteSize(block, asList)));
+            bufWriters.add(out -> pass(Pass.OFFSETS, out, block, asList));
+
+            bufs.add(dummyArrowBuf(dataSize(block, asList)));
+            bufWriters.add(out -> pass(Pass.DATA, out, block, asList));
+        }
+
+        private long dataSize(BytesRefBlock block, boolean asList) {
+            try {
+                return pass(Pass.SIZE, null, block, asList);
+            } catch (IOException e) {
+                throw new AssertionError("this pass doesn't write", e);
+            }
+        }
+
+        /**
+         * Goes over the values of the block, with the length they have once shortened. Returns the size of the data buffer for
+         * {@link Pass#SIZE}, and the number of bytes written for the other passes.
+         */
+        private long pass(Pass pass, RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
+            PagedBytesCursor cursor = state.cursor();
+            BytesRef chunk = state.chunk();
+            boolean singleValued = block.mayHaveMultivaluedFields() == false;
+            long startPosition = pass == Pass.DATA ? out.position() : 0;
+            int offset = 0;
+            if (pass == Pass.OFFSETS) {
+                out.writeIntLE(offset);
+            }
+            for (int position = 0; position < block.getPositionCount(); position++) {
+                if (block.isNull(position)) {
+                    if (pass == Pass.OFFSETS && asList == false) {
+                        out.writeIntLE(offset);
+                    }
+                    continue;
+                }
+                int start = singleValued ? position : block.getFirstValueIndex(position);
+                int end = singleValued ? position + 1 : start + block.getValueCount(position);
+                for (int valueIndex = start; valueIndex < end; valueIndex++) {
+                    block.get(valueIndex, cursor);
+                    int length = cursor.remaining();
+                    // Reading the prefix of the address moves the cursor.
+                    boolean ipv6Sized = length == IPV6_LENGTH;
+                    boolean shortened = ipv6Sized && skipIpV4MappedPrefix(cursor);
+                    switch (pass) {
+                        case SIZE -> offset = Math.addExact(offset, shortened ? IPV4_LENGTH : length);
+                        case OFFSETS -> {
+                            offset = Math.addExact(offset, shortened ? IPV4_LENGTH : length);
+                            out.writeIntLE(offset);
+                        }
+                        case DATA -> {
+                            if (ipv6Sized && shortened == false) {
+                                block.get(valueIndex, cursor);
+                            }
+                            writeRemaining(out, cursor, chunk);
+                        }
+                    }
+                }
+            }
+            return switch (pass) {
+                case SIZE -> offset;
+                case OFFSETS -> offsetVectorByteSize(block, asList);
+                case DATA -> out.position() - startPosition;
+            };
+        }
+
+        /**
+         * Reads the first 12 bytes of a 16 byte address, and tells whether they are those of an IPv4 address mapped to IPv6
+         * (see <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2">RFC 4291</a>), in which case only
+         * its 4 last bytes are left to read.
+         */
+        private static boolean skipIpV4MappedPrefix(PagedBytesCursor cursor) {
+            return cursor.readLong() == 0L && cursor.readInt() == IPV4_MAPPED_MARKER;
+        }
     }
 
     /**

@@ -38,6 +38,7 @@ import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.SortedSetSortField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.BaseDocValuesFormatTestCase;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
@@ -57,6 +58,8 @@ import org.elasticsearch.index.mapper.BlockLoader.OptionalColumnAtATimeReader;
 import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.index.mapper.blockloader.docvalues.CustomBinaryDocValuesReader;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
+import org.junit.runner.RunWith;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -108,6 +111,8 @@ import static org.hamcrest.Matchers.instanceOf;
  * }
  * }</pre>
  */
+@LuceneTestCase.SuppressReproduceLine
+@RunWith(ESRandomizedRunner.class)
 public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesFormatTestCase {
 
     protected static final String TIMESTAMP_FIELD = "@timestamp";

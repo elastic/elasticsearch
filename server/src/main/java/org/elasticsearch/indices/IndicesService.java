@@ -144,6 +144,7 @@ import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -2157,10 +2158,11 @@ public class IndicesService extends AbstractLifecycleComponent
     }
 
     /**
-     * Cumulative bytes read from the store directory on the current thread, as tracked by store metrics.
+     * Supplies the cumulative bytes read from the store directory on the current thread,
+     * or 0 if {@link Store#STORE_METRICS_ENABLED_SETTING} is disabled.
      */
-    public long currentStoreBytesRead() {
-        return storeMetricHolder.instance().getBytesRead();
+    public LongSupplier storeBytesReadSupplier() {
+        return directoryMetricHolderMap.containsKey(StoreMetrics.NAME) ? () -> storeMetricHolder.instance().getBytesRead() : () -> 0L;
     }
 
     /**
@@ -2172,7 +2174,7 @@ public class IndicesService extends AbstractLifecycleComponent
         return assertThread(buildDirectoryMetricsDelta(true));
     }
 
-    /** Like {@link #directoryMetricsDelta()} but excludes {@link StoreMetrics#NAME}; always measured regardless of feature flag. */
+    /** Like {@link #directoryMetricsDelta()} but excludes {@link StoreMetrics#NAME}. */
     public Supplier<DirectoryMetrics> cacheMetricsDelta() {
         return assertThread(buildDirectoryMetricsDelta(false));
     }

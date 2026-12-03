@@ -1039,3 +1039,105 @@ took:
   - match: { esql.source_commands.other.failed: $other_failed }
   - gt: { esql.source_commands.unknown.total: $unknown_total }
   - gt: { esql.source_commands.unknown.failed: $unknown_failed }
+
+---
+"Queries by direct client":
+  - requires:
+      test_runner_features: [ capabilities, headers ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_direct_clients ]
+      reason: "direct_clients splits the queries that do not come from Kibana by the User-Agent header"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - set: { esql.queries.rest.total: rest_total }
+  - set: { esql.queries.rest.failed: rest_failed }
+  - set: { esql.direct_clients.python.total: python_total }
+  - set: { esql.direct_clients.python.failed: python_failed }
+  - set: { esql.direct_clients.javascript.total: javascript_total }
+  - set: { esql.direct_clients.javascript.failed: javascript_failed }
+  - set: { esql.direct_clients.java.total: java_total }
+  - set: { esql.direct_clients.java.failed: java_failed }
+  - set: { esql.direct_clients.go.total: go_total }
+  - set: { esql.direct_clients.go.failed: go_failed }
+  - set: { esql.direct_clients.dotnet.total: dotnet_total }
+  - set: { esql.direct_clients.dotnet.failed: dotnet_failed }
+  - set: { esql.direct_clients.ruby.total: ruby_total }
+  - set: { esql.direct_clients.ruby.failed: ruby_failed }
+  - set: { esql.direct_clients.php.total: php_total }
+  - set: { esql.direct_clients.php.failed: php_failed }
+  - set: { esql.direct_clients.rust.total: rust_total }
+  - set: { esql.direct_clients.rust.failed: rust_failed }
+  - set: { esql.direct_clients.grafana.total: grafana_total }
+  - set: { esql.direct_clients.grafana.failed: grafana_failed }
+  - set: { esql.direct_clients.curl.total: curl_total }
+  - set: { esql.direct_clients.curl.failed: curl_failed }
+  - set: { esql.direct_clients.other.total: other_total }
+  - set: { esql.direct_clients.other.failed: other_failed }
+
+  - do:
+      headers:
+        User-Agent: elasticsearch-py/9.5.0 (Python/3.12.16; elastic-transport/9.4.2)
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        User-Agent: Grafana/12.4.9 (linux; amd64) elasticsearch/12.9.5
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      headers:
+        User-Agent: curl/8.7.1
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        User-Agent: fake-client/1.0
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        User-Agent: elasticsearch-js/8.19.2 (linux 5.15.0-1089-azure-x64; Node.js 24.22.2; Transport 8.11.0)
+        X-elastic-product-origin: kibana
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - gt: { esql.queries.rest.total: $rest_total }
+  - gt: { esql.queries.rest.failed: $rest_failed }
+  - gt: { esql.direct_clients.python.total: $python_total }
+  - match: { esql.direct_clients.python.failed: $python_failed }
+  - match: { esql.direct_clients.javascript.total: $javascript_total }
+  - match: { esql.direct_clients.javascript.failed: $javascript_failed }
+  - match: { esql.direct_clients.java.total: $java_total }
+  - match: { esql.direct_clients.java.failed: $java_failed }
+  - match: { esql.direct_clients.go.total: $go_total }
+  - match: { esql.direct_clients.go.failed: $go_failed }
+  - match: { esql.direct_clients.dotnet.total: $dotnet_total }
+  - match: { esql.direct_clients.dotnet.failed: $dotnet_failed }
+  - match: { esql.direct_clients.ruby.total: $ruby_total }
+  - match: { esql.direct_clients.ruby.failed: $ruby_failed }
+  - match: { esql.direct_clients.php.total: $php_total }
+  - match: { esql.direct_clients.php.failed: $php_failed }
+  - match: { esql.direct_clients.rust.total: $rust_total }
+  - match: { esql.direct_clients.rust.failed: $rust_failed }
+  - gt: { esql.direct_clients.grafana.total: $grafana_total }
+  - gt: { esql.direct_clients.grafana.failed: $grafana_failed }
+  - gt: { esql.direct_clients.curl.total: $curl_total }
+  - match: { esql.direct_clients.curl.failed: $curl_failed }
+  - gt: { esql.direct_clients.other.total: $other_total }
+  - match: { esql.direct_clients.other.failed: $other_failed }

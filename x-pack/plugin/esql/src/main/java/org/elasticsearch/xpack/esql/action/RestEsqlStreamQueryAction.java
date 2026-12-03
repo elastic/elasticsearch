@@ -25,6 +25,7 @@ import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
@@ -238,6 +239,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         validateFormat(request.param(URL_PARAM_FORMAT), request.header("Accept"));
         request.param(URL_PARAM_HEADER);
 
+        esqlRequest.setDirectClient(DirectClient.of(request));
         final Boolean partialResults = request.paramAsBoolean("allow_partial_results", null);
         if (partialResults != null) {
             esqlRequest.allowPartialResults(partialResults);

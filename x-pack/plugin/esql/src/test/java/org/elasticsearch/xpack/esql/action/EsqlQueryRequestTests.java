@@ -46,9 +46,11 @@ import org.elasticsearch.xpack.esql.parser.ParserUtils;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
 import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
+import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -60,6 +62,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsPattern;
@@ -78,6 +81,18 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlQueryRequestTests extends ESTestCase {
     private final NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(List.of(EsqlQueryStatus.ENTRY));
+
+    public void testDirectClientDefaultsToOther() {
+        assertThat(EsqlQueryRequest.syncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.OTHER));
+        assertThat(EsqlQueryRequest.asyncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.OTHER));
+        assertThat(new EsqlQueryRequest().directClient(), is(DirectClient.OTHER));
+    }
+
+    public void testPreparedRequestKeepsTheDirectClientOfItsSource() {
+        EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1").setDirectClient(DirectClient.CURL);
+        EsqlStatement statement = TEST_PARSER.createStatement("ROW a = 1");
+        assertThat(PreparedEsqlQueryRequest.from(source, statement, "copy").directClient(), is(DirectClient.CURL));
+    }
 
     public void testParseFields() throws IOException {
         String query = randomAlphaOfLengthBetween(1, 100);

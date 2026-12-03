@@ -392,6 +392,7 @@ public class PlanExecutor {
 
         if (request.analyzeOnly() == false) {
             metrics.total(restOrigin);
+            metrics.incDirectClientTotal(restOrigin, request.directClient());
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -492,6 +493,7 @@ public class PlanExecutor {
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
         // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
         metrics.failed(restOrigin);
+        metrics.incDirectClientFailed(restOrigin, request.directClient());
         metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
         recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));

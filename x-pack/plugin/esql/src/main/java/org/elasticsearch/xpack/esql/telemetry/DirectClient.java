@@ -1,0 +1,73 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.telemetry;
+
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.rest.RestRequest;
+
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * The kind of tool that sent an ES|QL query, as inferred from the {@code User-Agent} header.
+ */
+public enum DirectClient {
+    PYTHON("elasticsearch-py", "elasticsearch-dsl-py", "python-requests", "python-urllib", "python-httpx", "python-httpx2"),
+    JAVASCRIPT("elasticsearch-js", "node", "bun", "axios"),
+    JAVA("elasticsearch-java", "elastic-java", "java"),
+    GO("go-elasticsearch", "go-http-client"),
+    DOTNET("elasticsearch-net"),
+    RUBY("elasticsearch-ruby"),
+    PHP("elasticsearch-php", "guzzlehttp"),
+    RUST("elasticsearch-rs"),
+    GRAFANA("grafana"),
+    CURL("curl"),
+    OTHER;
+
+    private static final String USER_AGENT_HEADER = "User-Agent";
+
+    private final List<String> userAgentNames;
+
+    DirectClient(String... userAgentNames) {
+        this.userAgentNames = List.of(userAgentNames);
+    }
+
+    public static DirectClient of(RestRequest request) {
+        return fromHeader(request.header(USER_AGENT_HEADER));
+    }
+
+    /**
+     * Maps a {@code User-Agent} value to its direct client. Only the name that starts the value is matched.
+     */
+    public static DirectClient fromHeader(@Nullable String header) {
+        if (header == null || header.isBlank()) {
+            return OTHER;
+        }
+        String userAgentName = userAgentNameOf(header);
+        for (DirectClient client : values()) {
+            if (client.userAgentNames.contains(userAgentName)) {
+                return client;
+            }
+        }
+        return OTHER;
+    }
+
+    private static String userAgentNameOf(String header) {
+        String normalized = header.strip().toLowerCase(Locale.ROOT);
+        int end = 0;
+        while (end < normalized.length() && normalized.charAt(end) != '/' && Character.isWhitespace(normalized.charAt(end)) == false) {
+            end++;
+        }
+        return normalized.substring(0, end);
+    }
+
+    @Override
+    public String toString() {
+        return name().toLowerCase(Locale.ROOT);
+    }
+}

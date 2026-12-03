@@ -163,7 +163,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
             return new FilesForSnapshot(List.of(), List.of());
         }
 
-        final Map<String, StoreFileMetadata> remainingFilesByName = new LinkedHashMap<>();
+        final Map<String, StoreFileMetadata> remainingFilesByName = new HashMap<>(fileNames.size());
         for (String fileName : fileNames) {
             final StoreFileMetadata currentFileMetadata = metadata.get(fileName);
             remainingFilesByName.put(fileName, currentFileMetadata);

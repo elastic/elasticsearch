@@ -1267,6 +1267,29 @@ result:double | step:datetime            | cluster:keyword
 1025.125      | 2024-05-10T00:20:00.000Z | prod
 ;
 
+// A filter comparison as an operand of a match still names its labels and no __name__, so a match on __name__ over it is
+// the one on cluster alone: the clusters whose tx is above 1000, at 00:20 only. Rows from Prometheus; max is the same
+// whether a prod pod with two regions is one series, as in this index, or two.
+match_on_metric_name_over_filter_comparison
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((max by (cluster) (last_over_time(network.eth0.tx[5m])) > 1000) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.054054      | 2024-05-10T00:20:00.000Z | prod
+1.3542        | 2024-05-10T00:20:00.000Z | qa
+1.232181      | 2024-05-10T00:20:00.000Z | staging
+;
+
 // The filter stays below the aggregate of the right operand alone: the left operand keeps every cluster.
 // Rows from Prometheus; max is the same whether a prod pod with two regions is one series, as in this index, or two.
 comparison_filtering_below_one_aggregate_of_arithmetic

@@ -861,6 +861,35 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(as(max.field(), ReferenceAttribute.class).sourceText(), equalTo("network.eth0.rx"));
     }
 
+    /**
+     * A filter comparison drops series after its own aggregate, so an operator over it cannot fold its operands into one
+     * aggregate: each operand keeps its filter and the two pair on their labels.
+     */
+    public void testFilterComparisonOperandsJoin() {
+        assumeTrue("comparisons below the top level require the label container functions", containerFunctions());
+        for (var query : Map.of(
+            "(sum by (cluster) (network.eth0.tx) > 1) + (sum by (cluster) (network.cost) > 2)",
+            2,
+            "sum by (cluster) (network.eth0.tx) + (sum by (cluster) (network.cost) > 2)",
+            1,
+            "sum by (cluster) (network.eth0.tx) + sum by (cluster) (network.cost > 2)",
+            1,
+            "count(network.eth0.tx > 1) / count(network.eth0.tx)",
+            1,
+            "(network.eth0.tx > 1) + network.eth0.tx",
+            1,
+            "abs(network.eth0.tx > 1) - max_over_time(network.eth0.tx[5m])",
+            1,
+            "(sum by (cluster) (network.eth0.tx) > 1) > bool (sum by (cluster) (network.cost) > 2)",
+            2
+        ).entrySet()) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query.getKey() + ")");
+            assertThat(query.getKey(), plan.collect(HashJoin.class), hasSize(1));
+            long filters = plan.collect(Filter.class).stream().mapToLong(f -> f.condition().collect(GreaterThan.class).size()).sum();
+            assertEquals(query.getKey(), (long) query.getValue(), filters);
+        }
+    }
+
     private static void assertInstantConstFolded(LogicalPlan plan, List<Long> expectedSteps) {
         Row row = plan.collect(Row.class).getFirst();
         assertThat(((Literal) row.fields().getLast().child()).value(), equalTo(expectedSteps));

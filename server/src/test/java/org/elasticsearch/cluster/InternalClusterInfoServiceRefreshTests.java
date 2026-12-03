@@ -17,6 +17,7 @@ import org.elasticsearch.action.admin.cluster.node.stats.NodeStats;
 import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsRequest;
 import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsRequestParameters;
 import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsResponse;
+import org.elasticsearch.action.admin.indices.stats.CommonStats;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsRequest;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.elasticsearch.action.admin.indices.stats.ShardStats;
@@ -26,6 +27,8 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ClusterAdminClient;
 import org.elasticsearch.client.internal.IndicesAdminClient;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -34,6 +37,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.monitor.jvm.JvmStats;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
@@ -619,6 +623,8 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             true
         ).build();
         try (RefreshTestContext context = RefreshTestContext.create(settings)) {
+            final ShardId shardId = new ShardId("index", "uuid", 0);
+            final long shardSizeInBytes = randomNonNegativeLong();
             final AtomicBoolean throwIndicesStats = new AtomicBoolean(true);
             final Client client = mock(Client.class);
             final AdminClient admin = mock(AdminClient.class);
@@ -634,7 +640,7 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
                 final ActionListener<IndicesStatsResponse> listener = invocation.getArgument(1);
                 final IndicesStatsResponse response = mock(IndicesStatsResponse.class);
                 when(response.getShardFailures()).thenReturn(List.of());
-                when(response.getShards()).thenReturn(new ShardStats[0]);
+                when(response.getShards()).thenReturn(new ShardStats[] { shardStats(shardId, shardSizeInBytes) });
                 listener.onResponse(response);
                 return null;
             }).when(indicesAdmin).stats(any(IndicesStatsRequest.class), any());
@@ -653,22 +659,16 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             );
 
             ClusterInfo clusterInfo = refresh(clusterInfoService);
-            assertThat(clusterInfo.getShardSize(new ShardId("index", "uuid", 0), true), equalTo(null));
+            assertThat(clusterInfo.getShardSize(shardId, true), equalTo(null));
 
             throwIndicesStats.set(false);
             final PlainActionFuture<ClusterInfo> future = new PlainActionFuture<>();
-            final Thread refreshThread = new Thread(() -> clusterInfoService.refreshAsync(future));
-            refreshThread.start();
-            try {
-                assertBusy(() -> {
-                    context.taskQueue().runAllRunnableTasks();
-                    assertTrue(future.isDone());
-                });
-                clusterInfo = future.actionGet(10, TimeUnit.SECONDS);
-            } finally {
-                refreshThread.join(10_000);
-            }
-            assertThat(clusterInfo.getShardSize(new ShardId("index", "uuid", 0), true), equalTo(null));
+            // refreshAsync returns before the indices-stats callback, which is queued on this task queue.
+            clusterInfoService.refreshAsync(future);
+            context.taskQueue().runAllRunnableTasks();
+            assertTrue(future.isDone());
+            clusterInfo = future.actionGet(10, TimeUnit.SECONDS);
+            assertThat(clusterInfo.getShardSize(shardId, true), equalTo(shardSizeInBytes));
             assertThat(clusterInfo.getMaxHeapSizePerNode().get("node-id"), equalTo(ByteSizeValue.ofBytes(1_000L)));
         }
     }
@@ -763,6 +763,23 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
                 }
             }
         };
+    }
+
+    private static ShardStats shardStats(ShardId shardId, long sizeInBytes) {
+        final CommonStats commonStats = new CommonStats();
+        commonStats.store = new StoreStats(sizeInBytes, sizeInBytes, StoreStats.UNKNOWN_RESERVED_BYTES);
+        return new ShardStats(
+            TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED),
+            commonStats,
+            null,
+            null,
+            null,
+            "/data",
+            "/data",
+            false,
+            false,
+            0L
+        );
     }
 
     private static NodeStats nodeStats(String nodeId, long heapMaxBytes) {

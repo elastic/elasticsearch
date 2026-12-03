@@ -21,9 +21,6 @@ To check for security updates, go to [Security announcements for the Elastic sta
 % *
 
 ## 9.5.7 [elasticsearch-9.5.7-release-notes]
-```{applies_to}
-stack: ga 9.5.7
-```
 
 ### Highlights [elasticsearch-9.5.7-highlights]
 
@@ -165,9 +162,6 @@ Vector Search:
 
 
 ## 9.4.10 [elasticsearch-9.4.10-release-notes]
-```{applies_to}
-stack: ga 9.4.10
-```
 
 ### Highlights [elasticsearch-9.4.10-highlights]
 

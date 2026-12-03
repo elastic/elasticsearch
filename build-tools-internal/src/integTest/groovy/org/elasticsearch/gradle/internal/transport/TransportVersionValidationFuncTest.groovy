@@ -9,7 +9,8 @@
 
 package org.elasticsearch.gradle.internal.transport
 
-
+import org.gradle.testkit.runner.BuildResult
+import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
 
 class TransportVersionValidationFuncTest extends AbstractTransportVersionFuncTest {
@@ -439,5 +440,305 @@ class TransportVersionValidationFuncTest extends AbstractTransportVersionFuncTes
 
         then:
         result.task(":myserver:validateTransportVersionResources").outcome == TaskOutcome.SUCCESS
+    }
+
+    // The tests below cover changes which sync main into a long-lived branch, where the merge-base with the target branch and the
+    // merge-base with main have diverged, so both are used as the base of the change.
+
+    static final String TWO_BASE_LOG = "using main merge-base as second transport version base"
+    static final String ADDED_WITHOUT_UPPER_BOUND = "was added but no corresponding upper bounds file was changed"
+
+    GradleRunner validateRunner(String target, Object... additionalArgs) {
+        List<Object> args = [":myserver:validateTransportVersionResources", "--info"]
+        args.addAll(additionalArgs)
+        return gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", target), args.toArray())
+    }
+
+    void assertValidateSucceeded(BuildResult result) {
+        assert result.task(":myserver:validateTransportVersionResources").outcome == TaskOutcome.SUCCESS
+    }
+
+    void assertTwoBaseMode(BuildResult result) {
+        assertOutputContains(result.output, TWO_BASE_LOG)
+    }
+
+    void assertSingleBaseMode(BuildResult result) {
+        assertOutputMissing(result.output, TWO_BASE_LOG)
+    }
+
+    def "a pull request into main uses a single base"() {
+        given:
+        referableAndReferencedTransportVersion("some_new_tv", "8124000")
+
+        when:
+        def result = validateRunner("main").buildAndFail()
+
+        then:
+        assertValidateResourcesFailure(result, ADDED_WITHOUT_UPPER_BOUND)
+        assertSingleBaseMode(result)
+    }
+
+    def "merging main into a diverged branch ignores definitions which came from main"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertTwoBaseMode(result)
+    }
+
+    def "merging main into a diverged branch fails when the base ref is overridden"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+
+        when:
+        def result = validateRunner("lucene_snapshot", "-Porg.elasticsearch.transport.baseRef=lucene_snapshot").buildAndFail()
+
+        then:
+        assertValidateResourcesFailure(result, ADDED_WITHOUT_UPPER_BOUND)
+        assertSingleBaseMode(result)
+    }
+
+    def "a definition added by the diverged branch itself must have an upper bound"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        referableAndReferencedTransportVersion("branch_own", "8126000")
+
+        when:
+        def result = validateRunner("lucene_snapshot").buildAndFail()
+
+        then:
+        assertValidateResourcesFailure(result, "Transport version definition file " +
+            "[myserver/src/main/resources/transport/definitions/referable/branch_own.csv] " + ADDED_WITHOUT_UPPER_BOUND)
+        assertTwoBaseMode(result)
+    }
+
+    def "a definition added by the diverged branch itself is valid with an upper bound"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        referableAndReferencedTransportVersion("branch_own", "8126000")
+        transportVersionUpperBound("9.2", "branch_own", "8126000")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertTwoBaseMode(result)
+    }
+
+    def "content of definitions from main is compared to main's version"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        referableTransportVersion("new_a", "8124500")
+
+        when:
+        def result = validateRunner("lucene_snapshot").buildAndFail()
+
+        then:
+        assertValidateResourcesFailure(result, "Transport version definition file " +
+            "[myserver/src/main/resources/transport/definitions/referable/new_a.csv] has modified primary id from 8124000 to 8124500")
+        assertTwoBaseMode(result)
+    }
+
+    def "a branch whose tip already contains main uses a single base"() {
+        given:
+        execute("git checkout -b lucene_snapshot main")
+        file("lucene.txt").text = "lucene"
+        commitAll("lucene-only")
+        execute("git checkout main")
+        referableAndReferencedTransportVersion("new_a", "8124000")
+        transportVersionUpperBound("9.2", "new_a", "8124000")
+        commitAll("main-definitions")
+        execute("git checkout lucene_snapshot")
+        execute("git merge --no-edit main")
+        execute("git checkout -b test-pr")
+        referableAndReferencedTransportVersion("some_new_tv", "8125000")
+
+        when:
+        def result = validateRunner("lucene_snapshot").buildAndFail()
+
+        then:
+        assertValidateResourcesFailure(result, ADDED_WITHOUT_UPPER_BOUND)
+        assertSingleBaseMode(result)
+    }
+
+    def "a backport cannot revert an id shipped on the release branch"() {
+        given:
+        execute("git checkout -b 9.1")
+        referableTransportVersion("existing_92", "8123000,8012001,8000001")
+        transportVersionUpperBound("9.0", "existing_92", "8000001")
+        commitAll("release-patch")
+        execute("git checkout -b test_9.1")
+        // revert to the content at the fork point with main
+        referableTransportVersion("existing_92", "8123000,8012001")
+        transportVersionUpperBound("9.0", "initial_9.0.0", "8000000")
+
+        when:
+        def result = validateRunner("9.1").buildAndFail()
+
+        then:
+        assertValidateResourcesFailure(result, "Transport version definition file " +
+            "[myserver/src/main/resources/transport/definitions/referable/existing_92.csv] has removed id 8000001")
+        assertSingleBaseMode(result)
+    }
+
+    def "a release branch pull request based on main uses a single base"() {
+        given:
+        execute("git checkout -b 9.1 main")
+        execute("git checkout main")
+        referableAndReferencedTransportVersion("new_a", "8124000")
+        transportVersionUpperBound("9.2", "new_a", "8124000")
+        commitAll("main-definitions")
+        execute("git checkout -b test_9.1")
+
+        when:
+        def result = validateRunner("9.1").build()
+
+        then:
+        // main's new definition is a change relative to the release branch, as it was before using a second base. It is valid
+        // since main's upper bound change is also relative to the release branch. What matters is that main is not used as a base.
+        assertValidateSucceeded(result)
+        assertSingleBaseMode(result)
+    }
+
+    def "reverting a branch only change to main's version is accepted in two base mode"() {
+        given:
+        execute("git checkout -b lucene_snapshot main")
+        referableTransportVersion("existing_92", "8123000,8012001,8000001")
+        transportVersionUpperBound("9.0", "existing_92", "8000001")
+        commitAll("lucene-only")
+        execute("git checkout main")
+        referableAndReferencedTransportVersion("new_a", "8124000")
+        transportVersionUpperBound("9.2", "new_a", "8124000")
+        commitAll("main-definitions")
+        execute("git checkout -b test-sync lucene_snapshot")
+        execute("git merge --no-edit main")
+
+        // This pins limitation 5 of the comment on TransportVersionResourcesService#getChangeSet: matching main's version again is
+        // accepted in two base mode, even though it removes an id from the point of view of the target branch.
+        referableTransportVersion("existing_92", "8123000,8012001")
+        transportVersionUpperBound("9.0", "initial_9.0.0", "8000000")
+        commitAll("revert-to-main")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertTwoBaseMode(result)
+    }
+
+    def "re-adding a file deleted on the branch with main's content is accepted in two base mode"() {
+        given:
+        execute("git checkout -b lucene_snapshot main")
+        execute("git rm myserver/src/main/resources/transport/definitions/referable/existing_91.csv")
+        execute("git rm myserver/src/main/java/org/elasticsearch/TestExisting_91.java")
+        commitAll("lucene-only")
+        execute("git checkout main")
+        referableAndReferencedTransportVersion("new_a", "8124000")
+        transportVersionUpperBound("9.2", "new_a", "8124000")
+        commitAll("main-definitions")
+        execute("git checkout -b test-sync lucene_snapshot")
+        execute("git merge --no-edit main")
+
+        // This pins limitation 5 of the comment on TransportVersionResourcesService#getChangeSet: matching main's version again is
+        // accepted in two base mode, even though the definition looks new from the point of view of the target branch.
+        referableAndReferencedTransportVersion("existing_91", "8012000")
+        commitAll("re-add-from-main")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertTwoBaseMode(result)
+    }
+
+    def "a second base which cannot be computed fails"() {
+        given:
+        execute("git checkout -b lucene_snapshot main")
+        file("lucene.txt").text = "lucene"
+        commitAll("lucene-only")
+        execute("git checkout -b test-pr")
+        referableAndReferencedTransportVersion("some_new_tv", "8124000")
+        // without main there is no merge-base with main
+        execute("git branch -m main renamed_main")
+
+        when:
+        def result = validateRunner("lucene_snapshot").buildAndFail()
+
+        then:
+        assertOutputContains(result.output, "git command failed")
+        assertOutputContains(result.output, "merge-base main HEAD")
+    }
+
+    def "a second base without an available tree fails"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        // remove the root tree of the main merge-base, as would be missing in a shallow clone
+        String tree = execute("git rev-parse main^{tree}").strip()
+        assert new File(testProjectDir.root, ".git/objects/${tree.substring(0, 2)}/${tree.substring(2)}").delete()
+
+        when:
+        def result = validateRunner("lucene_snapshot").buildAndFail()
+
+        then:
+        assertOutputContains(result.output, "git command failed")
+        assertOutputContains(result.output, "cat-file -e")
+    }
+
+    def "the diff against the second base is split into chunks"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+
+        when:
+        // the sync changes 3 resources, so they can't all fit in one diff command
+        def result = validateRunner("lucene_snapshot", "-Porg.elasticsearch.transport.diffChunkSize=2").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertTwoBaseMode(result)
+    }
+
+    def "merging a branch which is not main uses a single base"() {
+        given:
+        setupInProgressMerge("lucene_snapshot")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertSingleBaseMode(result)
+    }
+
+    def "cherry picking from a branch which is not main uses a single base"() {
+        given:
+        setupInProgressCherryPick("lucene_snapshot")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertSingleBaseMode(result)
+    }
+
+    def "an untracked definition with the content from main is not considered added"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        // the file stays in the working tree, but git no longer knows about it
+        execute("git rm --cached myserver/src/main/resources/transport/definitions/referable/new_a.csv")
+
+        when:
+        def result = validateRunner("lucene_snapshot").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertTwoBaseMode(result)
     }
 }

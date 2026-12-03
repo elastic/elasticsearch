@@ -31,8 +31,11 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class SnapshotsServiceIT extends AbstractSnapshotIntegTestCase {
 
@@ -246,6 +249,29 @@ public class SnapshotsServiceIT extends AbstractSnapshotIntegTestCase {
                     + "*}]]"
             )
         );
+    }
+
+    /**
+     * A {@link CreateSnapshotRequest} may be sent to the master more than once, for instance when the master fails over and the
+     * request is retried. If the first attempt completes and the snapshot is deleted before the retry runs, the retry must not
+     * reuse the UUID of the deleted snapshot, otherwise the cleanup after the deletion may remove the new snapshot's blobs.
+     */
+    public void testRetriedCreateSnapshotRequestDoesNotReuseUuid() {
+        final var repositoryName = randomIdentifier();
+        createRepository(repositoryName, "fs");
+        createIndexWithRandomDocs(randomIdentifier(), randomIntBetween(1, 5));
+
+        final var snapshotName = randomIdentifier();
+        final var request = new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, repositoryName, snapshotName).waitForCompletion(true);
+
+        final var firstSnapshotId = safeGet(clusterAdmin().createSnapshot(request)).getSnapshotInfo().snapshotId();
+        assertAcked(startDeleteSnapshot(repositoryName, snapshotName).actionGet());
+
+        // send the very same request again, as a retry would
+        final var secondSnapshotId = safeGet(clusterAdmin().createSnapshot(request)).getSnapshotInfo().snapshotId();
+
+        assertThat(secondSnapshotId.getName(), equalTo(firstSnapshotId.getName()));
+        assertThat(secondSnapshotId.getUUID(), not(equalTo(firstSnapshotId.getUUID())));
     }
 
     public void testEncryptedDataRejectedWithoutTransformer() {

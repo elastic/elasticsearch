@@ -11,18 +11,10 @@ package org.elasticsearch.benchmark.index.codec.columnar;
 
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReader;
-import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.ConstantScoreScorerSupplier;
-import org.apache.lucene.search.ConstantScoreWeight;
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.QueryVisitor;
-import org.apache.lucene.search.ScoreMode;
-import org.apache.lucene.search.ScorerSupplier;
-import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.util.BytesRef;
@@ -53,7 +45,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -177,7 +168,7 @@ public class ColumnarBlockPredicateCacheBenchmark {
         };
         query = leader == Leader.NONE
             ? filter
-            : new BooleanQuery.Builder().add(new LeaderQuery(from(), to(), step()), BooleanClause.Occur.MUST)
+            : new BooleanQuery.Builder().add(new SteppedLeaderQuery(from(), to(), step()), BooleanClause.Occur.MUST)
                 .add(filter, BooleanClause.Occur.FILTER)
                 .build();
         final LeafReader leaf = reader.leaves().get(0).reader();
@@ -267,87 +258,6 @@ public class ColumnarBlockPredicateCacheBenchmark {
             }
         }
         return hot;
-    }
-
-    /**
-     * Documents in {@code [from, to)} that are a whole number of {@code step}s from {@code from}, found for nothing, so
-     * that what leads the query costs next to nothing and the filter behind it is what is measured.
-     */
-    private static final class LeaderQuery extends Query {
-        private final int from;
-        private final int to;
-        private final int step;
-
-        LeaderQuery(int from, int to, int step) {
-            this.from = from;
-            this.to = to;
-            this.step = step;
-        }
-
-        @Override
-        public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
-            return new ConstantScoreWeight(this, boost) {
-                @Override
-                public ScorerSupplier scorerSupplier(LeafReaderContext context) {
-                    final int end = Math.min(to, context.reader().maxDoc());
-                    final DocIdSetIterator iterator = new DocIdSetIterator() {
-                        private int doc = -1;
-
-                        @Override
-                        public int docID() {
-                            return doc;
-                        }
-
-                        @Override
-                        public int nextDoc() {
-                            return advance(doc + 1);
-                        }
-
-                        @Override
-                        public int advance(int target) {
-                            // In long, since asked to advance to NO_MORE_DOCS a step count times the step overflows an int.
-                            final long at = Math.max(target, from);
-                            final long next = from + ((at - from + step - 1) / step) * step;
-                            return doc = next >= end ? NO_MORE_DOCS : (int) next;
-                        }
-
-                        @Override
-                        public long cost() {
-                            return Math.max(0, (end - from) / step);
-                        }
-                    };
-                    return ConstantScoreScorerSupplier.fromIterator(iterator, score(), scoreMode, context.reader().maxDoc());
-                }
-
-                @Override
-                public boolean isCacheable(LeafReaderContext ctx) {
-                    return false;
-                }
-            };
-        }
-
-        @Override
-        public void visit(QueryVisitor visitor) {
-            visitor.visitLeaf(this);
-        }
-
-        @Override
-        public String toString(String field) {
-            return "leader[" + from + "," + to + ")/" + step;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return sameClassAs(other)
-                && from == ((LeaderQuery) other).from
-                && to == ((LeaderQuery) other).to
-                && step == ((LeaderQuery) other).step;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(classHash(), from, to, step);
-        }
     }
 
     /** A query that has never been run against this segment: the cache is emptied first, and the query fills it. */

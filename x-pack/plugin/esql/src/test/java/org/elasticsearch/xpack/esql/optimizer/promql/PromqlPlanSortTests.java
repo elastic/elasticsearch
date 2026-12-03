@@ -68,10 +68,6 @@ public class PromqlPlanSortTests extends AbstractPromqlPlanOptimizerTests {
             "100 < sort_desc(network.bytes_in)",
             "sort(network.bytes_in) > network.cost"
         )) {
-            if ((query.startsWith("100 <") || query.endsWith("network.cost")) && containerFunctions() == false) {
-                // a scalar on the left, or two vectors, compare only with the label container functions
-                continue;
-            }
             assertEquals(query, 1, planInstant(query).collect(OrderBy.class).size());
         }
     }

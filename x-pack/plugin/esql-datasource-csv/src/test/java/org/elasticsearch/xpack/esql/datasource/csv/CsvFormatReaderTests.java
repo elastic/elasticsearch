@@ -994,7 +994,18 @@ public class CsvFormatReaderTests extends ESTestCase {
         FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(5).build();
 
         // Probe with no limit: the peak while reading, and the bytes held by the delivered page's blocks.
-        LabelTrackingBreaker probe = new LabelTrackingBreaker();
+        // The peak is read when the first block is allocated, so it is the scratch alone: a probe that kept the chunk's slack
+        // (no trimScratchSlack) would otherwise raise the limit for the second run by the very bytes the test is about.
+        long[] scratchPeakBeforeBlocks = { -1 };
+        LabelTrackingBreaker probe = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (scratchPeakBeforeBlocks[0] < 0 && "csv_batch_rows".equals(label) == false) {
+                    scratchPeakBeforeBlocks[0] = peakUsed.get();
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
         long[] blocksBytes = new long[1];
         CsvFormatReader probeReader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(probe).build())
             .withDirectBlockEnabled(false);
@@ -1006,8 +1017,9 @@ public class CsvFormatReaderTests extends ESTestCase {
             }
         }
         assertThat(blocksBytes[0], Matchers.greaterThan(0L));
+        assertThat(scratchPeakBeforeBlocks[0], Matchers.greaterThan(0L));
         // Reading reserves one 32 KiB chunk; the limit leaves room for the blocks only if that chunk's slack is returned.
-        long limit = probe.peakUsed.get() + blocksBytes[0] / 2;
+        long limit = scratchPeakBeforeBlocks[0] + blocksBytes[0] / 2;
 
         LabelTrackingBreaker limited = new LabelTrackingBreaker() {
             @Override
@@ -1063,7 +1075,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     private static class LabelTrackingBreaker extends NoopCircuitBreaker {
         private final AtomicLong used = new AtomicLong();
         private final Set<String> labels = ConcurrentHashMap.newKeySet();
-        private final AtomicLong peakUsed = new AtomicLong();
+        final AtomicLong peakUsed = new AtomicLong();
         private final Map<String, Long> chargeCount = new ConcurrentHashMap<>();
 
         LabelTrackingBreaker() {

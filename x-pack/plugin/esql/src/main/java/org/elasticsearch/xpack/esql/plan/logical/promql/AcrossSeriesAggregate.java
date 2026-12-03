@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDef
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry.PromqlContext;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.util.HashSet;
 import java.util.List;
@@ -131,7 +132,9 @@ public sealed class AcrossSeriesAggregate extends PromqlFunctionCall permits Cou
         if (grouping == Grouping.WITHOUT) {
             List<Attribute> childOutput = child().output();
             if (childOutput.stream().noneMatch(a -> MetadataAttribute.isTimeSeriesAttributeName(a.name()))) {
+                // Like every aggregation, a without drops the metric name.
                 Set<String> excluded = new HashSet<>();
+                excluded.add(LabelMatcher.NAME);
                 for (Attribute label : groupings) {
                     excluded.add(labelKey(label));
                 }
@@ -182,6 +185,9 @@ public sealed class AcrossSeriesAggregate extends PromqlFunctionCall permits Cou
     @Override
     public IntermediateResult translate(TranslationContext context) {
         List<String> keys = TranslationContext.mapFinite(groupings());
+        if (grouping() == WITHOUT) {
+            keys = context.withoutLabels(keys, child());
+        }
         TranslationSchema childRequired = switch (grouping()) {
             case BY -> finite(keys);
             // without () keeps the child's label set; without (K) declares its own and widens every pending one by K

@@ -167,6 +167,67 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * Resolving a union type replaces the conversion with per-type conversions, so its other arguments, like the options of
+     * {@code TO_IP}, are validated instead of being dropped.
+     */
+    public void testUnionTypeConversionValidatesOtherArguments() {
+        EsField ipOrKeyword = new InvalidMappedField("ip_or_keyword", Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")));
+        TestAnalyzer analyzer = analyzer().addIndex(
+            "test*",
+            IndexResolution.valid(EsIndexGenerator.esIndex("test*", Map.of("ip_or_keyword", ipOrKeyword)))
+        ).stripErrorPrefix(true);
+
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword, {\"unknown\": \"x\"})",
+            containsString("Invalid option [unknown] in [to_ip(ip_or_keyword, {\"unknown\": \"x\"})], expected one of [leading_zeros]")
+        );
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword, {\"leading_zeros\": \"bad\"})",
+            containsString("Illegal leading_zeros [bad]")
+        );
+        analyzer.query("from test* | eval x = to_ip(ip_or_keyword, {\"leading_zeros\": \"octal\"})");
+    }
+
+    /**
+     * The options of a {@code TO_IP} over another conversion of a union type, like {@code ip_or_keyword::keyword}, are kept and
+     * validated, instead of being dropped when the inner conversion is resolved.
+     */
+    public void testUnionTypeConversionOfConversionValidatesOtherArguments() {
+        EsField ipOrKeyword = new InvalidMappedField("ip_or_keyword", Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")));
+        TestAnalyzer analyzer = analyzer().addIndex(
+            "test*",
+            IndexResolution.valid(EsIndexGenerator.esIndex("test*", Map.of("ip_or_keyword", ipOrKeyword)))
+        ).stripErrorPrefix(true);
+
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword::keyword, {\"unknown\": \"x\"})",
+            containsString(
+                "Invalid option [unknown] in [to_ip(ip_or_keyword::keyword, {\"unknown\": \"x\"})], expected one of [leading_zeros]"
+            )
+        );
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword::keyword, {\"leading_zeros\": \"bad\"})",
+            containsString("Illegal leading_zeros [bad]")
+        );
+        analyzer.query("from test* | eval x = to_ip(ip_or_keyword::keyword, {\"leading_zeros\": \"octal\"})");
+    }
+
+    /**
+     * An argument of a conversion of a union type that doesn't resolve, like an unknown column as the base, is reported as such,
+     * instead of a generic error on the field.
+     */
+    public void testUnionTypeConversionWithUnknownColumnInOtherArguments() {
+        EsField keywordOrText = new InvalidMappedField("hex", Map.of("keyword", Set.of("test1"), "text", Set.of("test2")));
+        TestAnalyzer analyzer = analyzer().addIndex(
+            "test*",
+            IndexResolution.valid(EsIndexGenerator.esIndex("test*", Map.of("hex", keywordOrText)))
+        ).stripErrorPrefix(true);
+
+        analyzer.error("from test* | eval x = to_long(hex, typo)", containsString("Unknown column [typo]"));
+        analyzer.error("from test* | eval x = to_integer(hex, typo)", containsString("Unknown column [typo]"));
+    }
+
     public void testUnsupportedAndMultiTypedFields() {
         final String unsupported = "unsupported";
         final String multiTyped = "multi_typed";
@@ -864,6 +925,14 @@ public class VerifierTests extends AnalyzerTestCase {
 
     }
 
+    // A grouping that a later one of the same name shadows is still verified, before the aggregate drops it (#165753).
+    public void testShadowedGroupingIsStillVerified() {
+        String typeError = "first argument of [gender + 1] must be [date_nanos, datetime, numeric or dense_vector], "
+            + "found value [gender] type [keyword]";
+        defaultAnalyzer().error("from test | stats y = count(x) by x = gender + 1, x = emp_no", containsString(typeError));
+        defaultAnalyzer().error("from test | stats y = count(x) by x = emp_no, x = gender + 1", containsString(typeError));
+    }
+
     public void testAggsIgnoreCanonicalGrouping() {
         // the grouping column should appear verbatim - ignore canonical representation as they complicate things significantly
         // for no real benefit (1+languages != languages + 1)
@@ -934,20 +1003,29 @@ public class VerifierTests extends AnalyzerTestCase {
             .stripErrorPrefix(true)
             .error(
                 "FROM k8s | LIMIT 1 BY network.eth0.tx",
-                equalTo("1:23: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+                equalTo(
+                    "1:23: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("exp_histo_sample", "exp_histo_sample-mappings.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM exp_histo_sample | LIMIT 1 BY responseTime",
-                equalTo("1:36: cannot group by on [exponential_histogram] type for grouping [responseTime]")
+                equalTo(
+                    "1:36: cannot group by on [exponential_histogram] type for grouping [responseTime]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("decades", "mapping-decades.json")
             .stripErrorPrefix(true)
-            .error("FROM decades | LIMIT 1 BY date_range", equalTo("1:27: cannot group by on [date_range] type for grouping [date_range]"));
+            .error(
+                "FROM decades | LIMIT 1 BY date_range",
+                equalTo("1:27: cannot group by on [date_range] type for grouping [date_range]; use a groupable type or drop it")
+            );
         tsdb().error(
             "FROM test | LIMIT 1 BY network.bytes_in",
-            equalTo("1:24: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:24: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
     }
 
@@ -956,19 +1034,25 @@ public class VerifierTests extends AnalyzerTestCase {
             .stripErrorPrefix(true)
             .error(
                 "FROM k8s | STATS count(*) BY network.eth0.tx",
-                equalTo("1:30: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+                equalTo(
+                    "1:30: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("exp_histo_sample", "exp_histo_sample-mappings.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM exp_histo_sample | STATS count(*) BY responseTime",
-                equalTo("1:43: cannot group by on [exponential_histogram] type for grouping [responseTime]")
+                equalTo(
+                    "1:43: cannot group by on [exponential_histogram] type for grouping [responseTime]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("decades", "mapping-decades.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM decades | STATS count(*) BY date_range",
-                equalTo("1:34: cannot group by on [date_range] type for grouping [date_range]")
+                equalTo("1:34: cannot group by on [date_range] type for grouping [date_range]; use a groupable type or drop it")
             );
         analyzer().addIndex("test", "mapping-all-types.json")
             .stripErrorPrefix(true)
@@ -1468,13 +1552,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:31: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:31: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:31: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:31: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1492,13 +1576,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | LIMIT 1 BY 1 " + unit,
-                equalTo("1:24: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:24: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | LIMIT 1 BY 1 " + unit,
-                equalTo("1:24: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:24: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1508,13 +1592,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | INLINE STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:38: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:38: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | INLINE STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:38: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:38: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1766,12 +1850,11 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testGroupByCounter() {
         tsdb().error(
             "FROM test | STATS count(*) BY network.bytes_in",
-            equalTo("1:31: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:31: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
-
         tsdb().error(
             "FROM test | STATS present(name) BY network.bytes_in",
-            equalTo("1:36: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:36: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
     }
 
@@ -5484,13 +5567,13 @@ public class VerifierTests extends AnalyzerTestCase {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         k8sDownsampled().error(
             "FROM k8s | KEEP network.eth0.tx | DEDUP",
-            containsString("cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+            containsString("cannot dedup on [aggregate_metric_double] type for column [network.eth0.tx]; use a groupable type or drop it")
         );
     }
 
     public void testDedupRejectsAggregateMetricDoubleWhenInSchema() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot group by on [aggregate_metric_double] type for grouping"));
+        k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot dedup on [aggregate_metric_double] type for column"));
     }
 
     private void checkVectorFunctionsNullArgs(String functionInvocation) throws Exception {

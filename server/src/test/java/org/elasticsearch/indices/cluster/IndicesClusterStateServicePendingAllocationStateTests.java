@@ -438,7 +438,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
 
     public void testClosedShardConcludesAttemptWithoutNotifyingMaster() {
         // IndicesService closes the shard without clearing the InFlight ticket, and then a delayed recovery failure
-        // arrives. Same outcome as ABORT: AttemptConcluded, no master notify.
+        // arrives, expect same outcome as ABORT
         ShardRouting shardRouting = applyInitializingPrimary();
         MockIndexShard shard = indicesService.getShardOrNull(shardRouting.shardId());
         assertNotNull(shard);

@@ -79,8 +79,11 @@ class MinBytesRefAggregator {
         BytesRefVector values
     ) {
         return new GroupingAggregatorFunction.AddInput() {
-            private final BytesRef scratch = new BytesRef();
-            private final BytesRef best = new BytesRef();
+            // A value that straddles pages is copied into the buffer of the BytesRef it is read into, and a large one reuses that
+            // buffer on the next read. So the best value so far needs a BytesRef of its own, swapped with the one being read into
+            // when a better value is found, rather than being a view of a scratch that the next read would overwrite.
+            private BytesRef best = new BytesRef();
+            private BytesRef candidate = new BytesRef();
 
             @Override
             public void add(int positionOffset, IntArrayBlock groupIds) {
@@ -102,17 +105,14 @@ class MinBytesRefAggregator {
                 for (int run = 0; run < runs.runCount(); run++) {
                     int start = positionOffset + runs.start(run);
                     int end = positionOffset + runs.end(run);
-                    // best and the values only point into the page, so nothing is copied until a value reaches the state
-                    BytesRef first = values.getBytesRef(start, scratch);
-                    best.bytes = first.bytes;
-                    best.offset = first.offset;
-                    best.length = first.length;
+                    // The values only point into the page where they can, so nothing is copied until one reaches the state
+                    values.getBytesRef(start, best);
                     for (int p = start + 1; p < end; p++) {
-                        BytesRef v = values.getBytesRef(p, scratch);
+                        BytesRef v = values.getBytesRef(p, candidate);
                         if (isBetter(v, best)) {
-                            best.bytes = v.bytes;
-                            best.offset = v.offset;
-                            best.length = v.length;
+                            BytesRef swap = best;
+                            best = candidate;
+                            candidate = swap;
                         }
                     }
                     state.add(runs.groupId(run), best);

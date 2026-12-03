@@ -11,6 +11,7 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.aggregation.GroupRuns;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.data.Block;
@@ -437,6 +438,30 @@ public class BlockHashRunsTests extends ComputeTestCase {
             ids[i] = seenKeys.computeIfAbsent(keys[i], k -> seenKeys.size() + 1);
         }
         return ids;
+    }
+
+    /**
+     * A key that straddles pages of the vector is copied out of them, and a large one is copied into a buffer that the next read
+     * reuses. Keys that differ only in their last byte, and are longer than a page, so they always straddle, must still be told apart.
+     */
+    public void testLargeKeysThatStraddlePagesAreComparedByContent() {
+        assumeTrue("only the bytes hash copies keys out of pages", keyType == ElementType.BYTES_REF);
+        int[] keys = { 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 3, 3 };
+        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(keys.length)) {
+            for (int key : keys) {
+                byte[] bytes = new byte[PageCacheRecycler.PAGE_SIZE_IN_BYTES * 3 / 2];
+                Arrays.fill(bytes, (byte) 'a');
+                bytes[bytes.length - 1] = (byte) ('a' + key);
+                builder.appendBytesRef(new BytesRef(bytes));
+            }
+            try (BytesRefBlock block = builder.build().asBlock(); BlockHash hash = newHash()) {
+                RecordingAddInput recorder = new RecordingAddInput();
+                hash.add(new Page(block), recorder);
+                Seen seen = recorder.seen();
+                assertThat(seen.how, equalTo("runs"));
+                assertRuns(seen, new int[][] { { 0, 4, 1 }, { 4, 8, 2 }, { 8, 12, 1 }, { 12, 16, 3 } });
+            }
+        }
     }
 
     public void testToStringSaysWhichPathWasTaken() {

@@ -249,21 +249,18 @@ $if(runs)$
         runs.reset();
         int positions = vector.getPositionCount();
 $if(BytesRef)$
-        // Both scratches only point into the vector, so comparing a key with the previous one copies nothing.
+        // A key that straddles pages is copied into the buffer of the BytesRef it is read into, and a large one reuses that buffer
+        // on the next read. So the previous key keeps its own BytesRef, and the two swap places when a run ends, rather than
+        // the previous key being a view of a scratch that the next read would overwrite.
         BytesRef scratch = new BytesRef();
-        BytesRef prev = new BytesRef();
-        {
-            BytesRef first = vector.getBytesRef(0, scratch);
-            prev.bytes = first.bytes;
-            prev.offset = first.offset;
-            prev.length = first.length;
-        }
+        BytesRef prev = vector.getBytesRef(0, new BytesRef());
+        BytesRef next = new BytesRef();
 $else$
         $type$ prev = vector.get$Type$(0);
 $endif$
         for (int i = 1; i < positions; i++) {
 $if(BytesRef)$
-            BytesRef v = vector.getBytesRef(i, scratch);
+            BytesRef v = vector.getBytesRef(i, next);
             if (sameBytes(v, prev) == false) {
 $else$
             $type$ v = vector.get$Type$(i);
@@ -281,9 +278,9 @@ $endif$
                     return;
                 }
 $if(BytesRef)$
-                prev.bytes = v.bytes;
-                prev.offset = v.offset;
-                prev.length = v.length;
+                BytesRef swap = prev;
+                prev = next;
+                next = swap;
 $else$
                 prev = v;
 $endif$

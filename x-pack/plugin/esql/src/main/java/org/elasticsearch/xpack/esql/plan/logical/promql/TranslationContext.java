@@ -202,11 +202,12 @@ public record TranslationContext(
     }
 
     /**
-     * Whether results drop the metric name as Prometheus does: only a source storing it as a dimension holds one to drop,
-     * and only with the label container functions, as an {@code or} matches its branches on the labels without it.
+     * Whether results drop the metric name as Prometheus does: only a source storing it as a dimension holds one to drop, or
+     * the series of a query whose relabel writes one, and only with the label container functions, as an {@code or} matches
+     * its branches on the labels without it.
      */
     public boolean dropsMetricName() {
-        return cmd.storesMetricName() && enableTsMetaFunctions();
+        return (cmd.storesMetricName() || cmd.writesMetricName()) && enableTsMetaFunctions();
     }
 
     /** Translate an independent child without changing the enclosing branch's timing or aggregation state. */
@@ -817,9 +818,10 @@ public record TranslationContext(
 
     /**
      * The column carrying {@code label} in {@code input}, or null when the table lacks it. A node dropping the metric name
-     * leaves {@code __name__} in the plan below - the relation still holds it - but not in its schema; it reads as absent.
+     * leaves {@code __name__} in the plan below - the relation still holds it, or the column of a relabel that wrote one -
+     * but not in its schema; it reads as absent.
      */
-    private Attribute carrier(IntermediateResult input, String label) {
+    public Attribute carrier(IntermediateResult input, String label) {
         if (LabelMatcher.NAME.equals(label) && enableTsMetaFunctions() && input.schema().holds(label) == false) {
             return null;
         }

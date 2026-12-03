@@ -348,10 +348,11 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
     /**
      * The value of a source label as a non-null string: {@code COALESCE(ToString(label), "")}, or {@code ""} if the
      * table does not carry the label. The lookup reads the table's plan, so it sees stored labels only: a destination an
-     * enclosing {@code by(dst)} requires is a name in the schema, never a column here, and cannot resolve to itself.
+     * enclosing {@code by(dst)} requires is a name in the schema, never a column here, and cannot resolve to itself. A
+     * metric name a node below dropped reads as absent, whether the source stores it or a relabel below wrote it.
      */
     private Expression sourceLabelValue(TranslationContext context, Source source, IntermediateResult table, String labelName) {
-        Attribute label = table.label(labelName);
+        Attribute label = context.carrier(table, labelName);
         if (label == null) {
             return Literal.keyword(source, "");
         }

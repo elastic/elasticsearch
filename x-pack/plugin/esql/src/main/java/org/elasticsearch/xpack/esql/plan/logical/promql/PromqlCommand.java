@@ -1242,6 +1242,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && LabelMatcher.NAME.equals(PromqlLabels.labelName(f)));
     }
 
+    /** Whether a relabel of the query writes a metric name, which its series then hold like one the source stores. */
+    public boolean writesMetricName() {
+        return promqlPlan().anyMatch(
+            node -> node instanceof MetadataManipulationFunction relabel
+                && LabelMatcher.NAME.equals(PromqlLabels.labelName(relabel.destination()))
+        );
+    }
+
     private static Set<String> metricNames(LogicalPlan plan) {
         Set<String> names = new HashSet<>();
         for (Selector selector : plan.collect(Selector.class)) {

@@ -376,8 +376,9 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
     record PartSearch(boolean searchesQueryVector, IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
 
     /**
-     * Works out the search of a leaf's parts, once. The plan and each part build their own accepted docs, on their own thread:
-     * Lucene's test readers check that live docs are read by the thread that acquired them. Only called when
+     * Works out the search of a leaf's parts, once. A filter is read once, by the plan, and the parts reuse its accepted docs,
+     * of which they only read what the plan has already computed. Without a filter, the plan and each part build their own, on
+     * their own thread: Lucene's test readers check that live docs are read by the thread that acquired them. Only called when
      * {@link #canSplitLeaves()}, for a leaf with posting lists ({@link #postingListsReader}).
      */
     PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {

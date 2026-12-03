@@ -9,10 +9,12 @@
 package org.elasticsearch.search.vectors;
 
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
 
@@ -114,6 +116,7 @@ public class IVFKnnByteSlicedVectorQuery extends IVFKnnByteVectorQuery {
     PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         final byte[] leafQuery = segmentQuery(ctx, usePrecondition);
         final IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
+        final SetOnce<AcceptDocs> planned = new SetOnce<>(); // the plan's, which the parts reuse if there is a filter
         return new PartSearch(
             leafQuery == query,
             collector -> IVFSlicedSearchHelper.searchOnlySlice(
@@ -123,17 +126,26 @@ public class IVFKnnByteSlicedVectorQuery extends IVFKnnByteVectorQuery {
                 field,
                 sliceField,
                 sliceKeys,
-                (context, f, c, acceptDocs) -> postingLists.planSharedScan(f, leafQuery, c, acceptDocs)
+                (context, f, c, acceptDocs) -> {
+                    planned.set(acceptDocs);
+                    postingLists.planSharedScan(f, leafQuery, c, acceptDocs);
+                }
             ),
-            collector -> IVFSlicedSearchHelper.searchOnlySlice(
-                ctx,
-                filterWeight,
-                collector,
-                field,
-                sliceField,
-                sliceKeys,
-                (context, f, c, acceptDocs) -> context.reader().searchNearestVectors(f, leafQuery, c, acceptDocs)
-            )
+            collector -> {
+                if (filterWeight == null) {
+                    IVFSlicedSearchHelper.searchOnlySlice(
+                        ctx,
+                        null,
+                        collector,
+                        field,
+                        sliceField,
+                        sliceKeys,
+                        (context, f, c, acceptDocs) -> context.reader().searchNearestVectors(f, leafQuery, c, acceptDocs)
+                    );
+                } else if (planned.get() != null) {
+                    ctx.reader().searchNearestVectors(field, leafQuery, collector, planned.get());
+                }
+            }
         );
     }
 

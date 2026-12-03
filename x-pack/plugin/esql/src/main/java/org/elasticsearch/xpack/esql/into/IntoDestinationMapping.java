@@ -36,8 +36,7 @@ import java.util.Set;
  * analyzer runs, and reports nothing about a destination before it.
  */
 public final class IntoDestinationMapping {
-
-    /** The root object's path in {@link #objects}. */
+    /** The root object's path in {@link #objectPaths}. */
     private static final String ROOT = "";
     private static final String PROPERTIES = "properties";
     private static final String RUNTIME = "runtime";
@@ -48,7 +47,6 @@ public final class IntoDestinationMapping {
     /** A mapped leaf field: its {@code type} and the rest of its definition, for parameters such as {@code format}. */
     public record MappedField(String type, Map<String, Object> params) {}
 
-    /** The {@code dynamic} setting of an object, which decides what happens to a field the mapping does not know. */
     public enum Dynamic {
         TRUE,
         FALSE,
@@ -76,26 +74,23 @@ public final class IntoDestinationMapping {
      */
     private record ObjectInfo(Dynamic dynamic, boolean enabled, boolean subobjects) {}
 
-    /** Every mapped leaf field, keyed by its full dotted path. */
+    /** Keyed by full dotted path. */
     private final Map<String, MappedField> fields;
-    /** The paths of multi-fields ({@code fields} of a leaf), which a document can never set directly. */
-    private final Set<String> multiFields;
-    /** Every object path, with the root under {@code ""}. */
-    private final Map<String, ObjectInfo> objects;
-    /** The names of the {@code runtime} section's fields, which a document may carry whatever the {@code dynamic} setting. */
+    private final Set<String> multiFieldPaths;
+    private final Map<String, ObjectInfo> objectPaths;
     private final Set<String> runtimeFields;
     private final boolean dataStream;
 
     private IntoDestinationMapping(
         Map<String, MappedField> fields,
-        Set<String> multiFields,
-        Map<String, ObjectInfo> objects,
+        Set<String> multiFieldPaths,
+        Map<String, ObjectInfo> objectPaths,
         Set<String> runtimeFields,
         boolean dataStream
     ) {
         this.fields = Map.copyOf(fields);
-        this.multiFields = Set.copyOf(multiFields);
-        this.objects = Map.copyOf(objects);
+        this.multiFieldPaths = Set.copyOf(multiFieldPaths);
+        this.objectPaths = Map.copyOf(objectPaths);
         this.runtimeFields = Set.copyOf(runtimeFields);
         this.dataStream = dataStream;
     }
@@ -127,11 +122,11 @@ public final class IntoDestinationMapping {
     }
 
     public boolean isMultiField(String path) {
-        return multiFields.contains(path);
+        return multiFieldPaths.contains(path);
     }
 
     public boolean isObject(String path) {
-        return objects.containsKey(path);
+        return objectPaths.containsKey(path);
     }
 
     public boolean isRuntimeField(String path) {
@@ -153,7 +148,7 @@ public final class IntoDestinationMapping {
 
     /** Whether {@code path} is a disabled object or lies below one, where the destination keeps values without parsing them. */
     public boolean isInDisabledObject(String path) {
-        ObjectInfo self = objects.get(path);
+        ObjectInfo self = objectPaths.get(path);
         return (self != null ? self : enclosingObject(path)).enabled() == false;
     }
 
@@ -167,7 +162,7 @@ public final class IntoDestinationMapping {
 
     private ObjectInfo enclosingObject(String path) {
         for (String parent = parentOf(path); parent != null; parent = parentOf(parent)) {
-            ObjectInfo info = objects.get(parent);
+            ObjectInfo info = objectPaths.get(parent);
             if (info != null) {
                 return info;
             }

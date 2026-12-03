@@ -61,7 +61,6 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeTo
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
 
-    /** How a column of some type fares in a field of some mapping type. */
     public enum Outcome {
         /** Every value is written. */
         OK,
@@ -73,9 +72,7 @@ public final class IntoMappingCheck {
         INCOMPATIBLE
     }
 
-    /**
-     * The {@link Outcome} of a pair and, for a {@link Outcome#LOSSY} one, the ES|QL function that converts the column first.
-     */
+    /** The {@link Outcome} of a pair and, for a {@link Outcome#LOSSY} one, the ES|QL function that converts the column first. */
     public record Compatibility(Outcome outcome, @Nullable String cast) {
         static final Compatibility OK = new Compatibility(Outcome.OK, null);
         static final Compatibility RUNTIME = new Compatibility(Outcome.RUNTIME, null);
@@ -83,10 +80,6 @@ public final class IntoMappingCheck {
 
         static Compatibility lossy(String cast) {
             return new Compatibility(Outcome.LOSSY, cast);
-        }
-
-        boolean rejected() {
-            return outcome == Outcome.LOSSY || outcome == Outcome.INCOMPATIBLE;
         }
     }
 

@@ -221,6 +221,11 @@ public record DriverCompletionInfo(
         return o.status() instanceof CapturingExternalSourceStatus ? o.bytesRead() : 0;
     }
 
+    /** Sums external-storage reads recorded in driver profiles. */
+    public static long externalBytesReadFromProfiles(List<DriverProfile> driverProfiles) {
+        return driverProfiles.stream().flatMap(p -> p.operators().stream()).mapToLong(DriverCompletionInfo::externalBytesReadBy).sum();
+    }
+
     /**
      * Build a {@link DriverCompletionInfo} for many drivers including their profile output.
      *
@@ -487,7 +492,7 @@ public record DriverCompletionInfo(
         // An older node did not roll it up, but its profiles tell, and they are there whenever bytes_scanned is shown.
         long externalBytesRead = in.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)
             ? in.readVLong()
-            : driverProfiles.stream().flatMap(p -> p.operators().stream()).mapToLong(DriverCompletionInfo::externalBytesReadBy).sum();
+            : externalBytesReadFromProfiles(driverProfiles);
         return new DriverCompletionInfo(
             documentsFound,
             valuesLoaded,

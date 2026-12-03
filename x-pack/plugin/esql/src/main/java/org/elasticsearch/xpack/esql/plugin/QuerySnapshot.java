@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.TargetShard;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.TargetShards;
 
@@ -38,6 +39,7 @@ final class QuerySnapshot {
     private final int totalShards;
     private final int skippedShards;
     private final Supplier<ThreadContext.StoredContext> owner;
+    private final Scheduler.Cancellable renewal;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /**
@@ -45,20 +47,23 @@ final class QuerySnapshot {
      * @param shards        the reader of each shard it holds, and the node that holds it
      * @param totalShards   the shards the point in time targeted
      * @param skippedShards the shards can_match skipped, which have no reader
-     * @param owner         the thread context of the user who runs the query, who closes it
+     * @param owner         the thread context of the user who runs the query, who renews and closes it
+     * @param renewal       renews the point in time until the snapshot is closed
      */
     QuerySnapshot(
         BytesReference pointInTimeId,
         Map<ShardId, SearchContextIdForNode> shards,
         int totalShards,
         int skippedShards,
-        Supplier<ThreadContext.StoredContext> owner
+        Supplier<ThreadContext.StoredContext> owner,
+        Scheduler.Cancellable renewal
     ) {
         this.pointInTimeId = pointInTimeId;
         this.shards = Map.copyOf(shards);
         this.totalShards = totalShards;
         this.skippedShards = skippedShards;
         this.owner = owner;
+        this.renewal = renewal;
     }
 
     BytesReference pointInTimeId() {
@@ -125,9 +130,13 @@ final class QuerySnapshot {
     }
 
     /**
-     * Whether the caller is the first to close it.
+     * Stops the renewal. Returns whether the caller is the first to close the snapshot.
      */
     boolean markClosed() {
-        return closed.compareAndSet(false, true);
+        if (closed.compareAndSet(false, true)) {
+            renewal.cancel();
+            return true;
+        }
+        return false;
     }
 }

@@ -357,6 +357,22 @@ public class SnapshotResiliencyTestHelper {
             nodes.remove(node.node.getName());
         }
 
+        /**
+         * Cluster-scoped schedule: not gated by a node's {@link TestClusterNode#onNode}.
+         * Use for test orchestration and for work that must run even when no single node instance owns it
+         * (e.g. restart bootstrap).
+         */
+        protected void scheduleNow(Runnable runnable) {
+            deterministicTaskQueue.scheduleNow(runnable);
+        }
+
+        protected void scheduleSoon(Runnable runnable) {
+            deterministicTaskQueue.scheduleAt(
+                deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
+                runnable
+            );
+        }
+
         public TestClusterNode randomDataNodeSafe(String... excludedNames) {
             return randomDataNode(excludedNames).orElseThrow(() -> new AssertionError("Could not find another data node."));
         }
@@ -590,18 +606,50 @@ public class SnapshotResiliencyTestHelper {
 
             private Coordinator coordinator;
 
+            @SuppressWarnings("this-escape")
             public TestClusterNode(DiscoveryNode node, TransportInterceptorFactory transportInterceptorFactory) {
                 this.node = node;
                 this.transportInterceptorFactory = transportInterceptorFactory;
                 this.environment = createEnvironment(node.getName(), tempDir, nodeSettings(node));
                 this.settings = environment.settings();
                 this.pluginsService = createPluginsService(settings, environment);
-                this.threadPool = deterministicTaskQueue.getThreadPool(
-                    deferProcessPendingDeletes(runnable -> DeterministicTaskQueue.onNodeLog(this.node, runnable))
-                );
-                this.masterService = new FakeThreadPoolMasterService(node.getName(), threadPool, deterministicTaskQueue::scheduleNow);
+                this.threadPool = deterministicTaskQueue.getThreadPool(deferProcessPendingDeletes(this::onNode));
+                this.masterService = new FakeThreadPoolMasterService(node.getName(), threadPool, this::scheduleNow);
                 this.client = new NodeClient(settings, threadPool, projectResolver);
                 this.usageService = new UsageService();
+            }
+
+            /**
+             * Wraps {@code runnable} so it only runs while this node instance is still in the test cluster.
+             * After {@link #stop()} / {@link TestClusterNodes#stopNode}, already-scheduled work becomes a no-op.
+             * {@link DisruptableMockTransport.RebootSensitiveRunnable} is the exception: transport still needs
+             * {@code ifRebooted()} to clean up in-flight handlers when the node is gone (same as
+             * {@code AbstractCoordinatorTestCase.ClusterNode#onNode}).
+             */
+            Runnable onNode(Runnable runnable) {
+                final Runnable wrapped = DeterministicTaskQueue.onNodeLog(node, runnable);
+                return new Runnable() {
+                    @Override
+                    public void run() {
+                        if (nodes.get(node.getName()) == TestClusterNode.this) {
+                            wrapped.run();
+                        } else if (runnable instanceof DisruptableMockTransport.RebootSensitiveRunnable rebootSensitiveRunnable) {
+                            logger.trace(
+                                "running transport ifRebooted() for {} from removed node {}",
+                                runnable,
+                                node
+                            );
+                            rebootSensitiveRunnable.ifRebooted();
+                        } else {
+                            logger.trace("ignoring runnable {} from node {} as node has been removed from cluster", runnable, node);
+                        }
+                    }
+
+                    @Override
+                    public String toString() {
+                        return wrapped.toString();
+                    }
+                };
             }
 
             public final void init() throws IOException {
@@ -613,21 +661,19 @@ public class SnapshotResiliencyTestHelper {
                     new ClusterApplierService(node.getName(), settings, clusterSettings, threadPool) {
                         @Override
                         protected PrioritizedEsThreadPoolExecutor createThreadPoolExecutor() {
-                            return deterministicTaskQueue.getPrioritizedEsThreadPoolExecutor(command -> new Runnable() {
-                                @Override
-                                public void run() {
-                                    try (
-                                        var ignored = DeterministicTaskQueue.getLogContext('{' + node.getName() + "}{" + node.getId() + '}')
-                                    ) {
+                            return deterministicTaskQueue.getPrioritizedEsThreadPoolExecutor(
+                                command -> onNode(new Runnable() {
+                                    @Override
+                                    public void run() {
                                         command.run();
                                     }
-                                }
 
-                                @Override
-                                public String toString() {
-                                    return "TestClusterNode.ClusterApplierService[" + command + "]";
-                                }
-                            });
+                                    @Override
+                                    public String toString() {
+                                        return "TestClusterNode.ClusterApplierService[" + command + "]";
+                                    }
+                                })
+                            );
                         }
 
                         @Override
@@ -667,9 +713,9 @@ public class SnapshotResiliencyTestHelper {
 
                     @Override
                     protected void execute(Runnable runnable) {
-                        final Runnable wrappedRunnable = DeterministicTaskQueue.onNodeLog(getLocalNode(), runnable);
+                        final Runnable wrappedRunnable = onNode(runnable);
                         if (maybeExecuteTransportRunnable(wrappedRunnable) == false) {
-                            scheduleNow(wrappedRunnable);
+                            deterministicTaskQueue.scheduleNow(wrappedRunnable);
                         }
                     }
 
@@ -1297,7 +1343,7 @@ public class SnapshotResiliencyTestHelper {
                     @Override
                     public void run() {
                         if (scheduleCondition.getAsBoolean() == false) {
-                            TestClusterNode.this.scheduleSoon(this);
+                            TestClusterNodes.this.scheduleSoon(this);
                             return;
                         }
                         try {
@@ -1313,7 +1359,8 @@ public class SnapshotResiliencyTestHelper {
                         }
                     }
                 };
-                scheduleSoon(startRunnable);
+                // Cluster scheduleSoon: this instance is already removed, so node-level scheduleSoon (onNode) would drop the task.
+                TestClusterNodes.this.scheduleSoon(startRunnable);
             }
 
             public DiscoveryNode node() {
@@ -1430,11 +1477,14 @@ public class SnapshotResiliencyTestHelper {
             }
 
             private void scheduleNow(Runnable runnable) {
-                deterministicTaskQueue.scheduleNow(runnable);
+                deterministicTaskQueue.scheduleNow(onNode(runnable));
             }
 
             protected void scheduleSoon(Runnable runnable) {
-                deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
+                deterministicTaskQueue.scheduleAt(
+                    deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
+                    onNode(runnable)
+                );
             }
         }
     }

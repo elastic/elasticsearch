@@ -54,6 +54,6 @@ public class ContextEngineFeatureSetUsageTests extends AbstractWireSerializingTe
 
     public void testToXContent() {
         assertThat(Strings.toString(new ContextEngineFeatureSetUsage(true, true, 1284, 52310)), equalTo("""
-            {"available":true,"enabled":true,"memory":{"session_memories":1284,"session_events":52310}}"""));
+            {"available":true,"enabled":true,"memory":{"session_memories":{"count":1284},"session_events":{"count":52310}}}"""));
     }
 }

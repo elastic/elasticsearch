@@ -63,8 +63,8 @@ public final class ContextEngineFeatureSetUsage extends XPackFeatureUsage {
     protected void innerXContent(XContentBuilder builder, Params params) throws IOException {
         super.innerXContent(builder, params);
         builder.startObject("memory");
-        builder.field("session_memories", sessionMemories);
-        builder.field("session_events", sessionEvents);
+        builder.startObject("session_memories").field("count", sessionMemories).endObject();
+        builder.startObject("session_events").field("count", sessionEvents).endObject();
         builder.endObject();
     }
 

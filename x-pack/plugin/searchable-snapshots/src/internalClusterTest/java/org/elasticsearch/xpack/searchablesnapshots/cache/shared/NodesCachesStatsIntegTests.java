@@ -30,7 +30,6 @@ import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearcha
 import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearchableSnapshotsNodeCachesStatsAction.NodesCachesStatsResponse;
 import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearchableSnapshotsNodeCachesStatsAction.NodesRequest;
 
-import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -166,8 +165,9 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
                 .stream()
                 .map(
                     nodeStats -> format(
-                        "[node=[%s], numRegions=[%d], writes=[%d], bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
+                        "[node=[%s], nodeId=[%s], numRegions=[%d], writes=[%d], bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
                         nodeStats.getNode().getName(),
+                        nodeStats.getNode().getId(),
                         nodeStats.getNumRegions(),
                         nodeStats.getWrites(),
                         nodeStats.getBytesWritten(),
@@ -179,10 +179,10 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
                 .toList()
         );
         final String failureContext = format(
-            "all stats: [%s], routing before searches: [%s], routing after searches: [%s]",
+            "all stats: [%s], routing before searches:\n%s, routing after searches:\n%s",
             allNodesStats,
-            describeRouting(stateBeforeSearches, mountedIndex),
-            describeRouting(stateAfterSearches, mountedIndex)
+            stateBeforeSearches.routingTable().index(mountedIndex).prettyPrint(),
+            stateAfterSearches.routingTable().index(mountedIndex).prettyPrint()
         );
         response.getNodes().forEach(nodeStats -> {
             final var nodeName = nodeStats.getNode().getName();
@@ -212,19 +212,5 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
                 nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
         });
-    }
-
-    private static String describeRouting(ClusterState state, String index) {
-        return state.routingTable().index(index).allShards().flatMap(shardTable -> shardTable.allShards()).map(shard -> {
-            final var node = shard.currentNodeId() == null ? null : state.nodes().get(shard.currentNodeId());
-            final var target = shard.relocatingNodeId() == null ? null : state.nodes().get(shard.relocatingNodeId());
-            return "["
-                + shard.id()
-                + "]="
-                + (node == null ? "unassigned" : node.getName())
-                + (target == null ? "" : "->" + target.getName())
-                + ":"
-                + shard.state();
-        }).collect(joining(", "));
     }
 }

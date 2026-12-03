@@ -94,6 +94,14 @@ public class HashJoinMapperTests extends ESTestCase {
         assertThat(join.addedFields().stream().anyMatch(a -> a.name().startsWith(JOIN_MARKER_PREFIX)), equalTo(true));
     }
 
+    /** The outer PromQL join keeps the probe rows that matched nothing, and like the inner one never repeats a build key. */
+    public void testOuterPromqlJoinSkipsMarkerFilter() {
+        HashJoin hashJoin = hashJoin(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER);
+        HashJoinExec join = as(as(map(hashJoin), ProjectExec.class).child(), HashJoinExec.class);
+        assertThat(join.addedFields().stream().anyMatch(a -> a.name().startsWith(JOIN_MARKER_PREFIX)), equalTo(true));
+        assertThat(join.repeatedKeys(), equalTo(false));
+    }
+
     public void testInnerJoinFiltersOnMarker() {
         HashJoin hashJoin = hashJoin(HashJoin.Kind.ESQL_INNER_JOIN, new long[] { 10, 20 }, new long[] { 100, 200 });
         PhysicalPlan physical = new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));

@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
@@ -478,12 +479,13 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     /**
      * A {@code scalar()} of a vector beside a vector without labels, or beside another scalar, shares their aggregate as it
      * does without the label container functions: where the vector of the scalar has no element the aggregate still has the
-     * step, for which the scalar is NaN as in Prometheus, while a join would drop the step. Only a vector with labels takes
-     * the join, which broadcasts the scalar to its series.
+     * step, for which the scalar is NaN as in Prometheus. Only a vector with labels takes the join, which broadcasts the
+     * scalar to its series.
      */
     public void testScalarOfVectorSharesTheAggregateOfAnOperandWithoutLabels() {
         for (String query : List.of(
             "sum(network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"})",
+            "vector(1) + scalar(network.eth0.rx{pod=\"one\"})",
             "scalar(network.eth0.tx{pod=\"one\"}) + scalar(network.eth0.rx{pod=\"two\"})"
         )) {
             var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
@@ -500,6 +502,67 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             e.getMessage(),
             containsString("binary operations between scalar() of a vector and a vector with labels are not supported at this time")
         );
+    }
+
+    /**
+     * A {@code scalar()} has no row at a step where its vector has no element, and Prometheus answers NaN there for every
+     * series of the other operand. So the join that broadcasts a scalar keeps the rows of the vector no row of the scalar
+     * matches, and reads NaN for the scalar on them. A {@code scalar()} of a metric no index maps broadcasts the same way,
+     * though it is still unresolved when the operator is translated. Vectors keep matching series for series. Without the
+     * label container functions no scalar joins: the verifier rejects one beside a vector with labels, of a mapped metric
+     * as in {@link #testScalarOfVectorSharesTheAggregateOfAnOperandWithoutLabels} or of an unmapped one as here.
+     */
+    public void testJoinedScalarKeepsTheRowsOfTheVector() {
+        if (containerFunctions() == false) {
+            String unmapped = "PROMQL index=k8s step=1m result=(network.eth0.tx / scalar(nonexistent_metric))";
+            VerificationException e = assertThrows(VerificationException.class, () -> planPromql(unmapped));
+            assertThat(
+                e.getMessage(),
+                containsString("binary operations between an aggregated and a raw vector are not supported at this time")
+            );
+            return;
+        }
+        for (String query : List.of(
+            "sum by (cluster) (network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"})",
+            "scalar(network.eth0.rx{pod=\"one\"}) - network.eth0.tx",
+            "sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric)",
+            "network.eth0.tx / scalar(nonexistent_metric)"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")", false);
+            List<HashJoin> joins = plan.collect(HashJoin.class);
+            assertThat(query, joins, hasSize(1));
+            HashJoin join = joins.getFirst();
+            assertThat(query, join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+            assertThat(query, join.leftFields(), hasSize(1));
+            assertThat(query, join.addedFields(), hasSize(1));
+            Attribute scalar = join.addedFields().getFirst();
+            List<Coalesce> reads = new ArrayList<>();
+            plan.forEachExpressionDown(Coalesce.class, reads::add);
+            assertThat(query, reads, hasSize(1));
+            assertThat(query, reads.getFirst().children().getFirst().semanticEquals(scalar), equalTo(true));
+            Literal missing = as(reads.getFirst().children().getLast(), Literal.class);
+            assertThat(query, (Double) missing.value(), equalTo(Double.NaN));
+        }
+        var matched = planPromql("PROMQL index=k8s step=1m result=(network.eth0.tx - network.eth0.tx offset 5m)", false);
+        assertThat(matched.collect(HashJoin.class).getFirst().kind(), equalTo(HashJoin.Kind.PROMQL_ONE_TO_ONE));
+        // A scalar of an unmapped metric is one wherever it stands: inside scalar arithmetic, under an aggregate, beside a
+        // scalar or a vector that is unmapped too. The plans resolve, and every join left in them has its fields bound.
+        for (String query : List.of(
+            "network.eth0.tx + (scalar(nonexistent_metric) + 1)",
+            "network.eth0.tx * (scalar(sum(network.eth0.rx)) + scalar(nonexistent_metric))",
+            "sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric) + scalar(nonexistent_metric)",
+            "sum(network.eth0.tx + scalar(nonexistent_metric))",
+            "scalar(nonexistent_metric) + scalar(sum(network.eth0.rx))",
+            "nonexistent_metric * scalar(nonexistent_metric)"
+        )) {
+            for (boolean optimize : new boolean[] { false, true }) {
+                for (HashJoin join : planPromql("PROMQL index=k8s step=1m result=(" + query + ")", optimize).collect(HashJoin.class)) {
+                    assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                }
+            }
+        }
     }
 
     /**

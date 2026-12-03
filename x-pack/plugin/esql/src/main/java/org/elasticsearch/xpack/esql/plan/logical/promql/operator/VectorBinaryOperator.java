@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
@@ -152,16 +153,24 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return output;
     }
 
+    /**
+     * Whether the operand is a scalar. With the label container functions a {@code scalar()} of a metric no index maps is one
+     * too: it stays unresolved until the analyzer nulls the metric, after the translation, and is a scalar by its type alone.
+     */
+    private boolean returnsScalar(LogicalPlan operand) {
+        return enableTsMetaFunctions ? getType(operand) == SCALAR : PromqlPlan.returnsScalar(operand);
+    }
+
     private List<Attribute> computeOutputAttributes() {
         // Between an instant vector and a scalar,
         // the operator is applied to the value of every data sample in the vector.
         // Therefore, we're returning any grouping attributes (like those created for by (...) and _timeseries) from the vector.
         // If both the left and right are a scalar, this works, too
         // as both outputs will be empty (scalars don't have any grouping attributes).
-        if (PromqlPlan.returnsScalar(left())) {
+        if (returnsScalar(left())) {
             return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(right().output()) : right().output();
         }
-        if (PromqlPlan.returnsScalar(right())) {
+        if (returnsScalar(right())) {
             return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(left().output()) : left().output();
         }
         Set<String> outputLabels;
@@ -230,7 +239,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * translate as a join, which yields the empty vector unless the differing labels are null on both sides.
      */
     public boolean hasMismatchedLabelSets() {
-        if (match != VectorMatch.NONE || PromqlPlan.returnsScalar(left()) || PromqlPlan.returnsScalar(right())) {
+        if (match != VectorMatch.NONE || returnsScalar(left()) || returnsScalar(right())) {
             return false;
         }
         List<Attribute> leftAttrs = left().output();
@@ -330,7 +339,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     public IntermediateResult translate(TranslationContext context) {
         boolean containerFunctions = context.enableTsMetaFunctions();
         if (match().filter() == VectorMatch.Filter.NONE && match().grouping() == Joining.NONE) {
-            boolean scalarOperand = left().resolved() && getType(left()) == SCALAR || right().resolved() && getType(right()) == SCALAR;
+            boolean scalarOperand = returnsScalar(left()) || returnsScalar(right());
             boolean nestedMatch = anyMatchVectorBinaryOperator(left()) || anyMatchVectorBinaryOperator(right());
             // Operands over one label set fold into a shared aggregate. Different concrete label sets match like
             // Prometheus does, pair by pair on the actual labels, which only the join expresses. A count_values operand
@@ -364,7 +373,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * the label container functions the verifier rejects most of these and the others fold.
      * <p>
      * Other operands keep sharing an aggregate: there a {@code scalar()} of a vector without an element at a step is
-     * {@code NaN} as long as the other operand has samples, while a join drops the step.
+     * {@code NaN} as long as the other operand has samples, as it is in the join, which keeps the other operand's rows.
      */
     private boolean requiresIndependentPipelines(TranslationContext context) {
         if (broadcasts(left(), right()) || broadcasts(right(), left())) {
@@ -379,9 +388,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (hasSourceBackedExpression(left()) == false || hasSourceBackedExpression(right()) == false) {
             // An operand reading no source folds into the other's aggregate as one value for every series, which is what a
             // scalar is, and a vector without labels beside another. Beside labels such a vector matches like any other.
-            return PromqlPlan.returnsScalar(left()) == false
-                && PromqlPlan.returnsScalar(right()) == false
-                && (hasLabels(left()) || hasLabels(right()));
+            return returnsScalar(left()) == false && returnsScalar(right()) == false && (hasLabels(left()) || hasLabels(right()));
         }
         return PromqlCommand.collectAllOffsetsForBranch(left()).equals(PromqlCommand.collectAllOffsetsForBranch(right())) == false
             || readsDifferentWindows(context.cmd())
@@ -397,13 +404,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /** Whether {@code scalar} is a scalar read from the source and {@code vector} a vector whose series carry labels. */
-    private static boolean broadcasts(LogicalPlan scalar, LogicalPlan vector) {
-        return PromqlPlan.returnsScalar(scalar) && hasSourceBackedExpression(scalar) && hasLabels(vector);
+    private boolean broadcasts(LogicalPlan scalar, LogicalPlan vector) {
+        return returnsScalar(scalar) && hasSourceBackedExpression(scalar) && hasLabels(vector);
     }
 
     /** Whether a vector's series carry labels: named label columns or a {@code _timeseries}. */
-    private static boolean hasLabels(LogicalPlan plan) {
-        return PromqlPlan.returnsScalar(plan) == false && plan.output().isEmpty() == false;
+    private boolean hasLabels(LogicalPlan plan) {
+        return returnsScalar(plan) == false && plan.output().isEmpty() == false;
     }
 
     /**
@@ -507,8 +514,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         TranslationContext operands = context.withRequired(open());
         IntermediateResult left = operands.translateIntermediate(left(), new NameId(), new NameId());
         IntermediateResult right = operands.translateIntermediate(right(), new NameId(), new NameId());
-        boolean leftScalar = PromqlPlan.returnsScalar(left());
-        boolean rightScalar = PromqlPlan.returnsScalar(right());
+        boolean leftScalar = returnsScalar(left());
+        boolean rightScalar = returnsScalar(right());
         // Orientation: the many side probes and keeps its identities; the one side builds and is re-identified, so a
         // self-join of structurally identical operands has distinct attributes on each side. A scalar always builds.
         boolean probeRight = leftScalar || match.grouping() == Joining.RIGHT;
@@ -560,8 +567,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             null,
             build.kind()
         );
-        Expression leftValue = probeRight ? build.value() : probe.value();
-        Expression rightValue = probeRight ? probe.value() : build.value();
+        Expression buildRead = build.value();
+        if (leftScalar || rightScalar) {
+            // A scalar() is NaN where its vector has no single element. Where it has none at all the scalar has no row, and
+            // the join leaves its value null on the rows of the other operand.
+            buildRead = new Coalesce(cmd.source(), buildRead, List.of(new Literal(cmd.source(), Double.NaN, DataType.DOUBLE)));
+        }
+        Expression leftValue = probeRight ? buildRead : probe.value();
+        Expression rightValue = probeRight ? probe.value() : buildRead;
 
         LogicalPlan join;
         Expression labels;
@@ -575,7 +588,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 List.of(probe.step()),
                 List.of(build.step()),
                 List.of(build.valueColumn()),
-                HashJoin.Kind.PROMQL_MANY_TO_ONE
+                HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER
             );
             labels = probeLabels == null ? null : resultLabels(context, probeLabels, null);
         } else {

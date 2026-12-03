@@ -1466,6 +1466,101 @@ result:double | step:datetime
 1.0           | 2024-05-10T00:20:00.000Z
 ;
 
+// A scalar() the join broadcasts has no row at a step where its vector has no element. Prometheus answers NaN there for
+// every series of the other operand, so the join keeps them: here the scalar is of a metric no index maps.
+binary_scalar_of_unmapped_metric_is_nan
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  sum by (cluster) (network.eth0.tx) + scalar(no_such_metric)
+)
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:10:00.000Z | prod
+NaN           | 2024-05-10T00:10:00.000Z | qa
+NaN           | 2024-05-10T00:10:00.000Z | staging
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The scalar reads 15m back: at 00:10 its vector has no element and it is NaN for every cluster, at 00:20 it is 439,
+// the maximum at 00:05.
+binary_scalar_without_an_element_at_one_step
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: promql_scalar
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) * scalar(max(network.eth0.tx offset 15m))
+)
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:10:00.000Z | prod
+NaN           | 2024-05-10T00:10:00.000Z | qa
+NaN           | 2024-05-10T00:10:00.000Z | staging
+445146.0      | 2024-05-10T00:20:00.000Z | prod
+750251.0      | 2024-05-10T00:20:00.000Z | qa
+500899.0      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A vector without labels joins the scalar as well once their offsets differ, and keeps the step the scalar has no row
+// at: the maximum is 1709 at 00:20.
+binary_scalar_without_an_element_beside_no_labels
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: promql_scalar
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  max(network.eth0.tx) * scalar(max(network.eth0.tx offset 15m))
+)
+| SORT step;
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:10:00.000Z
+750251.0      | 2024-05-10T00:20:00.000Z
+;
+
+// The product is NaN for each of the three series of qa and of staging, and count still counts them.
+binary_count_of_product_with_scalar_of_empty_vector
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  count by (cluster) (network.eth0.tx{cluster!="prod"} * scalar(network.eth0.tx{cluster="nope"}))
+)
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+3.0           | 2024-05-10T00:10:00.000Z | qa
+3.0           | 2024-05-10T00:10:00.000Z | staging
+3.0           | 2024-05-10T00:20:00.000Z | qa
+3.0           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// or keeps the series of its left operand, NaN as they are, over the equally labelled ones of its right operand.
+binary_scalar_of_empty_vector_before_or
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+required_capability: promql_set_operator_union
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  (max by (cluster) (network.eth0.tx) * scalar(network.eth0.tx{cluster="nope"})) or max by (cluster) (network.eth0.tx)
+)
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:10:00.000Z | prod
+NaN           | 2024-05-10T00:10:00.000Z | qa
+NaN           | 2024-05-10T00:10:00.000Z | staging
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
 // Opaque topk x raw selector (default match): joins on the label containers. Labels stay in _timeseries.
 binary_independent_opaque_topk_times_raw
 required_capability: promql_command_v0

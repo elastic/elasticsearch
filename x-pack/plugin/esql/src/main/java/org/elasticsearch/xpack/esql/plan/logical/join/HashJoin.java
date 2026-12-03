@@ -92,6 +92,11 @@ public class HashJoin extends Join implements SortPreserving {
          */
         PROMQL_MANY_TO_ONE(JoinTypes.INNER),
         /**
+         * As {@link #PROMQL_MANY_TO_ONE}, but a probe row that no build row matches is kept, with null for the build side's
+         * columns: a PromQL {@code scalar()} has no row at a step where its vector has no element, and is NaN there.
+         */
+        PROMQL_MANY_TO_ONE_OUTER(JoinTypes.LEFT),
+        /**
          * The ES|QL {@code LEFT OUTER JOIN} command. A probe row comes out once for each build row it matches. A null or multivalued
          * key matches nothing, as in {@code LOOKUP JOIN}, and a multivalued build key warns once, even if no probe key would have
          * matched it (see {@code RowInTableLookupOperator}).
@@ -159,7 +164,7 @@ public class HashJoin extends Join implements SortPreserving {
     public boolean unique() {
         return switch (kind) {
             case PROMQL_ONE_TO_ONE -> true;
-            case PROMQL_MANY_TO_ONE, ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> false;
+            case PROMQL_MANY_TO_ONE, PROMQL_MANY_TO_ONE_OUTER, ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> false;
         };
     }
 
@@ -168,7 +173,7 @@ public class HashJoin extends Join implements SortPreserving {
      */
     public boolean repeatedKeys() {
         return switch (kind) {
-            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> false;
+            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE, PROMQL_MANY_TO_ONE_OUTER -> false;
             case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> true;
         };
     }
@@ -179,7 +184,7 @@ public class HashJoin extends Join implements SortPreserving {
      */
     private String esqlCommand() {
         return switch (kind) {
-            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> null;
+            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE, PROMQL_MANY_TO_ONE_OUTER -> null;
             case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";
             case ESQL_INNER_JOIN -> "INNER JOIN";
         };

@@ -4397,7 +4397,8 @@ public class EsqlCapabilities {
          * PromQL arithmetic/comparison binaries join independent operand pipelines when they cannot share one aggregation:
          * different {@code offset}s, different windows in an instant query, nested across-series next to another operand,
          * aggregated x raw (including {@code count_values}), {@code topk}/{@code bottomk}/{@code limitk}/{@code limit_ratio},
-         * and {@code scalar()} x labeled (step-broadcast). Gates csv-spec coverage of those shapes.
+         * and {@code scalar()} x labeled (step-broadcast, NaN where the vector of the scalar has no element). Gates csv-spec
+         * coverage of those shapes.
          */
         PROMQL_BINARY_INDEPENDENT_JOIN(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
 

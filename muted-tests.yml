@@ -164,11 +164,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testScheduledEventsForJobs
   issue: https://github.com/elastic/elasticsearch/issues/166086
-- class: org.elasticsearch.xpack.logsdb.qa.BulkDynamicMappingChallengeRestIT
-  tasks:
-  - :x-pack:plugin:logsdb:javaRestTest
-  method: testTermsQuery
-  issue: https://github.com/elastic/elasticsearch/issues/166581
 - class: org.elasticsearch.xpack.searchablesnapshots.cache.shared.NodesCachesStatsIntegTests
   tasks:
   - :x-pack:plugin:searchable-snapshots:internalClusterTest

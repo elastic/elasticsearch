@@ -186,7 +186,7 @@ In line with the columnar premise of storing each field once using doc values, d
 Dynamic mapping behavior is controlled by the [`dynamic`](/reference/elasticsearch/mapping-reference/dynamic.md) configuration parameter, which can be set to:
 - `true` (default): Turns on the dynamic mapping behavior as described in the preceding paragraphs.
 - `strict`: Documents containing unmapped fields don't get indexed, raising indexing errors instead.
-- `false`: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` Ignored, with a deprecation warning. The object inherits its parent's `dynamic` setting. In indices created before 9.7, unmapped fields are not mapped or stored, and their data is lost.
+- `false`: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` Columnar modes can't keep unmapped fields, so `false`, which would drop them, is ignored and returns a deprecation warning. The object inherits its parent's `dynamic` setting. In indices created before 9.7, unmapped fields are not mapped or stored, and their data is lost.
 
 Note that the `runtime` option is not supported in columnar mode.
 
@@ -283,7 +283,7 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 :   [`nested`](/reference/elasticsearch/mapping-reference/nested.md) fields are not auto-flattened, so an array of nested objects is returned as an array of objects, with each object's values intact. Columnar modes support only a single level of nesting.
 
 **Unmapped content is dropped**
-:   Anything in a document that doesn't reach a mapped field is lost: subtrees under `enabled: false`, in indices created before 9.7, fields skipped because of `dynamic: false`, and, with [`index.mapping.total_fields.ignore_dynamic_beyond_limit`](/reference/elasticsearch/index-settings/mapping-limit.md#ignore-dynamic-beyond-limit) enabled, dynamic fields skipped at the total fields limit, whose names are still added to [`_ignored`](/reference/elasticsearch/mapping-reference/mapping-ignored-field.md). Values that a mapped field accepts but can't index normally are still returned in `_source`.
+:   Anything in a document that doesn't reach a mapped field is lost: subtrees under `enabled: false`, fields skipped because of `dynamic: false` (in indices created before 9.7), and, with [`index.mapping.total_fields.ignore_dynamic_beyond_limit`](/reference/elasticsearch/index-settings/mapping-limit.md#ignore-dynamic-beyond-limit) enabled, dynamic fields skipped at the total fields limit, whose names are still added to [`_ignored`](/reference/elasticsearch/mapping-reference/mapping-ignored-field.md). Values that a mapped field accepts but can't index normally are still returned in `_source`.
 
 ::::{note}
 There's no way to opt a single field or object into keeping its original source. The `synthetic_source_keep` mapping parameter, the `index.mapping.synthetic_source_keep` index setting, and `store: true` are all rejected in columnar modes.
@@ -359,7 +359,7 @@ The following features are not supported in columnar index modes:
 - **Incompatible field types**: Field types that don't support doc values are not supported in columnar mode (for example, `search_as_you_type`).
 - **Turning off `_source`**: Setting `"_source": {"enabled": false}` is not allowed.
 - **Stored source mode**: The traditional `stored` source mode is not supported; only synthetic columnar and columnar stored modes are available. See [Columnar `_source`](#columnar-source).
-- **`dynamic: false` is ignored**: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` On the root and on any object, so unmapped fields are mapped. See [Dynamic mappings](#dynamic-mappings). In indices created before 9.7, setting `dynamic: false` on an object prevents unmapped sub-fields from being stored; their data is permanently lost.
+- **`dynamic: false` is ignored**: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` On the root and on any object, with a deprecation warning. The object inherits its parent's `dynamic` setting instead. See [Dynamic mappings](#dynamic-mappings). In indices created before 9.7, setting `dynamic: false` on an object prevents unmapped sub-fields from being stored; their data is permanently lost.
 - **`enabled: false`** is lossy: Setting `enabled: false` ignores the entire object subtree; its data is permanently lost.
 - **Per-field source retention**: The `synthetic_source_keep` mapping parameter, the `index.mapping.synthetic_source_keep` index setting, and `store: true` are rejected. A field or object can't opt into keeping its original source, so the flattening described in [What columnar `_source` preserves](#columnar-source-fidelity) can't be avoided for individual fields.
 - **Default query fields**: The `index.query.default_field` index setting in columnar mode will by default only include fields that are indexed (by default text based fields are indexed).

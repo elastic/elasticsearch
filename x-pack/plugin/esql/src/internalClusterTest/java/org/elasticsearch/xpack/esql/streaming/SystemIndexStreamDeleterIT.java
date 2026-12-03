@@ -481,7 +481,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulk, batchSize).delete(metadata(id), randomBoolean(), l));
 
         // the second bulk holds the pages 3 to 5
-        assertThat(e.getMessage(), equalTo("failed to delete the pages [3] to [6] of stream [" + id + "]"));
+        assertThat(e.getMessage(), equalTo("failed to delete the pages [3] to [5] of stream [" + id + "]"));
         assertThat(e.getCause(), sameInstance(bulkFailure));
         if (pagesFailedInTheFirstBulk) {
             assertThat(e.getSuppressed(), arrayWithSize(1));

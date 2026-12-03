@@ -141,7 +141,7 @@ public class SystemIndexStreamDeleter {
                 "failed to delete the pages [{}] to [{}] of stream [{}]",
                 e,
                 from,
-                to,
+                to - 1,
                 streamId
             );
             if (firstFailure != null) {

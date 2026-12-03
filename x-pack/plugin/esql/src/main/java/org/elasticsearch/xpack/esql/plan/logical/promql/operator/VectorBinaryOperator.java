@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -505,7 +506,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // self-join of structurally identical operands has distinct attributes on each side. A scalar always builds.
         boolean probeRight = leftScalar || match.grouping() == Joining.RIGHT;
         IntermediateResult probe = probeRight ? right : left;
-        IntermediateResult build = reidentify(cmd, probeRight ? left : right);
+        IntermediateResult build = reidentify(context, probeRight ? left : right);
         // The probe side carries exactly what the join reads, its value, step and labels: a join below can leave a column in
         // its pages that its output no longer names, which the join would misplace (#158164).
         Alias probeValue = new Alias(
@@ -798,7 +799,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // structurally identical operands has distinct attributes on each side.
         boolean probeRight = match.grouping() == Joining.RIGHT;
         IntermediateResult probe = probeRight ? right : left;
-        IntermediateResult build = reidentify(context.cmd(), probeRight ? left : right);
+        IntermediateResult build = reidentify(context, probeRight ? left : right);
         Expression leftValue = probeRight ? build.value() : probe.value();
         Expression rightValue = probeRight ? probe.value() : build.value();
 
@@ -883,21 +884,31 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * {@code NamedExpressions#mergeOutputAttributes}), so a build-side column still called {@code value} would shadow
      * the probe side's value column that the operator's expression references.
      */
-    private static IntermediateResult reidentify(PromqlCommand cmd, IntermediateResult input) {
+    private static IntermediateResult reidentify(TranslationContext context, IntermediateResult input) {
+        PromqlCommand cmd = context.cmd();
         Map<NameId, NameId> ids = new HashMap<>();
         String valueName = TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName());
-        if (input.valueColumn() instanceof UnresolvedAttribute || input.plan().collect(Aggregate.class).size() > 1) {
-            // A nested aggregate's value the analyzer has not bound yet loses its column when renamed in place; only the value
-            // moves under a name of its own.
+        if (context.enableTsMetaFunctions() && (holdsUnboundAttribute(input) || input.plan().collect(Aggregate.class).size() > 1)) {
+            // Renaming in place rebuilds every attribute of the plan, and the analyzer takes a rebuilt unresolved attribute for
+            // one it already failed to bind: the value of a nested aggregate, or whatever reads a metric no index maps, would
+            // stay unbound. Only the value moves under a name of its own, pinned as the join holds it among its added fields,
+            // which the analyzer does not bind either.
             Alias renamed = new Alias(input.valueColumn().source(), valueName, input.valueColumn(), new NameId());
             LogicalPlan plan = new Eval(cmd.source(), input.plan(), List.of(renamed));
-            return new IntermediateResult(plan, input.schema(), renamed.toAttribute(), input.step(), input.pendingFilter(), input.kind());
+            Attribute value = TranslationContext.pinned(renamed);
+            return new IntermediateResult(plan, input.schema(), value, input.step(), input.pendingFilter(), input.kind());
         }
         LogicalPlan plan = input.plan()
             .transformExpressionsDown(Expression.class, e -> reidExpr(renamed(e, cmd.valueColumnName(), valueName), ids));
         Expression value = reidExpr(renamed(input.valueColumn(), cmd.valueColumnName(), valueName), ids);
         Attribute step = (Attribute) reidExpr(input.step(), ids);
         return new IntermediateResult(plan, input.schema(), value, step, input.pendingFilter(), input.kind());
+    }
+
+    /** Whether the value of {@code input} or anything its plan reads is an attribute the analyzer has not bound yet. */
+    private static boolean holdsUnboundAttribute(IntermediateResult input) {
+        return input.valueColumn() instanceof UnresolvedAttribute
+            || input.plan().anyMatch(p -> Expressions.anyMatch(p.expressions(), UnresolvedAttribute.class::isInstance));
     }
 
     /** The inner join of the two operands on step plus the packed match key. */
@@ -1007,10 +1018,6 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Renames an attribute or alias in a re-identification pass; other expressions pass through unchanged. */
     private static Expression renamed(Expression e, String from, String to) {
-        // An unresolved attribute has no type to rename with, so it is rebuilt by name.
-        if (e instanceof UnresolvedAttribute ua && ua.name().equals(from)) {
-            return new UnresolvedAttribute(ua.source(), ua.qualifier(), to, ua.id(), ua.unresolvedMessage());
-        }
         if (e instanceof Attribute a && a.name().equals(from)) {
             return a.withName(to);
         }

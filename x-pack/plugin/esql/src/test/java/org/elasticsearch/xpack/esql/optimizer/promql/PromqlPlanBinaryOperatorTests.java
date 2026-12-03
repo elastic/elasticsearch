@@ -502,6 +502,32 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
     }
 
+    /**
+     * An operand over a metric no index maps still holds attributes the analyzer has not bound when a join takes it as its
+     * build side. Renamed in place they are never bound, and the join is left with an unbound value among its added fields,
+     * so with the label container functions only its value moves under a name of its own, pinned for the join.
+     */
+    public void testJoinedOperandOverUnmappedMetricIsBound() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        for (String query : List.of(
+            "sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric)",
+            "count_values(\"v\", network.eth0.tx) + scalar(nonexistent_metric)",
+            "sum by (cluster) (network.eth0.tx) - count(count by (cluster) (nonexistent_metric))",
+            "vector(1) * on () absent(nonexistent_metric)"
+        )) {
+            String promql = "PROMQL index=k8s step=1m start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" result=(" + query + ")";
+            List<HashJoin> joins = planPromql(promql, false).collect(HashJoin.class);
+            assertThat(query, joins, hasSize(1));
+            for (boolean optimize : new boolean[] { false, true }) {
+                for (HashJoin join : planPromql(promql, optimize).collect(HashJoin.class)) {
+                    assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                }
+            }
+        }
+    }
+
     private static List<Duration> instantBuckets(LogicalPlan plan) {
         return plan.collect(TimeSeriesAggregate.class)
             .stream()

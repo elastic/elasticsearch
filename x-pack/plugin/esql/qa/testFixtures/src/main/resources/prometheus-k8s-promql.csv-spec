@@ -3591,6 +3591,139 @@ result:double | step:datetime            | cluster:keyword
 2516.0        | 2024-05-10T00:20:00.000Z | staging
 ;
 
+// Aggregates that group by other labels carry no metric name, so a set operator matching on __name__ too matches on
+// cluster alone: and keeps the left series a right one matches, and the right operand has no qa.
+// Expected from Prometheus; every aggregate is a max, which the two values of region in prod do not change.
+and_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) and on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx{cluster!="qa"}[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+472.0         | 2024-05-10T00:10:00.000Z | staging
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// unless removes the left series a right one matches: qa. Expected from Prometheus, as above.
+unless_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) unless on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx{cluster="qa"}[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+472.0         | 2024-05-10T00:10:00.000Z | staging
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// or adds the right series no left one matches: prod and staging of rx beside qa of tx. Expected from Prometheus, as above.
+or_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m])) or on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+440.0         | 2024-05-10T00:10:00.000Z | prod
+962.0         | 2024-05-10T00:20:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+603.0         | 2024-05-10T00:10:00.000Z | staging
+926.0         | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A set operator between such aggregates carries no name either, so as an operand of a match on __name__ it matches on
+// cluster alone. Expected from Prometheus, as above.
+match_on_metric_name_over_unless
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((max by (cluster) (last_over_time(network.eth0.tx[5m])) unless max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m]))) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+0.929545      | 2024-05-10T00:10:00.000Z | prod
+1.054054      | 2024-05-10T00:20:00.000Z | prod
+0.782753      | 2024-05-10T00:10:00.000Z | staging
+1.232181      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// An aggregate over an or of two metrics carries no name: as an operand of a match on __name__ it matches on cluster
+// alone, as the series of one metric do. The or adds rx where tx has no qa. Expected from Prometheus, as above.
+match_on_metric_name_over_aggregate_of_or
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m]) or last_over_time(network.eth0.rx[5m])) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+1.0           | 2024-05-10T00:10:00.000Z | prod
+1.0           | 2024-05-10T00:20:00.000Z | prod
+1.110024      | 2024-05-10T00:10:00.000Z | qa
+1.3542        | 2024-05-10T00:20:00.000Z | qa
+1.0           | 2024-05-10T00:10:00.000Z | staging
+1.0           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A set operator matching on __name__ over such an aggregate matches on cluster alone too: and keeps prod and qa.
+// Expected from Prometheus, as above.
+and_on_metric_name_over_aggregate_of_or
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m]) or last_over_time(network.eth0.rx[5m])) and on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.tx{cluster!="staging"}[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+440.0         | 2024-05-10T00:10:00.000Z | prod
+962.0         | 2024-05-10T00:20:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+;
+
+// abs drops the name of the or's series, which then match no series of rx on __name__. Expected from Prometheus: nothing.
+match_on_metric_name_over_function_of_or
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(last_over_time(network.eth0.tx{cluster="qa"}[5m]) or last_over_time(network.eth0.rx[5m])) / on (__name__, cluster, pod, region) last_over_time(network.eth0.rx[5m]))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+;
+
 // An or below the top level matches its right operand against the absent: the sum has its label set, so it adds nothing.
 // Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
 or_absent_of_unmapped_metric_under_comparison

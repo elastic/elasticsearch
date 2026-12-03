@@ -1,7 +1,8 @@
 {
-  "parts": 6,
+  "parts": 10,
   "workers": 13,
-  "parallelProjectTasks": false,
+  "parallelProjectTasks": true,
+  "heavyTestLimit": 8,
   "shardOverheadSeconds": 90,
   "shardTargetSeconds": 720,
   "maxShards": 1

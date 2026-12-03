@@ -51,6 +51,8 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
  *     run in more than one part.</li>
  * </ul>
  * Every other invocation (including {@code check} and reproducing a failure) runs whole test tasks as usual.
+ *
+ * <p>When part tasks are requested, test tasks that start clusters are also limited by {@link CiHeavyTestThrottle}.
  */
 public abstract class CiPartsPlugin implements Plugin<Project> {
 
@@ -118,6 +120,31 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         }
         boolean homeRequested = requested.contains(home);
         project.getTasks().withType(Test.class).configureEach(test -> configureTest(test, assignment, requested, homeRequested));
+        throttleHeavyTests(project);
+    }
+
+    /**
+     * Part tasks are what CI runs, so only then are test tasks that start clusters limited to
+     * {@link CiHeavyTestThrottle}'s share of the workers; other builds (a developer's, say) are not throttled.
+     */
+    private void throttleHeavyTests(Project project) {
+        int maxWorkers = project.getGradle().getStartParameter().getMaxWorkerCount();
+        Provider<String> override = getProviders().systemProperty(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY);
+        int limit = override.isPresent() ? Integer.parseInt(override.get()) : CiHeavyTestThrottle.defaultLimit(maxWorkers);
+        if (limit < 0) {
+            throw new IllegalArgumentException(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY + " must not be negative but was " + limit);
+        }
+        if (limit == 0) {
+            return;
+        }
+        Provider<CiHeavyTestThrottle> throttle = project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent("ciHeavyTestThrottle", CiHeavyTestThrottle.class, spec -> spec.getMaxParallelUsages().set(limit));
+        project.getTasks().withType(Test.class).configureEach(test -> {
+            if (CiHeavyTestThrottle.isHeavy(test.getName())) {
+                test.usesService(throttle);
+            }
+        });
     }
 
     /** The names of this project's test tasks that the assignment splits. */

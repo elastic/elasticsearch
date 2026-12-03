@@ -164,6 +164,7 @@ public class CiPartPlannerTests {
             1,
             100,
             false,
+            0,
             Map.of(":x:javaRestTest", new CiPartAssignment.Split(2, CiPartAssignment.SplitBy.CLASS)),
             0,
             0,
@@ -174,6 +175,25 @@ public class CiPartPlannerTests {
         CiPartAssignment assignment = CiPartPlanner.plan(serial, durations);
         // one part holds everything: 300 s of :x:test, then both 300 s shards, one at a time
         assertThat(CiPartPlanner.estimatedMinutes(assignment, serial, durations)[0], equalTo(15.0));
+    }
+
+    @Test
+    public void testHeavyTestLimitSpreadsClusterTestsAcrossParts() {
+        // with enough workers, four 600 s cluster test projects would finish as fast on one part as on two; with a limit of
+        // two cluster tests at a time per part, one part would take 20 minutes, so the planner spreads them two and two
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(
+            Map.of(":a:javaRestTest", 600.0, ":b:javaRestTest", 600.0, ":c:javaRestTest", 600.0, ":d:javaRestTest", 600.0),
+            Map.of()
+        );
+        CiPartPlanner.Config limited = new CiPartPlanner.Config(2, 16, true, 2, Map.of(), 0, 0, 0, List.of());
+        CiPartAssignment assignment = CiPartPlanner.plan(limited, durations);
+        for (double minutes : CiPartPlanner.estimatedMinutes(assignment, limited, durations)) {
+            assertThat(minutes, equalTo(10.0));
+        }
+        // unit tests are not limited
+        CiPartPlanner.Durations unitTests = new CiPartPlanner.Durations(Map.of(":a:test", 600.0, ":b:test", 600.0, ":c:test", 600.0), Map.of());
+        CiPartAssignment single = new CiPartAssignment(1, Map.of(":a", 1, ":b", 1, ":c", 1));
+        assertThat(CiPartPlanner.estimatedMinutes(single, new CiPartPlanner.Config(1, 16, true, 2, Map.of(), 0, 0, 0, List.of()), unitTests)[0], equalTo(10.0));
     }
 
     @Test
@@ -273,6 +293,7 @@ public class CiPartPlannerTests {
             2,
             8,
             true,
+            0,
             Map.of(":p:test", new CiPartAssignment.Split(3, CiPartAssignment.SplitBy.CLASS)),
             0,
             100,
@@ -310,11 +331,11 @@ public class CiPartPlannerTests {
     }
 
     private static CiPartPlanner.Config config(int shardTargetSeconds, int maxShards, List<String> neverSplit) {
-        return new CiPartPlanner.Config(2, 8, true, Map.of(), 0, shardTargetSeconds, maxShards, neverSplit);
+        return new CiPartPlanner.Config(2, 8, true, 0, Map.of(), 0, shardTargetSeconds, maxShards, neverSplit);
     }
 
     private static CiPartPlanner.Config pinned(int parts, int workers, Map<String, CiPartAssignment.Split> splits, int overhead) {
-        return new CiPartPlanner.Config(parts, workers, true, splits, overhead, 0, 0, List.of());
+        return new CiPartPlanner.Config(parts, workers, true, 0, splits, overhead, 0, 0, List.of());
     }
 
     /**

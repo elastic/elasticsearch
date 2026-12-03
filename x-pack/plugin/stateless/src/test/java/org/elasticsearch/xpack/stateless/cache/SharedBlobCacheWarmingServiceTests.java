@@ -1350,50 +1350,56 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 };
             }
         }) {
-            final long blobSize = 5 * regionSizeInBytes;
-            final byte[] data = new byte[Math.toIntExact(blobSize)];
-            random().nextBytes(data);
-            fakeNode.getShardContainer()
-                .writeBlobAtomic(OperationPurpose.INDICES, blobName, new ByteArrayInputStream(data), blobSize, true);
-            // Mark the blob as uploaded so the cache-blob-reader routes reads through the object store.
-            BlobStoreCacheDirectoryTestUtils.updateLatestUploadedBcc(
-                fakeNode.searchDirectory,
-                new PrimaryTermAndGeneration(primaryTerm, generation)
-            );
+            try {
+                final long blobSize = 5 * regionSizeInBytes;
+                final byte[] data = new byte[Math.toIntExact(blobSize)];
+                random().nextBytes(data);
+                fakeNode.getShardContainer()
+                    .writeBlobAtomic(OperationPurpose.INDICES, blobName, new ByteArrayInputStream(data), blobSize, true);
+                // Mark the blob as uploaded so the cache-blob-reader routes reads through the object store.
+                BlobStoreCacheDirectoryTestUtils.updateLatestUploadedBcc(
+                    fakeNode.searchDirectory,
+                    new PrimaryTermAndGeneration(primaryTerm, generation)
+                );
 
-            final var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+                final var indexShard = mock(IndexShard.class);
+                when(indexShard.store()).thenReturn(fakeNode.searchStore);
+                when(indexShard.shardId()).thenReturn(fakeNode.shardId);
 
-            final PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
-            fakeNode.warmingService.warmBlobOffsets(
-                indexShard,
-                fakeNode.searchDirectory,
-                Map.of(
-                    new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, generation)),
-                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
-                ),
-                warmFuture
-            );
+                final PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
+                fakeNode.warmingService.warmBlobOffsets(
+                    indexShard,
+                    fakeNode.searchDirectory,
+                    Map.of(
+                        new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, generation)),
+                        SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
+                    ),
+                    warmFuture
+                );
 
-            final var task = capturedTasks.poll();
-            assertThat("expected the task that warms the blob to be scheduled", task, notNullValue());
-            final var slotReleased = new CountDownLatch(1);
-            task.onResponse(slotReleased::countDown);
+                final var task = capturedTasks.poll();
+                assertThat("expected the task that warms the blob to be scheduled", task, notNullValue());
+                final var slotReleased = new CountDownLatch(1);
+                task.onResponse(slotReleased::countDown);
 
-            assertThat("the warming is not done while the reads are blocked", warmFuture.isDone(), is(false));
-            assertThat(
-                earlyRegionsFirst
-                    ? "the slot must be released once the fetches are submitted"
-                    : "the slot must be held until the whole range is warmed",
-                slotReleased.getCount() == 0,
-                equalTo(earlyRegionsFirst)
-            );
+                assertThat("the warming is not done while the reads are blocked", warmFuture.isDone(), is(false));
+                assertThat(
+                    earlyRegionsFirst
+                        ? "the slot must be released once the fetches are submitted"
+                        : "the slot must be held until the whole range is warmed",
+                    slotReleased.getCount() == 0,
+                    equalTo(earlyRegionsFirst)
+                );
 
-            readsMayProceed.countDown();
-            safeGet(warmFuture);
-            // the slot is released after the listener of the task is completed, so wait for it
-            safeAwait(slotReleased);
+                readsMayProceed.countDown();
+                safeGet(warmFuture);
+                // the slot is released after the listener of the task is completed, so wait for it
+                safeAwait(slotReleased);
+            } finally {
+                // release the blocked reads even if an assertion above failed, so that closing the node does not wait on stuck fetch
+                // threads and bury the original failure under latch timeouts or interrupted reads
+                readsMayProceed.countDown();
+            }
         }
     }
 

@@ -1738,6 +1738,50 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * A function or an operator drops the metric name. Where the name is a label of its own, as a relabel writes one or a
+     * by (__name__) outputs one, two series it alone kept apart are left with one label set, which fails the query, as in
+     * Prometheus.
+     */
+    public void testPromqlDroppedMetricNameFailsOnRepeatedLabelSets() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-name-drop";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "tx", 1.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "tx", 3.0);
+        refresh(index);
+
+        String named = "label_replace(tx, \"__name__\", \"$1\", \"host\", \"(.*)\")";
+        String onlyNamed = "label_replace(" + named + ", \"host\", \"\", \"\", \"\")";
+        // The name keeps the two series apart, and so does the host under a name drop.
+        assertPromqlColumns(index, onlyNamed, "__name__", List.of(List.of(1.0, "a"), List.of(3.0, "b")));
+        assertRowsAnyOrder(promqlQuery(index, "abs(" + named + ")") + " | KEEP result", List.of(List.of(1.0), List.of(3.0)));
+        assertRowsAnyOrder(promqlQuery(index, named + " * 2") + " | KEEP result", List.of(List.of(2.0), List.of(6.0)));
+        for (String merging : List.of(
+            "abs(" + onlyNamed + ")",
+            onlyNamed + " * 2",
+            onlyNamed + " > bool 0",
+            "-" + onlyNamed,
+            "abs(topk(2, " + onlyNamed + "))",
+            "abs(sum by (__name__, cluster) (" + named + "))",
+            "sum(abs(" + onlyNamed + "))",
+            "abs(count_values(\"__name__\", tx))"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, merging)));
+            assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+
+        // The same for a name the source stores, once an aggregation outputs it for the series of two metrics.
+        String stored = "promql-name-drop-stored";
+        createOptionalLabelMetricsIndex(stored);
+        indexPromqlSample(stored, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 1.0);
+        indexPromqlSample(stored, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 3.0);
+        refresh(stored);
+        assertPromqlColumns(stored, "sum by (__name__) (tx or rx)", "__name__", List.of(List.of(1.0, "tx"), List.of(3.0, "rx")));
+        var error = expectThrows(Exception.class, () -> run(promqlQuery(stored, "abs(sum by (__name__) (tx or rx))")));
+        assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+    }
+
+    /**
      * A histogram function directly over a relabel keeps the label the relabel wrote, and two bucket series the relabel leaves
      * with one label set still fail the query, as in Prometheus.
      */

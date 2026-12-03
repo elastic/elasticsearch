@@ -271,32 +271,8 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
             aggregated.pendingFilter(),
             Kind.AFTER_INITIAL_AGGREGATE
         );
-        // A relabel that may overwrite a label can leave two series with one label set, which Prometheus fails. The check reads
-        // every label of a series: the table's label columns, with its packing when it has one. A label the packing leaves out
-        // without a column for it is one a node below dropped, so no series holds it.
-        if (context.enableTsMetaFunctions() && overwrites) {
-            var labels = new ArrayList<Attribute>();
-            Attribute packing = opaque ? context.packed(relabeled, schema.finestSkip()) : null;
-            if (packing != null) {
-                labels.add(packing);
-            }
-            for (String label : schema.labels()) {
-                Attribute column = TranslationContext.find(plan.output(), label);
-                if (column != null) {
-                    labels.add(column);
-                }
-            }
-            // The key the check packs is not a column of the table: a union above would group its branches by it.
-            LogicalPlan unique = TranslationContext.uniqueSeries(
-                context.cmd().source(),
-                plan,
-                aggregated.step(),
-                labels,
-                TranslationContext.DUPLICATE_LABELSET
-            );
-            plan = new Project(context.cmd().source(), unique, plan.output());
-        }
-        return relabeled.with(plan, schema, aggregated.value());
+        // A relabel that may overwrite a label can leave two series with one label set, which Prometheus fails.
+        return context.enableTsMetaFunctions() && overwrites ? context.unique(relabeled) : relabeled;
     }
 
     /**

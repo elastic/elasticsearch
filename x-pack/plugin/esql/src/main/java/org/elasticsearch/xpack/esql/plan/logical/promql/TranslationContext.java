@@ -181,7 +181,11 @@ public record TranslationContext(
         assert result.schema().isOpen() == false || required.isOpen() == false || schema.isOpen()
             : "invariant: a child translated without the metric name must carry a packing without it when one is required, got "
                 + result.schema();
-        return reshape(result, schema);
+        IntermediateResult dropped = reshape(result, schema);
+        // A metric name that is a label of its own, as a relabel writes one and a by (__name__) outputs one, may be all that
+        // kept two series apart, which then share a label set.
+        boolean ownLabel = result.kind().afterInitialAggregation && result.schema().labels().contains(LabelMatcher.NAME);
+        return ownLabel ? unique(dropped) : dropped;
     }
 
     /**
@@ -979,6 +983,29 @@ public record TranslationContext(
         var keys = new ArrayList<Attribute>(List.of(step));
         keys.addAll(labels);
         return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true, message);
+    }
+
+    /**
+     * {@code table} failing the query where two of its series share a label set at a step. The check reads every label of a
+     * series: the table's label columns, with its packing when it has one. A label the packing leaves out without a column
+     * for it is one a node below dropped, so no series holds it.
+     */
+    public IntermediateResult unique(IntermediateResult table) {
+        var labels = new ArrayList<Attribute>();
+        Set<String> finest = table.schema().finestSkip();
+        Attribute packing = finest == null ? null : packed(table, finest);
+        if (packing != null) {
+            labels.add(packing);
+        }
+        for (String label : table.schema().labels()) {
+            Attribute column = table.label(label);
+            if (column != null) {
+                labels.add(column);
+            }
+        }
+        // The key the check packs is not a column of the table: a union above would group its branches by it.
+        LogicalPlan unique = uniqueSeries(cmd.source(), table.plan(), table.step(), labels, DUPLICATE_LABELSET);
+        return table.with(new Project(cmd.source(), unique, table.plan().output()), table.schema(), table.value());
     }
 
     /**

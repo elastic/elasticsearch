@@ -14,6 +14,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
@@ -28,7 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public class EsqlCaptureContext extends QueryCaptureContext {
@@ -69,7 +72,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     }
 
     @Override
-    public String getQuery() {
+    public String getQuery(ToXContent.Params params) {
         return request.queryDescription();
     }
 
@@ -112,8 +115,36 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
+    /** The execution info of the query; empty without one. */
+    Optional<EsqlExecutionInfo> executionInfo() {
+        return Optional.ofNullable(response).map(EsqlQueryResponse::getExecutionInfo);
+    }
+
     Optional<EsqlQueryProfile> getQueryProfile() {
-        return Optional.ofNullable(response).map(it -> it.getExecutionInfo().queryProfile());
+        return executionInfo().map(EsqlExecutionInfo::queryProfile);
+    }
+
+    /** The datasets the query resolved, sorted; null without an execution info. */
+    String[] getDatasets() {
+        return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
+    }
+
+    /** The data sources of the datasets the query resolved, sorted; null without an execution info. */
+    String[] getDataSources() {
+        return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
+    }
+
+    /** A query that read a dataset reads more than system indices, so it is not a system search, whatever indices it read. */
+    @Override
+    public boolean isSystemSearch(Predicate<String> systemChecker) {
+        if (executionInfo().map(info -> info.datasets().isEmpty() == false).orElse(false)) {
+            return false;
+        }
+        return super.isSystemSearch(systemChecker);
+    }
+
+    static String[] sorted(Set<String> names) {
+        return names.stream().sorted().toArray(String[]::new);
     }
 
     /**

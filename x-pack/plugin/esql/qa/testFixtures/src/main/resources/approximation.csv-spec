@@ -1639,7 +1639,7 @@ null               | United States   | 129                | null                
 
 Include empty buckets
 required_capability: approximation_v7
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 SET approximation={"rows":10000}\;
 FROM many_numbers

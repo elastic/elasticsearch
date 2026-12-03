@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.eql.EqlRequests;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -70,6 +71,7 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
@@ -225,7 +227,11 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     public EsqlStatement visitStatements(EsqlBaseParser.StatementsContext ctx) {
         List<QuerySetting> settings = new ArrayList<>();
         for (EsqlBaseParser.SetCommandContext setCommandContext : ctx.setCommand()) {
-            settings.add(visitSetCommand(setCommandContext));
+            QuerySetting setting = visitSetCommand(setCommandContext);
+            settings.add(setting);
+            if (anyParamValue() != null && setting.name().equals(QuerySettings.PARAM_ANY_VALUE.name())) {
+                applyAnyParamValueSetting(setting);
+            }
         }
 
         List<LetBinding> letBindings = new ArrayList<>(ctx.letCommand().size());
@@ -240,6 +246,25 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         LogicalPlan query = visitSingleStatement(ctx.singleStatement());
         return new EsqlStatement(query, settings, letBindings);
+    }
+
+    /**
+     * Makes a {@code SET param_any_value} the value of the statement's reserved parameter value, so the last one wins, as it does
+     * when {@link QuerySettings#resolve} folds the settings. The value can come from a parameter: parameters in {@code SET} values are
+     * never taken for the reserved value, so there is no dependency between the two.
+     * A value of another type or an empty one is left as it is: the settings validation rejects it right after the parsing.
+     */
+    private void applyAnyParamValueSetting(QuerySetting setting) {
+        // a list of strings is a keyword literal too
+        if (setting.value() instanceof Literal literal
+            && literal.dataType() == DataType.KEYWORD
+            && literal.value() != null
+            && literal.value() instanceof List<?> == false) {
+            String value = BytesRefs.toString(literal.value());
+            if (value.isEmpty() == false) {
+                anyParamValue(value);
+            }
+        }
     }
 
     @Override
@@ -1027,7 +1052,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         EsqlBaseParser.FieldsContext groupingsCtx,
         EsqlBaseParser.AggFieldsContext aggregatesCtx
     ) {
-        List<NamedExpression> groupings = visitGrouping(groupingsCtx);
+        List<NamedExpression> groupings = visitGrouping(groupingsCtx, aggregatesCtx == null ? 0 : aggregatesCtx.aggField().size());
         List<NamedExpression> aggregates = new ArrayList<>(visitAggFields(aggregatesCtx));
         return ParserUtils.buildStats(source, new ArrayList<>(groupings), aggregates);
     }
@@ -1048,7 +1073,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
         List<Alias> aggFields = visitAggFields(ctx.stats);
         List<NamedExpression> aggregates = new ArrayList<>(aggFields);
-        List<NamedExpression> groupings = visitGrouping(ctx.grouping);
+        List<NamedExpression> groupings = visitGrouping(ctx.grouping, aggFields.size());
         aggregates.addAll(groupings);
         return input -> new InlineStats(source, new Aggregate(source, input, new ArrayList<>(groupings), aggregates));
     }
@@ -1530,6 +1555,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             );
         }
         var expressions = visitList(this, condition.booleanExpression(), Expression.class);
+        rejectAnyParams(expressions, "in a subquery JOIN condition");
         for (Expression expression : expressions) {
             if (expression instanceof UnresolvedAttribute == false) {
                 throw new ParsingException(
@@ -1546,12 +1572,27 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
     private record JoinInfo(List<Attribute> joinFields, List<Expression> joinExpressions) {}
 
+    /**
+     * A join condition is not a filter that can drop a part, as the join keys are what the join is about: a parameter that stands
+     * for "Any" in it is reported with that reason, and not with the error of the condition not being what a join supports.
+     */
+    private void rejectAnyParams(List<Expression> conditions, String where) {
+        for (Expression condition : conditions) {
+            List<Expression> anyParams = condition.collect(AnyParam.class::isInstance);
+            if (anyParams.isEmpty() == false) {
+                AnyParam any = (AnyParam) anyParams.getFirst();
+                throw anyParamError(anyParamValue(), any.source(), any.parameterText(), where);
+            }
+        }
+    }
+
     @Override
     public JoinInfo visitJoinCondition(EsqlBaseParser.JoinConditionContext ctx) {
         var expressions = visitList(this, ctx.booleanExpression(), Expression.class);
         if (expressions.isEmpty()) {
             throw new ParsingException(source(ctx), "JOIN ON clause cannot be empty");
         }
+        rejectAnyParams(expressions, "in a LOOKUP JOIN condition");
 
         // Inspect the first expression to determine the type of join (field-based or expression-based)
         // We treat literals as field-based as it is more likely the user was trying to write a field name
@@ -2262,6 +2303,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source, "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source, ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             if (param.value() instanceof String s) {
                 promqlQuery = s;
             } else {
@@ -2304,6 +2346,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             promqlStartLine,
             promqlStartColumn,
             context.params(),
+            anyParamValue(),
             context.viewName()
         );
 
@@ -2502,6 +2545,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source(ctx), "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source(ctx), ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             return param.value().toString();
         } else if (ctx.QUOTED_IDENTIFIER() != null) {
             throw new ParsingException(source(ctx), "Parameter value [{}] must not be a quoted identifier", ctx.getText());
@@ -2526,6 +2570,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source(ctx), "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source(ctx), ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             if (param.value() instanceof String s) {
                 return new IndexPattern(source(ctx), s);
             }

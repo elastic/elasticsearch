@@ -30,6 +30,7 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
@@ -51,6 +52,8 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamIdTests;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
@@ -91,6 +94,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     private BlockFactory blockFactory;
     private RecordingMeterRegistry meterRegistry;
     private StreamMetrics streamMetrics;
+
+    private final StreamId storedStreamId = StreamIdTests.randomStreamId();
 
     @Before
     public void newBlockFactory() {
@@ -167,6 +172,15 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     /** The bytes of the columns line for {@link #simpleColumns()}, measured rather than hard-coded. */
     private int columnsLineBytes() throws IOException {
         Subscribed probe = subscribe(StreamOptions.NONE);
+        probe.producer().addPage(buildSimplePage(0, "x"));
+        int bytes = encodeBodyPart(probe.response().chunkedContent()).length();
+        probe.response().close();
+        return bytes;
+    }
+
+    /** The size of the first line of the read of a stored stream, which has the id of the stream as well as the columns. */
+    private int storedColumnsLineBytes() throws IOException {
+        Subscribed probe = subscribeStored(StreamOptions.NONE, 0, () -> true, null);
         probe.producer().addPage(buildSimplePage(0, "x"));
         int bytes = encodeBodyPart(probe.response().chunkedContent()).length();
         probe.response().close();
@@ -938,6 +952,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics
         );
         listener.resultStreamListener()
@@ -980,6 +995,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics,
             clock::get
         );
@@ -1020,6 +1036,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT),
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics
         );
         listener.resultStreamListener()
@@ -1209,7 +1226,17 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     }
 
     private EsqlStreamResponseListener newResponseListener(RestChannel channel, ThreadContext threadContext) {
-        return new EsqlStreamResponseListener(channel, threadContext, null, null, null, null, StreamOptions.NONE, streamMetrics);
+        return new EsqlStreamResponseListener(
+            channel,
+            threadContext,
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics
+        );
     }
 
     private Subscribed subscribe(StreamOptions options, ThreadContext threadContext) {
@@ -1274,6 +1301,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             streamMetrics,
             nanoTime
         );
@@ -2022,5 +2050,200 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
             return parser.map();
         }
+    }
+
+    public void testStoredStreamHeaderCarriesTheStreamId() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 0, () -> true, null);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
+        assertThat(drained.columns().get("stream_id"), equalTo(storedStreamId.encoded()));
+        assertThat(drained.columns(), hasKey("columns"));
+    }
+
+    public void testRunningQueryThatIsNotStoredHasNoStreamId() throws IOException {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = newResponseListener(channel);
+        // the task of a query always holds a stream id, whether the result is stored or not
+        listener.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(
+                    simpleColumns(),
+                    publisher,
+                    null,
+                    ZoneOffset.UTC,
+                    storedStreamId,
+                    () -> false,
+                    Set::of,
+                    Map.of()
+                )
+            );
+        Subscribed s = new Subscribed(publisher, producer, channel, listener);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
+        assertFalse("only a stored stream has an id to show", drained.columns().containsKey("stream_id"));
+    }
+
+    public void testStoredStreamNextOffsetCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 100, () -> true, null);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a"), buildSimplePage(2, "b")), 5L, List.of());
+        assertThat(drained.rows().size(), equalTo(2));
+        assertThat("the offset is the position in the whole result", drained.footer().get("next_offset"), equalTo(102));
+    }
+
+    public void testStoredStreamWithoutRowsReportsTheFirstRowAsNextOffset() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 7, () -> false, null);
+        Drained drained = drainStream(s, List.of(), 5L, List.of());
+        assertThat(drained.rows(), equalTo(List.of()));
+        assertThat(drained.footer().get("next_offset"), equalTo(7));
+        assertThat("the stream says it is not complete", drained.footer().get("complete"), equalTo(false));
+    }
+
+    public void testFailureBeforeAStoredStreamStartsReportsTheRequestedOffset() throws IOException {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            StreamOptions.NONE,
+            500
+        );
+        listener.onFailure(new ElasticsearchStatusException("not found", RestStatus.NOT_FOUND));
+        RestResponse response = channel.capturedResponse();
+        assertThat(response.status(), equalTo(RestStatus.NOT_FOUND));
+        assertErrorLine(response.chunkedContent(), 404, "status_exception", "not found", 500);
+    }
+
+    public void testStoredStreamMustStartAtTheRowTheListenerWasCreatedFor() {
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            new FakeRestChannel(new FakeRestRequest(), true),
+            new ThreadContext(Settings.EMPTY),
+            StreamOptions.NONE,
+            500
+        );
+        EsqlStreamQueryAction.ResultStream startsAtZero = new EsqlStreamQueryAction.ResultStream(
+            simpleColumns(),
+            new PageStreamPublisher(),
+            null,
+            ZoneOffset.UTC,
+            storedStreamId,
+            () -> false,
+            Set::of,
+            Map.of()
+        );
+        AssertionError e = expectThrows(AssertionError.class, () -> listener.resultStreamListener().onResponse(startsAtZero));
+        assertThat(e.getMessage(), equalTo("the stream starts at row [0] but the listener was created for row [500]"));
+    }
+
+    public void testStoredStreamFailureAfterRowsCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, 40, () -> true, null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "first"));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("read failed")));
+        assertErrorLine(errorPart, 500, "runtime_exception", "read failed", 41);
+        assertTrue("error part should be the last part", errorPart.isLastPart());
+    }
+
+    public void testStoredStreamCompleteIsReadWhenTheLastLineIsBuilt() throws IOException {
+        AtomicBoolean complete = new AtomicBoolean(false);
+        Subscribed s = subscribeStored(StreamOptions.NONE, 0, complete::get, null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "a"));
+        decodeRows(pagePart);
+        complete.set(true);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(5L, List.of(), false);
+        });
+        assertThat(decodeLine(footerPart).get("complete"), equalTo(true));
+        s.response().close();
+    }
+
+    public void testResultStreamRequiresComplete() {
+        expectThrows(
+            NullPointerException.class,
+            equalTo("[complete] must not be null: it says whether the whole result was delivered"),
+            () -> new EsqlStreamQueryAction.ResultStream(
+                simpleColumns(),
+                new PageStreamPublisher(),
+                null,
+                ZoneOffset.UTC,
+                null,
+                () -> false,
+                Set::of,
+                Map.of(),
+                0L,
+                null,
+                null
+            )
+        );
+    }
+
+    public void testMaxRowsInsideAPageOfAStoredStreamCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT), 10, () -> true, null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(3));
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+        assertThat("the limit counts the rows of this response, not the offset", footer.get("next_offset"), equalTo(13));
+        assertThat(footer.get("complete"), equalTo(false));
+        s.response().close();
+        assertTrue("ending at a limit stops the producer", s.publisher().isClosed());
+    }
+
+    public void testLimitFooterOfAStoredStreamIsTheSuppliedOne() throws IOException {
+        PageStreamPublisher.StreamFooter stored = new PageStreamPublisher.StreamFooter(
+            200,
+            1234L,
+            true,
+            List.of("w3", "w1", "w2"),
+            null,
+            null,
+            null,
+            null
+        );
+        // The first line and exactly two row lines fill the limit, so a third row is not written.
+        StreamOptions options = new StreamOptions(
+            StreamOptions.Store.NONE,
+            StreamOptions.NO_LIMIT,
+            storedColumnsLineBytes() + 2 * ROW_LINE_BYTES
+        );
+        Subscribed s = subscribeStored(options, 10, () -> true, () -> stored);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(20, 1));
+        assertThat(decodeRows(pagePart), equalTo(List.of(List.of(0, "x"), List.of(1, "x"))));
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+        assertThat(footer.get("status"), equalTo(200));
+        assertThat("the time the query took, as stored", footer.get("took"), equalTo(1234));
+        assertThat(footer.get("is_partial"), equalTo(true));
+        assertThat("the stored warnings, in their order", footer.get("warnings"), equalTo(List.of("w3", "w1", "w2")));
+        assertThat("the response ended at a limit, whatever the supplied line is for", footer.get("complete"), equalTo(false));
+        assertThat(footer.get("next_offset"), equalTo(12));
+        s.response().close();
+    }
+
+    /** A listener that reads a stored stream from {@code firstRow}: it has no writer, and the stream brings its own id. */
+    private Subscribed subscribeStored(
+        StreamOptions options,
+        long firstRow,
+        BooleanSupplier complete,
+        @Nullable Supplier<PageStreamPublisher.StreamFooter> limitFooter
+    ) {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY), options, firstRow);
+        listener.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(
+                    simpleColumns(),
+                    publisher,
+                    null,
+                    ZoneOffset.UTC,
+                    storedStreamId,
+                    () -> false,
+                    Set::of,
+                    Map.of(),
+                    firstRow,
+                    complete,
+                    limitFooter
+                )
+            );
+        return new Subscribed(publisher, producer, channel, listener);
     }
 }

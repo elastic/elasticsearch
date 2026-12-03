@@ -310,6 +310,18 @@ result:double | step:datetime            | _timeseries:keyword
 1.0           | 2025-09-25T00:02:00.000Z | "{""instance"":""instance-1""}"
 ;
 
+// With the label container functions a histogram function takes native histograms merged by a `without(...)` aggregate.
+// Over the full range the fraction is exactly 1 whatever was merged, and no label is left on the series.
+histogram_fraction_exp_histo_sum_without_full_range
+required_capability: promql_histogram_fraction
+required_capability: promql_sum_on_histogram
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=exp_histo_sample step=2m start="2025-09-25T00:02:00.000Z" end="2025-09-25T00:02:00.000Z" result=(histogram_fraction(-Inf, Inf, sum without (instance) (responseTime)));
+
+result:double | step:datetime            | _timeseries:keyword
+1.0           | 2025-09-25T00:02:00.000Z | "{}"
+;
+
 // An empty histogram has no observations to take a fraction of: the fraction evaluates to null (instead of a
 // division by zero) and the null-valued series is then dropped from the result, like any other missing sample.
 histogram_fraction_exp_histo_empty_histogram

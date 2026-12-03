@@ -10,6 +10,7 @@ import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.DefaultEvictionPolicy;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.blobcache.shared.SharedBytes;
+import org.elasticsearch.cluster.metadata.MetadataMappingService;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.cluster.routing.allocation.SnapshotRestoreAllocationSettings;
@@ -226,6 +227,14 @@ public class StatelessPluginTests extends ESTestCase {
             equalTo("true")
         );
         assertThat(plugin.getSettings(), hasItem(StatelessPlugin.BLOOM_FILTER_ID_FIELD_WITH_DATA_STREAM_TIMESTAMP_ENABLED));
+    }
+
+    public void testDynamicMappingsBatchingIsEnabled() {
+        final var plugin = createStatelessPlugin(statelessEnabledSettings().build());
+        assertThat(
+            plugin.additionalSettings().get(MetadataMappingService.PUT_MAPPING_DYNAMIC_MAPPINGS_BATCHING_ENABLED_SETTING.getKey()),
+            equalTo("true")
+        );
     }
 
     public void testIdLookupPrewarmEnabledSettingIsRegistered() {

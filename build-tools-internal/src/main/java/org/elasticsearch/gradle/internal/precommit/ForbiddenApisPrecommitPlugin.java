@@ -49,12 +49,6 @@ public class ForbiddenApisPrecommitPlugin extends PrecommitPlugin {
             t.copy("forbidden/http-signatures.txt");
             t.copy("forbidden/http-signatures-hc5.txt");
             t.copy("forbidden/es-server-signatures.txt");
-<<<<<<< HEAD
-=======
-            t.copy("forbidden/jdk-foreign-signatures.txt");
-            t.copy("forbidden/jdk-foreign-signatures22.txt");
-            t.copy("forbidden/es-foreign-signatures.txt");
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
         });
 
         project.getExtensions().getByType(SourceSetContainer.class).configureEach(sourceSet -> {

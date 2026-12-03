@@ -257,24 +257,11 @@ public abstract class CheckForbiddenApisTask extends DefaultTask implements Patt
     /**
      * A {@link FileCollection} containing all files, which contain signatures and comments for forbidden API calls.
      * The signatures are resolved against {@link #getClasspath()}.
-<<<<<<< HEAD
-=======
-     * Includes the foreign API signature files if {@link #checkForeignApiUsage} was called.
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
      */
     @InputFiles
     @Optional
     @PathSensitive(PathSensitivity.RELATIVE)
     public FileCollection getSignaturesFiles() {
-<<<<<<< HEAD
-=======
-        if (foreignSignatureName != null) {
-            return objectFactory.fileCollection()
-                .from(signaturesFiles)
-                .from(new File(resourcesDir, "forbidden/" + foreignSignatureName + ".txt"))
-                .from(new File(resourcesDir, "forbidden/es-foreign-signatures.txt"));
-        }
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
         return signaturesFiles;
     }
 
@@ -310,33 +297,6 @@ public abstract class CheckForbiddenApisTask extends DefaultTask implements Patt
     }
 
     /**
-<<<<<<< HEAD
-=======
-     * Opt-in to checking for direct usage of {@code java.lang.foreign} APIs that should go
-     * through the adapter classes in {@code org.elasticsearch.foreign.adapter}.
-     *
-     * <p>When {@code targetVersion} is 21 this adds the {@code jdk-foreign-signatures} file
-     * (with preview-era method names like {@code getUtf8String}) and configures a child-first
-     * classloader with the de-previewed foreign API stub JAR so the checker can resolve them.
-     * On 22+ it adds {@code jdk-foreign-signatures22} (with the renamed methods like
-     * {@code getString}) which resolve against the standard JDK. Either way it also adds
-     * {@code es-foreign-signatures}, which forbids the binding framework's own linking and loading
-     * helpers outside the framework.
-     *
-     * @param jarFile the stub JAR produced by {@code ExtractForeignApiTask}
-     * @param targetVersion the minimum runtime Java version the project targets
-     */
-    public void checkForeignApiUsage(Provider<RegularFile> jarFile, int targetVersion) {
-        if (targetVersion == 21) {
-            this.foreignSignatureName = "jdk-foreign-signatures";
-            this.foreignApiJar = jarFile;
-        } else {
-            this.foreignSignatureName = "jdk-foreign-signatures22";
-        }
-    }
-
-    /**
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
      * Gives multiple API signatures that are joined with newlines and
      * parsed like a single {@link #getSignaturesFiles()}.
      * The signatures are resolved against {@link #getClasspath()}.

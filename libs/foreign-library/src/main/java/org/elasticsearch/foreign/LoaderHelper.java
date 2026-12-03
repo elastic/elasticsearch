@@ -62,11 +62,7 @@ public class LoaderHelper {
         return Arrays.stream(paths.split(File.pathSeparator)).filter(path -> path.isEmpty() == false).map(Paths::get).toList();
     }
 
-<<<<<<< HEAD
     @SuppressWarnings("restricted") // System.load is a restricted native-access method; this loader exists to call it.
-=======
-    @SuppressForbidden(reason = "the binding framework's library loader")
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
     public static void loadLibrary(String libname) {
         String filename = System.mapLibraryName(libname);
         for (Path platformLibDir : platformLibDirs) {

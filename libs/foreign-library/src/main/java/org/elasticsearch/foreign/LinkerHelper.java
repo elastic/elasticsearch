@@ -9,12 +9,6 @@
 
 package org.elasticsearch.foreign;
 
-<<<<<<< HEAD
-=======
-import org.elasticsearch.core.SuppressForbidden;
-import org.elasticsearch.foreign.adapter.MemorySegmentAdapter;
-
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -48,11 +42,7 @@ public class LinkerHelper {
         }
     }
 
-<<<<<<< HEAD
     @SuppressWarnings("restricted") // SymbolLookup.libraryLookup is a restricted native-access method; kernel32 is an OS library.
-=======
-    @SuppressForbidden(reason = "the binding framework's lookup of kernel32, which the default lookup does not cover")
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
     private static SymbolLookup kernel32Lookup() {
         return SymbolLookup.libraryLookup("kernel32.dll", Arena.global());
     }
@@ -69,20 +59,12 @@ public class LinkerHelper {
         return SYMBOL_LOOKUP.find(function).orElse(null);
     }
 
-<<<<<<< HEAD
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this helper exists to call it.
-=======
-    @SuppressForbidden(reason = "the binding framework's downcall helper")
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
     public static MethodHandle downcallHandle(String function, FunctionDescriptor functionDescriptor, Linker.Option... options) {
         return LINKER.downcallHandle(functionAddress(function), functionDescriptor, options);
     }
 
-<<<<<<< HEAD
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this helper exists to call it.
-=======
-    @SuppressForbidden(reason = "the binding framework's downcall helper")
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
     public static MethodHandle downcallHandle(
         MemorySegment functionAddress,
         FunctionDescriptor functionDescriptor,
@@ -163,11 +145,7 @@ public class LinkerHelper {
      * POSIX, {@code GetLastError} on Windows) into the shared buffer, binding that buffer as the
      * leading argument.
      */
-<<<<<<< HEAD
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this helper exists to call it.
-=======
-    @SuppressForbidden(reason = "the binding framework's downcall helper")
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
     public static MethodHandle downcallHandleWithSystemError(
         String function,
         FunctionDescriptor functionDescriptor,

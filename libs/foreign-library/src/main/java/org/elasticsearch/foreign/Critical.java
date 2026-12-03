@@ -29,14 +29,13 @@ import java.lang.annotation.Target;
  *
  * <pre>{@code
  * @Function("fmax")
- * @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+ * @Critical
  * double fmax(double x, double y);
  * }</pre>
  *
-<<<<<<< HEAD
  * <p>The processor wires the generated downcall with {@code Linker.Option.critical(true)} so the
  * linker accepts heap-backed {@link java.lang.foreign.MemorySegment} arguments directly.
-=======
+ *
  * <p>So can a function whose cost grows with an argument, if that argument is bounded by something the
  * caller cannot exceed. The pairwise float32 dot product of {@code SimdVecLibrary} touches two vectors, and
  * Elasticsearch limits dense vectors to 4096 dimensions
@@ -51,26 +50,6 @@ import java.lang.annotation.Target;
  * off-heap segments to a binding without {@code @Critical}. Add a {@code @Critical} overload that takes
  * heap segments only when copying the data off-heap is measurably too expensive, and keep it next to an
  * off-heap twin that has no {@code @Critical}.
- *
- * <h2>JDK 21 fallback (required)</h2>
- *
- * The {@code Linker.Option.critical(boolean)} flag that lets the downcall accept heap segments is
- * only available from JDK 22. On JDK 21 the raw downcall would reject any heap {@link
- * java.lang.foreign.MemorySegment} argument, so every {@code @Critical} binding must declare a
- * {@link #fallbackAdapter()}. This can be done in 2 ways:
- *
- * <ul>
- *   <li>A real adapter class that stages the call. The adapter declares a {@code public static}
- *   method whose name matches the annotated method, with parameter list
- *   {@code (MethodHandle, …originalParams)} and the same return type as the annotated method. The
- *   processor validates the adapter at compile time and, on JDK 21, wraps the raw downcall handle in
- *   {@code <clinit>} so the binding routes through the adapter. On JDK 22+ the adapter is never
- *   resolved — the linker's {@code critical(true)} option handles heap segments directly.</li>
- *   <li>The {@link UnsupportedFallback} sentinel, for bindings whose callers guarantee the function
- *   is only invoked on JDK 22+. On JDK 21 the binding is wired to a handle that throws {@link AssertionError}
- *   on any invocation. On JDK 22+ the binding operates as a normal critical call.</li>
- * </ul>
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
  */
 @Retention(RetentionPolicy.SOURCE)
 @Target(ElementType.METHOD)

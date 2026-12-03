@@ -11,8 +11,6 @@ package org.elasticsearch.foreign;
 
 import junit.framework.TestCase;
 
-import org.elasticsearch.core.SuppressForbidden;
-
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -35,11 +33,7 @@ public class DefaultMethodHandleResolverTests extends TestCase {
      * Uses {@code getpid} on POSIX and {@code GetCurrentProcessId} on Windows — both take no
      * arguments and return a positive int, making them ideal for a self-contained native call.
      */
-<<<<<<< HEAD
     @SuppressWarnings("restricted") // SymbolLookup.libraryLookup is restricted on the JDK 25 baseline; safe in this test-only lookup
-=======
-    @SuppressForbidden(reason = "looks up kernel32 directly to obtain a symbol for the resolver under test")
->>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
     public void testDefaultResolverBuildsWorkingMethodHandle() throws Throwable {
         Linker linker = Linker.nativeLinker();
         boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");

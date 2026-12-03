@@ -1,6 +1,6 @@
 area: Columnar
 breaking:
-  area: Columnar
+  area: Index setting
   details: >-
     In columnar modes, you can't disable storage for an object or subobject. Any mapping that includes
     `enabled: false` is rejected when the index is created. Without this check, the affected data would

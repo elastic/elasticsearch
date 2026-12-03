@@ -558,7 +558,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         /** Caches quantizations in the segment's shared map, which never evicts: no array another part reads is reused. */
-        void useCache(Map<Integer, QueryQuantizerResult> cache) {
+        void setCache(Map<Integer, QueryQuantizerResult> cache) {
             this.cache = cache;
         }
 
@@ -765,8 +765,8 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         @Override
-        public void useQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {
-            queryQuantizer.useCache(cache);
+        public void setQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {
+            queryQuantizer.setCache(cache);
         }
 
         @Override

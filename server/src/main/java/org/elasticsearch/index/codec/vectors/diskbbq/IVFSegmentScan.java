@@ -43,23 +43,47 @@ public final class IVFSegmentScan {
      *              its own.
      * @param rest  the posting lists after those, best first
      */
-    record Plan(PostingMetadata[] order, CentroidIterator rest, long budget, int numVectors, float percentFiltered, Bits acceptBits) {}
+    record PostingVisitPlan(
+        PostingMetadata[] order,
+        CentroidIterator rest,
+        long budget,
+        int numVectors,
+        float percentFiltered,
+        Bits acceptBits
+    ) {
+        /** The posting lists from the {@code from}-th of the order on: the rest of the order, then {@link #rest}. */
+        CentroidIterator postingsFrom(int from) {
+            return new CentroidIterator() {
+                private int next = from;
+
+                @Override
+                public boolean hasNext() {
+                    return next < order.length || rest.hasNext();
+                }
+
+                @Override
+                public PostingMetadata nextPosting() throws IOException {
+                    return next < order.length ? order[next++] : rest.nextPosting();
+                }
+            };
+        }
+    }
 
     /** How far the parts are: the posting lists they took, in order, and the entries those hold. */
     private record Taken(int lists, long entries) {}
 
-    private static final Plan NOTHING_TO_SEARCH = new Plan(new PostingMetadata[0], null, 0, 0, 0f, null);
+    private static final PostingVisitPlan NOTHING_TO_SEARCH = new PostingVisitPlan(new PostingMetadata[0], null, 0, 0, 0f, null);
 
     private final int parts;
     private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache = new ConcurrentHashMap<>();
-    private final AtomicReference<Plan> plan = new AtomicReference<>();
+    private final AtomicReference<PostingVisitPlan> plan = new AtomicReference<>();
 
     private final AtomicReference<Taken> taken = new AtomicReference<>(new Taken(0, 0));
     private final AtomicInteger visited = new AtomicInteger(); // posting lists taken and visited to the end
     private final AtomicLong scored = new AtomicLong(); // docs scored within the budget
     private final AtomicBoolean pastBudget = new AtomicBoolean(); // a part goes on past the budget
     private final Queue<KnnCollector> collectors = new ConcurrentLinkedQueue<>(); // of the parts
-    private volatile KnnCollector finalCollector; // holds every part's hits
+    private KnnCollector finalCollector; // holds every part's hits; set by the part past the budget, read after the search
 
     public IVFSegmentScan(int parts) {
         this.parts = parts;
@@ -76,14 +100,14 @@ public final class IVFSegmentScan {
     }
 
     /**
-     * The search's plan, made by the first search to ask for it: {@link IVFVectorsReader#planSharedScan}, before the parts
+     * The search's plan, made by the first search to ask for it: {@code IVFVectorsReader#planSharedScan}, before the parts
      * start. Null if the segment has nothing to search. Parts that start together without that step each plan, and all use
      * the plan set first.
      */
-    Plan plan(IOSupplier<Plan> planner) throws IOException {
-        Plan plan = this.plan.get();
+    PostingVisitPlan plan(IOSupplier<PostingVisitPlan> planner) throws IOException {
+        PostingVisitPlan plan = this.plan.get();
         if (plan == null) {
-            Plan planned = planner.get();
+            PostingVisitPlan planned = planner.get();
             this.plan.compareAndSet(null, planned == null ? NOTHING_TO_SEARCH : planned);
             plan = this.plan.get();
         }
@@ -109,7 +133,7 @@ public final class IVFSegmentScan {
      * @param postingLists the part's own view of the posting lists, to prefetch through: not the one its visitor reads
      */
     void search(PostingVisitor visitor, IndexInput postingLists, KnnCollector collector) throws IOException {
-        Plan plan = this.plan.get();
+        PostingVisitPlan plan = this.plan.get();
         collectors.add(collector);
         while (takeNext(plan, visitor, postingLists)) {
             int scoredDocs = visit(visitor, collector);
@@ -124,7 +148,7 @@ public final class IVFSegmentScan {
         }
         gatherHitsInto(collector);
         // alone from here, so one posting list ahead is prefetched, as in a search on its own
-        CentroidIterator postings = new PrefetchingCentroidIterator(after(plan, end.lists()), postingLists);
+        CentroidIterator postings = new PrefetchingCentroidIterator(plan.postingsFrom(end.lists()), postingLists);
         searchFrom(postings, plan, visitor, collector, end.entries(), scored.get());
     }
 
@@ -133,7 +157,7 @@ public final class IVFSegmentScan {
      * only known once a visitor is on it, and whether the next list is within the budget depends on it: so a part moves onto
      * the next list in line, and takes it only if no other part did meanwhile.
      */
-    private boolean takeNext(Plan plan, PostingVisitor visitor, IndexInput postingLists) throws IOException {
+    private boolean takeNext(PostingVisitPlan plan, PostingVisitor visitor, IndexInput postingLists) throws IOException {
         PostingMetadata[] order = plan.order();
         while (true) {
             Taken before = taken.get();
@@ -153,30 +177,13 @@ public final class IVFSegmentScan {
         }
     }
 
-    /** The posting lists after the first {@code from} of the plan's order: the rest of the order, then the plan's rest. */
-    private static CentroidIterator after(Plan plan, int from) {
-        return new CentroidIterator() {
-            private int next = from;
-
-            @Override
-            public boolean hasNext() {
-                return next < plan.order().length || plan.rest().hasNext();
-            }
-
-            @Override
-            public PostingMetadata nextPosting() throws IOException {
-                return next < plan.order().length ? plan.order()[next++] : plan.rest().nextPosting();
-            }
-        };
-    }
-
     /**
      * Searches a segment as one thread does: on along {@code postings}, from {@code budgetUsed} entries visited and
      * {@code scored} docs scored.
      */
     static void searchFrom(
         CentroidIterator postings,
-        Plan plan,
+        PostingVisitPlan plan,
         PostingVisitor visitor,
         KnnCollector collector,
         long budgetUsed,

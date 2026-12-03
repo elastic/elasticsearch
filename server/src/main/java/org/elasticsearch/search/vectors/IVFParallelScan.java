@@ -83,7 +83,7 @@ final class IVFParallelScan {
     /** Whether any leaf is split. If none is, the caller searches as without a parallel scan. */
     boolean splitsALeaf() {
         for (Leaf leaf : leaves) {
-            if (leaf.scan != null) {
+            if (leaf.ivfSegmentScan != null) {
                 return true;
             }
         }
@@ -105,7 +105,7 @@ final class IVFParallelScan {
     private void planSplitLeaves(TaskExecutor executor) throws IOException {
         List<Callable<Void>> plans = new ArrayList<>();
         for (Leaf leaf : leaves) {
-            if (leaf.scan != null) {
+            if (leaf.ivfSegmentScan != null) {
                 plans.add(() -> {
                     planSplitLeaf(leaf);
                     return null;
@@ -133,7 +133,7 @@ final class IVFParallelScan {
             if (leaf.input.collectorManager() == null) {
                 continue; // the leaf has no vectors for the field
             }
-            if (leaf.scan == null) {
+            if (leaf.ivfSegmentScan == null) {
                 tasks.add(() -> {
                     leaf.wholeLeafHits = query.searchLeaf(leaf.input, filterWeight, visitRatio);
                     return null;
@@ -225,7 +225,7 @@ final class IVFParallelScan {
     private AbstractMaxScoreKnnCollector newPartCollector(Leaf leaf) throws IOException {
         LeafInput input = leaf.input;
         IVFKnnSearchStrategy strategy = input.collectorManager()
-            .newPartSearchStrategy(visitRatio, query.numCands, query.k, leaf.partSearch.searchesQueryVector(), leaf.scan);
+            .newPartSearchStrategy(visitRatio, query.numCands, query.k, leaf.partSearch.searchesQueryVector(), leaf.ivfSegmentScan);
         AbstractMaxScoreKnnCollector collector = input.collectorManager().newCollector(Integer.MAX_VALUE, strategy, input.ctx());
         if (collector != null) {
             strategy.setCollector(collector);
@@ -237,23 +237,23 @@ final class IVFParallelScan {
         private final LeafInput input;
         private final long estimatedVectorsToScore;
         private final int parts;
-        private final IVFSegmentScan scan; // shared by the leaf's parts; null unless the leaf is split
-        private volatile AbstractIVFKnnVectorQuery.PartSearch partSearch; // how to search a part; set before the parts start
-        private volatile TopDocs wholeLeafHits;
+        private final IVFSegmentScan ivfSegmentScan; // shared by the leaf's parts; null unless the leaf is split
+        private AbstractIVFKnnVectorQuery.PartSearch partSearch; // set while planning; the parts start after invokeAll returns
+        private TopDocs wholeLeafHits; // read after invokeAll returns
 
         Leaf(LeafInput input, long estimatedVectorsToScore, int parts) {
             this.input = input;
             this.estimatedVectorsToScore = estimatedVectorsToScore;
             this.parts = parts;
-            this.scan = parts > 1 ? new IVFSegmentScan(parts) : null;
+            this.ivfSegmentScan = parts > 1 ? new IVFSegmentScan(parts) : null;
         }
 
         /** The leaf's hits, with shard-wide doc ids and each doc once. A split leaf's are those its scan gathered. */
         TopDocs hits() {
-            if (scan == null) {
+            if (ivfSegmentScan == null) {
                 return wholeLeafHits != null ? wholeLeafHits : AbstractIVFKnnVectorQuery.NO_RESULTS;
             }
-            KnnCollector collector = scan.finalCollector();
+            KnnCollector collector = ivfSegmentScan.finalCollector();
             if (collector == null) {
                 return AbstractIVFKnnVectorQuery.NO_RESULTS;
             }
@@ -261,7 +261,7 @@ final class IVFParallelScan {
             if (hits == null || hits.scoreDocs.length == 0) {
                 return AbstractIVFKnnVectorQuery.NO_RESULTS; // as a whole-leaf search returns when it finds nothing
             }
-            TotalHits visited = new TotalHits(scan.visitedCount(), hits.totalHits.relation());
+            TotalHits visited = new TotalHits(ivfSegmentScan.visitedCount(), hits.totalHits.relation());
             return AbstractIVFKnnVectorQuery.keepBestCopies(new TopDocs(visited, hits.scoreDocs), input.ctx().docBase);
         }
     }

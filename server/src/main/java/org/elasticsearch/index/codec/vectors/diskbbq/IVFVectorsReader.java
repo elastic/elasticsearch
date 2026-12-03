@@ -509,7 +509,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         // A search on its own plans from zero. A part finds the plan made before the parts started (planSharedScan), and plans
         // only if that was skipped, as a test may do: with vector values of its own, as another part than the one that built
         // the plan may go on along its centroid order.
-        final IVFSegmentScan.Plan plan = scan == null
+        final IVFSegmentScan.PostingVisitPlan plan = scan == null
             ? planScan(query, knnCollector, acceptDocs, query.values(), null)
             : scan.plan(() -> planScan(query, knnCollector, acceptDocs, vectorValues(query.fieldInfo()), scan));
         if (plan == null) {
@@ -521,7 +521,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (scan == null) {
             IVFSegmentScan.searchFrom(plan.rest(), plan, visitor, knnCollector, 0, 0);
         } else {
-            visitor.useQuantizedQueryCache(scan.quantizedQueryCache());
+            visitor.setQuantizedQueryCache(scan.quantizedQueryCache());
             scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
         }
     }
@@ -554,7 +554,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * @param scan the scan the search's parts share, which take their posting lists from an order listed here. Null for a
      *             search on its own.
      */
-    private IVFSegmentScan.Plan planScan(
+    private IVFSegmentScan.PostingVisitPlan planScan(
         FieldQuery<E> query,
         KnnCollector knnCollector,
         AcceptDocs acceptDocs,
@@ -603,7 +603,14 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             // A search on its own advances the centroid order as it goes, and prefetches one posting list ahead of the one it
             // scores. TODO we may want to prefetch more, with a limit so we don't prefetch many lists we won't end up scoring
             CentroidIterator postings = new PrefetchingCentroidIterator(centroidOrder, postingLists);
-            return new IVFSegmentScan.Plan(new PostingMetadata[0], postings, budget, numVectors, percentFiltered, acceptDocs.bits());
+            return new IVFSegmentScan.PostingVisitPlan(
+                new PostingMetadata[0],
+                postings,
+                budget,
+                numVectors,
+                percentFiltered,
+                acceptDocs.bits()
+            );
         }
         // Only one thread can advance the centroid order. So that no part of a scan waits for another, the lists they take are
         // listed here, and the first of them prefetched: one per part, each part's next list being on its way while it scores.
@@ -611,7 +618,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         for (int i = 0; i < Math.min(scan.parts(), order.length); i++) {
             postingLists.prefetch(order[i].offset(), order[i].length());
         }
-        return new IVFSegmentScan.Plan(order, centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
+        return new IVFSegmentScan.PostingVisitPlan(order, centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
     }
 
     /**
@@ -899,7 +906,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
          * Quantizes the query through {@code cache} instead of the visitor's own: one that the parts of a segment's search share,
          * so that each centroid's is computed once. Formats that don't quantize per centroid ignore it.
          */
-        default void useQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {}
+        default void setQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {}
 
         /** returns the number of scored documents */
         int visit(KnnCollector collector) throws IOException;

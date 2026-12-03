@@ -22,10 +22,8 @@ import org.elasticsearch.simdjson.JsonDocumentParser;
 import org.elasticsearch.simdjson.JsonParsingException;
 import org.elasticsearch.simdjson.SimdJsonParserPool;
 import org.elasticsearch.simdjson.SimdJsonSupport;
-import org.elasticsearch.sourcebatch.LeafSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceBatchEncoder;
-import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.DeprecationHandler;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -51,18 +49,17 @@ import java.util.Set;
  * {@link EscfColumnKind#UNION}. Fixed primitive arrays are stored in a columnar list layout;
  * other arrays (heterogeneous, nested, object-bearing) are stored inline on a union column.
  *
- * <p>This class is the x-content frontend: it walks an {@link XContentParser}, populates an
- * {@link EscfRowBuffer}, and delegates all column-building to the shared {@link EscfBatchBuilder}
- * backend. Implements {@link SourceBatchEncoder}. Single-partition convenience:
- * {@link #encode(List, XContentType)}.
+ * <p>This class is the x-content frontend: it walks an {@link XContentParser}, and delegates all
+ * column-building to the shared {@link EscfBatchBuilder} backend. Implements {@link SourceBatchEncoder}.
+ * Single-partition convenience: {@link #encode(List, XContentType)}.
  *
  * <p><strong>Parser dispatch:</strong>
  * <ol>
  *   <li>JSON, no larger than {@link JsonDocumentParser#maxDocumentBytes()}, and
  *       {@link #isSimdEnabled()}: this thread's {@link JsonDocumentParser} (native SIMD stage 1 +
  *       fused stage 2/walk). Falls back to Jackson on any failure during the walk. String values the walk
- *       stages without reading are checked when {@link #commitScratchTo} copies them, which throws if one
- *       is malformed.</li>
+ *       passes on without reading are checked when {@link EscfBatchBuilder} copies them into their column, which throws
+ *       if one is malformed, so that the document is parsed again by Jackson.</li>
  *   <li>Otherwise: Jackson stream parser.</li>
  * </ol>
  */
@@ -190,45 +187,47 @@ public final class EscfEncoder implements SourceBatchEncoder {
         return SIMDJSON_ESCF_FEATURE_FLAG.isEnabled() && SimdJsonSupport.isSupported();
     }
 
-    public void parseToScratch(BytesReference source, XContentType xContentType) throws IOException {
-        parseToScratch(source, xContentType, LeafSink.NO_OP);
-    }
-
+    /**
+     * Encodes one document into the batch and returns its zero-based row index.
+     *
+     * <p>On success, the row is finalized and the index is ready to be bound to the originating
+     * {@link org.elasticsearch.action.index.IndexRequest} via
+     * {@link org.elasticsearch.action.index.IndexSource#setSourceRow}.
+     *
+     * <p>When the SIMD path throws {@link JsonParsingException} mid-walk, that partial row is
+     * committed as an orphan (via {@link EscfBatchBuilder#abortRow()}) and the Jackson path
+     * re-parses the document from scratch. The orphan row is routed to the discard partition during
+     * scatter and does not affect the returned row index.
+     */
     @Override
-    public void parseToScratch(BytesReference source, XContentType xContentType, LeafSink sink) throws IOException {
-        if (tryDirectWalkSingle(source, xContentType, sink)) {
-            return;
+    public int addDocument(BytesReference source, XContentType xContentType) throws IOException {
+        if (tryDirectWalkSingle(source, xContentType)) {
+            return backend.docCount() - 1;
         }
-        EscfRowBuffer row = backend.beginRow();
+        backend.beginRow();
         try (XContentParser parser = XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, source, xContentType)) {
             if (xContentType == XContentType.JSON) {
                 parser.allowDuplicateKeys(true);
             }
             parser.nextToken(); // START_OBJECT
-            flattenObject(row, parser, parser.nextToken(), sink, rootPath());
+            flattenObject(parser, parser.nextToken(), rootPath());
             XContentParser.Token trailing = parser.nextToken();
             if (trailing != null) {
                 throw new IllegalArgumentException("Malformed content, found extra data after parsing: " + trailing);
             }
         }
-        row.finishRow();
-    }
-
-    public void parseToScratch(Map<String, Object> source) throws IOException {
-        parseToScratch(source, LeafSink.NO_OP);
+        return backend.finishRow();
     }
 
     /**
-     * Parses a pre-decoded map document into the encoder's scratch buffers. The SIMD path is not
+     * Parses a pre-decoded map document into the batch and finalizes the row. The SIMD path is not
      * applicable here; the map is walked directly via {@link MapXContentParser}.
      *
      * <p>Because map keys are inherently unique, duplicate-key handling is not needed and
-     * {@link MapXContentParser#allowDuplicateKeys} is not called. In raw-text mode, numeric and
-     * boolean leaf bytes are the Java {@link Object#toString()} representation of the value rather
-     * than the original source bytes.
+     * {@link MapXContentParser#allowDuplicateKeys} is not called.
      */
-    public void parseToScratch(Map<String, Object> source, LeafSink sink) throws IOException {
-        EscfRowBuffer row = backend.beginRow();
+    public void parseToScratch(Map<String, Object> source) throws IOException {
+        backend.beginRow();
         try (
             XContentParser parser = new MapXContentParser(
                 NamedXContentRegistry.EMPTY,
@@ -238,17 +237,20 @@ public final class EscfEncoder implements SourceBatchEncoder {
             )
         ) {
             parser.nextToken(); // START_OBJECT
-            flattenObject(row, parser, parser.nextToken(), sink, rootPath());
+            flattenObject(parser, parser.nextToken(), rootPath());
         }
-        row.finishRow();
+        backend.finishRow();
     }
 
     /**
      * Attempts to parse a single document using the direct walker (SIMD stage 1 + fused walk).
      * Returns true if successful, false if the document is ineligible or parsing failed
      * (in which case the caller falls back to Jackson).
+     *
+     * <p>On a {@link JsonParsingException}, calls {@link EscfBatchBuilder#abortRow()} to seal the
+     * partial row before returning false.
      */
-    private boolean tryDirectWalkSingle(BytesReference source, XContentType xContentType, LeafSink sink) {
+    private boolean tryDirectWalkSingle(BytesReference source, XContentType xContentType) {
         if (docParser == null || xContentType.canonical() != XContentType.JSON || source.length() > docParser.maxDocumentBytes()) {
             return false;
         }
@@ -269,28 +271,19 @@ public final class EscfEncoder implements SourceBatchEncoder {
         int len = source.length();
 
         try {
-            EscfRowBuffer row = backend.beginRow();
-            boolean rawTextMode = sink != LeafSink.NO_OP && sink.passRawText();
-            EscfDocumentHandler handler = new EscfDocumentHandler(
-                row,
-                backend,
-                sink,
-                rawTextMode,
-                floatElementPaths,
-                floatArrayColumns,
-                doubleBuffer
-            );
+            backend.beginRow();
+            EscfDocumentHandler handler = new EscfDocumentHandler(backend, floatElementPaths, floatArrayColumns, doubleBuffer);
             docParser.parseDocument(buf, offset, len, handler);
-            row.finishRow();
+            backend.finishRow();
             return true;
         } catch (JsonParsingException e) {
-            // The handler may have written part of the row already; the next beginRow() discards it.
-            // It may also have reported leaves to the sink, which the Jackson pass reports again.
-            sink.reset();
+            // The handler may have written part of the row already. Seal the partial row as an
+            // orphan so the column builders remain consistent, then let Jackson retry.
+            backend.abortRow();
             logger.debug(() -> "Direct walk failed, falling back to Jackson: " + e.getMessage());
             return false;
         } catch (RuntimeException e) {
-            sink.reset();
+            backend.abortRow();
             logger.warn("Unexpected direct walk failure, falling back to Jackson", e);
             return false;
         }
@@ -320,33 +313,15 @@ public final class EscfEncoder implements SourceBatchEncoder {
 
     /**
      * {@inheritDoc}
-     *
-     * @throws JsonParsingException if a string value staged without reading it is malformed; the row is discarded, and the
-     *     partition is left as it was before this call
      */
     @Override
-    public int commitScratchTo(int partitionKey) {
-        return backend.commit(partitionKey);
+    public EscfBatch build() {
+        return backend.build();
     }
 
     @Override
-    public EscfBatch buildPartition(int partitionKey) {
-        return backend.buildPartition(partitionKey);
-    }
-
-    @Override
-    public int docCount(int partitionKey) {
-        return backend.docCount(partitionKey);
-    }
-
-    @Override
-    public boolean hasPartition(int partitionKey) {
-        return backend.hasPartition(partitionKey);
-    }
-
-    @Override
-    public String columnPath(int columnIndex) {
-        return backend.columnPath(columnIndex);
+    public int docCount() {
+        return backend.docCount();
     }
 
     /**
@@ -367,26 +342,20 @@ public final class EscfEncoder implements SourceBatchEncoder {
         }
     }
 
-    /** Convenience: encodes all {@code sources} into a single-partition batch. */
+    /** Convenience: encodes all {@code sources} into a single batch. */
     public static EscfBatch encode(List<BytesReference> sources, XContentType xContentType) throws IOException {
         try (EscfEncoder encoder = new EscfEncoder()) {
             for (BytesReference source : sources) {
-                encoder.addDocument(source, xContentType, 0);
+                encoder.addDocument(source, xContentType);
             }
-            return encoder.buildPartition(0);
+            return encoder.build();
         }
     }
 
     /**
      * @param path the full path of the object being flattened, {@code ""} for the root; {@code null} when no path is tracked
      */
-    private void flattenObject(
-        EscfRowBuffer row,
-        XContentParser parser,
-        XContentParser.Token firstToken,
-        LeafSink sink,
-        @Nullable String path
-    ) throws IOException {
+    private void flattenObject(XContentParser parser, XContentParser.Token firstToken, @Nullable String path) throws IOException {
         XContentParser.Token token = firstToken;
         while (token != XContentParser.Token.END_OBJECT) {
             if (token != XContentParser.Token.FIELD_NAME) {
@@ -400,81 +369,44 @@ public final class EscfEncoder implements SourceBatchEncoder {
                 // it stays distinguishable from an absent field; non-empty objects flatten recursively.
                 XContentParser.Token inner = parser.nextToken();
                 if (inner == XContentParser.Token.END_OBJECT) {
-                    row.emptyObject(fieldName);
+                    backend.emptyObject(fieldName);
                 } else {
-                    row.startObject(fieldName);
-                    flattenObject(row, parser, inner, sink, childPath(path, fieldName));
-                    row.endObject();
+                    backend.startObject(fieldName);
+                    flattenObject(parser, inner, childPath(path, fieldName));
+                    backend.endObject();
                 }
                 token = parser.nextToken();
                 continue;
             }
 
-            final boolean firePathSink = sink != LeafSink.NO_OP;
-            final boolean rawTextMode = firePathSink && sink.passRawText();
             switch (token) {
                 case START_ARRAY -> {
                     final boolean floatElements = path != null && floatElementPaths.contains(childPath(path, fieldName));
                     SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(parser, arrayScratch, floatElements);
-                    int colIdx = floatElements && floatArrayColumns
-                        ? row.floatArrayField(fieldName, arr.arrayType(), arr.packed())
-                        : row.arrayField(fieldName, arr.arrayType(), arr.packed());
-                    if (firePathSink) {
-                        sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
+                    if (floatElements && floatArrayColumns) {
+                        backend.floatArrayField(fieldName, arr.arrayType(), arr.packed());
+                    } else {
+                        backend.arrayField(fieldName, arr.arrayType(), arr.packed());
                     }
                 }
                 case VALUE_STRING -> {
                     XContentString.UTF8Bytes str = parser.optimizedText().bytes();
-                    int colIdx = row.stringField(fieldName, str);
-                    if (firePathSink) {
-                        sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), SourceValueType.STRING, str);
-                    }
+                    backend.stringField(fieldName, str);
                 }
                 case VALUE_NUMBER -> {
                     XContentParser.NumberType numType = parser.numberType();
                     switch (numType) {
-                        case INT, LONG -> {
-                            long val = parser.longValue();
-                            byte type = (val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) ? SourceValueType.INT : SourceValueType.LONG;
-                            int colIdx = row.longField(fieldName, val);
-                            if (rawTextMode) {
-                                sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, parser.optimizedText().bytes());
-                            } else if (firePathSink) {
-                                sink.onLongPrimitive(colIdx, backend.columnPath(colIdx), type, val);
-                            }
-                        }
+                        case INT, LONG -> backend.longField(fieldName, parser.longValue());
                         case FLOAT, DOUBLE -> {
                             String text = parser.text();
                             double val = parser.doubleValue();
-                            float fval = (float) val;
-                            byte type = ((double) fval == val) ? SourceValueType.FLOAT : SourceValueType.DOUBLE;
-                            int colIdx = row.doubleField(fieldName, val, SourceBatchEncodeHelper.lexicalForm(text, val, doubleBuffer));
-                            if (rawTextMode) {
-                                sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, parser.optimizedText().bytes());
-                            } else if (firePathSink) {
-                                sink.onDoublePrimitive(colIdx, backend.columnPath(colIdx), type, val);
-                            }
+                            backend.doubleField(fieldName, val, SourceBatchEncodeHelper.lexicalForm(text, val, doubleBuffer));
                         }
-                        default -> {
-                            XContentString.UTF8Bytes str = parser.optimizedText().bytes();
-                            int colIdx = row.stringField(fieldName, str);
-                            if (firePathSink) {
-                                sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), SourceValueType.STRING, str);
-                            }
-                        }
+                        default -> backend.stringField(fieldName, parser.optimizedText().bytes());
                     }
                 }
-                case VALUE_BOOLEAN -> {
-                    boolean v = parser.booleanValue();
-                    byte type = v ? SourceValueType.TRUE : SourceValueType.FALSE;
-                    int colIdx = row.booleanField(fieldName, v);
-                    if (rawTextMode) {
-                        sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, parser.optimizedText().bytes());
-                    } else if (firePathSink) {
-                        sink.onBooleanPrimitive(colIdx, backend.columnPath(colIdx), v);
-                    }
-                }
-                case VALUE_NULL -> row.nullField(fieldName);
+                case VALUE_BOOLEAN -> backend.booleanField(fieldName, parser.booleanValue());
+                case VALUE_NULL -> backend.nullField(fieldName);
                 default -> throw new IllegalStateException("Unexpected token: " + token);
             }
             token = parser.nextToken();

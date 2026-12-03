@@ -16,6 +16,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -27,6 +28,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -485,7 +487,7 @@ public class EscfEncoderTests extends ESTestCase {
      * Encodes {@code sources} into a single-partition batch via a {@link MockPageCacheRecycler}-backed
      * encoder so the batch's column buffers are leak-tracked. Mirrors {@link EscfEncoder#encode} but with
      * a recycling encoder; the encoder is closed here (its builders were already consumed by
-     * {@link EscfEncoder#buildPartition}), and the returned batch owns and releases the pages when closed.
+     * {@link EscfEncoder#build()}), and the returned batch owns and releases the pages when closed.
      */
     private static EscfBatch encode(List<BytesReference> sources) throws IOException {
         return encode(sources, true);
@@ -508,10 +510,26 @@ public class EscfEncoderTests extends ESTestCase {
     ) throws IOException {
         Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
         try (EscfEncoder encoder = new EscfEncoder(recycler, allowSimd, floatElementPaths, floatArrayColumns)) {
-            for (BytesReference source : sources) {
-                encoder.addDocument(source, XContentType.JSON, 0);
+            int[] documentRows = new int[sources.size()];
+            for (int i = 0; i < documentRows.length; i++) {
+                documentRows[i] = encoder.addDocument(sources.get(i), XContentType.JSON);
             }
-            return encoder.buildPartition(0);
+            EscfBatch all = encoder.build();
+            if (all.docCount() == documentRows.length) {
+                return all;
+            }
+            // A walk that failed leaves an orphan row before the row its document is parsed again into. The tests read rows by the
+            // positions of the documents, so keep only the documents' rows, as the scatter of a bulk does.
+            int[] partitionIds = new int[all.docCount()];
+            Arrays.fill(partitionIds, 1);
+            for (int row : documentRows) {
+                partitionIds[row] = 0;
+            }
+            try (all; EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
+                EscfBatch[] partitions = scatterer.scatter(all, partitionIds, 2);
+                Releasables.close(partitions[1]);
+                return partitions[0];
+            }
         }
     }
 

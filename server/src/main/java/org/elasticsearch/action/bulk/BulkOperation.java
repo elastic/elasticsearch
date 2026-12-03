@@ -112,8 +112,10 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics;
     private final DataStreamFailureStoreSettings dataStreamFailureStoreSettings;
     private final boolean clusterHasFailureStoreFeature;
+    private final boolean batchIndexingSupported;
+    private final Recycler<BytesRef> recycler;
     @Nullable
-    private final BatchRouterSet router;
+    private BatchRouterSet router;
 
     BulkOperation(
         Task task,
@@ -202,12 +204,9 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         this.timeSeriesRoutingMetrics = timeSeriesRoutingMetrics;
         this.dataStreamFailureStoreSettings = dataStreamFailureStoreSettings;
         this.clusterHasFailureStoreFeature = clusterHasFailureStoreFeature;
-        this.router = BatchRouterSet.create(
-            bulkRequest,
-            ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
-            BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
-            recycler
-        );
+        this.recycler = recycler;
+        this.batchIndexingSupported = ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService);
+        this.router = BatchRouterSet.create(bulkRequest, batchIndexingSupported, recycler);
     }
 
     @Override
@@ -237,10 +236,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         if (router == null) {
             return Map.of();
         }
-        // Build per-shard source batches. For the inline-encoder path, batches are finalized here
-        // (rows were accumulated during routing). For provided-batch mode the source is scattered here.
-        try (router) {
+        // Scatter the ESCF batches into per-shard sub-batches. Row references on each IndexRequest are
+        // rebound to the sub-batch slice by scatter().
+        try {
             return router.shardBatches();
+        } finally {
+            router.close();
         }
     }
 
@@ -323,6 +324,17 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     }
 
     private Map<ShardId, List<BulkItemRequest>> groupBulkRequestsByShards(ClusterState clusterState) {
+        // If no pre-built batches were supplied, try to encode the x-content items into ESCF now,
+        // before the routing pass, so the columnar routing path can be used.
+        if (router == null && batchIndexingSupported) {
+            router = BulkBatchEncoders.encode(
+                bulkRequest,
+                projectResolver.getProjectMetadata(clusterState),
+                indexNameExpressionResolver,
+                BulkBatchEncoders.supportsFloatArrayColumns(clusterState),
+                recycler
+            );
+        }
         return groupRequestsByShards(
             clusterState,
             Iterators.enumerate(bulkRequest.requests.iterator(), BulkItemRequest::new),
@@ -348,8 +360,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     ) {
         ProjectMetadata project = projectResolver.getProjectMetadata(clusterState);
         final ConcreteIndices concreteIndices = new ConcreteIndices(project, indexNameExpressionResolver);
-        // Both modes fill the same map: x-content fills it incrementally in route(); provided-batch
-        // fills it in buildGrouping() after the deferred columnar routing pass completes.
+        // Both modes fill the same map: the batch path defers it to buildGrouping() after the
+        // columnar routing pass; the row path fills it incrementally in the per-item loop below.
         Map<ShardId, List<BulkItemRequest>> requestsByShard = new HashMap<>();
 
         // For provided-batch TSDB data streams: resolve @timestamp from the ESCF columns and cache it
@@ -473,7 +485,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
         Map<ShardId, SourceBatch> undispatchedBatches = new HashMap<>(shardBatches);
         try {
-            BatchModeRouter.validateBatchAlignment(requestsByShard, shardBatches);
+            BatchRouterSet.validateBatchAlignment(requestsByShard, shardBatches);
 
             String nodeId = clusterService.localNode().getId();
             ProjectMetadata project = projectResolver.getProjectMetadata(clusterState);

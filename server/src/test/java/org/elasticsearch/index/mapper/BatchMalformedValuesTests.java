@@ -21,7 +21,6 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfColumnTransforms;
-import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -352,32 +351,30 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
     private static EscfBatch singleFieldBatch(BytesRefRecycler recycler, List<List<Object>> docs) {
         try (EscfBatchBuilder builder = new EscfBatchBuilder(recycler)) {
             for (List<Object> values : docs) {
-                EscfRowBuffer row = builder.beginRow();
+                builder.beginRow();
                 Object value = values.get(0);
                 if (value instanceof String s) {
                     byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-                    row.stringField(FIELD, bytes, 0, bytes.length);
+                    builder.stringField(FIELD, bytes, 0, bytes.length);
                 } else if (value instanceof Long l) {
-                    row.longField(FIELD, l);
+                    builder.longField(FIELD, l);
                 } else if (value instanceof Double d) {
-                    row.doubleField(FIELD, d);
+                    builder.doubleField(FIELD, d);
                 } else {
-                    row.booleanField(FIELD, (Boolean) value);
+                    builder.booleanField(FIELD, (Boolean) value);
                 }
-                row.finishRow();
-                builder.commit(0);
+                builder.finishRow();
             }
-            return builder.buildPartition(0);
+            return builder.build();
         }
     }
 
     private static EscfBatch nullBatch(BytesRefRecycler recycler) {
         try (EscfBatchBuilder builder = new EscfBatchBuilder(recycler)) {
-            EscfRowBuffer row = builder.beginRow();
-            row.nullField(FIELD);
-            row.finishRow();
-            builder.commit(0);
-            return builder.buildPartition(0);
+            builder.beginRow();
+            builder.nullField(FIELD);
+            builder.finishRow();
+            return builder.build();
         }
     }
 

@@ -607,8 +607,8 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
                 randomBoolean()
             )
         ) {
-            escfEncoder.addDocument(new BytesArray(source), XContentType.JSON, 0);
-            try (EscfBatch batch = escfEncoder.buildPartition(0); Directory directory = newDirectory()) {
+            escfEncoder.addDocument(new BytesArray(source), XContentType.JSON);
+            try (EscfBatch batch = escfEncoder.build(); Directory directory = newDirectory()) {
                 assertNull(
                     "the shard refuses the batch and indexes it on the row path",
                     ShardBatchMapper.resolveMappers(batch, mapperService.mappingLookup(), mapperService.getIndexSettings())

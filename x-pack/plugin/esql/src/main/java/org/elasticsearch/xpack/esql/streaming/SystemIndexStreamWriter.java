@@ -23,7 +23,6 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.escf.EscfBatchBuilder;
-import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -228,36 +227,36 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         @Override
         public void append(EscfBatchBuilder builder) {
             String streamId = metadata.streamId();
-            EscfRowBuffer row = builder.beginRow();
-            stringField(row, STREAM_ID_FIELD, streamId);
-            row.longField(PAGE_SEQ_FIELD, -1);
-            stringField(row, STREAM_TASK, metadata.taskId().toString());
-            row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
-            stringField(row, STREAM_ZONE_ID, metadata.zoneId().getId());
-            stringField(row, STREAM_STATUS, metadata.status().name());
-            jsonField(row, STREAM_COLUMNS, json -> {
+            builder.beginRow();
+            stringField(builder, STREAM_ID_FIELD, streamId);
+            builder.longField(PAGE_SEQ_FIELD, -1);
+            stringField(builder, STREAM_TASK, metadata.taskId().toString());
+            builder.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
+            stringField(builder, STREAM_ZONE_ID, metadata.zoneId().getId());
+            stringField(builder, STREAM_STATUS, metadata.status().name());
+            jsonField(builder, STREAM_COLUMNS, json -> {
                 json.startArray();
                 for (ColumnInfo column : metadata.columns()) {
                     column.toXContent(json, ToXContent.EMPTY_PARAMS);
                 }
                 return json.endArray();
             });
-            jsonField(row, STREAM_HEADERS, json -> json.map(metadata.headers()));
-            jsonField(row, STREAM_WARNINGS, json -> json.value(metadata.warnings()));
+            jsonField(builder, STREAM_HEADERS, json -> json.map(metadata.headers()));
+            jsonField(builder, STREAM_WARNINGS, json -> json.value(metadata.warnings()));
             StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
             if (completion != null) {
-                row.booleanField(STREAM_PARTIAL, completion.partial());
-                row.longField(STREAM_TOOK, completion.tookMillis());
+                builder.booleanField(STREAM_PARTIAL, completion.partial());
+                builder.longField(STREAM_TOOK, completion.tookMillis());
                 if (completion.pages() != null) {
-                    row.longField(STREAM_TOTAL_PAGES, completion.pages());
+                    builder.longField(STREAM_TOTAL_PAGES, completion.pages());
                 }
                 if (completion.rows() != null) {
-                    row.longField(STREAM_TOTAL_ROWS, completion.rows());
+                    builder.longField(STREAM_TOTAL_ROWS, completion.rows());
                 }
                 StreamMetadata.StreamFailure failure = completion.failure();
                 if (failure != null) {
                     jsonField(
-                        row,
+                        builder,
                         STREAM_FAILURE,
                         json -> json.startObject()
                             .field("type", failure.type())
@@ -267,8 +266,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
                     );
                 }
             }
-            row.finishRow();
-            builder.commit(0);
+            builder.finishRow();
         }
 
         @Override
@@ -291,7 +289,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
             XContentBuilder apply(XContentBuilder builder) throws IOException;
         }
 
-        private static void jsonField(EscfRowBuffer row, String name, JsonContent content) {
+        private static void jsonField(EscfBatchBuilder row, String name, JsonContent content) {
             try {
                 BytesRef bytes = BytesReference.bytes(content.apply(jsonBuilder(new BytesStreamOutput()))).toBytesRef();
                 row.stringField(name, bytes.bytes, bytes.offset, bytes.length);
@@ -300,7 +298,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
             }
         }
 
-        private static void stringField(EscfRowBuffer row, String name, String value) {
+        private static void stringField(EscfBatchBuilder row, String name, String value) {
             byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
             row.stringField(name, bytes, 0, bytes.length);
         }
@@ -316,18 +314,17 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         @Override
         public void append(EscfBatchBuilder builder) {
             byte[] streamIdBytes = streamId.getBytes(StandardCharsets.UTF_8);
-            EscfRowBuffer row = builder.beginRow();
-            row.stringField(STREAM_ID_FIELD, streamIdBytes, 0, streamIdBytes.length);
-            row.longField(PAGE_SEQ_FIELD, seq);
-            row.longField(PAGE_OFFSET_FIELD, offset);
-            row.longField(PAGE_SIZE_FIELD, page.getPositionCount());
-            row.longField(PAGE_TRANSPORT_VERSION_FIELD, version.id());
-            row.binaryField(PAGE_FIELD, out -> {
+            builder.beginRow();
+            builder.stringField(STREAM_ID_FIELD, streamIdBytes, 0, streamIdBytes.length);
+            builder.longField(PAGE_SEQ_FIELD, seq);
+            builder.longField(PAGE_OFFSET_FIELD, offset);
+            builder.longField(PAGE_SIZE_FIELD, page.getPositionCount());
+            builder.longField(PAGE_TRANSPORT_VERSION_FIELD, version.id());
+            builder.binaryField(PAGE_FIELD, out -> {
                 out.setTransportVersion(version);
                 page.writeTo(out);
             });
-            row.finishRow();
-            builder.commit(0);
+            builder.finishRow();
         }
 
         @Override

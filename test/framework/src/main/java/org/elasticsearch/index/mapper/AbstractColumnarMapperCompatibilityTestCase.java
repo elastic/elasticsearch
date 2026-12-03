@@ -38,8 +38,10 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexSettings;
@@ -504,8 +506,8 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
             );
     }
 
-    // Encodes sources as partition 0 of an encoder that also gets otherShardSources, in partition 1. The partitions share one schema,
-    // so the returned batch has the leaves of both, as a shard's batch of a bulk does.
+    // Encodes sources and otherShardSources into one batch, then scatters it and returns the partition of sources. The partitions share
+    // one schema, so the returned batch has the leaves of both, as a shard's batch of a bulk does.
     private static EscfBatch encode(
         List<BytesReference> sources,
         List<BytesReference> otherShardSources,
@@ -522,22 +524,36 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 randomBoolean()
             )
         ) {
+            // The rows of the sources: a walk that failed leaves an orphan row, which is not one of the shard's.
+            final List<Integer> shardRows = new ArrayList<>(sources.size());
             // a leaf that the other shard adds first is filled with absent rows per document, one it adds last is backfilled
             final boolean otherShardFirst = randomBoolean();
             if (otherShardFirst) {
                 for (BytesReference source : otherShardSources) {
-                    escfEncoder.addDocument(source, XContentType.JSON, 1);
+                    escfEncoder.addDocument(source, XContentType.JSON);
                 }
             }
             for (BytesReference source : sources) {
-                escfEncoder.addDocument(source, XContentType.JSON, 0);
+                shardRows.add(escfEncoder.addDocument(source, XContentType.JSON));
             }
             if (otherShardFirst == false) {
                 for (BytesReference source : otherShardSources) {
-                    escfEncoder.addDocument(source, XContentType.JSON, 1);
+                    escfEncoder.addDocument(source, XContentType.JSON);
                 }
             }
-            return escfEncoder.buildPartition(0);
+            try (
+                EscfBatch all = escfEncoder.build();
+                EscfBatchScatterer scatterer = new EscfBatchScatterer(BytesRefRecycler.NON_RECYCLING_INSTANCE)
+            ) {
+                final int[] partitionIds = new int[all.docCount()];
+                Arrays.fill(partitionIds, 1);
+                for (int shardRow : shardRows) {
+                    partitionIds[shardRow] = 0;
+                }
+                EscfBatch[] partitions = scatterer.scatter(all, partitionIds, 2);
+                Releasables.close(partitions[1]);
+                return partitions[0];
+            }
         }
     }
 

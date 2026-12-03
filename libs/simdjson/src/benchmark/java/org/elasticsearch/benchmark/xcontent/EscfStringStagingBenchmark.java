@@ -16,7 +16,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
-import org.elasticsearch.escf.EscfRowBuffer;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -34,8 +34,8 @@ import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Stages rows of string fields into an {@link EscfBatchBuilder} and commits them, with no parsing, so that the measured
- * time is dominated by row staging, the drain into column builders and the string writes into column buffers.
+ * Writes rows of string fields into an {@link EscfBatchBuilder}, with no parsing, so that the measured
+ * time is dominated by the string writes into column buffers.
  *
  * <p>Values are slices of one shared array, as string values are slices of a document. With {@code mixedTypes}, every
  * other value of a column is a long, so the string writes go to union columns instead of string columns.
@@ -57,9 +57,6 @@ public class EscfStringStagingBenchmark {
 
     @Param({ "1000" })
     private int rowCount;
-
-    @Param({ "5" })
-    private int partitionCount;
 
     @Param({ "false", "true" })
     private boolean mixedTypes;
@@ -84,30 +81,24 @@ public class EscfStringStagingBenchmark {
     }
 
     @Benchmark
-    public int stageAndCommit() {
+    public int writeRows() {
         try (EscfBatchBuilder builder = new EscfBatchBuilder(RECYCLER)) {
             int offset = 0;
             for (int r = 0; r < rowCount; r++) {
-                EscfRowBuffer row = builder.beginRow();
-                int rowInPartition = r / partitionCount;
+                builder.beginRow();
                 for (int f = 0; f < fieldsPerRow; f++) {
-                    if (mixedTypes && ((rowInPartition + f) & 1) == 1) {
-                        row.longField(fieldNames[f], r);
+                    if (mixedTypes && ((r + f) & 1) == 1) {
+                        builder.longField(fieldNames[f], r);
                     } else {
-                        row.stringField(fieldNames[f], values, offset, valueLength);
+                        builder.utf8StringField(fieldNames[f], Utf8Value.of(values, offset, valueLength));
                     }
                     offset += valueLength;
                 }
-                row.finishRow();
-                builder.commit(r % partitionCount);
+                builder.finishRow();
             }
-            int docs = 0;
-            for (int p = 0; p < partitionCount; p++) {
-                try (EscfBatch batch = builder.buildPartition(p)) {
-                    docs += batch.docCount();
-                }
+            try (EscfBatch batch = builder.build()) {
+                return batch.docCount();
             }
-            return docs;
         }
     }
 }

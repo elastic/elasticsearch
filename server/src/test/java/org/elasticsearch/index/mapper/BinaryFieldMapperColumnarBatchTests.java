@@ -16,11 +16,12 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
-import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.EngineTestCase;
@@ -89,8 +90,8 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
     public void testBase64TakesRowPath() throws IOException {
         MapperService mapperService = mapperService(SourceFieldMapper.Mode.SYNTHETIC, false);
         try (EscfEncoder encoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE)) {
-            encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON, 0);
-            try (EscfBatch batch = encoder.buildPartition(0)) {
+            encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON);
+            try (EscfBatch batch = encoder.build()) {
                 assertNull(ShardBatchMapper.resolveMappers(batch, mapperService.mappingLookup(), mapperService.getIndexSettings()));
             }
         }
@@ -107,13 +108,16 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
         BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
         try (EscfEncoder encoder = new EscfEncoder(recycler)) {
             // the base64 string makes a STRING column for the other shard, which a binary field does not take
-            encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON, 1);
+            encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON);
             for (int i = 0; i < docCount; i++) {
                 requests[i] = new IndexRequest("test-index").id("d" + i).source("{}", XContentType.JSON);
-                encoder.addDocument(new BytesArray("{}"), XContentType.JSON, 0);
+                encoder.addDocument(new BytesArray("{}"), XContentType.JSON);
             }
+            // the first document is the other shard's: scatter it away, which leaves its column behind with absent rows
+            final int[] partitionIds = new int[docCount + 1];
+            partitionIds[0] = 1;
             try (
-                EscfBatch batch = encoder.buildPartition(0);
+                EscfBatch batch = scatterToShardZero(encoder.build(), partitionIds, recycler);
                 BatchMappingContext ctx = new BatchMappingContext(
                     EngineTestCase.initFromRequests(requests),
                     mapperService.mappingLookup(),
@@ -185,14 +189,22 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
     private static EscfBatch rawBatch(List<BytesRef> values, BytesRefRecycler recycler) {
         try (EscfBatchBuilder builder = new EscfBatchBuilder(recycler)) {
             for (BytesRef value : values) {
-                EscfRowBuffer row = builder.beginRow();
+                builder.beginRow();
                 if (value != null) {
-                    row.binaryField(FIELD, value);
+                    builder.binaryField(FIELD, value);
                 }
-                row.finishRow();
-                builder.commit(0);
+                builder.finishRow();
             }
-            return builder.buildPartition(0);
+            return builder.build();
+        }
+    }
+
+    /** Scatters {@code all} by {@code partitionIds}, which name partitions 0 and 1, and returns partition 0, closing {@code all}. */
+    private static EscfBatch scatterToShardZero(EscfBatch all, int[] partitionIds, BytesRefRecycler recycler) {
+        try (all; EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
+            EscfBatch[] partitions = scatterer.scatter(all, partitionIds, 2);
+            Releasables.close(partitions[1]);
+            return partitions[0];
         }
     }
 }

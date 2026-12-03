@@ -705,9 +705,9 @@ public class ExponentialHistogramParserTests extends ESTestCase {
         ) {
             for (String histogram : histograms) {
                 final String source = histogram == null ? "{}" : "{\"" + TEST_FIELD_NAME + "\":" + histogram + "}";
-                encoder.addDocument(new BytesArray(source), XContentType.JSON, 0);
+                encoder.addDocument(new BytesArray(source), XContentType.JSON);
             }
-            return encoder.buildPartition(0);
+            return encoder.build();
         }
     }
 

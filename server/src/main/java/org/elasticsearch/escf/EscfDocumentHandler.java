@@ -17,7 +17,6 @@ import org.elasticsearch.simdjson.SimdJsonSupport;
 import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
-import org.elasticsearch.sourcebatch.LeafSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper.PackedArray;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -29,8 +28,9 @@ import java.util.Arrays;
 import java.util.Set;
 
 /**
- * Implements {@link JsonDocumentHandler} by delegating to {@link EscfRowBuffer}
- * for column storage and to {@link LeafSink} for routing/extraction callbacks.
+ * Implements {@link JsonDocumentHandler} by delegating directly to {@link EscfBatchBuilder}
+ * for column storage. Field values are written straight into the column builders with no
+ * intermediate row buffer.
  *
  * <p>Array elements are accumulated into temporary buffers. A top-level array of only strings is
  * staged as its elements; other arrays are packed via {@link SourceBatchEncodeHelper}. Nested
@@ -47,11 +47,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
      */
     private static final byte RAW_STRING_ELEMENT = 0x40;
 
-    private final EscfRowBuffer row;
     private final EscfBatchBuilder backend;
-    private final LeafSink sink;
-    private final boolean rawTextMode;
-    private final boolean firePathSink;
     /**
      * Where the canonical rendering of a floating-point value is written, to compare it with the value's token.
      * It belongs to the encoder, which hands the same buffer to the handler of every document.
@@ -111,39 +107,16 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private int[] kvInlineArrayDepthStack;
     private int kvInlineArrayStackDepth;
 
-    EscfDocumentHandler(EscfRowBuffer row, EscfBatchBuilder backend, LeafSink sink, boolean rawTextMode, StringBuilder doubleBuffer) {
-        this(row, backend, sink, rawTextMode, Set.of(), doubleBuffer);
-    }
-
-    EscfDocumentHandler(
-        EscfRowBuffer row,
-        EscfBatchBuilder backend,
-        LeafSink sink,
-        boolean rawTextMode,
-        Set<String> floatElementPaths,
-        StringBuilder doubleBuffer
-    ) {
-        this(row, backend, sink, rawTextMode, floatElementPaths, false, doubleBuffer);
+    EscfDocumentHandler(EscfBatchBuilder backend, StringBuilder doubleBuffer) {
+        this(backend, Set.of(), false, doubleBuffer);
     }
 
     /**
-     * @param floatArrayColumns whether the arrays at {@code floatElementPaths} are staged with
-     *                          {@link EscfRowBuffer#floatArrayField}, to be kept in 4-byte {@link EscfColumnKind#FLOAT} children
+     * @param floatArrayColumns whether the arrays at {@code floatElementPaths} are written with
+     *                          {@link EscfBatchBuilder#floatArrayField}, to be kept in 4-byte {@link EscfColumnKind#FLOAT} children
      */
-    EscfDocumentHandler(
-        EscfRowBuffer row,
-        EscfBatchBuilder backend,
-        LeafSink sink,
-        boolean rawTextMode,
-        Set<String> floatElementPaths,
-        boolean floatArrayColumns,
-        StringBuilder doubleBuffer
-    ) {
-        this.row = row;
+    EscfDocumentHandler(EscfBatchBuilder backend, Set<String> floatElementPaths, boolean floatArrayColumns, StringBuilder doubleBuffer) {
         this.backend = backend;
-        this.sink = sink;
-        this.rawTextMode = rawTextMode;
-        this.firePathSink = sink != LeafSink.NO_OP;
         this.floatElementPaths = floatElementPaths;
         this.floatArrayColumns = floatArrayColumns;
         this.doubleBuffer = doubleBuffer;
@@ -167,7 +140,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvDepth++;
             return;
         }
-        row.startObject(fieldName);
+        backend.startObject(fieldName);
         if (floatElementPaths.isEmpty() == false) {
             objectPaths.add(rowLevelPath(fieldName));
         }
@@ -180,7 +153,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvDepth--;
             return;
         }
-        row.endObject();
+        backend.endObject();
         if (floatElementPaths.isEmpty() == false) {
             objectPaths.removeLast();
         }
@@ -192,7 +165,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeEmptyObjectField(fieldName);
             return;
         }
-        row.emptyObject(fieldName);
+        backend.emptyObject(fieldName);
     }
 
     @Override
@@ -201,10 +174,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeStringField(fieldName, buf, off, len);
             return;
         }
-        int colIdx = row.stringField(fieldName, buf, off, len);
-        if (firePathSink) {
-            sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), SourceValueType.STRING, new XContentString.UTF8Bytes(buf, off, len));
-        }
+        backend.stringField(fieldName, buf, off, len);
     }
 
     @Override
@@ -218,12 +188,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeStringField(fieldName, kvStringScratch, 0, value.copyTo(kvStringScratch, 0));
             return;
         }
-        if (firePathSink) {
-            // The sink receives the value's bytes during the walk, so they are copied out now rather than on commit.
-            JsonDocumentHandler.super.rawStringField(fieldName, value);
-            return;
-        }
-        row.utf8StringField(fieldName, value);
+        backend.utf8StringField(fieldName, value);
     }
 
     @Override
@@ -236,13 +201,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             }
             return;
         }
-        byte type = fitsInt ? SourceValueType.INT : SourceValueType.LONG;
-        int colIdx = row.longField(fieldName, value);
-        if (rawTextMode) {
-            sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, new XContentString.UTF8Bytes(srcBuf, srcOff, srcLen));
-        } else if (firePathSink) {
-            sink.onLongPrimitive(colIdx, backend.columnPath(colIdx), type, value);
-        }
+        backend.longField(fieldName, value);
     }
 
     @Override
@@ -251,15 +210,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeStringField(fieldName, srcBuf, srcOff, srcLen);
             return;
         }
-        int colIdx = row.stringField(fieldName, srcBuf, srcOff, srcLen);
-        if (firePathSink) {
-            sink.onTextPrimitive(
-                colIdx,
-                backend.columnPath(colIdx),
-                SourceValueType.STRING,
-                new XContentString.UTF8Bytes(srcBuf, srcOff, srcLen)
-            );
-        }
+        backend.stringField(fieldName, srcBuf, srcOff, srcLen);
     }
 
     @Override
@@ -272,13 +223,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             }
             return;
         }
-        byte type = fitsFloat ? SourceValueType.FLOAT : SourceValueType.DOUBLE;
-        int colIdx = row.doubleField(fieldName, value, lexicalForm(value, srcBuf, srcOff, srcLen));
-        if (rawTextMode) {
-            sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, new XContentString.UTF8Bytes(srcBuf, srcOff, srcLen));
-        } else if (firePathSink) {
-            sink.onDoublePrimitive(colIdx, backend.columnPath(colIdx), type, value);
-        }
+        backend.doubleField(fieldName, value, lexicalForm(value, srcBuf, srcOff, srcLen));
     }
 
     @Override
@@ -287,13 +232,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeBooleanField(fieldName, value);
             return;
         }
-        int colIdx = row.booleanField(fieldName, value);
-        if (rawTextMode) {
-            byte type = value ? SourceValueType.TRUE : SourceValueType.FALSE;
-            sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), type, new XContentString.UTF8Bytes(srcBuf, srcOff, srcLen));
-        } else if (firePathSink) {
-            sink.onBooleanPrimitive(colIdx, backend.columnPath(colIdx), value);
-        }
+        backend.booleanField(fieldName, value);
     }
 
     @Override
@@ -302,7 +241,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeNullField(fieldName);
             return;
         }
-        row.nullField(fieldName);
+        backend.nullField(fieldName);
     }
 
     // ---- Array events ----
@@ -608,17 +547,16 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             forceUnion = true;
             elemCount++;
         } else {
-            int colIdx = floatElements && floatArrayColumns
-                ? row.floatArrayField(arrayFieldName, packed.arrayType(), packed.packed())
-                : row.arrayField(arrayFieldName, packed.arrayType(), packed.packed());
-            floatElements = false;
-            if (firePathSink) {
-                sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
+            if (floatElements && floatArrayColumns) {
+                backend.floatArrayField(arrayFieldName, packed.arrayType(), packed.packed());
+            } else {
+                backend.arrayField(arrayFieldName, packed.arrayType(), packed.packed());
             }
+            floatElements = false;
         }
     }
 
-    /** Stages the top-level array of only raw string elements being accumulated, so that each is copied once, on commit. */
+    /** Writes the top-level array of only raw string elements being accumulated, so that each is copied once, straight into its column. */
     private void stageStringArray() {
         final Utf8Value[] elements = new Utf8Value[elemCount];
         for (int i = 0; i < elemCount; i++) {
@@ -627,10 +565,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         Arrays.fill(elemVar, 0, elemCount, null);
         arrayDepth--;
         floatElements = false;
-        int colIdx = row.utf8StringArrayField(arrayFieldName, elements);
-        if (firePathSink) {
-            sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
-        }
+        backend.utf8StringArrayField(arrayFieldName, elements);
     }
 
     private void writeKvStartArray(String fieldName) {

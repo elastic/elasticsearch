@@ -25,6 +25,7 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
@@ -1462,21 +1463,33 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
     }
 
     // Fills items with documents that have only the field g, and encodes them as this shard's partition of a bulk whose other
-    // partition gets otherShardDoc. The partitions share one schema, as on the coordinating node.
+    // partition gets otherShardDoc. The partitions share one schema, as on the coordinating node: both documents are encoded into one
+    // batch, which is then scattered.
     private static SourceBatch encodeWithOtherShardDoc(BulkItemRequest[] items, BytesReference otherShardDoc) throws IOException {
         try (EscfEncoder encoder = new EscfEncoder()) {
             final boolean otherShardFirst = randomBoolean();
+            final int[] partitionIds = new int[items.length + 1];
             if (otherShardFirst) {
-                encoder.addDocument(otherShardDoc, XContentType.JSON, 1);
+                encoder.addDocument(otherShardDoc, XContentType.JSON);
+                partitionIds[0] = 1;
             }
             for (int doc = 0; doc < items.length; doc++) {
                 items[doc] = new BulkItemRequest(doc, indexRequest("doc" + doc));
-                encoder.addDocument(doc("g", "v" + doc), XContentType.JSON, 0);
+                encoder.addDocument(doc("g", "v" + doc), XContentType.JSON);
+                partitionIds[(otherShardFirst ? 1 : 0) + doc] = 0;
             }
             if (otherShardFirst == false) {
-                encoder.addDocument(otherShardDoc, XContentType.JSON, 1);
+                encoder.addDocument(otherShardDoc, XContentType.JSON);
+                partitionIds[items.length] = 1;
             }
-            return encoder.buildPartition(0);
+            try (
+                EscfBatch all = encoder.build();
+                EscfBatchScatterer scatterer = new EscfBatchScatterer(BytesRefRecycler.NON_RECYCLING_INSTANCE)
+            ) {
+                EscfBatch[] partitions = scatterer.scatter(all, partitionIds, 2);
+                Releasables.close(partitions[1]);
+                return partitions[0];
+            }
         }
     }
 

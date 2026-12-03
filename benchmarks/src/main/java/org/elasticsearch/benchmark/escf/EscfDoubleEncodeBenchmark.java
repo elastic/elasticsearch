@@ -146,9 +146,9 @@ public class EscfDoubleEncodeBenchmark {
     public void encode(Blackhole bh) throws IOException {
         try (EscfEncoder encoder = new EscfEncoder(recycler, allowSimd)) {
             for (BytesReference doc : docs) {
-                encoder.addDocument(doc, XContentType.JSON, 0);
+                encoder.addDocument(doc, XContentType.JSON);
             }
-            try (EscfBatch batch = encoder.buildPartition(0)) {
+            try (EscfBatch batch = encoder.build()) {
                 bh.consume(batch);
             }
         }

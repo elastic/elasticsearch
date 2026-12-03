@@ -10,8 +10,12 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.document.BinaryDocValuesField;
+import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
@@ -45,13 +49,15 @@ import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * Checks that {@link GeometryBlockLoader} loads the geometry reconstructed from every document's doc values as WKB, or,
- * when configured with a {@link BlockLoaderFunctionConfig.GeometryTransform}, hands it to the transformer instead. The
- * real transformers are supplied by ES|QL and tested there; here a stand-in returns null for points and the WKB of
- * anything else, so the expected values can be recomputed independently from the doc values.
+ * Checks that {@link GeometryBlockLoader} loads the geometries reconstructed from every document's doc values as WKB,
+ * one value per indexed value, or, when configured with a {@link BlockLoaderFunctionConfig.GeometryTransform}, hands all
+ * values of the document to the transformer as one geometry instead. The real transformers are supplied by ES|QL and
+ * tested there; here a stand-in returns null for points and the WKB of anything else, so the expected values can be
+ * recomputed independently from the doc values.
  */
 public class ShapeGeometryBlockLoaderTests extends ESTestCase {
     private static final String FIELD = "field";
+    private static final String VALUE_COUNT_FIELD = "value_count";
     private static final GeoShapeIndexer INDEXER = new GeoShapeIndexer(Orientation.CCW, FIELD);
 
     public void testLoadsWkb() throws Exception {
@@ -69,6 +75,34 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
             "GeometryTransformFromShapeDocValues[field, ST_SIMPLIFY]",
             true
         );
+    }
+
+    public void testReleasesBreakerWhenOpeningFails() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(5));
+        try (Directory dir = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), dir)) {
+            iw.addDocument(List.of());
+            try (DirectoryReader dr = iw.getReader()) {
+                LeafReader failing = new FilterLeafReader(getOnlyLeafReader(dr)) {
+                    @Override
+                    public BinaryDocValues getBinaryDocValues(String field) throws IOException {
+                        throw new IOException("simulated failure");
+                    }
+
+                    @Override
+                    public CacheHelper getCoreCacheHelper() {
+                        return null;
+                    }
+
+                    @Override
+                    public CacheHelper getReaderCacheHelper() {
+                        return null;
+                    }
+                };
+                GeometryBlockLoader loader = new GeometryBlockLoader(FIELD, CoordinateEncoder.GEO);
+                expectThrows(IOException.class, () -> loader.reader(breaker, failing.getContext()));
+                assertThat(breaker.getUsed(), equalTo(0L));
+            }
+        }
     }
 
     public void testTransformEqualityIgnoresTransformers() {
@@ -103,36 +137,42 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
         );
     }
 
-    private void assertLoads(GeometryBlockLoader loader, String loaderDescription, boolean pointsAreNull) throws Exception {
+    /**
+     * @param transformed whether the loader hands each document to the stand-in transformer, which nulls points
+     */
+    private void assertLoads(GeometryBlockLoader loader, String loaderDescription, boolean transformed) throws Exception {
         assertThat(loader, hasToString(loaderDescription));
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(5));
         try (Directory dir = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), dir)) {
             int docCount = between(50, 300);
             for (int i = 0; i < docCount; i++) {
-                List<IndexableField> doc = new ArrayList<>(1);
-                Geometry geometry = randomGeometry();
-                if (geometry != null) {
+                List<IndexableField> doc = new ArrayList<>(2);
+                int valueCount = randomFrom(0, 1, 1, 1, 2, 3);
+                if (valueCount > 0) {
                     CentroidCalculator centroid = new CentroidCalculator();
-                    centroid.add(geometry);
-                    Geometry normalized = INDEXER.normalize(geometry);
+                    List<IndexableField> indexableFields = new ArrayList<>();
+                    List<Geometry> normalized = new ArrayList<>(valueCount);
+                    for (int v = 0; v < valueCount; v++) {
+                        Geometry geometry = randomGeometry();
+                        centroid.add(geometry);
+                        Geometry normalizedValue = INDEXER.normalize(geometry);
+                        indexableFields.addAll(INDEXER.getIndexableFields(normalizedValue));
+                        normalized.add(normalizedValue);
+                    }
                     doc.add(
                         new BinaryDocValuesField(
                             FIELD,
-                            GeometryDocValueWriter.write(
-                                INDEXER.getIndexableFields(normalized),
-                                CoordinateEncoder.GEO,
-                                centroid,
-                                List.of(normalized)
-                            )
+                            GeometryDocValueWriter.write(indexableFields, CoordinateEncoder.GEO, centroid, normalized)
                         )
                     );
                 }
+                doc.add(new NumericDocValuesField(VALUE_COUNT_FIELD, valueCount));
                 iw.addDocument(doc);
             }
             iw.forceMerge(1);
             try (DirectoryReader dr = iw.getReader()) {
                 LeafReaderContext ctx = getOnlyLeafReader(dr).getContext();
-                List<BytesRef> expected = expected(ctx, pointsAreNull);
+                List<Object> expected = expected(ctx, transformed);
                 try (BlockLoader.ColumnAtATimeReader reader = loader.reader(breaker, ctx)) {
                     assertThat(reader, hasToString("GeometryFromShapeDocValues"));
                     assertTrue("a fresh reader can start anywhere", reader.canReuse(0));
@@ -159,27 +199,43 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
     private static Geometry randomGeometry() {
         double x = randomDoubleBetween(-170, 160, true);
         double y = randomDoubleBetween(-80, 70, true);
-        return switch (between(0, 3)) {
-            case 0 -> null; // no value
+        return switch (between(1, 3)) {
             case 1 -> new Point(x, y);
             case 2 -> new Line(new double[] { x, x + 3, x + 5 }, new double[] { y, y + 4, y + 1 });
             default -> new Polygon(new LinearRing(new double[] { x, x + 5, x + 5, x, x }, new double[] { y, y, y + 5, y + 5, y }));
         };
     }
 
-    /** Recomputes the expected value of every document straight from the doc values, in index order. */
-    private static List<BytesRef> expected(LeafReaderContext ctx, boolean pointsAreNull) throws IOException {
+    /**
+     * Recomputes the expected value of every document straight from the doc values, in index order. Untransformed, each
+     * indexed value is its own value, except that values made only of points are stored, and so loaded, as one.
+     * Transformed, all values are handed to the transformer as one geometry, and the stand-in transformer nulls points.
+     */
+    private static List<Object> expected(LeafReaderContext ctx, boolean transformed) throws IOException {
         var docValues = ctx.reader().getBinaryDocValues(FIELD);
+        var valueCounts = ctx.reader().getNumericDocValues(VALUE_COUNT_FIELD);
         GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
-        List<BytesRef> expected = new ArrayList<>();
+        List<Object> expected = new ArrayList<>();
         for (int doc = 0; doc < ctx.reader().numDocs(); doc++) {
             if (docValues == null || docValues.advanceExact(doc) == false) {
                 expected.add(null);
                 continue;
             }
             reader.reset(docValues.binaryValue());
-            Geometry geometry = reader.getGeometry(CoordinateEncoder.GEO);
-            expected.add(pointsAreNull && geometry instanceof Point ? null : toWkb(geometry));
+            if (transformed) {
+                Geometry geometry = reader.getGeometry(CoordinateEncoder.GEO);
+                expected.add(geometry instanceof Point ? null : toWkb(geometry));
+                continue;
+            }
+            List<Geometry> geometries = reader.getGeometries(CoordinateEncoder.GEO);
+            assertTrue(valueCounts.advanceExact(doc));
+            if (reader.isPointsOnly()) {
+                assertThat(geometries.size(), equalTo(1));
+            } else {
+                assertThat("one geometry per indexed value", (long) geometries.size(), equalTo(valueCounts.longValue()));
+            }
+            List<BytesRef> values = geometries.stream().map(ShapeGeometryBlockLoaderTests::toWkb).toList();
+            expected.add(values.size() == 1 ? values.get(0) : values);
         }
         return expected;
     }

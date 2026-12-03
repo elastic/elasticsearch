@@ -70,8 +70,8 @@ public class ShapeFieldBlockLoaderTests extends BlockLoaderTestCase {
 
     /**
      * Compute expected value for DOC_VALUES mode by round-tripping through the doc-values format.
-     * Doc-values combine multiple field values into a single binary value, reconstructing the
-     * original geometry with quantized coordinates.
+     * Doc-values combine multiple field values into a single binary value, reconstructing each value of the
+     * original geometry with quantized coordinates. Values made only of points are reconstructed as one.
      */
     @SuppressWarnings("unchecked")
     private Object expectedFromDocValues(Object value) {
@@ -88,11 +88,11 @@ public class ShapeFieldBlockLoaderTests extends BlockLoaderTestCase {
             }
             GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
             reader.reset(field.binaryValue());
-            Geometry reconstructed = reader.getGeometry(CoordinateEncoder.CARTESIAN);
+            List<Geometry> reconstructed = reader.getGeometries(CoordinateEncoder.CARTESIAN);
             if (reconstructed == null) {
                 return null;
             }
-            return toWKB(reconstructed);
+            return maybeFoldList(reconstructed.stream().map(this::toWKB).toList());
         } catch (IOException e) {
             throw new RuntimeException(e);
         }

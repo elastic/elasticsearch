@@ -12,7 +12,9 @@ import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geo.ShapeTestUtils;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.Line;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.geometry.utils.GeometryValidator;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.geometry.utils.WellKnownText;
@@ -132,6 +134,30 @@ public class SpatialCoordinateTypesTests extends ESTestCase {
             // equalsExact only compares x and y
             assertTrue(SpatialCoordinateTypes.UNSPECIFIED.wkbToJtsGeometry(written).equalsExact(jts));
         }
+    }
+
+    /**
+     * Bounding boxes are an Elasticsearch-specific WKB type, so they are read as polygons, both at the top level and
+     * inside collections, the same as when the shape is reconstructed from doc values.
+     */
+    public void testJtsConversionOfRectangles() throws Exception {
+        Rectangle rectangle = new Rectangle(1, 3, 4, 2);
+        String polygon = "POLYGON ((1 2, 3 2, 3 4, 1 4, 1 2))";
+        assertJtsEquals(polygon, rectangle);
+        assertJtsEquals("GEOMETRYCOLLECTION (POINT (5 6), " + polygon + ")", new GeometryCollection<>(List.of(new Point(5, 6), rectangle)));
+        assertJtsEquals(
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (" + polygon + "), LINESTRING (0 0, 1 1))",
+            new GeometryCollection<>(
+                List.of(new GeometryCollection<>(List.of(rectangle)), new Line(new double[] { 0, 1 }, new double[] { 0, 1 }))
+            )
+        );
+    }
+
+    private static void assertJtsEquals(String expectedWkt, Geometry geometry) throws Exception {
+        BytesRef wkb = new BytesRef(WellKnownBinary.toWKB(geometry, ByteOrder.LITTLE_ENDIAN));
+        org.locationtech.jts.geom.Geometry jts = SpatialCoordinateTypes.UNSPECIFIED.wkbToJtsGeometry(wkb);
+        org.locationtech.jts.geom.Geometry expected = new WKTReader().read(expectedWkt);
+        assertTrue("expected " + expected + " but was " + jts, jts.equalsExact(expected));
     }
 
     private static void assertJtsRoundTrip(Geometry geometry) throws Exception {

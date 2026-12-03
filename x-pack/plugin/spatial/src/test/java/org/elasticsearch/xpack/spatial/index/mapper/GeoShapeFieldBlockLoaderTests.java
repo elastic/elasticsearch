@@ -83,8 +83,8 @@ public class GeoShapeFieldBlockLoaderTests extends BlockLoaderTestCase {
 
     /**
      * Compute expected value for DOC_VALUES mode by round-tripping through the doc-values format.
-     * Doc-values combine multiple field values into a single binary value, reconstructing the
-     * normalized geometry, as indexed, with quantized coordinates.
+     * Doc-values combine multiple field values into a single binary value, reconstructing each value of the
+     * normalized geometry, as indexed, with quantized coordinates. Values made only of points are reconstructed as one.
      */
     @SuppressWarnings("unchecked")
     private Object expectedFromDocValues(Object value) {
@@ -102,11 +102,11 @@ public class GeoShapeFieldBlockLoaderTests extends BlockLoaderTestCase {
             }
             GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
             reader.reset(field.binaryValue());
-            Geometry reconstructed = reader.getGeometry(CoordinateEncoder.GEO);
+            List<Geometry> reconstructed = reader.getGeometries(CoordinateEncoder.GEO);
             if (reconstructed == null) {
                 return null;
             }
-            return toWKB(reconstructed);
+            return maybeFoldList(reconstructed.stream().map(this::toWKB).toList());
         } catch (IOException e) {
             throw new RuntimeException(e);
         }

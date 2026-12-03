@@ -31,6 +31,7 @@ import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
 
 import java.io.IOException;
 import java.nio.ByteOrder;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -386,10 +387,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
          * can be reconstructed, so this must only be used for fields that {@link #supportsGeometryDocValueReconstruction}.
          */
         protected static class GeometryBlockLoader extends BlockDocValuesReader.DocValuesBlockLoader {
-            private static final BlockLoaderFunctionConfig.GeometryTransformer TO_WKB = geometry -> new BytesRef(
-                WellKnownBinary.toWKB(geometry, ByteOrder.LITTLE_ENDIAN)
-            );
-
             private final String fieldName;
             private final CoordinateEncoder encoder;
             @Nullable
@@ -416,14 +413,22 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             @Override
             public BlockLoader.ColumnAtATimeReader reader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
                 breaker.addEstimateBytesAndMaybeBreak(BLOCK_LOADER_ESTIMATED_SIZE, "load blocks");
-                BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
-                if (binaryDocValues == null) {
-                    breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
-                    return ConstantNull.COLUMN_READER;
+                boolean success = false;
+                try {
+                    BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
+                    if (binaryDocValues == null) {
+                        return ConstantNull.COLUMN_READER;
+                    }
+                    // Transformers may carry scratch state, so every reader gets its own
+                    var transformer = transform == null ? null : transform.transformers().create(warnings);
+                    var reader = new GeometryReader(breaker, binaryDocValues, encoder, transformer);
+                    success = true;
+                    return reader;
+                } finally {
+                    if (success == false) {
+                        breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
+                    }
                 }
-                // Transformers may carry scratch state, so every reader gets its own
-                var transformer = transform == null ? TO_WKB : transform.transformers().create(warnings);
-                return new GeometryReader(breaker, binaryDocValues, encoder, transformer);
             }
 
             @Override
@@ -439,16 +444,22 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             }
         }
 
+        /**
+         * Without a transform, each value of a multi-valued field is loaded as its own WKB value, the same as from the
+         * source, so consumers such as {@code VALUES} see the same values. A transform receives all values of a document
+         * as one collection, the same as the evaluator builds from multi-valued input.
+         */
         private static class GeometryReader extends ShapeDocValuesReader {
             private final GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
             private final CoordinateEncoder encoder;
+            @Nullable
             private final BlockLoaderFunctionConfig.GeometryTransformer transformer;
 
             private GeometryReader(
                 CircuitBreaker breaker,
                 BinaryDocValues binaryDocValues,
                 CoordinateEncoder encoder,
-                BlockLoaderFunctionConfig.GeometryTransformer transformer
+                @Nullable BlockLoaderFunctionConfig.GeometryTransformer transformer
             ) {
                 super(breaker, binaryDocValues);
                 this.encoder = encoder;
@@ -472,6 +483,10 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                     return;
                 }
                 reader.reset(binaryDocValues.binaryValue());
+                if (transformer == null) {
+                    readValues(builder);
+                    return;
+                }
                 Geometry geometry = reader.getGeometry(encoder);
                 if (geometry == null) {
                     builder.appendNull();
@@ -483,6 +498,27 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 } else {
                     builder.appendBytesRef(result);
                 }
+            }
+
+            private void readValues(BlockLoader.BytesRefBuilder builder) throws IOException {
+                List<Geometry> geometries = reader.getGeometries(encoder);
+                if (geometries == null || geometries.isEmpty()) {
+                    builder.appendNull();
+                    return;
+                }
+                if (geometries.size() == 1) {
+                    builder.appendBytesRef(toWkb(geometries.get(0)));
+                    return;
+                }
+                builder.beginPositionEntry();
+                for (Geometry geometry : geometries) {
+                    builder.appendBytesRef(toWkb(geometry));
+                }
+                builder.endPositionEntry();
+            }
+
+            private static BytesRef toWkb(Geometry geometry) {
+                return new BytesRef(WellKnownBinary.toWKB(geometry, ByteOrder.LITTLE_ENDIAN));
             }
 
             @Override

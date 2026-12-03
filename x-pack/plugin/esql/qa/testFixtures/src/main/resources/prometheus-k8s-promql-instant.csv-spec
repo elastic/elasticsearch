@@ -390,3 +390,102 @@ bytes:double | step:datetime            | cluster:keyword | dst:keyword
 612.0        | 2024-05-10T00:03:00.000Z | prod            | c-prod
 749.0        | 2024-05-10T00:03:00.000Z | qa              | c-qa
 ;
+
+// The expected rows of the tests of a sort below the top level are the answers of Prometheus over the same samples.
+// Prometheus holds one series per `region` value where this index holds one series with both values, so a prod series
+// counts twice there. The tests take an average or a maximum per cluster, which that does not change, or a series of
+// qa, which has no region.
+instant_sort_below_function
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+// The function decides the order of its own result: the sort below it changes neither the series nor the values.
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(abs(sort(avg by (cluster) (last_over_time(network.bytes_in[1m])))))
+| SORT cluster;
+
+bytes:double | step:datetime            | cluster:keyword
+612.0        | 2024-05-10T00:03:00.000Z | prod
+749.0        | 2024-05-10T00:03:00.000Z | qa
+382.5        | 2024-05-10T00:03:00.000Z | staging
+;
+
+instant_sort_desc_below_aggregate
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(sum(sort_desc(avg by (cluster) (last_over_time(network.bytes_in[1m])))));
+
+bytes:double | step:datetime
+1743.5       | 2024-05-10T00:03:00.000Z
+;
+
+instant_sort_below_reduction
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(topk(1, sort(avg by (cluster) (last_over_time(network.bytes_in[1m])))));
+
+bytes:double | step:datetime            | cluster:keyword
+749.0        | 2024-05-10T00:03:00.000Z | qa
+;
+
+instant_sort_below_arithmetic
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(sort(avg by (cluster) (last_over_time(network.bytes_in[1m]))) * 2)
+| SORT cluster;
+
+bytes:double | step:datetime            | cluster:keyword
+1224.0       | 2024-05-10T00:03:00.000Z | prod
+1498.0       | 2024-05-10T00:03:00.000Z | qa
+765.0        | 2024-05-10T00:03:00.000Z | staging
+;
+
+instant_sort_below_sort_desc
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+// The outer sort orders the result.
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(sort_desc(sort(avg by (cluster) (last_over_time(network.bytes_in[1m])))));
+
+bytes:double | step:datetime            | cluster:keyword
+749.0        | 2024-05-10T00:03:00.000Z | qa
+612.0        | 2024-05-10T00:03:00.000Z | prod
+382.5        | 2024-05-10T00:03:00.000Z | staging
+;
+
+instant_sort_desc_of_series_below_aggregate
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+// A maximum per cluster: a prod series counted twice leaves it unchanged.
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(max by (cluster) (sort_desc(last_over_time(network.bytes_in[1m]))))
+| SORT cluster;
+
+bytes:double | step:datetime            | cluster:keyword
+855.0        | 2024-05-10T00:03:00.000Z | prod
+913.0        | 2024-05-10T00:03:00.000Z | qa
+587.0        | 2024-05-10T00:03:00.000Z | staging
+;
+
+instant_sort_of_series_below_reduction
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_sort_below_top_level
+required_capability: fix_ts_block_loader_passthrough_aliasing
+// The largest series is one of qa, which has no region.
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" bytes=(topk(1, sort(last_over_time(network.bytes_in[1m]))));
+
+bytes:double | step:datetime            | _timeseries:keyword
+913.0        | 2024-05-10T00:03:00.000Z | "{""labels"":{""__name__"":""network.bytes_in"",""cluster"":""qa"",""pod"":""two""}}"
+;

@@ -80,7 +80,7 @@ The following requests do not use the proxy and are sent directly to the service
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the address of the proxy server to use to connect to inference services. The proxy is always connected to over plain HTTP, and HTTPS connections to inference services are tunneled through it using `CONNECT`. Proxies that must be connected to over TLS (HTTPS proxies) are not supported.
 
 `xpack.inference.http.proxy.port`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the port number to use to connect to the proxy server to use to connect to inference services. Defaults to `80`.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the port of the proxy server. Defaults to `80`.
 
 ## {{infer-cap}} API Input text [xpack-inference-input-text]
 

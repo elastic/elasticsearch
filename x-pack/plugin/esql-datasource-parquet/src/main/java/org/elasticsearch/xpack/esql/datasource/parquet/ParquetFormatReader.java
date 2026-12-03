@@ -108,6 +108,7 @@ import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2390,19 +2391,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      */
     @Override
     public void discoverSplitRangesAsync(StorageObject object, Executor executor, ActionListener<List<SplitRange>> listener) {
-        loadFooterAsync(object, executor, listener.map(ParquetFormatReader::rangesFromFooter));
+        loadFooterAsync(object, executor, listener.map(this::rangesFromFooter));
     }
 
-    private static List<SplitRange> rangesFromFooter(ParquetMetadata footer) {
+    private List<SplitRange> rangesFromFooter(ParquetMetadata footer) {
         List<BlockMetaData> rowGroups = footer.getBlocks();
         if (rowGroups.isEmpty()) {
             return List.of();
         }
         MessageType parquetSchema = footer.getFileMetaData().getSchema();
+        Map<String, DataType> fileColumnTypes = fileColumnTypes(parquetSchema);
         if (rowGroups.size() == 1) {
             BlockMetaData block = rowGroups.getFirst();
             Map<String, Object> stats = buildRowGroupStats(block, parquetSchema);
-            return List.of(new SplitRange(block.getStartingPos(), block.getCompressedSize(), stats));
+            return List.of(new SplitRange(block.getStartingPos(), block.getCompressedSize(), stats, fileColumnTypes));
         }
         List<SplitRange> ranges = new ArrayList<>(rowGroups.size());
         for (BlockMetaData block : rowGroups) {
@@ -2418,7 +2420,34 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ranges.add(new SplitRange(block.getStartingPos(), block.getCompressedSize(), stats));
         }
         List<SplitRange> coalesced = coalesceRowGroupRanges(ranges, DEFAULT_ROW_GROUP_MACRO_SPLIT_TARGET_BYTES);
-        return coalesced.size() < 2 ? ranges : coalesced;
+        List<SplitRange> chosen = coalesced.size() < 2 ? ranges : coalesced;
+        List<SplitRange> typed = new ArrayList<>(chosen.size());
+        for (SplitRange range : chosen) {
+            typed.add(range.withFileColumnTypes(fileColumnTypes));
+        }
+        return typed;
+    }
+
+    /**
+     * This file's column types, flattened exactly as {@link #metadata} infers them from the same footer, so split
+     * discovery can interpret the footer statistics of a file whose types resolution never captured. {@code null}
+     * when the footer is wider than the schema cap: inference would reject that file too, and without types its
+     * statistics are simply left untrusted.
+     */
+    @Nullable
+    private Map<String, DataType> fileColumnTypes(MessageType parquetSchema) {
+        List<Attribute> attributes;
+        try {
+            attributes = convertParquetSchemaToAttributes(parquetSchema);
+        } catch (ExternalClientException e) {
+            logger.debug("Parquet footer not flattened for split column types: [{}]", e.getMessage());
+            return null;
+        }
+        Map<String, DataType> types = new HashMap<>(attributes.size());
+        for (Attribute attribute : attributes) {
+            types.put(attribute.name(), attribute.dataType());
+        }
+        return Collections.unmodifiableMap(types);
     }
 
     @SuppressWarnings("rawtypes")

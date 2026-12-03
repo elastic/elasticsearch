@@ -19,6 +19,7 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -34,8 +35,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -382,6 +387,88 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 Files.deleteIfExists(file);
             }
         }
+    }
+
+    /**
+     * A declared {@code @timestamp} renamed from an INT64 epoch-seconds {@code start} column, over three files
+     * (first_file_wins, cold cache, so only the anchor's types are captured at resolution). A WHERE covering every
+     * row folds MIN/MAX/COUNT from per-file footer stats: each sibling's own footer proves its column type.
+     */
+    public void testDeclaredEpochSecondCoveringRangeFoldsAcrossFiles() throws Exception {
+        String dataset = registerDeclaredEpochTree("declared_epoch_cover", List.of(StartType.INT64, StartType.INT64, StartType.INT64));
+        assertCoveringMinMaxCount(
+            dataset,
+            "STATS mn = MIN(`@timestamp`), mx = MAX(`@timestamp`), c = COUNT(*)",
+            null,
+            COVERING_YEAR_WHERE,
+            epochTreeMillis(0, 0),
+            epochTreeMillis(2, EPOCH_TREE_ROWS - 1),
+            3L * EPOCH_TREE_ROWS,
+            0L,
+            null
+        );
+        assertFoldedAgg(dataset, "STATS c = COUNT(*)", null, COVERING_YEAR_WHERE, 3L * EPOCH_TREE_ROWS, 0L, null);
+    }
+
+    /**
+     * Same as {@link #testDeclaredEpochSecondCoveringRangeFoldsAcrossFiles} but one sibling stores {@code start} as
+     * INT32: the anchor reads it widened to INT64, so its seconds still rescale exactly and the file folds.
+     */
+    public void testDeclaredEpochSecondInt32SiblingStillFolds() throws Exception {
+        String dataset = registerDeclaredEpochTree("declared_epoch_int32", List.of(StartType.INT64, StartType.INT64, StartType.INT32));
+        assertCoveringMinMaxCount(
+            dataset,
+            "STATS mn = MIN(`@timestamp`), mx = MAX(`@timestamp`), c = COUNT(*)",
+            null,
+            COVERING_YEAR_WHERE,
+            epochTreeMillis(0, 0),
+            epochTreeMillis(2, EPOCH_TREE_ROWS - 1),
+            3L * EPOCH_TREE_ROWS,
+            0L,
+            null
+        );
+    }
+
+    /**
+     * The upper bound cuts the last file: the first two files MATCH and fold, only the straddling file is scanned
+     * ({@code documentsFound} is that file's matching residual).
+     */
+    public void testDeclaredEpochSecondStraddlingFileScansOnlyThatFile() throws Exception {
+        String dataset = registerDeclaredEpochTree("declared_epoch_straddle", List.of(StartType.INT64, StartType.INT64, StartType.INT64));
+        int kept = 10;
+        String where = "WHERE `@timestamp` >= \"2024-01-01T00:00:00Z\" AND `@timestamp` < \""
+            + Instant.ofEpochMilli(epochTreeMillis(2, kept))
+            + "\" | ";
+        assertCoveringMinMaxCount(
+            dataset,
+            "STATS mn = MIN(`@timestamp`), mx = MAX(`@timestamp`), c = COUNT(*)",
+            null,
+            where,
+            epochTreeMillis(0, 0),
+            epochTreeMillis(2, kept - 1),
+            2L * EPOCH_TREE_ROWS + kept,
+            kept,
+            coordinatorOnly()
+        );
+    }
+
+    /**
+     * One sibling stores {@code start} as a string, whose footer bounds are not epoch ticks: that file stays
+     * poisoned and is scanned, while the INT64 files still fold. Results match a full scan.
+     */
+    public void testDeclaredEpochSecondUnprovableSiblingScansOnlyThatFile() throws Exception {
+        String dataset = registerDeclaredEpochTree("declared_epoch_string", List.of(StartType.INT64, StartType.INT64, StartType.STRING));
+        assertCoveringMinMaxCount(
+            dataset,
+            "STATS mn = MIN(`@timestamp`), mx = MAX(`@timestamp`), c = COUNT(*)",
+            null,
+            COVERING_YEAR_WHERE,
+            epochTreeMillis(0, 0),
+            epochTreeMillis(2, EPOCH_TREE_ROWS - 1),
+            3L * EPOCH_TREE_ROWS,
+            EPOCH_TREE_ROWS,
+            coordinatorOnly()
+        );
     }
 
     /**
@@ -764,6 +851,81 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
 
     private static QueryPragmas coordinatorOnly() {
         return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build());
+    }
+
+    private static final int EPOCH_TREE_ROWS = 50;
+    private static final LocalDate EPOCH_TREE_FIRST_DAY = LocalDate.of(2024, 6, 15);
+    private static final String COVERING_YEAR_WHERE =
+        "WHERE `@timestamp` >= \"2024-01-01T00:00:00Z\" AND `@timestamp` < \"2025-01-01T00:00:00Z\" | ";
+
+    /** Physical type of the {@code start} epoch-seconds column in one file of {@link #registerDeclaredEpochTree}. */
+    private enum StartType {
+        INT64("required int64 start;"),
+        INT32("required int32 start;"),
+        STRING("required binary start (UTF8);");
+
+        private final String field;
+
+        StartType(String field) {
+            this.field = field;
+        }
+    }
+
+    /** Epoch millis of row {@code row} in file {@code file}: one day folder per file, one row per minute. */
+    private static long epochTreeMillis(int file, int row) {
+        return epochTreeSeconds(file, row) * 1000L;
+    }
+
+    private static long epochTreeSeconds(int file, int row) {
+        return EPOCH_TREE_FIRST_DAY.plusDays(file).atStartOfDay().toEpochSecond(ZoneOffset.UTC) + row * 60L;
+    }
+
+    /**
+     * Hive day tree, one {@link #EPOCH_TREE_ROWS}-row file per day, registered non-strict with
+     * {@code @timestamp: {type: date, path: start, format: epoch_second}} and a day partition spec on it. Each test
+     * writes fresh files, so the schema/stats caches are cold and only the anchor file's types are captured.
+     */
+    private String registerDeclaredEpochTree(String name, List<StartType> types) throws IOException {
+        Path root = createTempDir().resolve(name);
+        for (int f = 0; f < types.size(); f++) {
+            LocalDate day = EPOCH_TREE_FIRST_DAY.plusDays(f);
+            Path dir = root.resolve("year=" + day.getYear())
+                .resolve(String.format(Locale.ROOT, "month=%02d", day.getMonthValue()))
+                .resolve(String.format(Locale.ROOT, "day=%02d", day.getDayOfMonth()));
+            Files.createDirectories(dir);
+            StartType type = types.get(f);
+            int file = f;
+            writeParquet(
+                dir.resolve("f.parquet"),
+                "message test { required int32 id; " + type.field + " }",
+                EPOCH_TREE_ROWS,
+                1024 * 1024,
+                (g, i) -> {
+                    g.add("id", file * EPOCH_TREE_ROWS + i);
+                    long seconds = epochTreeSeconds(file, i);
+                    switch (type) {
+                        case INT64 -> g.add("start", seconds);
+                        case INT32 -> g.add("start", Math.toIntExact(seconds));
+                        case STRING -> g.add("start", Long.toString(seconds));
+                    }
+                }
+            );
+        }
+        LinkedHashMap<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
+        properties.put("@timestamp", DatasetFieldMapping.withFormat("date", "start", "epoch_second"));
+        return registerNonStrictDataset(
+            name,
+            StoragePath.fileUri(root) + "/**/*.parquet",
+            properties,
+            Map.of(
+                "schema_resolution",
+                "first_file_wins",
+                "partition_detection",
+                "hive",
+                "partition_spec",
+                "year(@timestamp), month(@timestamp), day(@timestamp)"
+            )
+        );
     }
 
     private Path writeParquetFile(int rowCount, int rowGroupSize) throws IOException {

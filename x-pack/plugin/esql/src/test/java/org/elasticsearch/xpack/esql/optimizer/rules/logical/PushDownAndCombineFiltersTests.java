@@ -61,6 +61,7 @@ import org.elasticsearch.xpack.esql.plan.logical.RegisteredDomain;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
@@ -873,6 +874,54 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
         var bottomJoin = as(topFilter.child(), Join.class);
         var rightFilter = as(bottomJoin.right(), Filter.class);
         assertThat(rightFilter.condition().toString(), is("language_name > \"a\""));
+    }
+
+    /**
+     * The build side of a hash join is a pipeline with a projection of its own. A filter copied into it sinks below that
+     * projection on the next pass, the join no longer looks filtered, and the filter would be copied again on every pass. So
+     * a filter that reads only the build side stays above the join, which is where it filters anyway.
+     */
+    public void testDoNotPushDownFilterIntoHashJoinBuildSide() {
+        for (HashJoin.Kind kind : List.of(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER, HashJoin.Kind.ESQL_LEFT_OUTER_JOIN)) {
+            HashJoin join = hashJoinOverPipeline(kind);
+            // False without a match: what the rule copies into the right side of a LEFT join.
+            Filter filter = new Filter(EMPTY, join, greaterThanOf(join.addedFields().getFirst(), ONE));
+            LogicalPlan optimized = new PushDownAndCombineFilters().apply(filter, optimizerContext);
+            assertEquals(filter, optimized);
+            assertEquals(optimized, new PushDownAndCombineFilters().apply(optimized, optimizerContext));
+        }
+    }
+
+    /** A filter that reads only the probe side still moves below an outer hash join. */
+    public void testPushDownProbeFilterPastOuterHashJoin() {
+        HashJoin join = hashJoinOverPipeline(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER);
+        Expression condition = greaterThanOf(join.left().output().getLast(), ONE);
+        LogicalPlan optimized = new PushDownAndCombineFilters().apply(new Filter(EMPTY, join, condition), optimizerContext);
+        HashJoin optimizedJoin = as(optimized, HashJoin.class);
+        assertEquals(condition, as(optimizedJoin.left(), Filter.class).condition());
+        assertEquals(join.right(), optimizedJoin.right());
+    }
+
+    /** The rule moves no filter across an inner hash join, whichever side the filter reads. */
+    public void testInnerHashJoinKeepsFiltersAbove() {
+        for (HashJoin.Kind kind : List.of(HashJoin.Kind.PROMQL_ONE_TO_ONE, HashJoin.Kind.PROMQL_MANY_TO_ONE)) {
+            HashJoin join = hashJoinOverPipeline(kind);
+            for (Attribute attribute : List.of(join.left().output().getLast(), join.addedFields().getFirst())) {
+                Filter filter = new Filter(EMPTY, join, greaterThanOf(attribute, ONE));
+                assertEquals(filter, new PushDownAndCombineFilters().apply(filter, optimizerContext));
+            }
+        }
+    }
+
+    /** A hash join on {@code step} whose build side is {@code EVAL value = b | KEEP step, value}, as a PromQL operand is. */
+    private static HashJoin hashJoinOverPipeline(HashJoin.Kind kind) {
+        FieldAttribute step = getFieldAttribute("step");
+        EsRelation probe = relation(List.of(step, getFieldAttribute("a")));
+        FieldAttribute buildStep = getFieldAttribute("step");
+        Alias value = new Alias(EMPTY, "value", getFieldAttribute("b"));
+        LogicalPlan build = new Eval(EMPTY, relation(List.of(buildStep, (Attribute) value.child())), List.of(value));
+        build = new Project(EMPTY, build, List.of(buildStep, value.toAttribute()));
+        return new HashJoin(EMPTY, probe, build, List.of(step), List.of(buildStep), List.of(value.toAttribute()), kind);
     }
 
     private Join createLeftJoinOnFields() {

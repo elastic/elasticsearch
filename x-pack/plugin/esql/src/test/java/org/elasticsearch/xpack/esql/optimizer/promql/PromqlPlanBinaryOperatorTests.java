@@ -65,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.lessThanOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -563,6 +564,34 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 }
             }
         }
+    }
+
+    /**
+     * A filter that reads only the scalar's side of its join, as the comparison of a constant vector with the scalar does,
+     * stays above the join. Copied into the scalar's pipeline it sinks below the projection there, the join never looks
+     * filtered, and the optimizer would copy it again on every pass until it gives up.
+     */
+    public void testFilterOnJoinedScalarAloneDoesNotLoopTheOptimizer() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        var analyzed = planPromql(
+            "PROMQL index=k8s step=1m result=(sum by (cluster) (network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"}))",
+            false
+        );
+        var filtered = analyzed.transformUp(HashJoin.class, join -> {
+            var scalar = new Coalesce(join.source(), join.addedFields().getFirst(), List.of(Literal.fromDouble(join.source(), Double.NaN)));
+            return new Filter(join.source(), join, lessThanOf(Literal.fromDouble(join.source(), 5.0), scalar));
+        });
+        var optimized = logicalOptimizerWithLatestVersion.optimize(filtered);
+        HashJoin join = optimized.collect(HashJoin.class).getFirst();
+        assertThat(join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+        assertThat(
+            join.right().anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)),
+            equalTo(false)
+        );
+        assertThat(
+            optimized.anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)),
+            equalTo(true)
+        );
     }
 
     /**

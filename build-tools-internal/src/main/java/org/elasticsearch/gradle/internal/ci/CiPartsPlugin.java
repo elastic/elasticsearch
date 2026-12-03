@@ -56,7 +56,9 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
  *
  * <p>The {@code bcUpgradeTest} suite ({@code bcUpgradeTestPartN}) works the same way, with {@code bcUpgradeTest} in place
  * of {@code check} and an assignment of its own. Splitting it by class is safe because each upgrade test class starts and
- * upgrades its own cluster. One build runs the part tasks of one suite.
+ * upgrades its own cluster. So does the ES|QL release test suite ({@code releaseTestCheckEsqlPartN}), whose assignment
+ * lists the projects in it and the tasks each one's home part runs (see {@link CiPartAssignment#roots()}). One build runs
+ * the part tasks of one suite.
  */
 public abstract class CiPartsPlugin implements Plugin<Project> {
 
@@ -64,14 +66,15 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
     public static final String CHECK_PART_TASK_PREFIX = "checkPart";
     public static final String BC_UPGRADE_ASSIGNMENT_FILE = ".ci/test-parts/bc-upgrade/assignment.json";
     public static final String BC_UPGRADE_PART_TASK_PREFIX = "bcUpgradeTestPart";
+    public static final String ESQL_RELEASE_ASSIGNMENT_FILE = ".ci/test-parts/esql-release/assignment.json";
+    public static final String ESQL_RELEASE_PART_TASK_PREFIX = "releaseTestCheckEsqlPart";
     static final String REST_TESTS_SHARD_PROPERTY = "tests.rest.shard";
 
     /**
      * A set of part tasks: {@code <taskPrefix>N} runs the share of {@code rootTask} that the assignment in
      * {@code assignmentFile} gives part N, and, if {@code assembles}, the home part also runs {@code assemble} when
-     * {@link CiPartsExtension#getIncludeAssemble()} asks for it. Every project is in a suite of {@code everyProject}
-     * (every project has a {@code check}); otherwise only the projects its assignment places are (see
-     * {@link #inSuite}).
+     * {@link CiPartsExtension#getIncludeAssemble()} asks for it. A suite without a {@code rootTask} takes each project's
+     * tasks from {@link CiPartAssignment#roots()}. Which projects are in a suite: see {@link #inSuite}.
      */
     record Suite(String taskPrefix, String rootTask, String assignmentFile, boolean assembles, boolean everyProject) {
         /** Matches a requested part task, e.g. {@code checkPart3} or {@code :server:checkPart3}; group 1 is the part. */
@@ -82,7 +85,9 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
 
     static final Suite CHECK = new Suite(CHECK_PART_TASK_PREFIX, LifecycleBasePlugin.CHECK_TASK_NAME, ASSIGNMENT_FILE, true, true);
     static final Suite BC_UPGRADE = new Suite(BC_UPGRADE_PART_TASK_PREFIX, "bcUpgradeTest", BC_UPGRADE_ASSIGNMENT_FILE, true, false);
-    static final List<Suite> SUITES = List.of(CHECK, BC_UPGRADE);
+    // the ES|QL release test jobs are release builds that only test, so they never assemble
+    static final Suite ESQL_RELEASE = new Suite(ESQL_RELEASE_PART_TASK_PREFIX, null, ESQL_RELEASE_ASSIGNMENT_FILE, false, false);
+    static final List<Suite> SUITES = List.of(CHECK, BC_UPGRADE, ESQL_RELEASE);
 
     @Inject
     protected abstract ProviderFactory getProviders();
@@ -126,24 +131,31 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
 
     private static void registerPartTasks(Project project, Suite suite, CiPartAssignment assignment, CiPartsExtension extension) {
         int home = assignment.homePart(project.getPath());
+        List<String> roots = assignment.rootTasks(project.getPath(), suite.rootTask());
         List<String> splitTasks = splitTaskNames(project, assignment);
         for (int part = 1; part <= assignment.parts(); part++) {
             int thisPart = part;
             project.getTasks().register(suite.taskPrefix() + part, t -> {
                 t.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
-                t.setDescription(
-                    "Runs the share of '" + suite.rootTask() + "' that CI part " + thisPart + " of " + assignment.parts() + " holds."
-                );
+                t.setDescription("Runs the share of " + roots + " that CI part " + thisPart + " of " + assignment.parts() + " holds.");
                 if (thisPart == home) {
                     // most projects have no bcUpgradeTest; their part tasks are empty (but for assemble below)
                     t.dependsOn((Callable<List<String>>) () -> {
-                        if (project.getTasks().getNames().contains(suite.rootTask()) == false) {
-                            return List.of();
+                        List<String> found = existing(project, roots);
+                        if (suite.rootTask() == null && found.size() < roots.size()) {
+                            // the assignment names these tasks, so one that does not exist is stale configuration
+                            project.getLogger()
+                                .warn(
+                                    "Project [{}] has no task {} that [{}] lists for it; see .ci/test-parts/README.md.",
+                                    project.getPath(),
+                                    roots.stream().filter(name -> found.contains(name) == false).toList(),
+                                    suite.assignmentFile()
+                                );
                         }
-                        if (inSuite(suite, assignment, project.getPath()) == false) {
+                        if (found.isEmpty() == false && inSuite(suite, assignment, project.getPath()) == false) {
                             warnUnplaced(project, suite, thisPart);
                         }
-                        return List.of(suite.rootTask());
+                        return found;
                     });
                     if (suite.assembles()) {
                         t.dependsOn(
@@ -160,13 +172,22 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         }
     }
 
+    /** The tasks of {@code names} that {@code project} has. */
+    private static List<String> existing(Project project, List<String> names) {
+        Set<String> existing = project.getTasks().getNames();
+        return names.stream().filter(existing::contains).toList();
+    }
+
     /**
-     * Whether {@code projectPath} is in {@code suite}: every project for a suite of every project, else the projects its
-     * assignment places. Only a project in the suite has its test tasks limited to its home part: a project outside it can
+     * Whether {@code projectPath} is in {@code suite}: the projects its assignment lists in {@link CiPartAssignment#roots()}
+     * if it lists any, else every project for a suite of every project, else the projects its assignment places. Only a project in the suite has its test tasks limited to its home part: a project outside it can
      * still have test tasks that a project in the suite depends on, which then run wherever they are needed. Placing such
      * a project by the hash of its path would skip them in every part but one, possibly one that does not need them.
      */
     static boolean inSuite(Suite suite, CiPartAssignment assignment, String projectPath) {
+        if (assignment.roots().isEmpty() == false) {
+            return assignment.roots().containsKey(projectPath);
+        }
         return suite.everyProject() || assignment.places(projectPath);
     }
 

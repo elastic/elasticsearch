@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.LongAdder;
  * Query-scoped tally of coordinator planning I/O against external storage: received bytes and
  * request count from schema resolution, split-discovery probes, and metadata GETs that never
  * hit {@code newStream}. Not attached to node {@link ExternalSourceMetrics} (NOOP sink).
- * Distinct from estimated {@code bytes_scanned}.
+ * Distinct from the estimated {@code bytes_planned} and from the execution-time {@code bytes_scanned}.
  * <p>
  * Shared across fan-out threads via {@link #activate(ExternalPlanningIo)}; {@link LongAdder}
  * fields are the only mutable state.

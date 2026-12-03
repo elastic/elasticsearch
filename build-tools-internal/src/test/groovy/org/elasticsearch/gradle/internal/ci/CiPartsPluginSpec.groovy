@@ -16,9 +16,20 @@ import org.elasticsearch.gradle.internal.util.ParamsUtils
 import org.gradle.api.Project
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.tasks.testing.Test
+import org.gradle.language.base.plugins.LifecycleBasePlugin
 import spock.lang.TempDir
 
 class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
+
+    static final CiPartSuite CHECK = new CiPartSuite("check", "checkPart", "check", ".ci/test-parts", true, "generateCiPartAssignment")
+    static final CiPartSuite BC_UPGRADE = new CiPartSuite(
+        "bcUpgradeTest",
+        "bcUpgradeTestPart",
+        "bcUpgradeTest",
+        ".ci/test-parts/bc-upgrade",
+        false,
+        "generateBcUpgradeTestPartAssignment"
+    )
 
     @TempDir
     File workspace
@@ -33,8 +44,12 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
     def setup() {
         new File(workspace, ".ci/test-parts").mkdirs()
-        new File(workspace, CiPartsPlugin.ASSIGNMENT_FILE).text = new CiPartAssignment(3, [(":lib"): 2, (":qa"): 3]).toJson()
+        new File(workspace, CHECK.assignmentFile()).text = new CiPartAssignment(3, [(":lib"): 2, (":qa"): 3]).toJson()
+        new File(workspace, ".ci/test-parts/bc-upgrade").mkdirs()
+        new File(workspace, BC_UPGRADE.assignmentFile()).text = new CiPartAssignment(2, [(":lib"): 1]).toJson()
         rootProject = buildProject("elasticsearch", null, workspace)
+        // what CiPartsSettingsPlugin registers from the ciParts block of settings.gradle
+        CiPartSuitesService.register(rootProject.gradle, [CHECK, BC_UPGRADE])
         project = buildProject("lib", rootProject)
         project.pluginManager.apply(JavaPlugin)
         project.tasks.register("internalClusterTest", Test)
@@ -43,7 +58,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
     def "registers one checkPart task per part"() {
         when:
-        applyPluginUnderTest(project)
+        applyPlugin(project)
 
         then:
         (1..3).every { project.tasks.findByName("checkPart$it") != null }
@@ -52,7 +67,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
     def "only the home part depends on check"() {
         given:
-        applyPluginUnderTest(project)
+        applyPlugin(project)
 
         expect:
         dependencies(1) == [] as Set
@@ -62,7 +77,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
     def "the home part also runs assemble when asked to"() {
         given:
-        applyPluginUnderTest(project)
+        applyPlugin(project)
         project.extensions.getByType(CiPartsExtension).includeAssemble.set(true)
 
         expect:
@@ -73,7 +88,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     def "a release build's home part also runs assemble"() {
         given:
         registerBuildParams(false)
-        applyPluginUnderTest(project)
+        applyPlugin(project)
 
         expect:
         dependencies(2).containsAll([":lib:check", ":lib:assemble"])
@@ -84,7 +99,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     def "a snapshot build's home part runs check only"() {
         given:
         registerBuildParams(true)
-        applyPluginUnderTest(project)
+        applyPlugin(project)
 
         expect:
         dependencies(2).contains(":lib:check")
@@ -94,8 +109,8 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     def "a project missing from the assignment goes to the part its path hashes to"() {
         given:
         def other = buildProject("other", rootProject)
-        applyPluginUnderTest(other)
-        def assignment = CiPartAssignment.parse(new File(workspace, CiPartsPlugin.ASSIGNMENT_FILE).text)
+        applyPlugin(other)
+        def assignment = CiPartAssignment.parse(new File(workspace, CHECK.assignmentFile()).text)
         int home = assignment.homePart(":other")
 
         expect:
@@ -105,7 +120,115 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
     def "requested parts are read from part task names with or without a project path"() {
         expect:
-        CiPartsPlugin.requestedParts(["checkPart1", ":server:checkPart10", "check", "checkPartX", "precheckPart2x"]) == [1, 10] as Set
+        CiPartsPlugin.requestedParts(CHECK, ["checkPart1", ":server:checkPart10", "check", "checkPartX", "precheckPart2x", "bcUpgradeTestPart2"]) == [1, 10] as Set
+        CiPartsPlugin.requestedParts(BC_UPGRADE, ["checkPart1", "bcUpgradeTestPart2"]) == [2] as Set
+    }
+
+    def "registers bcUpgradeTest part tasks from their own assignment"() {
+        given:
+        project.tasks.register("bcUpgradeTest", Test)
+        applyPlugin(project)
+
+        expect:
+        project.tasks.findByName("bcUpgradeTestPart3") == null
+        dependencies("bcUpgradeTestPart", 1) == [":lib:bcUpgradeTest"] as Set
+        dependencies("bcUpgradeTestPart", 2) == [] as Set
+    }
+
+    def "the home part of a suite that does not assemble runs no assemble in a release build"() {
+        given:
+        project.tasks.register("bcUpgradeTest", Test)
+        registerBuildParams(false)
+        applyPlugin(project)
+
+        expect:
+        dependencies("bcUpgradeTestPart", 1) == [":lib:bcUpgradeTest"] as Set
+        dependencies(2).contains(":lib:assemble")
+    }
+
+    def "the root project gets a generate task per suite"() {
+        given:
+        applyPlugin(rootProject)
+
+        expect:
+        with(rootProject.tasks.getByName("generateCiPartAssignment") as GenerateCiPartAssignmentTask) {
+            configFile.get().asFile == new File(workspace, ".ci/test-parts/config.json").canonicalFile
+            durationsFile.get().asFile == new File(workspace, ".ci/test-parts/durations.json").canonicalFile
+            assignmentFile.get().asFile == new File(workspace, ".ci/test-parts/assignment.json").canonicalFile
+            projectPaths.get() == [":", ":lib"] as Set
+        }
+        with(rootProject.tasks.getByName("generateBcUpgradeTestPartAssignment") as GenerateCiPartAssignmentTask) {
+            assignmentFile.get().asFile == new File(workspace, ".ci/test-parts/bc-upgrade/assignment.json").canonicalFile
+        }
+        rootProject.tasks.findByName("checkPart1") != null
+    }
+
+    def "subprojects get no generate tasks"() {
+        given:
+        applyPlugin(project)
+
+        expect:
+        project.tasks.withType(GenerateCiPartAssignmentTask).isEmpty()
+    }
+
+    def "a project without lifecycle tasks gets no part tasks"() {
+        given:
+        def other = buildProject("other", rootProject)
+        CiPartsSettingsPlugin.configureProject(other, [] as Set)
+
+        expect:
+        other.tasks.findByName("checkPart1") == null
+    }
+
+    def "registers no part tasks in a build without the suites service"() {
+        given:
+        def other = buildProject("other", null, new File(workspace, "other-build"))
+        other.pluginManager.apply(CiPartsPlugin)
+
+        expect:
+        other.tasks.names.findAll { it.contains("Part") } == [] as Set
+    }
+
+    def "bcUpgradeTest part tasks of a project without bcUpgradeTest are empty"() {
+        given:
+        applyPlugin(project)
+
+        expect:
+        dependencies("bcUpgradeTestPart", 1) == [] as Set
+        dependencies("bcUpgradeTestPart", 2) == [] as Set
+    }
+
+    def "a project outside the bcUpgradeTest assignment that has bcUpgradeTest still runs it in the part its path hashes to"() {
+        given:
+        def other = buildProject("other", rootProject)
+        other.tasks.register("bcUpgradeTest", Test)
+        applyPlugin(other)
+        int home = homeOf(":other")
+
+        expect:
+        (1..2).findAll { dependencies(other, it, "bcUpgradeTestPart").contains(":other:bcUpgradeTest") } == [home]
+    }
+
+    def "part tasks of two suites cannot be requested in one build"() {
+        given:
+        project.gradle.startParameter.taskNames = ["checkPart1", "bcUpgradeTestPart1"]
+
+        when:
+        applyPlugin(project)
+
+        then:
+        def e = thrown(Exception)
+        (e instanceof IllegalArgumentException ? e : e.cause).message.contains("cannot run in one build")
+    }
+
+    /** Applies the plugin as {@link CiPartsSettingsPlugin} does: by id, once the project has lifecycle tasks. */
+    private static void applyPlugin(Project p) {
+        CiPartsSettingsPlugin.configureProject(p, [":", ":lib"] as Set)
+        p.pluginManager.apply(LifecycleBasePlugin)
+    }
+
+    private int homeOf(String projectPath) {
+        return CiPartAssignment.parse(new File(workspace, BC_UPGRADE.assignmentFile()).text).homePart(projectPath)
     }
 
     /** Registers the build parameters service that elasticsearch.global-build-info registers in real builds. */
@@ -122,8 +245,12 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         return dependencies(project, part)
     }
 
-    private static Set<String> dependencies(Project p, int part) {
-        def task = p.tasks.getByName("checkPart$part")
+    private Set<String> dependencies(String prefix, int part) {
+        return dependencies(project, part, prefix)
+    }
+
+    private static Set<String> dependencies(Project p, int part, String prefix = "checkPart") {
+        def task = p.tasks.getByName("$prefix$part")
         return task.taskDependencies.getDependencies(task).collect { it.path } as Set
     }
 }

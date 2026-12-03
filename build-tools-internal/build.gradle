@@ -48,6 +48,10 @@ gradlePlugin {
       id = 'elasticsearch.ci-parts'
       implementationClass = 'org.elasticsearch.gradle.internal.ci.CiPartsPlugin'
     }
+    ciPartsSettings {
+      id = 'elasticsearch.ci-parts-settings'
+      implementationClass = 'org.elasticsearch.gradle.internal.ci.CiPartsSettingsPlugin'
+    }
     componentMetadataRules {
       id = 'elasticsearch.component-metadata-rules'
       implementationClass = 'org.elasticsearch.gradle.internal.dependencies.rules.ComponentMetadataRulesPlugin'

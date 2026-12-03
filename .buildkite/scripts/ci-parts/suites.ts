@@ -1,0 +1,20 @@
+import type { ProjectWork } from "./durations.ts";
+
+// The suites export.ts can write durations for, keyed by its --suite argument. Each one is also declared in the ciParts
+// block of settings.gradle, which registers its part tasks and generate task; ci-parts.test.ts checks that both list the
+// same directories.
+
+export interface Suite {
+  /** Directory of the suite's config.json, durations.json and assignment.json, relative to the repository root. */
+  dir: string;
+  /** Regex of the names of the pull request jobs that run the suite's part tasks. */
+  jobName: string;
+  projectWork: ProjectWork;
+}
+
+export const SUITES: Record<string, Suite> = {
+  // checkPartN in the pull request part jobs; arm, fips and windows variants run the same parts on other agents
+  check: { dir: ".ci/test-parts", jobName: "part-[0-9]+", projectWork: "all" },
+  // bcUpgradeTestPartN only run upgrade tests
+  "bc-upgrade": { dir: ".ci/test-parts/bc-upgrade", jobName: "pr-upgrade-part-[0-9]+", projectWork: "none" },
+};

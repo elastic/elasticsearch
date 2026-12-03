@@ -2,30 +2,21 @@ import { writeFileSync } from "fs";
 import { resolve } from "path";
 import { parseArgs } from "util";
 
-import { buildDurations, formatDurations, type ProjectWork } from "./durations.ts";
+import { buildDurations, formatDurations } from "./durations.ts";
 import { fetchClient, taskRows, type JobSelection } from "./stats.ts";
+import { SUITES } from "./suites.ts";
 
 // Writes a suite's .ci/test-parts durations.json from the last --days of its pull request CI jobs, for the CI part
 // planner to turn into an assignment. Needs CI_STATS_URL and CI_STATS_API_KEY (a read-only key for the CI stats
 // cluster's gradle-tasks index).
 //
-//   node .buildkite/scripts/ci-parts/export.ts --suite check [--days 14] [--builds 197107,197162]
+//   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade [--days 14] [--builds 197107,197162]
 //
 // --builds reads only those pull request builds (within --days), for when main doesn't run the part layout being
 // planned yet, for example from builds of a pull request that changes it.
 //
-// Then regenerate the assignment: ./gradlew generateCiPartAssignment
-
-interface Suite {
-  dir: string;
-  jobName: string;
-  projectWork: ProjectWork;
-}
-
-const SUITES: Record<string, Suite> = {
-  // checkPartN in the pull request part jobs; arm, fips and windows variants run the same parts on other agents
-  check: { dir: ".ci/test-parts", jobName: "part-[0-9]+", projectWork: "all" },
-};
+// The suites are listed in suites.ts. Then regenerate the assignment: ./gradlew generateCiPartAssignment
+// (generateBcUpgradeTestPartAssignment).
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "..", "..", "..");
 

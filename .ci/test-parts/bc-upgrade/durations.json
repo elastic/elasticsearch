@@ -1,0 +1,24 @@
+{
+ "source": "median executed duration (s) in elasticsearch-pull-request jobs matching 'pr-upgrade-part-[0-9]+' of PRs against main, 14 days to 2026-12-03, retried jobs left out; exported by .buildkite/scripts/ci-parts/export.ts",
+ "tests": {
+  ":modules:ingest-geoip:qa:full-cluster-restart:bcUpgradeTest": 55,
+  ":modules:ip-location:qa:full-cluster-restart:bcUpgradeTest": 56,
+  ":qa:full-cluster-restart:bcUpgradeTest": 630,
+  ":qa:rolling-upgrade:bcUpgradeTest": 2259,
+  ":x-pack:plugin:ent-search:qa:full-cluster-restart:bcUpgradeTest": 154,
+  ":x-pack:plugin:eql:qa:mixed-node:bcUpgradeTest": 112,
+  ":x-pack:plugin:esql:qa:server:mixed-cluster:bcUpgradeTest": 129,
+  ":x-pack:plugin:inference:qa:mixed-cluster:bcUpgradeTest": 172,
+  ":x-pack:plugin:inference:qa:rolling-upgrade:bcUpgradeTest": 376,
+  ":x-pack:plugin:logsdb:qa:legacy-rolling-upgrade:bcUpgradeTest": 480,
+  ":x-pack:plugin:logsdb:qa:rolling-upgrade:bcUpgradeTest": 2614,
+  ":x-pack:plugin:security:qa:multi-cluster:bcUpgradeTest": 76,
+  ":x-pack:plugin:shutdown:qa:full-cluster-restart:bcUpgradeTest": 193,
+  ":x-pack:plugin:shutdown:qa:rolling-upgrade:bcUpgradeTest": 266,
+  ":x-pack:plugin:sql:qa:mixed-node:bcUpgradeTest": 112,
+  ":x-pack:qa:full-cluster-restart:bcUpgradeTest": 429,
+  ":x-pack:qa:rolling-upgrade-basic:bcUpgradeTest": 240,
+  ":x-pack:qa:rolling-upgrade:bcUpgradeTest": 2343
+ },
+ "projects": {}
+}

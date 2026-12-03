@@ -2,21 +2,42 @@ import { readFileSync, readdirSync, statSync } from "fs";
 import { join } from "path";
 import { describe, expect, test } from "vitest";
 
+import { SUITES } from "./ci-parts/suites.ts";
+
 // checkPartN only runs the share of `check` that .ci/test-parts/assignment.json gives part N, so a
 // pipeline that runs some parts but not all of them silently skips tests. These checks keep every
 // pipeline in step with the assignment's part count.
 
 const PROJECT_ROOT = join(import.meta.dirname, "..", "..");
 const PIPELINES = join(PROJECT_ROOT, ".buildkite", "pipelines");
-const readPartCount = (): number => {
-  const assignment: unknown = JSON.parse(readFileSync(join(PROJECT_ROOT, ".ci", "test-parts", "assignment.json"), "utf-8"));
+const readPartCount = (...path: string[]): number => {
+  const assignment: unknown = JSON.parse(readFileSync(join(PROJECT_ROOT, ".ci", "test-parts", ...path), "utf-8"));
   if (typeof assignment !== "object" || assignment === null || !("parts" in assignment) || typeof assignment.parts !== "number") {
-    throw new Error("assignment.json has no numeric 'parts'");
+    throw new Error(`${path.join("/")} has no numeric 'parts'`);
   }
   return assignment.parts;
 };
-const PARTS = readPartCount();
-const ALL_PARTS = Array.from({ length: PARTS }, (_, i) => i + 1);
+const partList = (parts: number): number[] => Array.from({ length: parts }, (_, i) => i + 1);
+const PARTS = readPartCount("assignment.json");
+const ALL_PARTS = partList(PARTS);
+const BC_UPGRADE_PARTS = partList(readPartCount("bc-upgrade", "assignment.json"));
+
+// The text of the `ciParts { ... }` block of settings.gradle, which declares the suites of part tasks.
+const ciPartsBlock = (): string => {
+  const settings = readFileSync(join(PROJECT_ROOT, "settings.gradle"), "utf-8");
+  const start = settings.search(/^ciParts \{/m);
+  if (start < 0) {
+    throw new Error("settings.gradle has no ciParts block");
+  }
+  let depth = 0;
+  for (let i = settings.indexOf("{", start); i < settings.length; i++) {
+    depth += settings[i] === "{" ? 1 : settings[i] === "}" ? -1 : 0;
+    if (depth === 0) {
+      return settings.substring(start, i + 1);
+    }
+  }
+  throw new Error("settings.gradle's ciParts block is not closed");
+};
 
 const pipelineFiles = (dir: string): string[] =>
   readdirSync(dir).flatMap((name) => {
@@ -31,12 +52,34 @@ const partsReferenced = (yaml: string): number[] =>
   [...new Set([...yaml.matchAll(/\bcheckPart(\d+)\b/g)].map((m) => Number(m[1])))].sort((a, b) => a - b);
 
 describe("CI parts", () => {
+  test("settings.gradle and export.ts's suites.ts list the same suite directories", () => {
+    const declared = [...ciPartsBlock().matchAll(/^\s*directory\s*=\s*['"]([^'"]+)['"]/gm)].map((m) => m[1]).sort();
+    expect(declared.length).toBeGreaterThan(0);
+    expect(declared).toEqual(Object.values(SUITES).map((suite) => suite.dir).sort());
+    for (const dir of declared) {
+      for (const file of ["config.json", "durations.json", "assignment.json"]) {
+        expect(statSync(join(PROJECT_ROOT, dir, file)).isFile(), `${dir}/${file}`).toBe(true);
+      }
+    }
+  });
+
   test("pipelines that run several parts run all of them", () => {
     const files = pipelineFiles(PIPELINES).filter((f) => !/pull-request\/part-\d+[^/]*\.yml$/.test(f));
     const users = files.filter((f) => partsReferenced(readFileSync(f, "utf-8")).length > 0);
     expect(users.length).toBeGreaterThan(0);
     for (const file of users) {
       expect(partsReferenced(readFileSync(file, "utf-8")), file).toEqual(ALL_PARTS);
+    }
+  });
+
+  test("upgrade test scripts run every bcUpgradeTestPartN", () => {
+    for (const script of ["run-pr-upgrade-tests.sh", "run-bc-upgrade-tests.sh"]) {
+      const text = readFileSync(join(PROJECT_ROOT, ".buildkite", "scripts", script), "utf-8");
+      expect(text, script).toContain("bcUpgradeTestPart{{matrix.PART}}");
+      const matrix = text.match(/PART:\s*\[([^\]]*)\]/);
+      expect(matrix, script).not.toBeNull();
+      const parts = [...(matrix?.[1] ?? "").matchAll(/\d+/g)].map((m) => Number(m[0]));
+      expect(parts, script).toEqual(BC_UPGRADE_PARTS);
     }
   });
 

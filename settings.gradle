@@ -31,6 +31,7 @@ plugins {
   id "com.gradle.develocity" version "4.2.2"
   id 'elasticsearch.java-toolchain'
   id 'elasticsearch.component-metadata-rules'
+  id 'elasticsearch.ci-parts-settings'
 }
 
 enableFeaturePreview "STABLE_CONFIGURATION_CACHE"
@@ -199,27 +200,32 @@ if (extraProjects.exists()) {
 
 include 'qa:vector'
 
-static Set<String> allProjectPaths(ProjectDescriptor project) {
-  Set<String> paths = new TreeSet<>([project.path])
-  project.children.each { paths.addAll(allProjectPaths(it)) }
-  return paths
+// Suites of CI part tasks, which split a suite's tasks across CI jobs one project at a time, as a checked-in assignment
+// places the projects. Each suite gets <partTaskPrefix>1..N in every project with lifecycle tasks, the home part
+// running the project's tasks of the suite, and a task in the root project that regenerates its assignment
+// (generate<Name>PartAssignment unless generateTaskName is set). See .ci/test-parts/README.md.
+ciParts {
+  suites {
+    check {
+      partTaskPrefix = 'checkPart'
+      rootTask = 'check'
+      directory = '.ci/test-parts'
+      assembles = true
+      generateTaskName = 'generateCiPartAssignment'
+    }
+    bcUpgradeTest {
+      partTaskPrefix = 'bcUpgradeTestPart'
+      rootTask = 'bcUpgradeTest'
+      directory = '.ci/test-parts/bc-upgrade'
+    }
+  }
 }
 
-// Every project path of the build, for the CI part assignment generators (see the root build script). Read here, after
-// every include, because the beforeProject action below cannot reach the settings.
-Set<String> ciPartsProjectPaths = allProjectPaths(settings.rootProject)
-
 gradle.lifecycle.beforeProject { Project project ->
-  // CI part tasks, like checkPartN, in every project with lifecycle tasks. Applied here rather than from the root build
-  // script's allprojects block, which is a cross-project access under Isolated Projects.
-  project.pluginManager.withPlugin('lifecycle-base') {
-    project.pluginManager.apply('elasticsearch.ci-parts')
-  }
   if (project == project.rootProject) {
     // Subprojects must not apply plugins to the root project (Isolated Projects). Apply it here as
     // plugins like develocity can trigger subproject configuration before the root build script runs.
     project.pluginManager.apply('elasticsearch.global-build-info')
-    project.extensions.extraProperties.set('ciPartsProjectPaths', ciPartsProjectPaths)
     return
   }
   project.pluginManager.apply('elasticsearch.base')

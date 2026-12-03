@@ -1,4 +1,17 @@
 area: Columnar
+breaking:
+  area: Columnar
+  details: >-
+    In columnar modes, you can't disable storage for an object or subobject. Any mapping that includes
+    `enabled: false` is rejected when the index is created. Without this check, the affected data would
+    be discarded silently, with no warning to the user.
+  impact: >-
+    Columnar indices that already exist are not affected. New indices, however, can't be created with
+    this setting in the mapping. For example, if you switch a data stream to columnar and its index
+    template still contains the setting, the next rollover fails with an index creation error.
+    To use columnar modes, first remove the setting from the mappings of any existing indices that have it.
+  notable: false
+  title: "Reject index mappings with `enabled: false` in strict columnar modes"
 issues:
  - 165740
 pr: 166121

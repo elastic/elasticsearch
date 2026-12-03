@@ -34,6 +34,7 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.PrioritizedThrottledAsyncTaskRunner;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
@@ -2254,8 +2255,10 @@ public class SharedBlobCacheWarmingService {
 
             private Executor newFetchExecutor() {
                 if (earlyRegionsFirst) {
-                    // The ordered runner bounds how many regions are fetched at a time: no per-file limit is needed.
-                    return fetchExecutor;
+                    // The ordered runner bounds how many regions are fetched at a time, so no per-file limit is needed. It also runs the
+                    // fetch of each region on a prewarm thread, so the read runs inline on that thread (holding it until the region is
+                    // fetched) instead of being dispatched to the prewarm pool a second time.
+                    return EsExecutors.DIRECT_EXECUTOR_SERVICE;
                 } else {
                     // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
                     // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.

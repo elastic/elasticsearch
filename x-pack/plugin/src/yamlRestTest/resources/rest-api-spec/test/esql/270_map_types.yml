@@ -1,0 +1,85 @@
+---
+# Keys of maps: when a name under a map is a column, and when it is unknown. See MapLike for the rule.
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ map_value_reads ]
+      reason: "keys follow maps"
+  - do:
+      indices.create:
+        index: flat
+        body:
+          mappings:
+            properties:
+              id:
+                type: keyword
+              attrs:
+                type: flattened
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "flat" } }
+          - { "id": "1", "attrs": { "host": "a", "env": "prod" } }
+          - { "index": { "_index": "flat" } }
+          - { "id": "2", "attrs": { "host": "c" } }
+
+---
+'naming a key makes it a column':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | WHERE attrs.host == "a" | KEEP id, attrs* | LIMIT 10'
+  - match: { columns: [ { name: id, type: keyword }, { name: attrs, type: flattened }, { name: attrs.host, type: keyword } ] }
+  - length: { values: 1 }
+
+---
+'a key is read from a map that a KEEP kept':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | KEEP id, attrs | WHERE attrs.host == "a" | KEEP id, attrs.host | LIMIT 10'
+  - match: { columns: [ { name: id, type: keyword }, { name: attrs.host, type: keyword } ] }
+  - match: { values: [ [ "1", "a" ] ] }
+
+---
+'a key is unknown after a DROP of its map':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | DROP attrs | WHERE attrs.host == "a" | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'a key is unknown after a DROP of its map and what is under it':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | DROP attrs* | WHERE attrs.host == "a" | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'a key is unknown after a RENAME of its map':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | RENAME attrs AS a | KEEP attrs.host | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'a DROP of a key leaves the map as it is':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | DROP attrs.host | WHERE attrs.host == "a" | KEEP id, attrs.host | LIMIT 10'
+  - match: { values: [ [ "1", "a" ] ] }

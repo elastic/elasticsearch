@@ -49,12 +49,15 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItemInArray;
@@ -346,19 +349,27 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
     }
 
     /// Expects the search engine to fail while refreshing, and keeps the logged failure.
-    private static class SearchEngineFailureExpectation extends MockLog.SeenEventExpectation {
+    private static class SearchEngineFailureExpectation implements MockLog.LoggingExpectation {
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
-
-        SearchEngineFailureExpectation() {
-            super("search engine failure", Engine.class.getCanonicalName(), Level.WARN, "failed engine [failed to refresh segments*");
-        }
+        private final CountDownLatch seen = new CountDownLatch(1);
 
         @Override
         public void match(LogEvent event) {
-            super.match(event);
-            if (seenLatch.getCount() == 0L) {
-                failure.compareAndSet(null, event.getThrown());
+            if (event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().startsWith("failed engine [failed to refresh segments")
+                && failure.compareAndSet(null, event.getThrown())) {
+                seen.countDown();
             }
+        }
+
+        @Override
+        public void assertMatched() {
+            assertThat("expected a search engine failure", seen.getCount(), equalTo(0L));
+        }
+
+        @Override
+        public void awaitMatched(long millis) throws InterruptedException {
+            assertTrue("expected a search engine failure", seen.await(millis, TimeUnit.MILLISECONDS));
         }
 
         Throwable failure() {

@@ -675,11 +675,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testThatPluginIsLoaded
   issue: https://github.com/elastic/elasticsearch/issues/167800
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile
-  issue: https://github.com/elastic/elasticsearch/issues/167807
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -695,11 +690,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
   issue: https://github.com/elastic/elasticsearch/issues/164484
-- class: org.elasticsearch.compute.operator.DriverTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testDriverFailingWhileBlockedClosesItsSleep
-  issue: https://github.com/elastic/elasticsearch/issues/167990
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -768,3 +758,8 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
+- class: org.elasticsearch.xpack.rank.rrf.RRFRetrieverSliceIT
+  tasks:
+  - :x-pack:plugin:rank-rrf:internalClusterTest
+  method: testSliceOfTheRequestOverACallerOpenedPointInTime
+  issue: https://github.com/elastic/elasticsearch/issues/168705

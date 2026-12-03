@@ -43,6 +43,7 @@ final class ColumnarArrayReader implements ArrayReader {
 
     @Override
     public boolean isNull() {
+        // TODO: this is an encoder detail not a guarantee and should change. Due to two bitsets there actually can be nulls.
         return false;
     }
 
@@ -79,6 +80,11 @@ final class ColumnarArrayReader implements ArrayReader {
     @Override
     public Text textValue() {
         return child.getStringValue(pos);
+    }
+
+    @Override
+    public int valueLength() {
+        return child.getValueLength(pos);
     }
 
     @Override

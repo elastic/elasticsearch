@@ -26,6 +26,7 @@ import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
@@ -53,8 +54,14 @@ public class OTLPLogsTransportAction extends AbstractOTLPTransportAction {
     public static final ActionType<OTLPActionResponse> TYPE = new ActionType<>(NAME);
 
     @Inject
-    public OTLPLogsTransportAction(TransportService transportService, ActionFilters actionFilters, ThreadPool threadPool, Client client) {
-        super(NAME, transportService, actionFilters, threadPool, client);
+    public OTLPLogsTransportAction(
+        TransportService transportService,
+        ActionFilters actionFilters,
+        ThreadPool threadPool,
+        Client client,
+        Settings settings
+    ) {
+        super(NAME, transportService, actionFilters, threadPool, client, settings);
     }
 
     @Override
@@ -64,25 +71,28 @@ public class OTLPLogsTransportAction extends AbstractOTLPTransportAction {
         LogDocumentBuilder logDocumentBuilder = new LogDocumentBuilder(byteStringAccessor);
         List<ResourceLogs> resourceLogsList = logsServiceRequest.getResourceLogsList();
         LogsProcessingContext context = new LogsProcessingContext();
+        int totalLogRecords = 0;
+        for (ResourceLogs resourceLogs : resourceLogsList) {
+            for (ScopeLogs scopeLogs : resourceLogs.getScopeLogsList()) {
+                totalLogRecords += scopeLogs.getLogRecordsCount();
+            }
+        }
+        ExpandedContentTracker expandedContentTracker = expandedContentTracker(request, totalLogRecords);
         for (int i = 0, resourceLogsListSize = resourceLogsList.size(); i < resourceLogsListSize; i++) {
             ResourceLogs resourceLogs = resourceLogsList.get(i);
             Resource resource = resourceLogs.getResource();
+            TargetIndex resourceTargetIndex = TargetIndex.defaultForLogs().withAttributeOverrides(resource.getAttributesList());
             List<ScopeLogs> scopeLogsList = resourceLogs.getScopeLogsList();
             for (int j = 0, scopeLogsListSize = scopeLogsList.size(); j < scopeLogsListSize; j++) {
                 ScopeLogs scopeLogs = scopeLogsList.get(j);
                 InstrumentationScope scope = scopeLogs.getScope();
                 List<LogRecord> logRecordsList = scopeLogs.getLogRecordsList();
-                String scopeRoutingDataset = TargetIndex.extractScopeRoutingDataset(scope);
+                TargetIndex scopeTargetIndex = resourceTargetIndex.withAttributeOverrides(scope.getAttributesList())
+                    .maybeApplyScopeBasedRouting(scope);
                 for (int k = 0, logRecordsListSize = logRecordsList.size(); k < logRecordsListSize; k++) {
                     LogRecord logRecord = logRecordsList.get(k);
                     context.incrementTotalLogRecords();
-                    TargetIndex index = TargetIndex.evaluate(
-                        TargetIndex.TYPE_LOGS,
-                        logRecord.getAttributesList(),
-                        scopeRoutingDataset,
-                        scope.getAttributesList(),
-                        resource.getAttributesList()
-                    );
+                    TargetIndex index = scopeTargetIndex.withAttributeOverrides(logRecord.getAttributesList());
                     try (XContentBuilder xContentBuilder = XContentFactory.cborBuilder(new BytesStreamOutput())) {
                         logDocumentBuilder.buildLogDocument(
                             xContentBuilder,
@@ -102,9 +112,9 @@ public class OTLPLogsTransportAction extends AbstractOTLPTransportAction {
                         if (Strings.hasLength(ingestPipeline)) {
                             indexRequest.setPipeline(ingestPipeline);
                         }
-                        bulkRequestBuilder.add(
-                            indexRequest.opType(DocWriteRequest.OpType.CREATE).setRequireDataStream(true).source(xContentBuilder)
-                        );
+                        indexRequest.opType(DocWriteRequest.OpType.CREATE).setRequireDataStream(true).source(xContentBuilder);
+                        expandedContentTracker.add(indexRequest, 1);
+                        bulkRequestBuilder.add(indexRequest);
                     }
                 }
             }

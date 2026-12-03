@@ -18,6 +18,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.rest.RestStatus;
@@ -39,6 +40,7 @@ import org.elasticsearch.xpack.core.security.cloud.CloudCredential;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialManager;
 import org.elasticsearch.xpack.core.security.cloud.InternalCloudApiKeyService;
 import org.elasticsearch.xpack.core.security.cloud.PersistedCloudCredential;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDatafeedQueryValidator;
 import org.elasticsearch.xpack.ml.datafeed.persistence.DatafeedConfigProvider;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
@@ -59,6 +61,30 @@ import static org.elasticsearch.xpack.ml.utils.SecondaryAuthorizationUtils.useSe
 public final class CredentialTransitions {
 
     private static final Logger logger = LogManager.getLogger(CredentialTransitions.class);
+
+    static final TimeValue MINT_FAILURE_LOG_INTERVAL = TimeValue.timeValueMinutes(1);
+
+    /**
+     * Rate-limits repeated CPS datafeed mint-failure ERROR logs on this node during systemic UIAM failures.
+     */
+    static final class MintFailureLogThrottle {
+
+        private long lastEmittedMillis = -1;
+        private int suppressedSinceLastEmit;
+
+        synchronized MintFailureLogDecision recordFailure(long nowMillis) {
+            if (lastEmittedMillis < 0 || nowMillis - lastEmittedMillis >= MINT_FAILURE_LOG_INTERVAL.millis()) {
+                int suppressed = suppressedSinceLastEmit;
+                lastEmittedMillis = nowMillis;
+                suppressedSinceLastEmit = 0;
+                return new MintFailureLogDecision(true, suppressed);
+            }
+            suppressedSinceLastEmit++;
+            return new MintFailureLogDecision(false, 0);
+        }
+    }
+
+    record MintFailureLogDecision(boolean shouldLog, int suppressedCount) {}
 
     /**
      * Result of minting a CPS datafeed cloud API key: the persisted envelope plus security headers
@@ -95,7 +121,8 @@ public final class CredentialTransitions {
         boolean crossProjectEnabled,
         boolean callerHasCloudCredential,
         boolean envelopeExists,
-        boolean affectsCrossProjectSearchSurface
+        boolean affectsCrossProjectSearchSurface,
+        boolean forceRekeying
     ) {}
 
     private final AnomalyDetectionAuditor auditor;
@@ -105,6 +132,8 @@ public final class CredentialTransitions {
     private final NamedXContentRegistry xContentRegistry;
     private final DatafeedConfigProvider datafeedConfigProvider;
     private final CrossProjectModeDecider crossProjectModeDecider;
+    private final EsqlDatafeedQueryValidator esqlQueryValidator;
+    private final MintFailureLogThrottle mintFailureLogThrottle = new MintFailureLogThrottle();
 
     public CredentialTransitions(
         AnomalyDetectionAuditor auditor,
@@ -122,6 +151,7 @@ public final class CredentialTransitions {
         this.xContentRegistry = xContentRegistry;
         this.datafeedConfigProvider = datafeedConfigProvider;
         this.crossProjectModeDecider = crossProjectModeDecider;
+        this.esqlQueryValidator = new EsqlDatafeedQueryValidator();
     }
 
     public static Intent decideForUpdate(TransitionContext ctx) {
@@ -131,7 +161,8 @@ public final class CredentialTransitions {
         if (ctx.callerHasCloudCredential() == false && ctx.envelopeExists()) {
             return Intent.CLEAR;
         }
-        if (ctx.callerHasCloudCredential() && (ctx.envelopeExists() == false || ctx.affectsCrossProjectSearchSurface())) {
+        if (ctx.callerHasCloudCredential()
+            && (ctx.forceRekeying() || ctx.envelopeExists() == false || ctx.affectsCrossProjectSearchSurface())) {
             return Intent.REPLACE;
         }
         return Intent.KEEP;
@@ -315,7 +346,8 @@ public final class CredentialTransitions {
         });
 
         // The hook is invoked by DatafeedConfigProvider after GET+apply, ensuring the probe
-        // and mint run against the single authoritative applied config (no duplicate apply).
+        // and mint run against the single authoritative applied config. The manager's earlier
+        // preflight update.apply only fails fast before this point; its result is discarded.
         Change.Mint mintChange = new Change.Mint(
             (applied, mintedListener) -> validateSearchBeforeMint(
                 applied,
@@ -391,7 +423,19 @@ public final class CredentialTransitions {
         @Nullable CloudCredential carriedCredential,
         ActionListener<Void> listener
     ) {
-        DatafeedConfig effectiveConfig = DatafeedConfig.withCrossProjectModeIfEnabled(config, crossProjectModeDecider);
+        final CloudCredentialManager credentialManager = credentialManagerSupplier.get();
+        final ThreadContext threadContext = client.threadPool().getThreadContext();
+        final CloudCredential callerCredential = resolveCallerCredential(carriedCredential, threadContext);
+        DatafeedConfig effectiveConfig = DatafeedConfig.withCrossProjectModeIfEnabled(
+            config,
+            crossProjectModeDecider,
+            callerCredential != null
+        );
+        final Client searchClient = credentialManager.wrapClient(client, callerCredential);
+        if (effectiveConfig.getEsqlQuery() != null) {
+            validateEsqlAccessBeforeMint(effectiveConfig, headers, searchClient, listener);
+            return;
+        }
         SearchSourceBuilder sourceBuilder = new SearchSourceBuilder().size(0);
         QueryBuilder query = effectiveConfig.getParsedQuery(xContentRegistry);
         if (query != null) {
@@ -406,10 +450,6 @@ public final class CredentialTransitions {
         if (effectiveConfig.getProjectRouting() != null) {
             searchRequest.setProjectRouting(effectiveConfig.getProjectRouting());
         }
-        final CloudCredentialManager credentialManager = credentialManagerSupplier.get();
-        final ThreadContext threadContext = client.threadPool().getThreadContext();
-        final CloudCredential callerCredential = resolveCallerCredential(carriedCredential, threadContext);
-        final Client searchClient = credentialManager.wrapClient(client, callerCredential);
         boolean flatWorldOnly = effectiveConfig.getIndices().stream().noneMatch(RemoteClusterAware::isRemoteIndexName);
         ActionListener<Void> probeListener = listener.delegateResponse((l, e) -> {
             if (flatWorldOnly && ExceptionsHelper.unwrapCause(e) instanceof NoMatchingProjectException) {
@@ -426,14 +466,7 @@ public final class CredentialTransitions {
                 );
                 l.onResponse(null);
             } else {
-                l.onFailure(
-                    DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
-                        effectiveConfig.getId(),
-                        effectiveConfig.getProjectRouting(),
-                        e,
-                        DatafeedProjectRoutingDiagnostics.Phase.VALIDATE_BEFORE_MINT
-                    )
-                );
+                l.onFailure(enrichProbeFailure(effectiveConfig, e));
             }
         });
         executeWithHeadersAsync(
@@ -472,6 +505,32 @@ public final class CredentialTransitions {
         );
     }
 
+    private void validateEsqlAccessBeforeMint(
+        DatafeedConfig effectiveConfig,
+        Map<String, String> headers,
+        Client searchClient,
+        ActionListener<Void> listener
+    ) {
+        // ES|QL datafeeds have no indices or indices options, so a DSL SearchRequest cannot be built from them.
+        esqlQueryValidator.validateAccessForMint(
+            searchClient,
+            headers,
+            effectiveConfig.getEsqlQuery(),
+            effectiveConfig.getProjectRouting(),
+            listener.delegateResponse((l, e) -> l.onFailure(enrichProbeFailure(effectiveConfig, e))),
+            effectiveConfig.getId()
+        );
+    }
+
+    private static Exception enrichProbeFailure(DatafeedConfig config, Exception e) {
+        return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
+            config.getId(),
+            config.getProjectRouting(),
+            e,
+            DatafeedProjectRoutingDiagnostics.Phase.VALIDATE_BEFORE_MINT
+        );
+    }
+
     private void mintCpsKeyForDatafeed(
         String datafeedId,
         String jobId,
@@ -504,7 +563,21 @@ public final class CredentialTransitions {
                         }
                         onSuccess.accept(new MintedCredential(result.persistedCredential(), mintedHeaders));
                     }), e -> {
-                        logger.error(() -> "[" + datafeedId + "] Failed to mint internal cloud API key for CPS datafeed", e);
+                        MintFailureLogDecision logDecision = mintFailureLogThrottle.recordFailure(threadPool.relativeTimeInMillis());
+                        if (logDecision.shouldLog()) {
+                            if (logDecision.suppressedCount() > 0) {
+                                logger.error(
+                                    () -> "["
+                                        + datafeedId
+                                        + "] Failed to mint internal cloud API key for CPS datafeed; suppressed ["
+                                        + logDecision.suppressedCount()
+                                        + "] additional CPS datafeed mint failures since the previous report",
+                                    e
+                                );
+                            } else {
+                                logger.error(() -> "[" + datafeedId + "] Failed to mint internal cloud API key for CPS datafeed", e);
+                            }
+                        }
                         failurePropagator.onFailure(e);
                     })
                 );

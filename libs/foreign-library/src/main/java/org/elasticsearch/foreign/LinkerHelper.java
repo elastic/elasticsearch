@@ -9,6 +9,7 @@
 
 package org.elasticsearch.foreign;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.foreign.adapter.MemorySegmentAdapter;
 
 import java.lang.foreign.Arena;
@@ -37,11 +38,16 @@ public class LinkerHelper {
         // ntdll.dll but not kernel32.dll, so we add an explicit kernel32 lookup on that platform.
         SymbolLookup loaderLookup = SymbolLookup.loaderLookup();
         if (IS_WINDOWS) {
-            SymbolLookup kernel32 = SymbolLookup.libraryLookup("kernel32.dll", Arena.global());
+            SymbolLookup kernel32 = kernel32Lookup();
             SYMBOL_LOOKUP = name -> loaderLookup.find(name).or(() -> LINKER.defaultLookup().find(name)).or(() -> kernel32.find(name));
         } else {
             SYMBOL_LOOKUP = name -> loaderLookup.find(name).or(() -> LINKER.defaultLookup().find(name));
         }
+    }
+
+    @SuppressForbidden(reason = "the binding framework's lookup of kernel32, which the default lookup does not cover")
+    private static SymbolLookup kernel32Lookup() {
+        return SymbolLookup.libraryLookup("kernel32.dll", Arena.global());
     }
 
     public static SymbolLookup defaultLookup() {
@@ -56,16 +62,41 @@ public class LinkerHelper {
         return SYMBOL_LOOKUP.find(function).orElse(null);
     }
 
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandle(String function, FunctionDescriptor functionDescriptor, Linker.Option... options) {
         return LINKER.downcallHandle(functionAddress(function), functionDescriptor, options);
     }
 
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandle(
         MemorySegment functionAddress,
         FunctionDescriptor functionDescriptor,
         Linker.Option... options
     ) {
         return LINKER.downcallHandle(functionAddress, functionDescriptor, options);
+    }
+
+    public static void assertRawAddressNative(MemorySegment segment) {
+        // null is left to the downcall, which rejects it the same way with or without -ea
+        assert segment == null || segment.isNative() : "raw address requires a native memory segment";
+    }
+
+    public static void assertNative(MemorySegment segment) {
+        // null is left to the downcall, which rejects it the same way with or without -ea
+        assert segment == null || segment.isNative() : "non-critical bindings require native memory segments";
+    }
+
+    /**
+     * Returns a segment's native address for a binding that passes raw pointers to native code.
+     */
+    public static long rawAddress(MemorySegment segment) {
+        assert segment.scope().isAlive() : "raw address requires a live memory segment";
+        return segment.address();
+    }
+
+    public static void assertLive(MemorySegment segment) {
+        assert segment.scope().isAlive()
+            : "raw address requires its memory segment to be kept alive. Avoid closing or dropping references to its Arena";
     }
 
     /**
@@ -117,6 +148,7 @@ public class LinkerHelper {
      * POSIX, {@code GetLastError} on Windows) into the shared buffer, binding that buffer as the
      * leading argument.
      */
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandleWithSystemError(
         String function,
         FunctionDescriptor functionDescriptor,
@@ -149,5 +181,21 @@ public class LinkerHelper {
         } catch (Throwable t) {
             throw new AssertionError(t);
         }
+    }
+
+    /**
+     * Marshals a native {@code char*} return value into a Java {@code String}, or {@code null} for a null
+     * pointer. A pointer returned from a downcall arrives as a zero-length {@link MemorySegment}; reading
+     * the C string first requires {@link MemorySegment#reinterpret(long) reinterpreting} it to a bound so
+     * the terminating NUL can be found. {@code reinterpret} is a restricted (native-access) method, so
+     * hosting it here keeps the {@code load_native_libraries} entitlement on this shared module instead of
+     * forcing it onto every library that binds a string-returning function. Generated {@code $Impl} classes
+     * call this rather than inlining the reinterpret themselves.
+     */
+    public static String readString(MemorySegment segment) {
+        if (segment.address() == 0) {
+            return null;
+        }
+        return MemorySegmentAdapter.getString(segment.reinterpret(Long.MAX_VALUE), 0);
     }
 }

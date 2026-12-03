@@ -30,6 +30,11 @@ import static org.hamcrest.Matchers.greaterThan;
 
 public class SearchStoreBytesReadTelemetryTests extends ESSingleNodeTestCase {
 
+    @Override
+    protected Settings nodeSettings() {
+        return Settings.builder().put(super.nodeSettings()).put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true).build();
+    }
+
     @After
     public void resetTelemetry() {
         getTestTelemetryPlugin().resetMeter();
@@ -41,8 +46,6 @@ public class SearchStoreBytesReadTelemetryTests extends ESSingleNodeTestCase {
     }
 
     public void testSimpleQueryRecordsStoreBytesRead() throws Exception {
-        assumeTrue("directory metrics must be enabled", Store.DIRECTORY_METRICS_FEATURE_FLAG.isEnabled());
-
         var numPrimaries = randomIntBetween(1, 3);
         String indexName = randomIndexName();
         createIndex(

@@ -7,28 +7,41 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
+import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
@@ -36,6 +49,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -45,6 +59,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Exact-stat validation for the CSV reader's orthogonal per-stripe stats path, mirroring
@@ -60,7 +79,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() throws Exception {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     // The CSV reader emits response warning headers (escaped-mode config + null-marker) via
@@ -165,6 +184,27 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         frags.addAll(captureRaw(slice(full, cut, full.length), cut, false, true, 1000, stripe, true, schema));
 
         assertFoldsTo(frags, total);
+    }
+
+    /**
+     * BOM regression: a leading UTF-8 BOM (EF BB BF) must NOT disable stripe capture. Before the fix the
+     * BOM bytes were consumed before {@link org.elasticsearch.xpack.esql.datasources.cache.CountingInputStream},
+     * so {@code byteCounter.getBytesRead()} returned N-3 while {@code recordReader.bytesRead()} returned N;
+     * the tripwire saw N != N-3 and set {@code stripeCaptureDisabled = true}, causing every warm COUNT(*) to
+     * re-read the file.
+     *
+     * <p>This asserts stripe fragments ARE emitted and form a complete cover of ALL N file bytes (BOM + data)
+     * — verifying that both the tripwire invariant and the byte-range geometry are correct.
+     */
+    public void testLeadingBomDoesNotDisableStripeCapture() throws Exception {
+        byte[] bom = new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF };
+        int total = 8;
+        byte[] data = asciiCsv(0, total);
+        byte[] full = concat(bom, data);
+        long stripe = 7;
+
+        List<Frag> frags = captureStripes(full, 0, true, true, 1000, stripe);
+        assertDenseFileFinalCover(frags, total, full.length);
     }
 
     // ---- Stripe-boundary page geometry (mirrors NdJsonStripeStatsCaptureTests) ----------------------
@@ -304,6 +344,59 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             assertNull("one fragment per stripe ordinal per path", byOrdinal.put(ordinal, payload));
         }
         return byOrdinal;
+    }
+
+    /**
+     * The read-configuration stamp is what keeps one read's statistics from being served to a read configured differently, and it
+     * is carried by a wither the reader could silently drop while still compiling. Pin both directions: a configured
+     * shape reaches every harvested contribution, and an unconfigured one stamps no key at all — absence is how a
+     * consumer tells "shape unknown" from a real read configuration.
+     */
+    public void testReadConfigIsStampedOnHarvestedContributions() throws Exception {
+        byte[] bytes = "n\n1\n2\n3\n".getBytes(StandardCharsets.UTF_8);
+
+        List<Map<String, Object>> stamped = captureWithReadConfig(bytes, 64L, "config-A");
+        assertThat("the read must harvest something to stamp", stamped, not(empty()));
+        for (Map<String, Object> contribution : stamped) {
+            assertEquals("config-A", contribution.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY));
+        }
+
+        List<Map<String, Object>> unstamped = captureWithReadConfig(bytes, 64L, null);
+        assertThat(unstamped, not(empty()));
+        for (Map<String, Object> contribution : unstamped) {
+            assertFalse(
+                "an unknown read configuration must leave the key absent, not empty",
+                contribution.containsKey(ExternalStats.READ_CONFIG_FINGERPRINT_KEY)
+            );
+        }
+    }
+
+    private List<Map<String, Object>> captureWithReadConfig(byte[] bytes, long stripeSize, String readConfig) throws Exception {
+        StorageObject o = memoryObject(bytes);
+        FormatReadContext ctx = FormatReadContext.builder()
+            .projectedColumns(List.of("n"))
+            .batchSize(1000)
+            .recordAligned(true)
+            .firstSplit(true)
+            .lastSplit(true)
+            .splitStartByte(0)
+            .stats(0, stripeSize, true)
+            .statsColumnScope(StripeColumnScope.PROJECTED)
+            .build();
+        FormatReader reader = new CsvFormatReader(blockFactory, "csv", List.of(".csv")).withConfig(
+            Map.of(CsvFormatReader.CONFIG_HEADER_ROW, true)
+        );
+        if (readConfig != null) {
+            reader = reader.withReadConfig(readConfig);
+        }
+        ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
+        try (var handle = ExternalStatsCapture.bind(sink); CloseableIterator<Page> it = reader.read(o, ctx)) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        return raw == null ? List.of() : raw;
     }
 
     /** Bulk Jackson path: plain single column, no _rowPosition, direct-to-block DISABLED so the read routes onto convertRowsToPage. */
@@ -541,6 +634,153 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         assertEquals("val max", 30, ((Number) SourceStatisticsSerializer.extractColumnMax(meta, "val")).intValue());
     }
 
+    /**
+     * The same two-byte extremum is harvested at the default and withheld at one.
+     */
+    public void testTheWidthSettingReachesTheStripeHarvest() throws Exception {
+        byte[] bytes = keywordCsv(6);
+
+        Map<String, Object> atDefault = stripeMetadata(bytes, FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES);
+        assertEquals(
+            "a two-byte extremum is harvested under the default",
+            new BytesRef("k0"),
+            SourceStatisticsSerializer.extractColumnMin(atDefault, "k")
+        );
+
+        Map<String, Object> narrowed = stripeMetadata(bytes, 1);
+        assertNull("one byte withholds it", SourceStatisticsSerializer.extractColumnMin(narrowed, "k"));
+        assertNull("one byte withholds it", SourceStatisticsSerializer.extractColumnMax(narrowed, "k"));
+        assertEquals("and the row count survives", 6L, ((Number) narrowed.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+    }
+
+    /**
+     * The ALL-scope harvest runs AFTER the row-width rule, so what the rule rejects never reaches the per-column
+     * statistics. A row that stops short of the file's width used to be padded and harvested, contributing a null
+     * for each field it lacked; now it is dropped, and the published null count is the file's own nulls only.
+     * Under {@code pad_short_rows} the row is kept and those nulls are counted again — the two halves of the same
+     * change, pinned together so neither can move alone.
+     */
+    public void testShortRowReachesTheAllScopeHarvestOnlyWhenPadded() throws Exception {
+        byte[] full = "a,b\n0,100\n1\n2,102\n".getBytes(StandardCharsets.UTF_8);
+        long stripe = 1024; // one stripe over the whole file
+        List<Attribute> twoColSchema = List.of(intCol("a"), intCol("b"));
+        ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
+
+        Map<String, Object> dropped = reconcileToMetadata(
+            captureScopedWithPolicy(full, stripe, List.of("a"), StripeColumnScope.ALL, skipRow, Map.of()),
+            twoColSchema
+        );
+        assertEquals(
+            "the short row is not among the rows",
+            2L,
+            ((Number) dropped.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue()
+        );
+        assertEquals(
+            "a dropped row contributes no null to the unprojected column b",
+            0L,
+            SourceStatisticsSerializer.extractColumnNullCount(dropped, "b").longValue()
+        );
+
+        Map<String, Object> padded = reconcileToMetadata(
+            captureScopedWithPolicy(
+                full,
+                stripe,
+                List.of("a"),
+                StripeColumnScope.ALL,
+                skipRow,
+                Map.of(CsvFormatReader.CONFIG_PAD_SHORT_ROWS, true)
+            ),
+            twoColSchema
+        );
+        assertEquals("the padded row is a row", 3L, ((Number) padded.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        assertEquals(
+            "the padded field is harvested as a null of column b",
+            1L,
+            SourceStatisticsSerializer.extractColumnNullCount(padded, "b").longValue()
+        );
+        assertEquals("b min is unaffected", 100, ((Number) SourceStatisticsSerializer.extractColumnMin(padded, "b")).intValue());
+        assertEquals("b max is unaffected", 102, ((Number) SourceStatisticsSerializer.extractColumnMax(padded, "b")).intValue());
+    }
+
+    /** Header {@code a:integer,k:keyword}, then rows {@code i,ki} -- a two-byte keyword beside an integer. */
+    private static byte[] keywordCsv(int count) {
+        StringBuilder sb = new StringBuilder("a:integer,k:keyword\n");
+        for (int i = 0; i < count; i++) {
+            sb.append(i).append(",k").append(i).append('\n');
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Reads {@code bytes} through the CSV stripe path at {@code maxExtremumBytes} and reconciles to metadata. */
+    private Map<String, Object> stripeMetadata(byte[] bytes, int maxExtremumBytes) throws Exception {
+        StorageObject o = memoryObject(bytes);
+        FormatReadContext ctx = FormatReadContext.builder()
+            .projectedColumns(List.of("a", "k"))
+            .batchSize(1000)
+            .recordAligned(true)
+            .firstSplit(true)
+            .lastSplit(true)
+            .splitStartByte(0)
+            .stats(0, 4096, true)
+            .statsColumnScope(StripeColumnScope.PROJECTED)
+            .statsMaxExtremumBytes(maxExtremumBytes)
+            .build();
+        ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
+        try (
+            var handle = ExternalStatsCapture.bind(sink);
+            CloseableIterator<Page> it = new CsvFormatReader(blockFactory, "csv", List.of(".csv")).withConfig(
+                Map.of(CsvFormatReader.CONFIG_HEADER_ROW, true)
+            ).read(o, ctx)
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        assertNotNull("the read must publish a contribution", raw);
+        return reconcileToMetadata(raw, List.of(intCol("a"), keywordCol("k")));
+    }
+
+    private static Attribute keywordCol(String name) {
+        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.TRUE, null, false);
+    }
+
+    /** {@link #captureScoped} with an explicit error policy and extra reader config, for a file with a bad row. */
+    private List<Map<String, Object>> captureScopedWithPolicy(
+        byte[] bytes,
+        long stripeSize,
+        List<String> projectedColumns,
+        StripeColumnScope scope,
+        ErrorPolicy policy,
+        Map<String, Object> extraConfig
+    ) throws Exception {
+        StorageObject o = memoryObject(bytes);
+        FormatReadContext ctx = FormatReadContext.builder()
+            .projectedColumns(projectedColumns)
+            .batchSize(1000)
+            .recordAligned(true)
+            .firstSplit(true)
+            .lastSplit(true)
+            .splitStartByte(0)
+            .stats(0, stripeSize, true)
+            .statsColumnScope(scope)
+            .errorPolicy(policy)
+            .build();
+        Map<String, Object> config = new HashMap<>(extraConfig);
+        config.put(CsvFormatReader.CONFIG_HEADER_ROW, true);
+        ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
+        try (
+            var handle = ExternalStatsCapture.bind(sink);
+            CloseableIterator<Page> it = new CsvFormatReader(blockFactory, "csv", List.of(".csv")).withConfig(config).read(o, ctx)
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        return raw == null ? List.of() : raw;
+    }
+
     // header "a,b\n" + rows "i,100+i\n"; both columns inferred INTEGER.
     private static byte[] twoColumnCsv(int count) {
         StringBuilder sb = new StringBuilder("a,b\n");
@@ -562,17 +802,14 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings)) {
-            SchemaCacheKey key = SchemaCacheKey.build(path, mtime, ".csv", Map.of());
+            SchemaCacheKey key = SchemaCacheKey.build(path, mtime, testIdentity(), false);
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
             );
             service.reconcileSourceStatsFromContributions(Map.of(path, fragments));
-            SchemaCacheEntry enriched = service.getOrComputeSchema(
-                key,
-                k -> { throw new AssertionError("schema entry must remain cached"); }
-            );
-            return enriched.safeMetadata();
+            Map<String, Object> enriched = harvested(service, key);
+            return enriched;
         }
     }
 
@@ -632,6 +869,11 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             .firstSplit(firstSplit)
             .lastSplit(true)
             .readSchema(readSchema)
+            // A later split of a headered file binds the schema by the header columns the planner hands it; the
+            // schema here names the file's columns in file order.
+            .fileHeaderColumns(
+                headerRow && firstSplit == false && readSchema != null ? readSchema.stream().map(Attribute::name).toList() : null
+            )
             .splitStartByte(baseOffset)
             .stats(baseOffset, stripeSize, fileFinal)
             .build();
@@ -733,8 +975,10 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         int badRow = total / 2;
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < total; i++) {
-            // brackets column `tags`; the mid-file row has a non-integer id -> dropped under skip_row.
-            sb.append(i == badRow ? "notanint" : Integer.toString(i)).append(",[a,b]\n");
+            // brackets column `tags`; the mid-file row carries an extra column -> wrong-width structural drop
+            // under skip_row. Structural rather than a coercion failure on purpose: a coercion drop is
+            // projection-dependent and suppresses the publish outright, which would leave nothing to align.
+            sb.append(Integer.toString(i)).append(",[a,b]").append(i == badRow ? ",zzz" : "").append("\n");
         }
         byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
         long stripe = 8; // small grid -> many stripes across the file
@@ -910,6 +1154,43 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             "an over-external_max_record_size drop on the record-reader path must safe-miss the whole publish, got: " + frags,
             frags.isEmpty()
         );
+    }
+
+    /**
+     * Only FAIL_FAST licenses a committed row count to cross read configurations, and that is what makes a
+     * licensed count safe: under a lenient policy a committed count is this read's survivor count, not the
+     * file's physical one, so handing it to another declaration would answer with a number nobody measured.
+     * <p>
+     * Pinned here because the guard is one {@code if} at the publish site and nothing else asserted it. The
+     * pairing also explains why a licensed count can never be served to a read that drops rows: the licence
+     * requires FAIL_FAST, and FAIL_FAST aborts rather than dropping, so the two are mutually exclusive. An
+     * integration test that tried to exercise that crossing could only ever pass vacuously.
+     */
+    public void testOnlyFailFastLicensesTheRowCountToCrossReadConfigurations() throws Exception {
+        byte[] data = "1,a\n2,b\n3,c\n".getBytes(StandardCharsets.UTF_8);
+        List<Attribute> schema = List.of(
+            intCol("id"),
+            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
+        );
+
+        // A budget is rejected with FAIL_FAST (it always aborts on the first error), so it carries none.
+        ErrorPolicy failFast = new ErrorPolicy(ErrorPolicy.Mode.FAIL_FAST, 0, 0.0, false);
+        List<Map<String, Object>> licensed = captureRecordReaderPath(data, 0, true, true, 1000, 64, schema, failFast, 4096);
+        assertFalse("fail_fast must publish something to license", licensed.isEmpty());
+        assertTrue(
+            "fail_fast licenses the count: nothing is dropped, so it is the file's physical record count",
+            licensed.stream().anyMatch(ExternalStats::rowCountCrossesReadConfigs)
+        );
+
+        for (ErrorPolicy.Mode lenient : List.of(ErrorPolicy.Mode.SKIP_ROW, ErrorPolicy.Mode.NULL_FIELD)) {
+            ErrorPolicy policy = new ErrorPolicy(lenient, 100, 1.0, false);
+            List<Map<String, Object>> fragments = captureRecordReaderPath(data, 0, true, true, 1000, 64, schema, policy, 4096);
+            assertFalse(lenient + " must publish something to check", fragments.isEmpty());
+            assertTrue(
+                lenient + " must NOT license the count - a survivor count is not the file's physical count",
+                fragments.stream().noneMatch(ExternalStats::rowCountCrossesReadConfigs)
+            );
+        }
     }
 
     public void testMaxRecordSizeDropOnDirectBlockPathSafeMissesStripeCapture() throws Exception {
@@ -1180,6 +1461,9 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
                     CsvFormatReader.CONFIG_ENCODING,
                     encoding,
                     CsvFormatReader.CONFIG_TRIM_SPACES,
+                    true,
+                    // Unset multiline_fields cuts on newlines, which takes the read off the Jackson bulk path this pins.
+                    "multiline_fields",
                     true
                 )
             ).read(o, ctx)
@@ -1361,7 +1645,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings)) {
-            SchemaCacheKey key = SchemaCacheKey.build(path, mtime, ".csv", Map.of());
+            SchemaCacheKey key = SchemaCacheKey.build(path, mtime, testIdentity(), false);
             List<Attribute> schema = List.of(
                 new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.KEYWORD, Nullability.TRUE, null, false)
             );
@@ -1372,16 +1656,173 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
 
             service.reconcileSourceStatsFromContributions(Map.of(path, fragments));
 
-            SchemaCacheEntry enriched = service.getOrComputeSchema(
-                key,
-                k -> { throw new AssertionError("schema entry must remain cached"); }
-            );
+            Map<String, Object> enriched = harvested(service, key);
             assertEquals(
                 "real reader fragments must fold to the exact whole-file row count",
                 expectedRows,
-                ((Number) enriched.safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue()
+                ((Number) enriched.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue()
             );
         }
+    }
+
+    /**
+     * A read that harvests nothing must not probe the object's mtime. The probe exists only to key statistics,
+     * and on a store that carries no last-modified hint it costs a round trip per file — so it is bought for a
+     * result that will never be recorded. Counting the probe is the only assertion that discriminates this:
+     * the capture sink is empty under NONE either way, because publishing is separately scope-gated.
+     */
+    public void testNoneDoesNotProbeTheObjectMtime() throws Exception {
+        byte[] full = asciiCsv(1, 10);
+
+        AtomicInteger noneProbes = new AtomicInteger();
+        readChunkAligned(countingObject(full, noneProbes), StripeColumnScope.NONE);
+        assertEquals("a read that harvests nothing must not probe lastModified()", 0, noneProbes.get());
+
+        // Control: the same read that DOES harvest must probe.
+        AtomicInteger projectedProbes = new AtomicInteger();
+        readChunkAligned(countingObject(full, projectedProbes), StripeColumnScope.PROJECTED);
+        assertThat("a harvesting read pins the mtime, so it must probe", projectedProbes.get(), greaterThan(0));
+    }
+
+    /**
+     * The give-up line names the object, and an {@code https} dataset's resource is the user's own URL: a
+     * pre-signed one carries its signature in the query string, so the location the log names IS the credential.
+     * {@code ExternalFailuresTests} pins the redaction itself; this pins that both of this reader's call sites
+     * apply it, which no test of {@code redactHttpUrl} can. A store's own exception can quote the signed URL
+     * back, so each expectation also requires that no throwable rode along -- which is why the double throws
+     * with its own path in the message, as a storage SDK does.
+     */
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader:DEBUG",
+        reason = "the give-up is a debug line, and this asserts neither its location nor a throwable carries the signature"
+    )
+    public void testAFailedMtimeProbeDoesNotLogAPreSignedUrlsSignature() throws Exception {
+        String signature = "X-Amz-Signature=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        byte[] full = twoColumnCsv(10);
+        try (MockLog mockLog = MockLog.capture(CsvFormatReader.class)) {
+            mockLog.addExpectation(giveUpWithoutAThrowable("the schema-resolution site", "resolve.csv"));
+            mockLog.addExpectation(giveUpWithoutAThrowable("the scan site", "scan.csv"));
+            // Paired with those two, so neither of them can pass by the line never being logged at all.
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no signature on any line",
+                    CsvFormatReader.class.getCanonicalName(),
+                    Level.DEBUG,
+                    "*" + signature + "*"
+                )
+            );
+            new CsvFormatReader(blockFactory, "csv", List.of(".csv")).metadata(
+                failingMtimeObject(full, SIGNED_BASE + "resolve.csv?" + signature)
+            );
+            readChunkAligned(failingMtimeObject(full, SIGNED_BASE + "scan.csv?" + signature), StripeColumnScope.PROJECTED);
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    private static final String SIGNED_BASE = "https://bucket.s3.example.com/data/";
+
+    /** Matches the give-up line for one object, and only on an event that carries no throwable. */
+    private static MockLog.LoggingExpectation giveUpWithoutAThrowable(String site, String objectName) {
+        return new MockLog.SeenEventExpectation(
+            site + ", naming the location without its query string",
+            CsvFormatReader.class.getCanonicalName(),
+            Level.DEBUG,
+            "*no last-modified for [" + SIGNED_BASE + objectName + "];*"
+        ) {
+            @Override
+            public boolean innerMatch(LogEvent event) {
+                return event.getThrown() == null; // the store's own message is not ours to redact
+            }
+        };
+    }
+
+    /** Serves the bytes but fails the mtime probe, as a store that carries no last-modified header does. */
+    private StorageObject failingMtimeObject(byte[] bytes, String path) {
+        return memoryObject(bytes, path, () -> { throw new IOException("this store serves no last-modified: " + path); });
+    }
+
+    /**
+     * COUNT is documented as the row count alone, and on the direct-block path — the CSV default — nothing but
+     * the scope kept per-column statistics out of its publish: the accumulator was built from the projected
+     * attributes whenever the file was cacheable, and a whole-file publish is the one consumer that reads it.
+     * <p>
+     * The header is TYPED so the read actually takes that path: an untyped header leaves the schema unresolved,
+     * inference samples more rows than this fixture holds, and the direct batch is then reached only at EOF with
+     * nothing in it.
+     * <p>
+     * Each arm pairs the per-column assertion with the row count, because "no column stats" is also what a read
+     * that published nothing at all looks like.
+     */
+    public void testCountScopePublishesNoColumnStatsOnTheDirectPath() throws Exception {
+        int rows = 10;
+        byte[] full = concat("n:integer\n".getBytes(StandardCharsets.UTF_8), asciiCsv(0, rows));
+
+        List<Map<String, Object>> countFrags = readWholeFile(memoryObject(full), StripeColumnScope.COUNT, List.of("n"));
+        assertEquals("COUNT must still publish the row count", rows, foldedRowCount(countFrags));
+        assertFalse("COUNT must publish no per-column stats, on the direct path as anywhere else", hasAnyColumnStat(countFrags, "n"));
+
+        // Control: PROJECTED over the same read publishes them, so the assertion above is about the scope and
+        // not about a read that published nothing at all.
+        List<Map<String, Object>> projFrags = readWholeFile(memoryObject(full), StripeColumnScope.PROJECTED, List.of("n"));
+        assertEquals("PROJECTED must publish the row count too", rows, foldedRowCount(projFrags));
+        assertTrue("PROJECTED must publish per-column stats for n", hasAnyColumnStat(projFrags, "n"));
+    }
+
+    /** A whole-file (non-chunk) read: firstSplit and lastSplit with no record alignment, so the iterator publishes a full summary. */
+    private List<Map<String, Object>> readWholeFile(StorageObject o, StripeColumnScope scope, List<String> projectedColumns)
+        throws Exception {
+        FormatReadContext ctx = FormatReadContext.builder()
+            .projectedColumns(projectedColumns)
+            .batchSize(1000)
+            .recordAligned(false)
+            .firstSplit(true)
+            .lastSplit(true)
+            .splitStartByte(0L)
+            .stats(0L, -1L, true)
+            .statsColumnScope(scope)
+            .build();
+        ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
+        try (
+            var handle = ExternalStatsCapture.bind(sink);
+            CloseableIterator<Page> it = new CsvFormatReader(blockFactory, "csv", List.of(".csv")).withConfig(
+                Map.of(CsvFormatReader.CONFIG_HEADER_ROW, projectedColumns != null)
+            ).read(o, ctx)
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        return raw == null ? List.of() : raw;
+    }
+
+    /** A record-aligned chunk read with a positive grid, so the scope is the only thing that can stop the harvest. */
+    private List<Map<String, Object>> readChunkAligned(StorageObject o, StripeColumnScope scope) throws Exception {
+        FormatReadContext ctx = FormatReadContext.builder()
+            .batchSize(1000)
+            .recordAligned(true)
+            .firstSplit(true)
+            .lastSplit(true)
+            .splitStartByte(0L)
+            .stats(0L, 64L, true)
+            .statsColumnScope(scope)
+            .build();
+        ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
+        try (
+            var handle = ExternalStatsCapture.bind(sink);
+            CloseableIterator<Page> it = new CsvFormatReader(blockFactory, "csv", List.of(".csv")).read(o, ctx)
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        return raw == null ? List.of() : raw;
+    }
+
+    /** Delegates to the in-memory object, counting every mtime probe. */
+    private StorageObject countingObject(byte[] bytes, AtomicInteger probes) {
+        return new CountingMtimeStorageObject(memoryObject(bytes), probes);
     }
 
     private static byte[] slice(byte[] src, int from, int to) {
@@ -1395,8 +1836,20 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
     }
 
     private StorageObject memoryObject(byte[] bytes, Instant fixedMtime) {
-        String uniquePath = "memory://" + UUID.randomUUID() + ".csv";
+        return memoryObject(bytes, "memory://" + UUID.randomUUID() + ".csv", () -> fixedMtime);
+    }
+
+    /** The mtime arrives through a supplier, so a case can make the probe fail as a store serving none does. */
+    private StorageObject memoryObject(byte[] bytes, String path, CheckedSupplier<Instant, IOException> mtime) {
         return new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return AbstractTestStorageObject.NOOP;
+            }
+
             @Override
             public InputStream newStream() {
                 return new ByteArrayInputStream(bytes);
@@ -1413,8 +1866,8 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             }
 
             @Override
-            public Instant lastModified() {
-                return fixedMtime;
+            public Instant lastModified() throws IOException {
+                return mtime.get();
             }
 
             @Override
@@ -1424,8 +1877,34 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
 
             @Override
             public StoragePath path() {
-                return StoragePath.of(uniquePath);
+                return StoragePath.of(path);
             }
         };
+    }
+
+    /**
+     * The identity these cases need is any identity: they exercise the stripe-capture path, not addressing, and
+     * only require that the key they mint and the key they read back agree. The extension in the reader slot is
+     * a label for readability, not the mechanism: production separates two formats through the coordinator lane,
+     * not this one.
+     */
+    private static DatasetIdentity testIdentity() {
+        return DatasetIdentity.of("", null, "", ".csv", "");
+    }
+
+    /**
+     * The measurements a warm serve would use for {@code key}: the statistics committed under the read the
+     * schema record was resolved with. The two kinds of fact are separate stores, so a measurement is no longer
+     * read off the schema record — these cases predate that and assert on the measurement, which is what they
+     * mean to assert.
+     */
+    private static Map<String, Object> harvested(ExternalSourceCacheService service, SchemaCacheKey key) {
+        SchemaCacheEntry schema = service.getSchemaIfPresent(key);
+        assertNotNull("no schema record at " + key, schema);
+        String stamp = schema.safeMetadata().get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) instanceof String str && str.isEmpty() == false
+            ? str
+            : null;
+        Map<String, Object> statistics = service.getStatistics(StatisticsKey.of(key, stamp));
+        return statistics == null ? Map.of() : statistics;
     }
 }

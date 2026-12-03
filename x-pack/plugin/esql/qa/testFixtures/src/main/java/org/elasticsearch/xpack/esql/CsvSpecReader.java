@@ -7,13 +7,22 @@
 
 package org.elasticsearch.xpack.esql;
 
+import org.elasticsearch.xcontent.XContentParseException;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.json.JsonXContent;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 public final class CsvSpecReader {
 
@@ -24,15 +33,20 @@ public final class CsvSpecReader {
         ctx.addOptionParser(new Capability(ctx));
         ctx.addOptionParser(new Dataset(ctx));
         ctx.addOptionParser(new Pragma(ctx));
+        ctx.addOptionParser(new Params(ctx));
         ctx.addOptionParser(new RequestStored(ctx));
         ctx.addOptionParser(new RequestTimeFilter(ctx));
         ctx.addOptionParser(new Warning(ctx));
         ctx.addOptionParser(new WarningRegex(ctx));
         ctx.addOptionParser(new IgnoreOrder(ctx));
         ctx.addOptionParser(new DocumentsFound(ctx));
+        ctx.addOptionParser(new ApproximationApplied(ctx));
         ctx.addOptionParser(new SkipFlattenedRewrite(ctx));
+        ctx.addOptionParser(new SkipColumnar(ctx));
         return ctx;
     }
+
+    private static final Pattern LITERAL_POSITION = Pattern.compile("\\b\\d+:\\d+\\b");
 
     private static Pattern warningRegexToPattern(String regex) {
         return Pattern.compile(".*" + regex + ".*");
@@ -54,10 +68,12 @@ public final class CsvSpecReader {
         private final List<DatasetSource> datasetSources = new ArrayList<>();
         private final List<SpecReader.Parser> optionParsers = new ArrayList<>();
         private final Map<String, String> pragmas = new HashMap<>();
+        private final List<Param> params = new ArrayList<>();
         WhenLoadsRequestedToStored requestStored = WhenLoadsRequestedToStored.IGNORE_VALUE_ORDER;
         String requestTimeRangeGte;
         String requestTimeRangeLte;
         String skipFlattenedRewrite;
+        String skipColumnar;
         CsvTestCase testCase;
 
         private ParserContext() {}
@@ -90,19 +106,23 @@ public final class CsvSpecReader {
                 testCase.missingCapabilitiesRemoteCluster = List.copyOf(missingCapabilitiesRemoteCluster);
                 testCase.datasetSources = List.copyOf(datasetSources);
                 testCase.pragmas = Map.copyOf(pragmas);
+                testCase.params = List.copyOf(params);
                 testCase.requestStored = requestStored;
                 testCase.requestTimeRangeGte = requestTimeRangeGte;
                 testCase.requestTimeRangeLte = requestTimeRangeLte;
                 testCase.skipFlattenedRewrite = skipFlattenedRewrite;
+                testCase.skipColumnar = skipColumnar;
                 requiredCapabilities.clear();
                 requiredCapabilitiesLocalCluster.clear();
                 missingCapabilitiesLocalCluster.clear();
                 missingCapabilitiesRemoteCluster.clear();
                 datasetSources.clear();
+                params.clear();
                 requestStored = WhenLoadsRequestedToStored.IGNORE_VALUE_ORDER;
                 requestTimeRangeGte = null;
                 requestTimeRangeLte = null;
                 skipFlattenedRewrite = null;
+                skipColumnar = null;
                 query.setLength(0);
             } else {
                 query.append(line).append("\r\n");
@@ -161,16 +181,22 @@ public final class CsvSpecReader {
      * @param resource  the decoded resource URI or {@code {{template}}} placeholder: surrounding quotes
      *                  removed and backslash escapes resolved (e.g. {@code \"} -&gt; {@code "})
      * @param withJson  the brace-delimited JSON options object (e.g. {@code {"header_row": false}}), or
-     *                  {@code null} when the directive carries no {@code WITH} clause
+     *                  {@code null} when the directive carries no {@code WITH} clause. Uninterpreted here;
+     *                  the reserved {@code mappings} key is split out downstream by {@code DatasetRegistry}
      */
     public record DatasetSource(String name, String resource, String withJson) {}
 
     /**
      * Parses {@code dataset:} preamble directives of the form
      * {@code dataset: <name>: "<resource>" [WITH {<json>}] [// comment]}. Each declares one named external
-     * source whose format options are exactly today's EXTERNAL {@code WITH} options; storage connection
-     * settings are still injected by the test harness, never written in the spec. The directive is
+     * source. The {@code WITH} object is the dataset's option surface: every key is a format option except
+     * the reserved {@code mappings}, whose value is the dataset's declared schema and which
+     * {@code DatasetRegistry} lifts out to the PUT body's top-level {@code mappings} field. Storage
+     * connection settings are still injected by the test harness, never written in the spec. The directive is
      * repeatable so a single query can reference multiple datasets.
+     * <p>
+     * This parser does not interpret the JSON at all -- it only delimits it -- so the reserved key needs no
+     * grammar support here.
      * <p>
      * The resource string supports {@code \\}-escapes (so it may contain an embedded {@code "}), and a
      * trailing {@code //} comment is permitted after the resource or after the {@code WITH} object.
@@ -419,6 +445,18 @@ public final class CsvSpecReader {
         }
     }
 
+    record ApproximationApplied(ParserContext state) implements SpecReader.Parser {
+        @Override
+        public Object parse(String line) {
+            String lower = line.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("approximation_applied:")) {
+                state.testCase.expectedApproximationApplied = line.substring("approximation_applied:".length()).trim();
+                return Boolean.TRUE;
+            }
+            return null;
+        }
+    }
+
     record Pragma(ParserContext state) implements SpecReader.Parser {
         @Override
         public Object parse(String line) {
@@ -436,6 +474,93 @@ public final class CsvSpecReader {
                 return Boolean.TRUE;
             }
             return null;
+        }
+    }
+
+    /**
+     * A query parameter declared by a {@code param:} preamble directive.
+     *
+     * @param name the parameter name, or {@code null} for an unnamed parameter
+     * @param json the parameter value as it appears in the {@code params} array of the request: a JSON string, number,
+     *             boolean, {@code null} or array, or for a named parameter also an object such as {@code {"identifier": "x"}}
+     */
+    public record Param(String name, String json) {
+        /**
+         * Whether the parameter is declared as a field or function name, with {@code {"identifier": ...}} or
+         * {@code {"pattern": ...}}.
+         */
+        public boolean declaredAsName() {
+            try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
+                if (parser.nextToken() != XContentParser.Token.START_OBJECT || parser.nextToken() != XContentParser.Token.FIELD_NAME) {
+                    return false;
+                }
+                String classification = parser.currentName().toLowerCase(Locale.ROOT);
+                return classification.equals("identifier") || classification.equals("pattern");
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+    }
+
+    /**
+     * Parses {@code param:} preamble directives, of the form {@code param: <name> = <json>} for a named parameter and
+     * {@code param: <json>} for an unnamed one. The JSON value is written as in the {@code params} array of the request,
+     * so strings are quoted. The directive is repeatable, and the parameters are sent in declaration order. Like the
+     * request, a test can't mix named and unnamed parameters.
+     * <p>
+     * Only recognized in the preamble, so a result column named {@code param} stays part of the results.
+     */
+    record Params(ParserContext state) implements SpecReader.Parser {
+        private static final Pattern NAMED = Pattern.compile("([a-zA-Z_][a-zA-Z0-9_]*)\\s*=(.*)");
+
+        @Override
+        public Object parse(String line) {
+            if (state.testCase != null) {
+                return null;
+            }
+            String lower = line.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("param:") == false) {
+                return null;
+            }
+            String declaration = line.substring("param:".length()).trim();
+            String name = null;
+            String json = declaration;
+            Matcher named = NAMED.matcher(declaration);
+            if (named.matches()) {
+                name = named.group(1);
+                json = named.group(2).trim();
+            }
+            XContentParser.Token token = parseJsonValue(line, json);
+            if (name == null && token == XContentParser.Token.START_OBJECT) {
+                throw new IllegalArgumentException(
+                    "Invalid param [" + line + "]: an unnamed parameter can't be an object, use [param: <name> = <json>]"
+                );
+            }
+            if (state.params.isEmpty() == false && (state.params.getFirst().name() == null) != (name == null)) {
+                throw new IllegalArgumentException("Invalid param [" + line + "]: named and unnamed parameters can't be mixed");
+            }
+            state.params.add(new Param(name, json));
+            return Boolean.TRUE;
+        }
+
+        /**
+         * Checks that {@code json} is a single JSON value and returns its first token.
+         */
+        private static XContentParser.Token parseJsonValue(String line, String json) {
+            String error = "Invalid param [" + line + "]: expected [param: <name> = <json>] or [param: <json>], with a single JSON value";
+            try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
+                XContentParser.Token token = parser.nextToken();
+                if (token == null) {
+                    throw new IllegalArgumentException(error);
+                }
+                parser.skipChildren();
+                if (parser.nextToken() != null) {
+                    throw new IllegalArgumentException(error);
+                }
+                return token;
+            } catch (IOException | XContentParseException e) {
+                throw new IllegalArgumentException(error, e);
+            }
         }
     }
 
@@ -461,6 +586,25 @@ public final class CsvSpecReader {
         }
     }
 
+    /**
+     * Marks a test as a known limitation under the columnar index-mode variant
+     * ({@code CsvColumnarIT}). The directive is a single line of the form
+     * {@code skip_columnar: <free-text reason>}. The variant skips the test and the reason surfaces
+     * in the JUnit XML {@code <skipped>} element so the silence is self-explanatory in CI tooling.
+     * Every other test driver ignores the directive.
+     */
+    record SkipColumnar(ParserContext state) implements SpecReader.Parser {
+        @Override
+        public Object parse(String line) {
+            String lower = line.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("skip_columnar:")) {
+                state.skipColumnar = line.substring("skip_columnar:".length()).trim();
+                return Boolean.TRUE;
+            }
+            return null;
+        }
+    }
+
     public static class CsvTestCase {
         final List<String> expectedWarnings = new ArrayList<>();
         final List<String> expectedWarningsRegexString = new ArrayList<>();
@@ -468,6 +612,7 @@ public final class CsvSpecReader {
         public String query;
         public String expectedResults;
         public String expectedDocumentsFound;
+        public String expectedApproximationApplied;
         public boolean ignoreOrder;
         /**
          * How to change the test when requesting all values be loaded from stored fields.
@@ -515,9 +660,58 @@ public final class CsvSpecReader {
         public String skipFlattenedRewrite;
 
         /**
+         * Free-text reason carried over from a {@code skip_columnar:} preamble line, or
+         * {@code null} when the test has no such directive. Consumed by
+         * {@code CsvColumnarIT} to skip the test as a known limitation of the columnar index mode;
+         * every other test driver ignores this field.
+         */
+        public String skipColumnar;
+
+        /**
          * Pragmas that must be sent.
          */
         public Map<String, String> pragmas = new HashMap<>();
+
+        /**
+         * Query parameters declared via {@code param:} preamble directives, in declaration order.
+         */
+        public List<Param> params = List.of();
+
+        /**
+         * The {@code params} array to send with the request, or {@code null} when the test declares no parameter.
+         */
+        public String paramsJson() {
+            if (params.isEmpty()) {
+                return null;
+            }
+            return params.stream()
+                .map(p -> p.name() == null ? p.json() : "{\"" + p.name() + "\": " + p.json() + "}")
+                .collect(Collectors.joining(", ", "[", "]"));
+        }
+
+        /**
+         * Whether a parameter can be read as a field or function name: through a {@code ??} reference in the query, which
+         * always reads the parameter as a name, or by being declared as one (see {@link Param#declaredAsName()}).
+         * Test variants that find or rewrite field names in the query text don't see these names.
+         */
+        public boolean hasParamsUsedAsNames() {
+            // Also true for a "??" inside a string literal: a rare case, where it only skips a test that could run.
+            return params.isEmpty() == false && (query.contains("??") || params.stream().anyMatch(Param::declaredAsName));
+        }
+
+        private static final Pattern PROMQL_INDEX_PARAM = Pattern.compile(
+            "\\bPROMQL\\b[^|]*?\\bindex\\s*=\\s*\\?",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+        );
+
+        /**
+         * Whether a {@code PROMQL} command takes its index from a query parameter, like {@code PROMQL index = ?idx}.
+         * Test variants that find the indices in the query text don't see that index.
+         */
+        public boolean hasPromqlIndexParam() {
+            // Also true for that text inside a string literal: a rare case, where it only skips a test that could run.
+            return params.isEmpty() == false && PROMQL_INDEX_PARAM.matcher(query).find();
+        }
 
         /**
          * Returns the warning headers expected to be added by the test. To declare such a header, use the `warning:definition` format
@@ -549,8 +743,8 @@ public final class CsvSpecReader {
         /**
          * Makes expected warnings optional: they may or may not appear in the response.
          * Any actual warning must still match one of the expected patterns.
-         * Used in mixed/multi-cluster tests where older nodes (pre-9.6) may not propagate
-         * warnings correctly due to a threading bug fixed in 9.6.
+         * Used in mixed/multi-cluster tests where older nodes may not propagate
+         * warnings correctly due to a threading bug.
          */
         public void makeWarningsOptional() {
             if (expectedWarnings.isEmpty() == false) {
@@ -574,6 +768,16 @@ public final class CsvSpecReader {
 
         public List<Pattern> expectedWarningsRegex() {
             return expectedWarningsRegex;
+        }
+
+        /**
+         * Whether an expected warning spells out a position in the query, like {@code Line 3:52}. Exact warnings do, and so does a
+         * regex with digits in a position. A regex like {@code Line \d+:\d+} or one without a position doesn't. Changing the query in
+         * a way that shifts positions, like prepending a {@code SET}, breaks a test whose warnings have positions.
+         */
+        public boolean expectedWarningsHavePositions() {
+            return expectedWarnings.isEmpty() == false
+                || expectedWarningsRegexString.stream().anyMatch(r -> LITERAL_POSITION.matcher(r).find());
         }
 
         /**

@@ -22,7 +22,9 @@ import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.hamcrest.Matcher;
 
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.empty;
@@ -30,6 +32,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
@@ -73,10 +76,16 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
 
         final var telemetryPlugin = getTelemetryPlugin(internalCluster().getMasterName());
         telemetryPlugin.collect();
-        assertThat(telemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.UNASSIGNED_SHARDS_METRIC_NAME), not(empty()));
-        assertThat(telemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.TOTAL_SHARDS_METRIC_NAME), not(empty()));
-        assertThat(telemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_COUNT_METRIC_NAME), not(empty()));
-        assertThat(telemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_RATIO_METRIC_NAME), not(empty()));
+        assertThat(telemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.UNASSIGNED_SHARDS_METRIC_NAME), not(empty()));
+        assertThat(telemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.TOTAL_SHARDS_METRIC_NAME), not(empty()));
+        assertThat(
+            telemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_COUNT_METRIC_NAME),
+            not(empty())
+        );
+        assertThat(
+            telemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_RATIO_METRIC_NAME),
+            not(empty())
+        );
         assertThat(telemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_SUBMITTED_METRIC_NAME), not(empty()));
         assertThat(telemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_EXECUTED_METRIC_NAME), not(empty()));
         assertThat(telemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_CONVERGED_METRIC_NAME), not(empty()));
@@ -87,7 +96,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
         var nodeIds = internalCluster().clusterService().state().nodes().stream().map(DiscoveryNode::getId).collect(Collectors.toSet());
         var nodeNames = internalCluster().clusterService().state().nodes().stream().map(DiscoveryNode::getName).collect(Collectors.toSet());
 
-        final var desiredBalanceNodeWeightsMetrics = telemetryPlugin.getDoubleGaugeMeasurement(
+        final var desiredBalanceNodeWeightsMetrics = telemetryPlugin.getDoubleAsyncGaugeMeasurement(
             DesiredBalanceMetrics.DESIRED_BALANCE_NODE_WEIGHT_METRIC_NAME
         );
         assertThat(desiredBalanceNodeWeightsMetrics.size(), equalTo(2));
@@ -96,7 +105,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var desiredBalanceNodeShardCountMetrics = telemetryPlugin.getLongGaugeMeasurement(
+        final var desiredBalanceNodeShardCountMetrics = telemetryPlugin.getLongAsyncGaugeMeasurement(
             DesiredBalanceMetrics.DESIRED_BALANCE_NODE_SHARD_COUNT_METRIC_NAME
         );
         assertThat(desiredBalanceNodeShardCountMetrics.size(), equalTo(2));
@@ -105,7 +114,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var desiredBalanceNodeWriteLoadMetrics = telemetryPlugin.getDoubleGaugeMeasurement(
+        final var desiredBalanceNodeWriteLoadMetrics = telemetryPlugin.getDoubleAsyncGaugeMeasurement(
             DesiredBalanceMetrics.DESIRED_BALANCE_NODE_WRITE_LOAD_METRIC_NAME
         );
         assertThat(desiredBalanceNodeWriteLoadMetrics.size(), equalTo(2));
@@ -114,7 +123,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var desiredBalanceNodeDiskUsageMetrics = telemetryPlugin.getDoubleGaugeMeasurement(
+        final var desiredBalanceNodeDiskUsageMetrics = telemetryPlugin.getDoubleAsyncGaugeMeasurement(
             DesiredBalanceMetrics.DESIRED_BALANCE_NODE_DISK_USAGE_METRIC_NAME
         );
         assertThat(desiredBalanceNodeDiskUsageMetrics.size(), equalTo(2));
@@ -123,7 +132,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var currentNodeWeightsMetrics = telemetryPlugin.getDoubleGaugeMeasurement(
+        final var currentNodeWeightsMetrics = telemetryPlugin.getDoubleAsyncGaugeMeasurement(
             DesiredBalanceMetrics.CURRENT_NODE_WEIGHT_METRIC_NAME
         );
         assertThat(currentNodeWeightsMetrics.size(), equalTo(2));
@@ -132,7 +141,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var currentNodeShardCountMetrics = telemetryPlugin.getLongGaugeMeasurement(
+        final var currentNodeShardCountMetrics = telemetryPlugin.getLongAsyncGaugeMeasurement(
             DesiredBalanceMetrics.CURRENT_NODE_SHARD_COUNT_METRIC_NAME
         );
         assertThat(currentNodeShardCountMetrics.size(), equalTo(2));
@@ -141,7 +150,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var currentNodeWriteLoadMetrics = telemetryPlugin.getDoubleGaugeMeasurement(
+        final var currentNodeWriteLoadMetrics = telemetryPlugin.getDoubleAsyncGaugeMeasurement(
             DesiredBalanceMetrics.CURRENT_NODE_WRITE_LOAD_METRIC_NAME
         );
         assertThat(currentNodeWriteLoadMetrics.size(), equalTo(2));
@@ -150,7 +159,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var currentNodeDiskUsageMetrics = telemetryPlugin.getLongGaugeMeasurement(
+        final var currentNodeDiskUsageMetrics = telemetryPlugin.getLongAsyncGaugeMeasurement(
             DesiredBalanceMetrics.CURRENT_NODE_DISK_USAGE_METRIC_NAME
         );
         assertThat(currentNodeDiskUsageMetrics.size(), equalTo(2));
@@ -160,7 +169,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
         assertTrue(currentNodeDiskUsageMetrics.stream().anyMatch(m -> m.getLong() > 0L));
-        final var currentNodeUndesiredShardCountMetrics = telemetryPlugin.getLongGaugeMeasurement(
+        final var currentNodeUndesiredShardCountMetrics = telemetryPlugin.getLongAsyncGaugeMeasurement(
             DesiredBalanceMetrics.CURRENT_NODE_UNDESIRED_SHARD_COUNT_METRIC_NAME
         );
         assertThat(currentNodeUndesiredShardCountMetrics.size(), equalTo(2));
@@ -169,7 +178,7 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_id"), is(in(nodeIds)));
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
-        final var currentNodeForecastedDiskUsageMetrics = telemetryPlugin.getLongGaugeMeasurement(
+        final var currentNodeForecastedDiskUsageMetrics = telemetryPlugin.getLongAsyncGaugeMeasurement(
             DesiredBalanceMetrics.CURRENT_NODE_FORECASTED_DISK_USAGE_METRIC_NAME
         );
         assertThat(currentNodeForecastedDiskUsageMetrics.size(), equalTo(2));
@@ -179,6 +188,34 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
         assertTrue(currentNodeForecastedDiskUsageMetrics.stream().anyMatch(m -> m.getLong() > 0L));
+    }
+
+    public void testDesiredBalanceComputationHistograms() throws Exception {
+        internalCluster().startNodes(2);
+        prepareCreate("test").setSettings(indexSettings(2, 1)).get();
+        ensureGreen();
+
+        final var telemetryPlugin = getTelemetryPlugin(internalCluster().getMasterName());
+        final var reasons = Arrays.stream(DesiredBalance.ComputationFinishReason.values())
+            .map(DesiredBalance.ComputationFinishReason::name)
+            .collect(Collectors.toSet());
+        // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
+        final Map<String, Matcher<Long>> sanityChecks = Map.of(
+            DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            greaterThanOrEqualTo(0L),
+            DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+            greaterThanOrEqualTo(1L),
+            DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
+            lessThanOrEqualTo(4L)
+        );
+        assertBusy(() -> sanityChecks.forEach((name, valueMatcher) -> {
+            final var measurements = telemetryPlugin.getLongHistogramMeasurement(name);
+            assertThat(name, measurements, not(empty()));
+            for (var measurement : measurements) {
+                assertThat(measurement.getLong(), valueMatcher);
+                assertThat((String) measurement.attributes().get(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE), is(in(reasons)));
+            }
+        }));
     }
 
     private static void assertOnlyMasterIsPublishingMetrics() {
@@ -194,39 +231,45 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
         testTelemetryPlugin.resetMeter();
         testTelemetryPlugin.collect();
         Matcher<Collection<?>> matcher = shouldBePublishing ? not(empty()) : empty();
-        assertThat(testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.UNASSIGNED_SHARDS_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.TOTAL_SHARDS_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_COUNT_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_RATIO_METRIC_NAME), matcher);
+        assertThat(testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.UNASSIGNED_SHARDS_METRIC_NAME), matcher);
+        assertThat(testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.TOTAL_SHARDS_METRIC_NAME), matcher);
+        assertThat(testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_COUNT_METRIC_NAME), matcher);
+        assertThat(
+            testTelemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.UNDESIRED_ALLOCATION_RATIO_METRIC_NAME),
+            matcher
+        );
         assertThat(testTelemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_SUBMITTED_METRIC_NAME), matcher);
         assertThat(testTelemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_EXECUTED_METRIC_NAME), matcher);
         assertThat(testTelemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_CONVERGED_METRIC_NAME), matcher);
         assertThat(testTelemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME), matcher);
         assertThat(testTelemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_TIME_METRIC_NAME), matcher);
         assertThat(testTelemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.RECONCILIATIONS_TIME_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_WEIGHT_METRIC_NAME), matcher);
         assertThat(
-            testTelemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_WRITE_LOAD_METRIC_NAME),
+            testTelemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_WEIGHT_METRIC_NAME),
             matcher
         );
         assertThat(
-            testTelemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_DISK_USAGE_METRIC_NAME),
+            testTelemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_WRITE_LOAD_METRIC_NAME),
             matcher
         );
         assertThat(
-            testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_SHARD_COUNT_METRIC_NAME),
-            matcher
-        );
-        assertThat(testTelemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_WEIGHT_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getDoubleGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_WRITE_LOAD_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_DISK_USAGE_METRIC_NAME), matcher);
-        assertThat(testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_SHARD_COUNT_METRIC_NAME), matcher);
-        assertThat(
-            testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_FORECASTED_DISK_USAGE_METRIC_NAME),
+            testTelemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_DISK_USAGE_METRIC_NAME),
             matcher
         );
         assertThat(
-            testTelemetryPlugin.getLongGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_UNDESIRED_SHARD_COUNT_METRIC_NAME),
+            testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.DESIRED_BALANCE_NODE_SHARD_COUNT_METRIC_NAME),
+            matcher
+        );
+        assertThat(testTelemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_WEIGHT_METRIC_NAME), matcher);
+        assertThat(testTelemetryPlugin.getDoubleAsyncGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_WRITE_LOAD_METRIC_NAME), matcher);
+        assertThat(testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_DISK_USAGE_METRIC_NAME), matcher);
+        assertThat(testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_SHARD_COUNT_METRIC_NAME), matcher);
+        assertThat(
+            testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_FORECASTED_DISK_USAGE_METRIC_NAME),
+            matcher
+        );
+        assertThat(
+            testTelemetryPlugin.getLongAsyncGaugeMeasurement(DesiredBalanceMetrics.CURRENT_NODE_UNDESIRED_SHARD_COUNT_METRIC_NAME),
             matcher
         );
     }

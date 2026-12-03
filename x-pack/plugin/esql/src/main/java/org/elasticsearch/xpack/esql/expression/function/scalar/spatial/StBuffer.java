@@ -376,13 +376,12 @@ public class StBuffer extends SpatialDocValuesFunction implements OptionalArgume
     }
 
     @Override
-    public Object fold(FoldContext foldCtx) {
+    public Object doFold(Source source, FoldContext foldCtx) {
         var distanceExpression = distance.fold(foldCtx);
         double inputDistance = getInputDistance(distanceExpression);
         BufferParameters bp = bufferParameters();
         Object input = geometry.fold(foldCtx);
         return switch (input) {
-            case null -> null;
             case List<?> list -> {
                 Geometry jts = processor.asJtsGeometry(list);
                 yield UNSPECIFIED.jtsGeometryToWkb(bufferOp(jts, inputDistance, bp));
@@ -407,7 +406,7 @@ public class StBuffer extends SpatialDocValuesFunction implements OptionalArgume
         @Fixed double distance,
         @Fixed(includeInToString = false) BufferParameters bufferParameters
     ) {
-        if (geometry.getValueCount(p) < 1) {
+        if (geometry.isNull(p)) {
             builder.appendNull();
         } else {
             Geometry jts = processor.asJtsGeometry(geometry, p);
@@ -427,7 +426,7 @@ public class StBuffer extends SpatialDocValuesFunction implements OptionalArgume
         @Fixed double distance,
         @Fixed(includeInToString = false) BufferParameters bufferParameters
     ) throws IOException {
-        if (point.getValueCount(p) < 1) {
+        if (point.isNull(p)) {
             builder.appendNull();
         } else {
             Geometry jts = geoProcessor.asJtsMultiPoint(point, p, GEO::longAsPoint);
@@ -447,7 +446,7 @@ public class StBuffer extends SpatialDocValuesFunction implements OptionalArgume
         @Fixed double distance,
         @Fixed(includeInToString = false) BufferParameters bufferParameters
     ) throws IOException {
-        if (left.getValueCount(p) < 1) {
+        if (left.isNull(p)) {
             builder.appendNull();
         } else {
             Geometry jts = cartesianProcessor.asJtsMultiPoint(left, p, CARTESIAN::longAsPoint);

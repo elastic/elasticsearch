@@ -15,23 +15,29 @@ import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.AcceptDocs;
+import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
 import org.elasticsearch.common.CheckedIntFunction;
+import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsVisitor;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.ash.AshQueryProjection;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIterator;
 import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
+import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
+import org.elasticsearch.search.vectors.QueryTransformCache;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -43,16 +49,22 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVectorsReader.ASHFieldEntry> {
 
-    private final ConcurrentHashMap<String, AshProjectionMatrix> ashMatrixCache;
-
-    /** Default query quantization bits for ASH integer scoring (D2Q4). Set to 0 to use the float path. */
-    static final int DEFAULT_ASH_QUERY_BITS_PER_DIM = 4;
+    /*
+     * The int8 W^T that queries use, by field; merges read the float W^T from the segment when they need it.
+     * Concurrency: filled lazily by the first search of each field, from any search thread. The map holds a CachedSupplier
+     * per field, which reads (or, for a seeded projection, generates) the field's projection once, outside the map's lock:
+     * other first searches of the same field wait for it, those of other fields do not. A failed read is retried.
+     * Liveness: held for as long as this reader, and its merge instances, which share the map, are open, and released with
+     * the segment. It holds one projection per ASH field. A seeded projection is shared through SeededProjections, whose
+     * cache holds it weakly, so the readers that use it are what keep it in memory.
+     */
+    private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
 
     private final int queryBitsPerDim;
 
     public ESNextDiskASHVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
         throws IOException {
-        this(state, getFormatReader, DEFAULT_ASH_QUERY_BITS_PER_DIM);
+        this(state, getFormatReader, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
     }
 
     public ESNextDiskASHVectorsReader(
@@ -70,15 +82,16 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
             ESNextDiskASHVectorsFormat.VERSION_START,
             ESNextDiskASHVectorsFormat.VERSION_CURRENT,
             ESNextDiskASHVectorsFormat.VERSION_DIRECT_IO,
+            ESNextDiskASHVectorsFormat.VERSION_ON_DISK_MERGE,
             ESNextDiskASHVectorsFormat.DYNAMIC_VISIT_RATIO
         );
-        this.ashMatrixCache = new ConcurrentHashMap<>();
+        this.queryProjections = new ConcurrentHashMap<>();
         this.queryBitsPerDim = queryBitsPerDim;
     }
 
     private ESNextDiskASHVectorsReader(ESNextDiskASHVectorsReader other, GenericFlatVectorReaders genericReaders) {
         super(other, genericReaders);
-        this.ashMatrixCache = other.ashMatrixCache;
+        this.queryProjections = other.queryProjections;
         this.queryBitsPerDim = other.queryBitsPerDim;
     }
 
@@ -93,7 +106,8 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
         int size = values.size();
         assert esAcceptDocs == null
             || entry.numSlices >= 0 && esAcceptDocs.sliceOrd() >= 0
-            || entry.numSlices == -1 && esAcceptDocs.sliceOrd() == -1;
+            || entry.numSlices == -1 && esAcceptDocs.sliceOrd() == -1
+            : "slice ordinal [" + esAcceptDocs.sliceOrd() + "] does not match segment slice layout [" + entry.numSlices + "]";
         if (entry.numSlices > 0) {
             long fp = centroidSlice.getFilePointer();
             final int bitsRequired = DirectWriter.bitsRequired(entry.maxSliceSize);
@@ -203,25 +217,66 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
         );
     }
 
-    private AshProjectionMatrix getAshProjectionMatrix(FieldInfo fieldInfo) {
-        return ashMatrixCache.computeIfAbsent(fieldInfo.name, name -> {
-            try {
-                final ASHFieldEntry fieldEntry = fields.get(fieldInfo.number);
-                long preconditionerOffset = fieldEntry.preconditionerOffset;
-                long preconditionerLength = fieldEntry.preconditionerLength;
-                if (preconditionerLength <= 0) {
-                    throw new IllegalStateException("ASH segment missing projection matrix for field: " + fieldInfo.name);
+    private AshQueryProjection getQueryProjection(FieldInfo fieldInfo) throws IOException {
+        try {
+            return queryProjections.computeIfAbsent(fieldInfo.name, name -> CachedSupplier.wrap(() -> {
+                try {
+                    return AshProjectionMatrix.readQueryProjection(projectionMatrixSlice(fieldInfo));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
                 }
-                IndexInput slice = ivfCentroids.slice("ash-preconditioner", preconditionerOffset, preconditionerLength);
-                slice.seek(0);
-                var matrix = AshProjectionMatrix.read(slice);
-                // Eagerly compute wT so it's ready for concurrent search threads
-                matrix.wT();
-                return matrix;
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        });
+            })).get();
+        } catch (UncheckedIOException e) {
+            // a Supplier cannot throw a checked exception, so unwrap the one reading the projection threw
+            throw e.getCause();
+        }
+    }
+
+    private IndexInput projectionMatrixSlice(FieldInfo fieldInfo) throws IOException {
+        final ASHFieldEntry fieldEntry = fields.get(fieldInfo.number);
+        if (fieldEntry.preconditionerLength <= 0) {
+            throw new IllegalStateException("ASH segment missing projection matrix for field: " + fieldInfo.name);
+        }
+        IndexInput slice = ivfCentroids.slice("ash-preconditioner", fieldEntry.preconditionerOffset, fieldEntry.preconditionerLength);
+        slice.seek(0);
+        return slice;
+    }
+
+    /**
+     * Returns the trained ASH projection matrix W for the given field, or {@code null} if this
+     * segment does not have one (e.g. an empty field, or a field that was not ASH-encoded).
+     * <p>
+     * Used at merge time to seed the merged segment's projection matrix from an existing input
+     * segment instead of re-learning W from scratch. W is a global orthonormal projection of
+     * centered/normalized vectors, so it is effectively centroid-independent and can be reused
+     * across a merge without re-training. The matrix is read from the segment on every call, so that open segments
+     * do not keep its float W^T in memory.
+     */
+    AshProjectionMatrix getProjectionMatrix(FieldInfo fieldInfo) throws IOException {
+        IndexInput slice = projectionMatrixSliceIfPresent(fieldInfo);
+        return slice == null ? null : AshProjectionMatrix.read(slice);
+    }
+
+    /**
+     * Returns the {@link AshProjectionMatrix.Header} of the ASH projection matrix W for the given field, or {@code null} if
+     * this segment does not have one. Reads only the header, so a merge can choose which input segment's matrix to read.
+     */
+    AshProjectionMatrix.Header getProjectionMatrixHeader(FieldInfo fieldInfo) throws IOException {
+        IndexInput slice = projectionMatrixSliceIfPresent(fieldInfo);
+        return slice == null ? null : AshProjectionMatrix.readHeader(slice);
+    }
+
+    private IndexInput projectionMatrixSliceIfPresent(FieldInfo fieldInfo) throws IOException {
+        final ASHFieldEntry fieldEntry = fields.get(fieldInfo.number);
+        if (fieldEntry == null || fieldEntry.preconditionerLength <= 0) {
+            return null;
+        }
+        return projectionMatrixSlice(fieldInfo);
+    }
+
+    /** Returns the bits per projected dimension the given field was written with in this segment, for tests. */
+    int getBitsPerDimForTest(FieldInfo fieldInfo) {
+        return fields.get(fieldInfo.number).ashBitsPerDim();
     }
 
     @Override
@@ -245,8 +300,12 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
                 yield widened;
             }
         };
+        // ASH does not build an IVF structure for byte vectors today, so byte queries are searched over the raw vectors
+        // and do not get here; should it, a widened byte query has the same values in every segment, so it can share
+        // projections as a float query does
+        QueryTransformCache transformCache = queryTarget.transformCache();
 
-        var ashMatrix = getAshProjectionMatrix(fieldInfo);
+        var queryProjection = getQueryProjection(fieldInfo);
         int dimension = fieldInfo.getVectorDimension();
         int numCentroids = entry.numCentroids();
         // Raw float centroids are stored as the last (numCentroids * dimension * Float.BYTES) bytes
@@ -259,16 +318,54 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
             centroidInput.readFloats(centroidBuf, 0, dimension);
             return centroidBuf;
         };
-        return new AshPostingsVisitor(
-            ashMatrix.wT(),
-            dimension,
+        // Unwrap once so the scorer and visitor share the same IndexInput object.
+        // This mirrors how the BBQ MemorySegmentPostingsVisitor passes a single input
+        // to both the ES940OSQVectorsScorer and the visitor's own correction reads.
+        IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(indexInput);
+        unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
+
+        if (entry.numSlices == 0) {
+            // Sliced segment without per-slice centroid structure (e.g. flushed before merge).
+            // Uses SlicedAshPostingsVisitor which translates ordinals to doc IDs and restricts
+            // scoring to the target slice's doc range.
+            int startDoc;
+            int endDoc;
+            if (acceptDocs == null) {
+                // Plain Lucene AcceptDocs (e.g. CheckIndex) carry no slice information: search the whole segment.
+                startDoc = 0;
+                endDoc = values.ordToDoc(values.size() - 1) + 1;
+            } else {
+                // Sliced segments are only ever searched by sliced queries, which always carry a slice ordinal.
+                assert acceptDocs.sliceOrd() >= 0 : "sliced segment searched without a slice ordinal";
+                ESAcceptDocs.SliceAcceptDocs sliceAcceptDocs = acceptDocs.sliceAcceptDocs();
+                startDoc = sliceAcceptDocs.startDoc();
+                endDoc = sliceAcceptDocs.endDoc();
+            }
+            return AshPostingsVisitor.createSliced(
+                queryProjection,
+                target,
+                fieldInfo.getVectorSimilarityFunction(),
+                unwrappedInput,
+                needsScoring,
+                entry.ashBitsPerDim(),
+                queryBitsPerDim,
+                centroidReader,
+                values,
+                startDoc,
+                endDoc,
+                transformCache
+            );
+        }
+        return AshPostingsVisitor.create(
+            queryProjection,
             target,
             fieldInfo.getVectorSimilarityFunction(),
-            indexInput,
+            unwrappedInput,
             needsScoring,
             entry.ashBitsPerDim(),
             queryBitsPerDim,
-            centroidReader
+            centroidReader,
+            transformCache
         );
     }
 
@@ -340,6 +437,27 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
             }
         }
         return offsets;
+    }
+
+    /**
+     * Calls {@link #getPostingVisitor} directly for a named float-vector field, bypassing
+     * {@link #getNumberOfVectors} and its assertion. Used in tests to exercise the
+     * {@code acceptDocs} handling in the {@code numSlices == 0} branch in isolation.
+     */
+    // package-private for testing
+    PostingVisitor getPostingVisitorForTest(String field, float[] query, ESAcceptDocs acceptDocs) throws IOException {
+        FieldInfo fieldInfo = fieldInfos.fieldInfo(field);
+        ASHFieldEntry entry = fields.get(fieldInfo.number);
+        KnnVectorValues values = getFloatVectorValues(field);
+        return getPostingVisitor(
+            fieldInfo,
+            values,
+            entry.postingListSlice(ivfClusters.clone()),
+            new QueryTarget.FloatQuery(query, QueryTransformCache.NONE),
+            null,
+            entry.centroidSlice(ivfCentroids.clone()),
+            acceptDocs
+        );
     }
 
     /**

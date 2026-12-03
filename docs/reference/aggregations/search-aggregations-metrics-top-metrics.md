@@ -2,6 +2,9 @@
 navigation_title: "Top metrics"
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/search-aggregations-metrics-top-metrics.html
+applies_to:
+  stack: ga
+  serverless: ga
 ---
 
 # Top metrics aggregation [search-aggregations-metrics-top-metrics]
@@ -251,7 +254,18 @@ Which returns:
 ```
 % TESTRESPONSE
 
-The default `size` is 1. The maximum default size is `10` because the aggregation’s working storage is "dense", meaning we allocate `size` slots for every bucket. `10` is a **very** conservative default maximum and you can raise it if you need to by changing the `top_metrics_max_size` index setting. But know that large sizes can take a fair bit of memory, especially if they are inside of an aggregation which makes many buckes like a large [terms aggregation](#search-aggregations-metrics-top-metrics-example-terms). If you till want to raise it, use something like:
+The default `size` is `1`, and the default maximum is `10`. The aggregation allocates `size` slots for every bucket. Larger values can use more memory, especially in aggregations that produce many buckets, such as a [terms aggregation](#search-aggregations-metrics-top-metrics-example-terms).
+
+::::{note}
+If `size` is more than `1` the `top_metrics` aggregation can’t be the **target** of a sort.
+::::
+
+### Increase the maximum size [search-aggregations-metrics-top-metrics-max-size]
+```{applies_to}
+stack: ga
+```
+
+If you need more than `10` results per bucket, increase `index.top_metrics_max_size`.
 
 ```console
 PUT /test/_settings
@@ -261,11 +275,25 @@ PUT /test/_settings
 ```
 % TEST[continued]
 
-::::{note}
-If `size` is more than `1` the `top_metrics` aggregation can’t be the **target** of a sort.
-::::
+### Use in transforms [search-aggregations-metrics-top-metrics-transforms]
 
+Pivot transforms persist `top_metrics` on the **single destination document** for each `group_by` key. They do not write one dest doc per hit.
 
+* The historical flatten is always written: the first hit’s `metrics` map under the aggregation name, for example `token.path`.
+* A `top` array is also written on that dest doc for every `size` (including `1`), matching `_search` (`sort` plus `metrics` per hit, in aggregation sort order). The array length is the number of actual hits, not padded to `size`. A later continuous checkpoint **replaces** the array; it is not concatenated across checkpoints.
+
+```js
+{
+  "session": "s1",
+  "token": {
+    "path": "/home",
+    "top": [
+      { "sort": ["2026-08-16T10:00:00.000Z"], "metrics": { "path": "/home" } },
+      { "sort": ["2026-08-16T10:01:00.000Z"], "metrics": { "path": "/shop" } }
+    ]
+  }
+}
+```
 
 ## Examples [_examples_3]
 

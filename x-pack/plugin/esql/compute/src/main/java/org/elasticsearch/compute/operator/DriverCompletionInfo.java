@@ -13,9 +13,13 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -24,6 +28,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.elasticsearch.compute.operator.DriverStatus.ESQL_DRIVER_NANOS;
 
 /**
  * Information returned when one of more {@link Driver}s is completed.
@@ -39,9 +46,23 @@ import java.util.concurrent.atomic.AtomicLong;
  *                  on the data node SEARCH thread (query rewriting, weight construction,
  *                  {@code SearchStats} field lookups, sort builders, etc.).
  *                  TODO: Lookup join streaming reads are not included yet here.
+ * @param externalBytesRead The part of {@code bytesRead} that external-source operators pulled from external storage:
+ *                          no Lucene and no planner reads. Summed from the operator statuses, so it does not depend on
+ *                          {@code driverProfiles} being collected. From a node that predates it, it is summed from
+ *                          that node's {@code driverProfiles}, so 0 when the query is not profiled.
+ *                          TODO: deferred column extraction does not meter its reads, here or in {@code bytesRead}.
  * @param readNanos Total wall time format readers spent reading on producer threads, in nanoseconds.
  *                  Lucene contributes 0; only external-source operators populate this.
- * @param cpuNanos Total CPU time across all drivers (sum of per-driver CPU time).
+ * @param readCpuNanos Total CPU time format readers spent on producer threads (no IO wait), in nanoseconds.
+ *                     Lucene contributes 0; only external-source operators populate this.
+ * @param cpuNanos Total thread CPU time across all drivers (sum of per-driver {@link DriverProfile#cpuNanos()}).
+ *                 Excludes time spent waiting for a core, GC pauses and time blocked inside an operator. Includes
+ *                 the thread CPU time operators used on other threads ({@link DriverContext#meteredCpu}).
+ * @param driverNanos Total time drivers held a thread (sum of per-driver {@link DriverProfile#driverNanos()}).
+ *                    Includes time spent waiting for a core, GC pauses and time blocked inside an operator.
+ * @param searchLoad The search load charged for this work, by the drivers and by other compute tasks such as parallel
+ *                   workers, the part of it the threads spent on CPU, and the time the query waited on the nodes of this
+ *                   work with tasks queued and none running.
  * @param driverProfiles {@link DriverProfile}s from each driver. These are fairly cheap to build but
  *                          not free so this will be empty if the {@code profile} option was not set in
  *                          the request.
@@ -49,7 +70,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *                               data-node execution and shipped back so the coordinator can merge and
  *                               enrich its {@code SchemaCacheEntry} for the next query. Keyed by file
  *                               path; the value is the list of contributions from each operator/driver
- *                               that touched the file (per-chunk for parallel parsing, per-split for
+ *                               that touched the file (per-stripe for parallel parsing, per-split for
  *                               macro-splits). The actual merge is intentionally deferred to esql-side
  *                               consumers because the merge algorithm lives in
  *                               {@code SourceStatisticsSerializer.mergeStatistics} which depends on
@@ -60,18 +81,25 @@ import java.util.concurrent.atomic.AtomicLong;
  *                {@code is_partial} flag — the structured counterpart of the client-visible truncation warning.
  * @param warnings Fully-formatted warning strings accumulated per driver into each {@link DriverContext}'s sink
  *                 during execution. Deduplicated across drivers: each unique warning string appears at most once.
+ * @param approximationApplied Whether query approximation was applied on this node. If query approximation is enabled,
+ *                             applying it may be skipped when the query can be efficiently pushed down to Lucene.
  */
 public record DriverCompletionInfo(
     long documentsFound,
     long valuesLoaded,
     long rowsEmitted,
     long bytesRead,
+    long externalBytesRead,
     long readNanos,
+    long readCpuNanos,
     long cpuNanos,
+    long driverNanos,
+    SearchLoadMetrics searchLoad,
     List<DriverProfile> driverProfiles,
     List<PlanProfile> planProfiles,
     Map<String, List<Map<String, Object>>> capturedSourceMetadata,
     boolean partial,
+    boolean approximationApplied,
     Set<String> warnings
 ) implements Writeable {
 
@@ -87,9 +115,14 @@ public record DriverCompletionInfo(
         0,
         0,
         0,
+        0,
+        0,
+        0,
+        SearchLoadMetrics.EMPTY,
         List.of(),
         List.of(),
         Map.of(),
+        false,
         false,
         Set.of()
     );
@@ -99,6 +132,100 @@ public record DriverCompletionInfo(
         warnings = warnings == null ? Set.of() : warnings;
     }
 
+    public DriverCompletionInfo withoutApproximationApplied() {
+        if (approximationApplied == false) {
+            return this;
+        }
+        return new DriverCompletionInfo(
+            documentsFound,
+            valuesLoaded,
+            rowsEmitted,
+            bytesRead,
+            externalBytesRead,
+            readNanos,
+            readCpuNanos,
+            cpuNanos,
+            driverNanos,
+            searchLoad,
+            driverProfiles,
+            planProfiles,
+            capturedSourceMetadata,
+            partial,
+            false,
+            warnings
+        );
+    }
+
+    /**
+     * Returns a copy whose drivers and plans are labelled as belonging to {@code phase} of the query, for a query that runs in several.
+     * See {@link ProfileLabels}.
+     */
+    public DriverCompletionInfo withPhase(String phase, String phaseKind) {
+        if (driverProfiles.isEmpty() && planProfiles.isEmpty()) {
+            return this;
+        }
+        return new DriverCompletionInfo(
+            documentsFound,
+            valuesLoaded,
+            rowsEmitted,
+            bytesRead,
+            externalBytesRead,
+            readNanos,
+            readCpuNanos,
+            cpuNanos,
+            driverNanos,
+            searchLoad,
+            driverProfiles.stream().map(p -> p.withPhase(phase, phaseKind)).toList(),
+            planProfiles.stream().map(p -> p.withPhase(phase, phaseKind)).toList(),
+            capturedSourceMetadata,
+            partial,
+            approximationApplied,
+            warnings
+        );
+    }
+
+    /**
+     * Returns a copy with {@code additional} raw warning bodies merged in, preserving insertion
+     * order (existing warnings first). Empty or null input returns {@code this}.
+     */
+    public DriverCompletionInfo withAdditionalWarnings(Collection<String> additional) {
+        if (additional == null || additional.isEmpty()) {
+            return this;
+        }
+        LinkedHashSet<String> merged = new LinkedHashSet<>(warnings);
+        if (merged.addAll(additional) == false) {
+            return this;
+        }
+        return new DriverCompletionInfo(
+            documentsFound,
+            valuesLoaded,
+            rowsEmitted,
+            bytesRead,
+            externalBytesRead,
+            readNanos,
+            readCpuNanos,
+            cpuNanos,
+            driverNanos,
+            searchLoad,
+            driverProfiles,
+            planProfiles,
+            capturedSourceMetadata,
+            partial,
+            approximationApplied,
+            Collections.unmodifiableSet(merged)
+        );
+    }
+
+    /** What {@code o} read from external storage: only external-source operators report a status of this kind. */
+    private static long externalBytesReadBy(OperatorStatus o) {
+        return o.status() instanceof CapturingExternalSourceStatus ? o.bytesRead() : 0;
+    }
+
+    /** Sums external-storage reads recorded in driver profiles. */
+    public static long externalBytesReadFromProfiles(List<DriverProfile> driverProfiles) {
+        return driverProfiles.stream().flatMap(p -> p.operators().stream()).mapToLong(DriverCompletionInfo::externalBytesReadBy).sum();
+    }
+
     /**
      * Build a {@link DriverCompletionInfo} for many drivers including their profile output.
      *
@@ -106,6 +233,7 @@ public record DriverCompletionInfo(
      *                          (query rewriting, weight construction, {@code SearchStats} lookups,
      *                          sort builders, etc.) before drivers were dispatched. Added to the
      *                          aggregate {@code bytesRead}.
+     * @param queryLoad The load of the compute outside its drivers, and its waiting
      */
     public static DriverCompletionInfo includingProfiles(
         List<Driver> drivers,
@@ -115,25 +243,37 @@ public record DriverCompletionInfo(
         String planTree,
         String logicalPlanTree,
         PlanTimeProfile planTimeProfile,
-        long planningBytesRead
+        long planningBytesRead,
+        QueryLoad queryLoad,
+        boolean approximationApplied,
+        @Nullable String planJson,
+        @Nullable String logicalPlanJson
     ) {
         long documentsFound = 0;
         long valuesLoaded = 0;
         long rowsEmitted = 0;
         long bytesRead = planningBytesRead;
+        long externalBytesRead = 0;
         long readNanos = 0;
+        long readCpuNanos = 0;
         long cpuNanos = 0;
+        long driverNanos = 0;
+        SearchLoadMetrics searchLoad = queryLoad.snapshot();
         List<DriverProfile> collectedProfiles = new ArrayList<>(drivers.size());
         for (Driver d : drivers) {
+            searchLoad = searchLoad.merge(d.searchLoad().snapshot());
             DriverProfile p = d.profile();
             for (OperatorStatus o : p.operators()) {
                 documentsFound += o.documentsFound();
                 valuesLoaded += o.valuesLoaded();
                 rowsEmitted += o.rowsEmitted();
                 bytesRead += o.bytesRead();
+                externalBytesRead += externalBytesReadBy(o);
                 readNanos += o.readNanos();
+                readCpuNanos += o.readCpuNanos();
             }
             cpuNanos += p.cpuNanos();
+            driverNanos += p.driverNanos();
             collectedProfiles.add(p);
         }
         return new DriverCompletionInfo(
@@ -141,12 +281,19 @@ public record DriverCompletionInfo(
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
+            readCpuNanos,
             cpuNanos,
+            driverNanos,
+            searchLoad,
             collectedProfiles,
-            List.of(new PlanProfile(description, clusterName, nodeName, planTree, logicalPlanTree, planTimeProfile)),
+            List.of(
+                new PlanProfile(description, clusterName, nodeName, planTree, logicalPlanTree, planTimeProfile, planJson, logicalPlanJson)
+            ),
             collectCapturedSourceMetadata(drivers),
             collectPartial(drivers),
+            approximationApplied,
             collectWarnings(drivers)
         );
     }
@@ -158,15 +305,26 @@ public record DriverCompletionInfo(
      *                          (query rewriting, weight construction, {@code SearchStats} lookups,
      *                          sort builders, etc.) before drivers were dispatched. Added to the
      *                          aggregate {@code bytesRead}.
+     * @param queryLoad The load of the compute outside its drivers, and its waiting
      */
-    public static DriverCompletionInfo excludingProfiles(List<Driver> drivers, long planningBytesRead) {
+    public static DriverCompletionInfo excludingProfiles(
+        List<Driver> drivers,
+        long planningBytesRead,
+        QueryLoad queryLoad,
+        boolean approximationApplied
+    ) {
         long documentsFound = 0;
         long valuesLoaded = 0;
         long rowsEmitted = 0;
         long bytesRead = planningBytesRead;
+        long externalBytesRead = 0;
         long readNanos = 0;
+        long readCpuNanos = 0;
         long cpuNanos = 0;
+        long driverNanos = 0;
+        SearchLoadMetrics searchLoad = queryLoad.snapshot();
         for (Driver d : drivers) {
+            searchLoad = searchLoad.merge(d.searchLoad().snapshot());
             DriverStatus s = d.status();
             assert s.status() == DriverStatus.Status.DONE;
             for (OperatorStatus o : s.completedOperators()) {
@@ -174,21 +332,29 @@ public record DriverCompletionInfo(
                 valuesLoaded += o.valuesLoaded();
                 rowsEmitted += o.rowsEmitted();
                 bytesRead += o.bytesRead();
+                externalBytesRead += externalBytesReadBy(o);
                 readNanos += o.readNanos();
+                readCpuNanos += o.readCpuNanos();
             }
             cpuNanos += s.cpuNanos();
+            driverNanos += s.driverNanos();
         }
         return new DriverCompletionInfo(
             documentsFound,
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
+            readCpuNanos,
             cpuNanos,
+            driverNanos,
+            searchLoad,
             List.of(),
             List.of(),
             collectCapturedSourceMetadata(drivers),
             collectPartial(drivers),
+            approximationApplied,
             collectWarnings(drivers)
         );
     }
@@ -262,6 +428,11 @@ public record DriverCompletionInfo(
     private static final TransportVersion ESQL_EXTERNAL_SOURCE_PROFILE = TransportVersion.fromName("esql_external_source_profile");
     private static final TransportVersion ESQL_EXTERNAL_PARTIAL_RESULTS = TransportVersion.fromName("esql_external_partial_results");
     public static final TransportVersion ESQL_DRIVER_WARNINGS = TransportVersion.fromName("esql_driver_warnings");
+    private static final TransportVersion ESQL_READ_CPU_NANOS = TransportVersion.fromName("esql_read_cpu_nanos");
+    private static final TransportVersion ESQL_APPROXIMATION_APPLIED = TransportVersion.fromName("esql_approximation_applied");
+    private static final TransportVersion SEARCH_LOAD_REPORT = TransportVersion.fromName("search_load_report");
+    /** Gates {@link #externalBytesRead} here and the profile's {@code bytes_scanned} that is taken from it. */
+    public static final TransportVersion ESQL_EXTERNAL_BYTES_SCANNED = TransportVersion.fromName("esql_external_bytes_scanned");
 
     public static DriverCompletionInfo readFrom(StreamInput in, ThreadContext threadContext) throws IOException {
         long documentsFound = in.readVLong();
@@ -269,12 +440,16 @@ public record DriverCompletionInfo(
         long rowsEmitted = 0;
         long bytesRead = 0;
         long readNanos = 0;
+        long readCpuNanos = 0;
         long cpuNanos = 0;
         if (in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_PROFILE)) {
             rowsEmitted = in.readVLong();
             bytesRead = in.readVLong();
             readNanos = in.readVLong();
             cpuNanos = in.readVLong();
+        }
+        if (in.getTransportVersion().supports(ESQL_READ_CPU_NANOS)) {
+            readCpuNanos = in.readVLong();
         }
         List<DriverProfile> driverProfiles = in.readCollectionAsImmutableList(DriverProfile::readFrom);
         List<PlanProfile> planProfiles = in.getTransportVersion().supports(ESQL_PROFILE_INCLUDE_PLAN)
@@ -302,33 +477,38 @@ public record DriverCompletionInfo(
             captured = Map.of();
         }
         boolean partial = in.getTransportVersion().supports(ESQL_EXTERNAL_PARTIAL_RESULTS) && in.readBoolean();
+        boolean approximationApplied = in.getTransportVersion().supports(ESQL_APPROXIMATION_APPLIED) && in.readBoolean();
         Set<String> warnings;
         if (in.getTransportVersion().supports(ESQL_DRIVER_WARNINGS)) {
             warnings = Collections.unmodifiableSet(in.readCollection(LinkedHashSet::new, (stream, set) -> set.add(stream.readString())));
         } else {
-            List<String> headerWarnings = threadContext.takeResponseHeaders("Warning");
-            if (headerWarnings.isEmpty()) {
-                warnings = Set.of();
-            } else {
-                LinkedHashSet<String> parsed = new LinkedHashSet<>(headerWarnings.size());
-                for (String header : headerWarnings) {
-                    String extracted = HeaderWarning.extractWarningValueFromWarningHeader(header, false);
-                    parsed.add(HeaderWarning.decodeAndUnescape(extracted));
-                }
-                warnings = parsed;
-            }
+            warnings = HeaderWarning.readWarningsFromThreadContext(threadContext);
         }
+        long driverNanos = in.getTransportVersion().supports(ESQL_DRIVER_NANOS) ? in.readVLong() : 0;
+        SearchLoadMetrics searchLoad = SearchLoadMetrics.EMPTY;
+        if (in.getTransportVersion().supports(SEARCH_LOAD_REPORT)) {
+            searchLoad = new SearchLoadMetrics(in.readVLong(), in.readVLong(), in.readVLong());
+        }
+        // An older node did not roll it up, but its profiles tell, and they are there whenever bytes_scanned is shown.
+        long externalBytesRead = in.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)
+            ? in.readVLong()
+            : externalBytesReadFromProfiles(driverProfiles);
         return new DriverCompletionInfo(
             documentsFound,
             valuesLoaded,
             rowsEmitted,
             bytesRead,
+            externalBytesRead,
             readNanos,
+            readCpuNanos,
             cpuNanos,
+            driverNanos,
+            searchLoad,
             driverProfiles,
             planProfiles,
             captured,
             partial,
+            approximationApplied,
             warnings
         );
     }
@@ -342,6 +522,9 @@ public record DriverCompletionInfo(
             out.writeVLong(bytesRead);
             out.writeVLong(readNanos);
             out.writeVLong(cpuNanos);
+        }
+        if (out.getTransportVersion().supports(ESQL_READ_CPU_NANOS)) {
+            out.writeVLong(readCpuNanos);
         }
         out.writeCollection(driverProfiles);
         if (out.getTransportVersion().supports(ESQL_PROFILE_INCLUDE_PLAN)) {
@@ -361,8 +544,22 @@ public record DriverCompletionInfo(
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_PARTIAL_RESULTS)) {
             out.writeBoolean(partial);
         }
+        if (out.getTransportVersion().supports(ESQL_APPROXIMATION_APPLIED)) {
+            out.writeBoolean(approximationApplied);
+        }
         if (out.getTransportVersion().supports(ESQL_DRIVER_WARNINGS)) {
             out.writeStringCollection(warnings);
+        }
+        if (out.getTransportVersion().supports(ESQL_DRIVER_NANOS)) {
+            out.writeVLong(driverNanos);
+        }
+        if (out.getTransportVersion().supports(SEARCH_LOAD_REPORT)) {
+            out.writeVLong(searchLoad.loadNanos());
+            out.writeVLong(searchLoad.cpuNanos());
+            out.writeVLong(searchLoad.waitingNanos());
+        }
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)) {
+            out.writeVLong(externalBytesRead);
         }
     }
 
@@ -371,26 +568,36 @@ public record DriverCompletionInfo(
         private long valuesLoaded;
         private long rowsEmitted;
         private long bytesRead;
+        private long externalBytesRead;
         private long readNanos;
+        private long readCpuNanos;
         private long cpuNanos;
+        private long driverNanos;
+        private SearchLoadMetrics searchLoad = SearchLoadMetrics.EMPTY;
         private final List<DriverProfile> driverProfiles = new ArrayList<>();
         private final List<PlanProfile> planProfiles = new ArrayList<>();
         private final Map<String, List<Map<String, Object>>> capturedSourceMetadata = new HashMap<>();
         private boolean partial;
         private final Set<String> warnings = new LinkedHashSet<>();
+        private boolean approximationApplied;
 
         public void accumulate(DriverCompletionInfo info) {
             this.documentsFound += info.documentsFound;
             this.valuesLoaded += info.valuesLoaded;
             this.rowsEmitted += info.rowsEmitted;
             this.bytesRead += info.bytesRead;
+            this.externalBytesRead += info.externalBytesRead;
             this.readNanos += info.readNanos;
+            this.readCpuNanos += info.readCpuNanos;
             this.cpuNanos += info.cpuNanos;
+            this.driverNanos += info.driverNanos;
+            this.searchLoad = searchLoad.merge(info.searchLoad);
             this.driverProfiles.addAll(info.driverProfiles);
             this.planProfiles.addAll(info.planProfiles);
             mergeCapturedSourceMetadata(capturedSourceMetadata, info.capturedSourceMetadata);
             this.partial |= info.partial;
             this.warnings.addAll(info.warnings);
+            this.approximationApplied |= info.approximationApplied;
         }
 
         public DriverCompletionInfo finish() {
@@ -399,12 +606,17 @@ public record DriverCompletionInfo(
                 valuesLoaded,
                 rowsEmitted,
                 bytesRead,
+                externalBytesRead,
                 readNanos,
+                readCpuNanos,
                 cpuNanos,
+                driverNanos,
+                searchLoad,
                 driverProfiles,
                 planProfiles,
                 capturedSourceMetadata.isEmpty() ? Map.of() : new HashMap<>(capturedSourceMetadata),
                 partial,
+                approximationApplied,
                 warnings.isEmpty() ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(warnings))
             );
         }
@@ -415,12 +627,17 @@ public record DriverCompletionInfo(
         private final AtomicLong valuesLoaded = new AtomicLong();
         private final AtomicLong rowsEmitted = new AtomicLong();
         private final AtomicLong bytesRead = new AtomicLong();
+        private final AtomicLong externalBytesRead = new AtomicLong();
         private final AtomicLong readNanos = new AtomicLong();
+        private final AtomicLong readCpuNanos = new AtomicLong();
         private final AtomicLong cpuNanos = new AtomicLong();
+        private final AtomicLong driverNanos = new AtomicLong();
+        private final AtomicReference<SearchLoadMetrics> searchLoad = new AtomicReference<>(SearchLoadMetrics.EMPTY);
         private final List<DriverProfile> collectedProfiles = Collections.synchronizedList(new ArrayList<>());
         private final List<PlanProfile> planProfiles = Collections.synchronizedList(new ArrayList<>());
         private final Map<String, List<Map<String, Object>>> capturedSourceMetadata = new HashMap<>();
         private final AtomicBoolean partial = new AtomicBoolean();
+        private final AtomicBoolean approximationApplied = new AtomicBoolean();
         private final Set<String> warnings = Collections.synchronizedSet(new LinkedHashSet<>());
 
         public void accumulate(DriverCompletionInfo info) {
@@ -428,8 +645,12 @@ public record DriverCompletionInfo(
             this.valuesLoaded.addAndGet(info.valuesLoaded);
             this.rowsEmitted.addAndGet(info.rowsEmitted);
             this.bytesRead.addAndGet(info.bytesRead);
+            this.externalBytesRead.addAndGet(info.externalBytesRead);
             this.readNanos.addAndGet(info.readNanos);
+            this.readCpuNanos.addAndGet(info.readCpuNanos);
             this.cpuNanos.addAndGet(info.cpuNanos);
+            this.driverNanos.addAndGet(info.driverNanos);
+            this.searchLoad.accumulateAndGet(info.searchLoad, SearchLoadMetrics::merge);
             this.collectedProfiles.addAll(info.driverProfiles);
             this.planProfiles.addAll(info.planProfiles);
             synchronized (capturedSourceMetadata) {
@@ -438,15 +659,19 @@ public record DriverCompletionInfo(
             if (info.partial) {
                 this.partial.set(true);
             }
+            if (info.approximationApplied) {
+                this.approximationApplied.set(true);
+            }
             this.warnings.addAll(info.warnings);
         }
 
-        public DriverCompletionInfo finish() {
-            Map<String, List<Map<String, Object>>> snapshot;
-            synchronized (capturedSourceMetadata) {
-                snapshot = capturedSourceMetadata.isEmpty() ? Map.of() : new HashMap<>(capturedSourceMetadata);
-            }
-            Set<String> warningsSnapshot;
+        /** Whether any work accumulated so far was partial. */
+        public boolean partial() {
+            return partial.get();
+        }
+
+        /** A snapshot of the warnings accumulated so far, in the order they were added. */
+        public Set<String> warnings() {
             synchronized (warnings) {
                 /*
                  * Preserve insertion order of the warnings so we get stuff like:
@@ -454,19 +679,32 @@ public record DriverCompletionInfo(
                  *   param a must be positive but was [-1231]
                  *   param b must be a string at least 100 characters but was [candy]
                  */
-                warningsSnapshot = warnings.isEmpty() ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(warnings));
+                return warnings.isEmpty() ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(warnings));
             }
+        }
+
+        public DriverCompletionInfo finish() {
+            Map<String, List<Map<String, Object>>> snapshot;
+            synchronized (capturedSourceMetadata) {
+                snapshot = capturedSourceMetadata.isEmpty() ? Map.of() : new HashMap<>(capturedSourceMetadata);
+            }
+            Set<String> warningsSnapshot = warnings();
             return new DriverCompletionInfo(
                 documentsFound.get(),
                 valuesLoaded.get(),
                 rowsEmitted.get(),
                 bytesRead.get(),
+                externalBytesRead.get(),
                 readNanos.get(),
+                readCpuNanos.get(),
                 cpuNanos.get(),
+                driverNanos.get(),
+                searchLoad.get(),
                 collectedProfiles,
                 planProfiles,
                 snapshot,
                 partial.get(),
+                approximationApplied.get(),
                 warningsSnapshot
             );
         }

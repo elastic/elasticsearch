@@ -16,6 +16,8 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
 import org.elasticsearch.sourcebatch.SliceableColumn;
@@ -76,7 +78,13 @@ public abstract class EscfColumn implements SliceableColumn {
         FixedBitSet validity = windowValidity(col.validity(), 0, docCount);
         return switch (col.kind()) {
             case EscfColumnKind.LONG -> new EscfLongColumn(docCount, validity, col.data());
-            case EscfColumnKind.DOUBLE -> new EscfDoubleColumn(docCount, validity, col.data());
+            case EscfColumnKind.DOUBLE -> new EscfDoubleColumn(
+                docCount,
+                validity,
+                col.data(),
+                col.lexicalForms() == null ? null : (EscfStringColumn) from(col.lexicalForms())
+            );
+            case EscfColumnKind.FLOAT -> new EscfFloatColumn(docCount, validity, col.data());
             case EscfColumnKind.BOOL -> new EscfBoolColumn(docCount, validity, windowBitSet(col.values(), 0, docCount));
             case EscfColumnKind.STRING -> new EscfStringColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
             case EscfColumnKind.BINARY -> new EscfBinaryColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
@@ -121,7 +129,58 @@ public abstract class EscfColumn implements SliceableColumn {
         return isAbsent(row) == false;
     }
 
-    final byte getTypeByte(int row) {
+    /** Returns {@code true} if every document in this column is present (no validity bitset). */
+    public final boolean isDense() {
+        return validity == null;
+    }
+
+    /** Returns {@code true} if at least one document in this column is present. */
+    public final boolean hasPresentDoc() {
+        return docCount > 0 && (validity == null || validity.nextSetBit(0) != DocIdSetIterator.NO_MORE_DOCS);
+    }
+
+    /**
+     * Returns {@code true} if any document in this column carries more than one value. Always
+     * {@code false} for scalar columns; {@link EscfArrayColumn} and {@link EscfUnionColumn} override this. Used by
+     * {@link org.elasticsearch.index.mapper.FieldMapper#mapColumnBatch} to enforce
+     * {@code multi_value=false} before delegating to the field-specific implementation.
+     */
+    public final boolean hasMultiValueDoc() {
+        return hasMultiValueDoc(true);
+    }
+
+    /**
+     * As {@link #hasMultiValueDoc()}, but a {@code null} array element counts as a value only when {@code countNulls} is {@code true}.
+     * An implementation may over-report, since the caller then just falls back to the row path.
+     */
+    public boolean hasMultiValueDoc(boolean countNulls) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if any document in this column is either absent (field missing from the
+     * source document) or holds an explicit JSON {@code null}. Short-circuits on the first absent
+     * doc (via {@link #isDense()}); otherwise scans type bytes for {@link SourceValueType#NULL}.
+     * Used by {@link org.elasticsearch.index.mapper.FieldMapper#mapColumnBatch} to enforce
+     * {@code nullability=false} before delegating to the field-specific implementation.
+     */
+    public final boolean hasNullOrAbsentDoc() {
+        if (isDense() == false) {
+            return true;
+        }
+        for (int d = 0; d < docCount; d++) {
+            if (isNull(d)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the {@link SourceValueType} byte for document {@code row}. Returns
+     * {@link SourceValueType#ABSENT} when the row is out of bounds or absent.
+     */
+    public final byte getTypeByte(int row) {
         if (row < 0 || row >= docCount || isAbsent(row)) {
             return SourceValueType.ABSENT;
         }
@@ -131,51 +190,110 @@ public abstract class EscfColumn implements SliceableColumn {
     /** The {@link SourceValueType} byte for document {@code row}, which is known to be present. */
     abstract byte typeByteForPresent(int row);
 
-    final boolean isNull(int row) {
+    /**
+     * The size in bytes of document {@code row}'s value in this column, as a proxy for the bytes the
+     * value took in the original source: the payload length of a variable-length value, the element
+     * sizes of a columnar array, {@link SourceValueType#elemDataSize} for a fixed-width scalar, and
+     * {@code 0} for an absent, null or boolean value. {@link #addSizesInBytes} sums the same number
+     * for every document in one column sweep, so both must apply exactly the same formula.
+     */
+    public abstract int sizeInBytes(int row);
+
+    /**
+     * Adds {@link #sizeInBytes(int)} of every document to {@code sizes[row]}, in one sweep over this
+     * column. This is the column-major counterpart of summing {@code sizeInBytes(row)} over the columns of
+     * a row: a batch that sizes every row touches each column once instead of once per document, and
+     * each subtype sizes its documents from its offsets or type vector without materializing values.
+     *
+     * @param sizes an array of at least {@link #docCount()} entries; only entries of present documents are changed
+     */
+    public abstract void addSizesInBytes(int[] sizes);
+
+    /**
+     * Adds the size {@code model} charges for every present document's value to {@code sizes[row]}, in one sweep over this
+     * column.
+     */
+    public abstract void addMeteredSizes(long[] sizes, MeteringModel model);
+
+    /** Returns {@code true} if document {@code row} holds an explicit JSON {@code null}. */
+    public final boolean isNull(int row) {
         return getTypeByte(row) == SourceValueType.NULL;
     }
 
     // Typed value getters — default to throwing; subtypes override what they support.
 
-    boolean getBooleanValue(int row) {
+    /** Returns the boolean value at {@code row}. The column kind must be {@link EscfColumnKind#BOOL}. */
+    public boolean getBooleanValue(int row) {
         throw notA("boolean");
     }
 
-    long getLongValue(int row) {
+    /** Returns the long value at {@code row}. The column kind must be {@link EscfColumnKind#LONG}. */
+    public long getLongValue(int row) {
         throw notA("long");
     }
 
-    double getDoubleValue(int row) {
+    /** Returns the double value at {@code row}. The column kind must be {@link EscfColumnKind#DOUBLE}. */
+    public double getDoubleValue(int row) {
         throw notA("double");
     }
 
-    /** Narrows {@link #getLongValue} to an {@code int}, throwing if out of range. */
-    int getIntValue(int row) {
-        long val = getLongValue(row);
-        if (val < Integer.MIN_VALUE || val > Integer.MAX_VALUE) {
-            throw new ArithmeticException("Long value " + val + " does not fit in int");
-        }
-        return (int) val;
+    /**
+     * Narrows {@link #getLongValue} to an {@code int}, throwing if out of range.
+     * Valid for {@link EscfColumnKind#UNION} columns whose row type is {@link org.elasticsearch.sourcebatch.SourceValueType#INT}.
+     */
+    public int getIntValue(int row) {
+        return Math.toIntExact(getLongValue(row));
     }
 
-    /** Narrows {@link #getDoubleValue} to a {@code float}. */
-    float getFloatValue(int row) {
+    /**
+     * Narrows {@link #getDoubleValue} to a {@code float}.
+     * Valid for {@link EscfColumnKind#UNION} columns whose row type is {@link org.elasticsearch.sourcebatch.SourceValueType#FLOAT}.
+     */
+    public float getFloatValue(int row) {
         return (float) getDoubleValue(row);
     }
 
-    Text getStringValue(int row) {
+    /**
+     * Returns the string value at {@code row}. The column kind must be {@link EscfColumnKind#STRING} or
+     * {@link EscfColumnKind#DOUBLE}; a DOUBLE column answers with the value's stored spelling when it has one and
+     * with its canonical {@code Double.toString} rendering otherwise.
+     */
+    public Text getStringValue(int row) {
         throw notA("string");
     }
 
-    BytesRef getBinaryValue(int row) {
+    /** The payload length in bytes of document {@code row}'s value; only a string or binary column has one. */
+    public int getValueLength(int row) {
+        throw notA("variable-length");
+    }
+
+    /** Returns the binary value at {@code row}. The column kind must be {@link EscfColumnKind#BINARY}. */
+    public BytesRef getBinaryValue(int row) {
         throw notA("binary");
     }
 
-    ArrayReader getArrayValue(int row) {
+    /** Returns the array value at {@code row}. The column kind must be {@link EscfColumnKind#ARRAY}. */
+    public ArrayReader getArrayValue(int row) {
         throw notA("array");
     }
 
-    KeyValueReader getKeyValue(int row) {
+    /**
+     * The number elements of the array at {@code row} narrowed to floats, read in bulk, or {@code null} when this column does not
+     * keep that array as a run of numbers, as only an {@link EscfColumnKind#ARRAY} column of a {@code LONG}, {@code DOUBLE} or
+     * {@code FLOAT} element kind does, or when the array does not have exactly {@code length} elements. Callers that get
+     * {@code null} read the array element by element with {@link #getArrayValue}, which can stop at the first element past what
+     * they expect, so an overlong array is never decoded, or allocated for, in full.
+     *
+     * <p>A double element narrows with a cast, as {@code (float) getArrayValue(row).doubleValue()} would: exact for the elements
+     * an encoder parsed as floats, and otherwise rounded a second time (see {@link org.elasticsearch.sourcebatch.FloatNarrowing}).
+     */
+    @Nullable
+    public float[] numericArrayAsFloats(int row, int length) {
+        return null;
+    }
+
+    /** Returns the key-value reader at {@code row}. The column kind must be a key-value type. */
+    public KeyValueReader getKeyValue(int row) {
         throw notA("key-value");
     }
 
@@ -219,7 +337,7 @@ public abstract class EscfColumn implements SliceableColumn {
      * {@code src} is {@code null} (all-present / dense) or when every bit in the window is set (also
      * all-present), preserving the invariant that a {@code null} validity means every document is present.
      */
-    static FixedBitSet windowValidity(FixedBitSet src, int base, int count) {
+    public static FixedBitSet windowValidity(FixedBitSet src, int base, int count) {
         if (src == null) {
             return null;
         }

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
-import org.apache.arrow.memory.BufferAllocator;
 import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.page.DataPage;
@@ -20,15 +19,19 @@ import org.apache.parquet.compression.CompressionCodecFactory.BytesInputCompress
 import org.apache.parquet.compression.CompressionCodecFactory.BytesInputDecompressor;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.ParquetDecodingException;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
-import org.elasticsearch.common.util.BigArrays;
-import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -38,14 +41,12 @@ import static org.hamcrest.Matchers.nullValue;
 public class PrefetchedPageReaderTests extends ESTestCase {
 
     private PlainCompressionCodecFactory codecFactory;
-    private BlockFactory blockFactory;
-    private BufferAllocator allocator;
+    private NoopCircuitBreaker breaker;
 
     @Before
-    public void initCodecAndAllocator() {
+    public void initCodecAndBreaker() {
         codecFactory = new PlainCompressionCodecFactory();
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("test")).build();
-        allocator = blockFactory.arrowAllocator();
+        breaker = NoopCircuitBreaker.INSTANCE;
     }
 
     @After
@@ -65,12 +66,109 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         assertV1RoundTripDecompresses(CompressionCodecName.GZIP);
     }
 
+    public void testReadsMultipleGzipV1PagesOnOneReader() throws IOException {
+        int pages = between(2, 5);
+        BytesInputCompressor compressor = codecFactory.getCompressor(CompressionCodecName.GZIP);
+        byte[][] payloads = new byte[pages][];
+        ArrayList<PrefetchedPageReader.CompressedPage> compressedPages = new ArrayList<>(pages);
+        int totalValues = 0;
+        for (int i = 0; i < pages; i++) {
+            payloads[i] = randomBytesOfLength(between(64, 4096));
+            BytesInput compressed = compressor.compress(BytesInput.from(payloads[i]));
+            DataPageV1 v1 = new DataPageV1(
+                BytesInput.from(compressed.toByteArray()),
+                10,
+                payloads[i].length,
+                intStats(),
+                Encoding.RLE,
+                Encoding.RLE,
+                Encoding.PLAIN
+            );
+            compressedPages.add(new PrefetchedPageReader.CompressedPage(v1, -1L));
+            totalValues += 10;
+        }
+        try (
+            PrefetchedPageReader reader = new PrefetchedPageReader(
+                codecFactory.getDecompressor(CompressionCodecName.GZIP),
+                breaker,
+                compressedPages,
+                null,
+                totalValues
+            )
+        ) {
+            for (int i = 0; i < pages; i++) {
+                DataPageV1 out = (DataPageV1) reader.readPage();
+                assertThat(out, notNullValue());
+                assertThat(out.getBytes().toByteArray(), equalTo(payloads[i]));
+            }
+            assertThat(reader.readPage(), nullValue());
+        }
+    }
+
+    public void testGzipInflateAfterCloseThrowsClosed() throws IOException {
+        byte[] payload = randomBytesOfLength(64);
+        BytesInput compressed = codecFactory.getCompressor(CompressionCodecName.GZIP).compress(BytesInput.from(payload));
+        byte[] gz = compressed.toByteArray();
+        PrefetchedPageReader[] holder = new PrefetchedPageReader[1];
+        InputStream closingStream = new ByteArrayInputStream(gz) {
+            @Override
+            public synchronized int read(byte[] b, int off, int len) {
+                holder[0].close();
+                return super.read(b, off, len);
+            }
+        };
+        BytesInput closing = BytesInput.from(closingStream, gz.length);
+        DataPageV1 v1 = new DataPageV1(closing, 10, payload.length, intStats(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+        PrefetchedPageReader reader = new PrefetchedPageReader(
+            codecFactory.getDecompressor(CompressionCodecName.GZIP),
+            breaker,
+            List.of(new PrefetchedPageReader.CompressedPage(v1, -1L)),
+            null,
+            10
+        );
+        holder[0] = reader;
+        ParquetDecodingException e = expectThrows(ParquetDecodingException.class, reader::readPage);
+        assertThat(e.getMessage(), equalTo("PrefetchedPageReader closed"));
+    }
+
+    public void testGzipDictionaryPageStillDecompresses() throws IOException {
+        byte[] payload = randomBytesOfLength(48);
+        BytesInputCompressor compressor = codecFactory.getCompressor(CompressionCodecName.GZIP);
+        BytesInput compressed = compressor.compress(BytesInput.from(payload));
+        DictionaryPage compressedDict = new DictionaryPage(BytesInput.from(compressed.toByteArray()), payload.length, 4, Encoding.PLAIN);
+        try (
+            PrefetchedPageReader reader = new PrefetchedPageReader(
+                codecFactory.getDecompressor(CompressionCodecName.GZIP),
+                breaker,
+                List.of(),
+                compressedDict,
+                0
+            )
+        ) {
+            DictionaryPage first = reader.readDictionaryPage();
+            DictionaryPage second = reader.readDictionaryPage();
+            assertSame(first, second);
+            assertThat(first.getBytes().toByteArray(), equalTo(payload));
+        }
+    }
+
     public void testReadsV1PageZstd() throws IOException {
         assertV1RoundTripDecompresses(CompressionCodecName.ZSTD);
     }
 
     public void testReadsV1PageLz4Raw() throws IOException {
         assertV1RoundTripDecompresses(CompressionCodecName.LZ4_RAW);
+    }
+
+    public void testDecompressionFailureNamesTheCodec() throws IOException {
+        CompressionCodecName codec = randomFrom(
+            CompressionCodecName.SNAPPY,
+            CompressionCodecName.GZIP,
+            CompressionCodecName.ZSTD,
+            CompressionCodecName.LZ4_RAW
+        );
+        assertV1DecompressFailureNamesCodec(codec);
+        assertV2DecompressFailureNamesCodec(codec);
     }
 
     public void testReadsV2PageUncompressed() throws IOException {
@@ -112,7 +210,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.GZIP), // codec must not be invoked
-                allocator,
+                breaker,
                 List.of(new PrefetchedPageReader.CompressedPage(v2, -1L)),
                 null,
                 8
@@ -156,7 +254,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
             try (
                 PrefetchedPageReader reader = new PrefetchedPageReader(
                     codecFactory.getDecompressor(codec),
-                    allocator,
+                    breaker,
                     List.of(new PrefetchedPageReader.CompressedPage(v2, -1L)),
                     null,
                     10
@@ -177,16 +275,13 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         }
     }
 
-    public void testUncompressedV1PageWithDirectInputSkipsAllocAndCopy() throws IOException {
-        // Regression coverage for elastic/esql-planning#804: when the codec is UNCOMPRESSED and
-        // the page slice is already direct (the prefetched path), decompressV1 must return a view
-        // over the input buffer rather than allocating a fresh direct buffer and memcopying into
-        // it.
+    public void testUncompressedV1PageWithHeapInputSkipsAllocAndCopy() throws IOException {
+        // When the codec is UNCOMPRESSED, decompressV1 must return a view over the input buffer
+        // rather than allocating a fresh buffer and copying.
         byte[] payload = randomBytesOfLength(64);
-        ByteBuffer direct = ByteBuffer.allocateDirect(payload.length);
-        direct.put(payload).flip();
+        ByteBuffer heap = ByteBuffer.wrap(payload);
         DataPageV1 v1 = new DataPageV1(
-            BytesInput.from(direct.duplicate()),
+            BytesInput.from(heap.duplicate()),
             10,
             payload.length,
             intStats(),
@@ -197,7 +292,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(new PrefetchedPageReader.CompressedPage(v1, -1L)),
                 null,
                 10
@@ -211,25 +306,20 @@ public class PrefetchedPageReaderTests extends ESTestCase {
             assertThat(out.getRlEncoding(), equalTo(Encoding.RLE));
             assertThat(out.getDlEncoding(), equalTo(Encoding.RLE));
             ByteBuffer decompressedBuf = out.getBytes().toByteBuffer();
-            assertTrue("Uncompressed V1 page must be backed by a direct buffer", decompressedBuf.isDirect());
+            assertFalse("Uncompressed V1 page aliases the heap I/O buffer", decompressedBuf.isDirect());
             assertThat(out.getBytes().toByteArray(), equalTo(payload));
-            // Mutating the underlying direct buffer must show through the returned BytesInput — i.e.,
-            // the page reader handed back a view rather than a copy of the input. The buffer
-            // duplicate's position/limit are independent of the original, so writing through the
-            // original is safe.
             byte sentinel = (byte) (payload[0] ^ 0xFF);
-            direct.put(0, sentinel);
-            assertEquals("Returned BytesInput must alias the direct input slice, not a copy", sentinel, out.getBytes().toByteArray()[0]);
+            heap.put(0, sentinel);
+            assertEquals("Returned BytesInput must alias the heap input slice, not a copy", sentinel, out.getBytes().toByteArray()[0]);
         }
     }
 
     public void testUncompressedV1PageWithDirectInputRejectsSizeMismatch() {
         byte[] payload = randomBytesOfLength(64);
-        ByteBuffer direct = ByteBuffer.allocateDirect(payload.length);
-        direct.put(payload).flip();
+        ByteBuffer heap = ByteBuffer.wrap(payload);
         int declaredSize = payload.length - 1;
         DataPageV1 v1 = new DataPageV1(
-            BytesInput.from(direct.duplicate()),
+            BytesInput.from(heap.duplicate()),
             10,
             declaredSize,
             intStats(),
@@ -240,7 +330,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(new PrefetchedPageReader.CompressedPage(v1, -1L)),
                 null,
                 10
@@ -251,33 +341,115 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         }
     }
 
-    public void testUncompressedDictionaryPageWithDirectInputSkipsAllocAndCopy() throws IOException {
-        // Same short-circuit, exercised through the dictionary-page path.
+    /**
+     * Production already copied dictionary bytes before constructing the reader, so no caller
+     * depended on aliasing. The reader now owns the defensive copy and later source mutation must
+     * not affect it.
+     */
+    public void testUncompressedDictionaryPageIsDefensivelyCopied() throws IOException {
         byte[] payload = randomBytesOfLength(48);
-        ByteBuffer direct = ByteBuffer.allocateDirect(payload.length);
-        direct.put(payload).flip();
-        DictionaryPage compressedDict = new DictionaryPage(BytesInput.from(direct.duplicate()), payload.length, 4, Encoding.PLAIN);
+        byte original = payload[0];
+        ByteBuffer heap = ByteBuffer.wrap(payload);
+        DictionaryPage compressedDict = new DictionaryPage(BytesInput.from(heap.duplicate()), payload.length, 4, Encoding.PLAIN);
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(),
                 compressedDict,
                 0
             )
         ) {
+            byte sentinel = (byte) (original ^ 0xFF);
+            heap.put(0, sentinel);
             DictionaryPage out = reader.readDictionaryPage();
             assertThat(out, notNullValue());
             ByteBuffer decompressedBuf = out.getBytes().toByteBuffer();
-            assertTrue("Uncompressed dictionary page must be backed by a direct buffer", decompressedBuf.isDirect());
-            byte sentinel = (byte) (payload[0] ^ 0xFF);
-            direct.put(0, sentinel);
-            assertEquals(
-                "Returned BytesInput must alias the direct dictionary input slice, not a copy",
-                sentinel,
-                out.getBytes().toByteArray()[0]
-            );
+            assertFalse("Uncompressed dictionary page copy is heap-backed", decompressedBuf.isDirect());
+            assertEquals("Reader must snapshot dictionary input at construction", original, out.getBytes().toByteArray()[0]);
         }
+    }
+
+    public void testUncompressedDictionaryCopyIsChargedUntilClose() {
+        byte[] payload = randomBytesOfLength(48);
+        DictionaryPage dictionaryPage = new DictionaryPage(BytesInput.from(payload), payload.length, 4, Encoding.PLAIN);
+        LimitedBreaker trackingBreaker = new LimitedBreaker("test", ByteSizeValue.ofKb(1));
+        PrefetchedPageReader reader = new PrefetchedPageReader(
+            codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
+            trackingBreaker,
+            List.of(),
+            dictionaryPage,
+            0
+        );
+        assertEquals(payload.length, trackingBreaker.getUsed());
+        try {
+            assertNotNull(reader.readDictionaryPage());
+            assertEquals(payload.length, trackingBreaker.getUsed());
+        } finally {
+            reader.close();
+        }
+        assertEquals(0L, trackingBreaker.getUsed());
+    }
+
+    public void testDictionaryCopyBreakerRefusalLeavesNoCharge() {
+        byte[] payload = randomBytesOfLength(48);
+        DictionaryPage dictionaryPage = new DictionaryPage(BytesInput.from(payload), payload.length, 4, Encoding.PLAIN);
+        LimitedBreaker trackingBreaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(payload.length - 1L));
+
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> new PrefetchedPageReader(
+                codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
+                trackingBreaker,
+                List.of(),
+                dictionaryPage,
+                0
+            )
+        );
+        assertEquals(0L, trackingBreaker.getUsed());
+    }
+
+    public void testDictionaryCopySourceFailureReleasesCharge() {
+        LimitedBreaker trackingBreaker = new LimitedBreaker("test", ByteSizeValue.ofKb(1));
+        BytesInput failing = BytesInput.from(new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("injected copy failure");
+            }
+        }, 10);
+        DictionaryPage dictionaryPage = new DictionaryPage(failing, 10, 4, Encoding.PLAIN);
+
+        ParquetDecodingException exception = expectThrows(
+            ParquetDecodingException.class,
+            () -> new PrefetchedPageReader(
+                codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
+                trackingBreaker,
+                List.of(),
+                dictionaryPage,
+                0
+            )
+        );
+        assertThat(exception.getMessage(), equalTo("Could not copy compressed dictionary page"));
+        assertEquals(0L, trackingBreaker.getUsed());
+    }
+
+    public void testDictionaryCopyLengthMismatchReleasesCharge() {
+        LimitedBreaker trackingBreaker = new LimitedBreaker("test", ByteSizeValue.ofKb(1));
+        BytesInput mismatched = BytesInput.from(new ByteArrayInputStream(new byte[9]), 10);
+        DictionaryPage dictionaryPage = new DictionaryPage(mismatched, 10, 4, Encoding.PLAIN);
+
+        ParquetDecodingException exception = expectThrows(
+            ParquetDecodingException.class,
+            () -> new PrefetchedPageReader(
+                codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
+                trackingBreaker,
+                List.of(),
+                dictionaryPage,
+                0
+            )
+        );
+        assertThat(exception.getMessage(), equalTo("Could not copy compressed dictionary page"));
+        assertEquals(0L, trackingBreaker.getUsed());
     }
 
     public void testReadDictionaryPageDecompressesLazilyAndCaches() throws IOException {
@@ -288,7 +460,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.SNAPPY),
-                allocator,
+                breaker,
                 List.of(),
                 compressedDict,
                 0
@@ -303,11 +475,46 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         }
     }
 
+    public void testReadDictionaryPageRejectsReaderClosedBeforeRead() {
+        byte[] payload = randomBytesOfLength(48);
+        DictionaryPage dictionaryPage = new DictionaryPage(BytesInput.from(payload), payload.length, 4, Encoding.PLAIN);
+        PrefetchedPageReader reader = new PrefetchedPageReader(
+            codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
+            breaker,
+            List.of(),
+            dictionaryPage,
+            0
+        );
+        reader.close();
+
+        ParquetDecodingException exception = expectThrows(ParquetDecodingException.class, reader::readDictionaryPage);
+        assertThat(exception.getMessage(), equalTo("PrefetchedPageReader closed"));
+    }
+
+    public void testReadDictionaryPageRejectsReaderClosedAfterCaching() throws IOException {
+        byte[] payload = randomBytesOfLength(48);
+        BytesInputCompressor compressor = codecFactory.getCompressor(CompressionCodecName.SNAPPY);
+        BytesInput compressed = compressor.compress(BytesInput.from(payload));
+        DictionaryPage dictionaryPage = new DictionaryPage(BytesInput.from(compressed.toByteArray()), payload.length, 4, Encoding.PLAIN);
+        PrefetchedPageReader reader = new PrefetchedPageReader(
+            codecFactory.getDecompressor(CompressionCodecName.SNAPPY),
+            breaker,
+            List.of(),
+            dictionaryPage,
+            0
+        );
+        assertNotNull(reader.readDictionaryPage());
+        reader.close();
+
+        ParquetDecodingException exception = expectThrows(ParquetDecodingException.class, reader::readDictionaryPage);
+        assertThat(exception.getMessage(), equalTo("PrefetchedPageReader closed"));
+    }
+
     public void testReadDictionaryPageReturnsNullWhenAbsent() {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(),
                 null,
                 0
@@ -317,11 +524,25 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         }
     }
 
+    public void testReadDictionaryPageRejectsClosedReaderWhenAbsent() {
+        PrefetchedPageReader reader = new PrefetchedPageReader(
+            codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
+            breaker,
+            List.of(),
+            null,
+            0
+        );
+        reader.close();
+
+        ParquetDecodingException exception = expectThrows(ParquetDecodingException.class, reader::readDictionaryPage);
+        assertThat(exception.getMessage(), equalTo("PrefetchedPageReader closed"));
+    }
+
     public void testReadPageReturnsNullWhenQueueEmpty() {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(),
                 null,
                 0
@@ -335,7 +556,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(),
                 null,
                 12345L
@@ -363,7 +584,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 codecFactory.getDecompressor(CompressionCodecName.UNCOMPRESSED),
-                allocator,
+                breaker,
                 List.of(new PrefetchedPageReader.CompressedPage(v1, 42L)),
                 null,
                 5
@@ -376,6 +597,76 @@ public class PrefetchedPageReaderTests extends ESTestCase {
             assertThat(out.getValueCount(), equalTo(5));
             assertThat(out.getBytes().toByteArray(), equalTo(payload));
         }
+    }
+
+    private void assertV1DecompressFailureNamesCodec(CompressionCodecName codec) throws IOException {
+        byte[] payload = randomBytesOfLength(64);
+        byte[] compressed = scramble(codecFactory.getCompressor(codec).compress(BytesInput.from(payload)).toByteArray());
+        DataPageV1 v1 = new DataPageV1(
+            BytesInput.from(compressed),
+            10,
+            payload.length,
+            intStats(),
+            Encoding.RLE,
+            Encoding.RLE,
+            Encoding.PLAIN
+        );
+        try (
+            PrefetchedPageReader reader = new PrefetchedPageReader(
+                codecFactory.getDecompressor(codec),
+                breaker,
+                List.of(new PrefetchedPageReader.CompressedPage(v1, -1L)),
+                null,
+                10,
+                ParquetDecodeBudget.NOOP,
+                codec
+            )
+        ) {
+            ParquetDecodingException e = expectThrows(ParquetDecodingException.class, reader::readPage);
+            assertThat(e.getMessage(), equalTo("Could not decompress V1 data page (codec " + codec + ")"));
+        }
+    }
+
+    private void assertV2DecompressFailureNamesCodec(CompressionCodecName codec) throws IOException {
+        byte[] rl = new byte[] { 1, 2, 3, 4 };
+        byte[] dl = new byte[] { 5, 6 };
+        byte[] data = randomBytesOfLength(64);
+        byte[] compressedData = scramble(codecFactory.getCompressor(codec).compress(BytesInput.from(data)).toByteArray());
+        DataPageV2 v2 = new DataPageV2(
+            8,
+            1,
+            10,
+            BytesInput.from(rl),
+            BytesInput.from(dl),
+            Encoding.PLAIN,
+            BytesInput.from(compressedData),
+            rl.length + dl.length + data.length,
+            intStats(),
+            true
+        );
+        try (
+            PrefetchedPageReader reader = new PrefetchedPageReader(
+                codecFactory.getDecompressor(codec),
+                breaker,
+                List.of(new PrefetchedPageReader.CompressedPage(v2, -1L)),
+                null,
+                10,
+                ParquetDecodeBudget.NOOP,
+                codec
+            )
+        ) {
+            ParquetDecodingException e = expectThrows(ParquetDecodingException.class, reader::readPage);
+            assertThat(e.getMessage(), equalTo("Could not decompress V2 data page (codec " + codec + ")"));
+        }
+    }
+
+    private static byte[] scramble(byte[] compressed) {
+        assertTrue("compressed page too small to scramble", compressed.length > 0);
+        byte[] damaged = compressed.clone();
+        for (int i = 0; i < damaged.length; i++) {
+            damaged[i] ^= 0x5A;
+        }
+        return damaged;
     }
 
     private void assertV1RoundTripDecompresses(CompressionCodecName codec) throws IOException {
@@ -395,7 +686,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 decompressor,
-                allocator,
+                breaker,
                 List.of(new PrefetchedPageReader.CompressedPage(v1, -1L)),
                 null,
                 10
@@ -411,7 +702,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
             assertThat(outV1.getDlEncoding(), equalTo(Encoding.RLE));
             assertThat(outV1.getBytes().toByteArray(), equalTo(payload));
             ByteBuffer decompressedBuf = outV1.getBytes().toByteBuffer();
-            assertTrue("decompressed V1 page must be backed by a direct buffer to avoid G1GC pinning", decompressedBuf.isDirect());
+            assertFalse("round-trip decompressed V1 bytes are heap-backed", decompressedBuf.isDirect());
             assertNull(reader.readPage());
         }
     }
@@ -439,7 +730,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
         try (
             PrefetchedPageReader reader = new PrefetchedPageReader(
                 decompressor,
-                allocator,
+                breaker,
                 List.of(new PrefetchedPageReader.CompressedPage(v2, -1L)),
                 null,
                 10
@@ -457,7 +748,7 @@ public class PrefetchedPageReaderTests extends ESTestCase {
             assertThat(outV2.getDefinitionLevels().toByteArray(), equalTo(dl));
             assertThat(outV2.getData().toByteArray(), equalTo(data));
             ByteBuffer decompressedBuf = outV2.getData().toByteBuffer();
-            assertTrue("decompressed V2 data must be backed by a direct buffer to avoid G1GC pinning", decompressedBuf.isDirect());
+            assertFalse("round-trip decompressed V2 data is heap-backed", decompressedBuf.isDirect());
             assertNull(reader.readPage());
         }
     }

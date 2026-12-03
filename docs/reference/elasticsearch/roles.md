@@ -26,6 +26,14 @@ If the built-in roles do not address your use case, then you can create addition
 
 ## Available roles [available-roles]
 
+$$$built-in-roles-alertzero$$$ `alertzero_alert_triage`, `alertzero_attack_discovery`, `alertzero_endpoint_analysis`, `alertzero_rule_coverage`, `alertzero_rule_tuning`, `alertzero_threat_hunt` {applies_to}`stack: ga 9.6`
+:   Grants the privileges required by the service accounts of AlertZero workers in {{kib}}, in all {{kib}} spaces.
+
+    ::::{note}
+    These roles are intended only for the service accounts that {{kib}} creates for AlertZero workers. These roles should not be assigned to users, as the granted permissions may change between releases.
+    ::::
+
+
 $$$built-in-roles-apm-system$$$ `apm_system`
 :   Grants access necessary for the APM system user to send system-level data (such as monitoring) to {{es}}.
 
@@ -49,6 +57,7 @@ $$$built-in-roles-editor$$$ `editor`
     * This role provides read access to any index that is not prefixed with a dot.
     * This role automatically grants full access to new {{kib}} features as soon as they are released.
     * Some {{kib}} features may also require creation or write access to data indices. {{ml-cap}} {{dfanalytics-jobs}} is an example. For such features those privileges must be defined in a separate role.
+    * This role doesn't grant access to remote indices when the connection to the remote cluster uses API key based authentication. To read remote data, assign an additional role with `remote_indices` privileges on the local cluster. Refer to [Migrate from certificate to API key authentication](docs-content://deploy-manage/remote-clusters/remote-clusters-migrate.md#remote-clusters-migration-reconnect).
 
     ::::
 
@@ -161,6 +170,7 @@ $$$built-in-roles-viewer$$$ `viewer`
     ::::{note}
     * This role provides read access to any index that is not prefixed with a dot.
     * This role automatically grants read-only access to new {{kib}} features as soon as they are available.
+    * This role doesn't grant access to remote indices when the connection to the remote cluster uses API key based authentication. To read remote data, assign an additional role with `remote_indices` privileges on the local cluster. Refer to [Migrate from certificate to API key authentication](docs-content://deploy-manage/remote-clusters/remote-clusters-migrate.md#remote-clusters-migration-reconnect).
 
     ::::
 

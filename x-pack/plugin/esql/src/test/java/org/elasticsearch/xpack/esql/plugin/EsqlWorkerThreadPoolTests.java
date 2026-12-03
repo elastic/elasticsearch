@@ -9,18 +9,31 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.plugin.EsqlPlugin.ESQL_WORKER_THREAD_POOL_NAME;
 import static org.elasticsearch.xpack.esql.plugin.EsqlPlugin.ESQL_WORKER_THREAD_POOL_SIZE;
 import static org.elasticsearch.xpack.esql.plugin.EsqlPlugin.EXTERNAL_IO_THREAD_POOL_NAME;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class EsqlWorkerThreadPoolTests extends ESTestCase {
 
@@ -47,7 +60,7 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
             .filter(s -> s.getKey().equals("thread_pool." + EXTERNAL_IO_THREAD_POOL_NAME + ".max"))
             .findFirst()
             .orElseThrow(() -> new AssertionError("esql_external_io max setting not registered"));
-        // The pool max tracks the single external-concurrency knob (defaults to the CPU-scaled value).
+        // The pool max tracks the single external-concurrency knob (defaults to the heap- and CPU-scaled value).
         assertEquals(ExternalSourceSettings.externalIoThreads(settings), maxSetting.getDefault(Settings.EMPTY));
     }
 
@@ -64,7 +77,8 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
             .filter(s -> s.getKey().equals("thread_pool." + EXTERNAL_IO_THREAD_POOL_NAME + ".max"))
             .findFirst()
             .orElseThrow(() -> new AssertionError("esql_external_io max setting not registered"));
-        assertEquals(37, maxSetting.getDefault(settings));
+        // The raw override is 37; the pool max follows the memory-capped effective concurrency.
+        assertEquals(ExternalSourceSettings.externalIoThreads(settings), maxSetting.getDefault(settings));
     }
 
     public void testCustomThreadPoolSize() {
@@ -128,6 +142,44 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
         }
     }
 
+    public void testEsqlWorkerTracksOngoingTasks() throws Exception {
+        EsqlPlugin plugin = new EsqlPlugin();
+        var builders = plugin.getExecutorBuilders(Settings.EMPTY);
+        var workerBuilder = builders.get(0);
+
+        var threadPool = new TestThreadPool(getTestName(), workerBuilder);
+        try {
+            assertThat(
+                "esql_worker must be a TaskExecutionTimeTrackingEsThreadPoolExecutor so the search-load sampler can read it",
+                threadPool.executor(ESQL_WORKER_THREAD_POOL_NAME),
+                instanceOf(TaskExecutionTimeTrackingEsThreadPoolExecutor.class)
+            );
+            var executor = (TaskExecutionTimeTrackingEsThreadPoolExecutor) threadPool.executor(ESQL_WORKER_THREAD_POOL_NAME);
+
+            // While there are no running tasks the ongoing map must be empty.
+            assertThat("no tasks running yet", executor.getOngoingTasks().size(), equalTo(0));
+
+            var started = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            executor.execute(() -> {
+                started.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            started.await();
+            // The task is running but has not completed, so it must appear in ongoing tasks.
+            assertThat("in-flight driver must be visible as an ongoing task", executor.getOngoingTasks().size(), greaterThan(0));
+
+            release.countDown();
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
     public void testGetExecutorBuildersUsesFormula() {
         // verify the builder registered for the esql_worker pool defaults to the formula result
         EsqlPlugin plugin = new EsqlPlugin();
@@ -145,5 +197,108 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
             .orElseThrow(() -> new AssertionError("queue_size setting not registered"));
 
         assertEquals(expectedQueueSize, queueSizeSetting.getDefault(Settings.EMPTY));
+    }
+
+    public void testExternalIoPoolTracksExecutionTime() throws Exception {
+        EsqlPlugin plugin = new EsqlPlugin();
+        var builders = plugin.getExecutorBuilders(Settings.EMPTY);
+        var threadPool = new TestThreadPool(getTestName(), builders.get(0), builders.get(1));
+        try {
+            assertThat(threadPool.executor(EXTERNAL_IO_THREAD_POOL_NAME), instanceOf(TaskExecutionTimeTrackingEsThreadPoolExecutor.class));
+            var io = (TaskExecutionTimeTrackingEsThreadPoolExecutor) threadPool.executor(EXTERNAL_IO_THREAD_POOL_NAME);
+            io.execute(() -> spinNanos(25_000));
+            assertBusy(() -> assertThat(io.getCompletedTaskCount(), equalTo(1L)));
+            assertThat("no target, so the pool attributes nothing", io.getAttributedTaskExecutionTime(), equalTo(0L));
+
+            AtomicLong charged = new AtomicLong();
+            Executor charging = TaskLoadAttribution.charging(io, (nanos, cpuNanos, finishNanos) -> charged.addAndGet(nanos));
+            charging.execute(() -> spinNanos(25_000));
+            assertBusy(() -> {
+                assertThat(charged.get(), greaterThan(0L));
+                assertThat(io.getAttributedTaskExecutionTime(), greaterThan(0L));
+            });
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * {@code executeProducer} submits an {@link AbstractRunnable} with {@code isForceExecution=true}.
+     * Wrapping the executor (never the task) must keep the force flag and still call {@code onRejection}.
+     */
+    public void testChargingPreservesForceExecutionAndOnRejection() throws Exception {
+        EsqlPlugin plugin = new EsqlPlugin();
+        var builders = plugin.getExecutorBuilders(Settings.EMPTY);
+        var threadPool = new TestThreadPool(getTestName(), builders.get(0), builders.get(1));
+        try {
+            var worker = threadPool.executor(ESQL_WORKER_THREAD_POOL_NAME);
+            AtomicBoolean forceSeen = new AtomicBoolean();
+            Executor inspectThenRun = command -> {
+                assertThat(command, instanceOf(AbstractRunnable.class));
+                forceSeen.set(((AbstractRunnable) command).isForceExecution());
+                worker.execute(command);
+            };
+            AtomicBoolean ran = new AtomicBoolean();
+            AbstractRunnable forceTask = new AbstractRunnable() {
+                @Override
+                public boolean isForceExecution() {
+                    return true;
+                }
+
+                @Override
+                protected void doRun() {
+                    ran.set(true);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    fail(e.toString());
+                }
+            };
+            TaskLoadAttribution.charging(inspectThenRun, (nanos, cpuNanos, finishNanos) -> {}).execute(forceTask);
+            assertBusy(() -> assertTrue(ran.get()));
+            assertTrue("charging wrapper must keep isForceExecution", forceSeen.get());
+
+            AtomicBoolean rejected = new AtomicBoolean();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            Executor rejecting = command -> {
+                assertThat(command, instanceOf(AbstractRunnable.class));
+                assertTrue(((AbstractRunnable) command).isForceExecution());
+                ((AbstractRunnable) command).onRejection(new EsRejectedExecutionException("full", false));
+            };
+            AbstractRunnable rejectedTask = new AbstractRunnable() {
+                @Override
+                public boolean isForceExecution() {
+                    return true;
+                }
+
+                @Override
+                protected void doRun() {
+                    fail("must not run when rejected");
+                }
+
+                @Override
+                public void onRejection(Exception e) {
+                    rejected.set(true);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    failure.set(e);
+                }
+            };
+            TaskLoadAttribution.charging(rejecting, (nanos, cpuNanos, finishNanos) -> {}).execute(rejectedTask);
+            assertTrue("rejection must call onRejection, not onFailure", rejected.get());
+            assertNull(failure.get());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    private static void spinNanos(long nanos) {
+        long start = System.nanoTime();
+        while (System.nanoTime() - start < nanos) {
+            Thread.onSpinWait();
+        }
     }
 }

@@ -62,6 +62,8 @@ public class ToLongSurrogate extends EsqlScalarFunction
 
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(ToLongSurrogate.class)
         .binary(ToLongSurrogate::new)
+        // Reject doubles at the exactly representable 2^63 boundary instead of saturating to Long.MAX_VALUE.
+        .capabilities("fix_double_to_long_overflow")
         .name("to_long");
 
     @FunctionInfo(
@@ -238,7 +240,14 @@ public class ToLongSurrogate extends EsqlScalarFunction
 
     @Override
     public Set<DataType> supportedTypes() {
-        return ToLong.EVALUATORS.keySet();
+        // With a base only strings can be converted, see resolveType.
+        return base == null ? ToLong.EVALUATORS.keySet() : Set.of(DataType.KEYWORD, DataType.TEXT);
+    }
+
+    @Override
+    public boolean isNoop() {
+        // A base is not an input of a conversion from long, it's an error, so dropping it silently is wrong.
+        return base == null && ConvertFunction.super.isNoop();
     }
 
 }

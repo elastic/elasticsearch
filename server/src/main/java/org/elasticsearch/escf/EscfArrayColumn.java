@@ -15,6 +15,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
+import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceValueType;
 
@@ -48,6 +49,19 @@ final class EscfArrayColumn extends EscfColumn {
         return EscfColumnKind.ARRAY;
     }
 
+    /** Ignores {@code countNulls}; over-reporting only sends the batch to the row path. */
+    @Override
+    public boolean hasMultiValueDoc(boolean countNulls) {
+        final int[] offs = rowOffsets.ints;
+        final int base = rowOffsets.offset;
+        for (int d = 0; d < docCount; d++) {
+            if (offs[base + d + 1] - offs[base + d] > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Returns the element (child) column kind, so callers can decide whether the array values are
      * directly usable as byte-strings (kind == {@link EscfColumnKind#STRING}) without iterating.
@@ -63,16 +77,130 @@ final class EscfArrayColumn extends EscfColumn {
     }
 
     @Override
-    ArrayReader getArrayValue(int row) {
+    public ArrayReader getArrayValue(int row) {
         int elemFrom = intAt(rowOffsets, row);
         int elemTo = intAt(rowOffsets, row + 1);
         return new ColumnarArrayReader(child, elemFrom, elemTo);
     }
 
+    @Override
+    public float[] numericArrayAsFloats(int row, int length) {
+        int elemFrom = intAt(rowOffsets, row);
+        if (intAt(rowOffsets, row + 1) - elemFrom != length) {
+            return null;
+        }
+        if (child instanceof EscfFloatColumn floats) {
+            float[] values = new float[length];
+            floats.readFloats(elemFrom, values);
+            return values;
+        }
+        if (child instanceof AbstractFixed64Column numbers) {
+            float[] values = new float[length];
+            numbers.readFloats(elemFrom, values);
+            return values;
+        }
+        return null;
+    }
+
+    @Override
+    public int sizeInBytes(int row) {
+        return isAbsent(row) ? 0 : elementsSizeInBytes(child.kind(), intAt(rowOffsets, row), intAt(rowOffsets, row + 1));
+    }
+
+    @Override
+    public void addSizesInBytes(int[] sizes) {
+        final byte childKind = child.kind();
+        final int[] offs = rowOffsets.ints;
+        final int base = rowOffsets.offset;
+        if (validity == null) {
+            for (int d = 0; d < docCount; d++) {
+                sizes[d] += elementsSizeInBytes(childKind, offs[base + d], offs[base + d + 1]);
+            }
+            return;
+        }
+        PresentDocIterator present = presentDocs();
+        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+            sizes[d] += elementsSizeInBytes(childKind, offs[base + d], offs[base + d + 1]);
+        }
+    }
+
+    @Override
+    public void addMeteredSizes(long[] sizes, MeteringModel model) {
+        final byte childKind = child.kind();
+        final int[] offs = rowOffsets.ints;
+        final int base = rowOffsets.offset;
+        if (validity == null) {
+            for (int d = 0; d < docCount; d++) {
+                sizes[d] += meteredElements(childKind, offs[base + d], offs[base + d + 1], model);
+            }
+            return;
+        }
+        PresentDocIterator present = presentDocs();
+        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+            sizes[d] += meteredElements(childKind, offs[base + d], offs[base + d + 1], model);
+        }
+    }
+
     /**
-     * Returns an element-granular {@link LongTupleCursor} over this array column's long element
-     * values. The child column must be an {@link EscfLongColumn}; throws
+     * The size {@code model} meters the child elements in {@code [elemFrom, elemTo)}: a string or binary child per element
+     * from its offsets, as a model need not be additive over elements, a fixed-64 child from the element count.
+     * Any other kind is promoted to {@link EscfColumnKind#UNION} in {@link EscfColumnBuilder#addArray}.
+     */
+    private long meteredElements(byte childKind, int elemFrom, int elemTo, MeteringModel model) {
+        return switch (childKind) {
+            case EscfColumnKind.STRING, EscfColumnKind.BINARY -> {
+                final AbstractVarColumn values = (AbstractVarColumn) child;
+                final boolean binary = childKind == EscfColumnKind.BINARY;
+                long size = 0;
+                for (int e = elemFrom; e < elemTo; e++) {
+                    size += binary ? model.binaryBytes(values.valueLength(e)) : model.stringBytes(values.valueLength(e));
+                }
+                yield size;
+            }
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * model.numberBytes();
+            // Any other kind is promoted to a union
+            default -> throw new IllegalStateException("unexpected array child kind [" + EscfColumnKind.name(childKind) + "]");
+        };
+    }
+
+    /**
+     * The size of the child elements in {@code [elemFrom, elemTo)}: a string element counts its UTF-8
+     * bytes and any other element {@link SourceValueType#elemDataSize} of its type (floored at 0, so a
+     * binary element counts 0 bytes, as it is not a fixed-width element type). The child is a dense
+     * column of one kind, so {@code childKind} settles the per-element size for the whole range: a string
+     * child is sized from its cumulative offsets and a fixed-64 child from the element count, without a
+     * per-element type lookup. Other child kinds, which the encoder does not produce, fall back to
+     * walking the elements.
+     */
+    private int elementsSizeInBytes(byte childKind, int elemFrom, int elemTo) {
+        return switch (childKind) {
+            case EscfColumnKind.STRING -> ((AbstractVarColumn) child).valueLength(elemFrom, elemTo);
+            // A FLOAT child counts 8 bytes per element as well, as these elements did when they were stored as DOUBLEs, so
+            // that the size does not depend on how the batch stores them.
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * Long.BYTES;
+            case EscfColumnKind.BINARY -> 0;
+            default -> {
+                int size = 0;
+                ArrayReader array = new ColumnarArrayReader(child, elemFrom, elemTo);
+                while (array.next()) {
+                    byte type = array.type();
+                    size += type == SourceValueType.STRING
+                        ? array.textValue().bytes().length()
+                        : Math.max(SourceValueType.elemDataSize(type), 0);
+                }
+                yield size;
+            }
+        };
+    }
+
+    /**
+     * Returns an element-granular {@link LongTupleCursor} over this array column's fixed-64 element
+     * values. The child column must be an {@link AbstractFixed64Column} (LONG or DOUBLE); throws
      * {@link UnsupportedOperationException} otherwise.
+     *
+     * <p>As with {@link AbstractFixed64Column#longCursor()}, the yielded {@code longValue()} is the
+     * <em>raw 64-bit stored word</em>: the long value for a {@link EscfLongColumn} child, and
+     * {@code Double.doubleToRawLongBits(d)} for a {@link EscfDoubleColumn} child.
      *
      * <p>For multi-valued rows the same row-id is returned once per element. Empty rows (zero-width
      * offset range) and absent rows (no elements) are skipped automatically.
@@ -81,13 +209,15 @@ final class EscfArrayColumn extends EscfColumn {
     // arrays. Add that when needed.
     @Override
     public LongTupleCursor longCursor() {
-        if (!(child instanceof EscfLongColumn longChild)) {
-            throw new UnsupportedOperationException("longCursor() requires a long child column, got: " + EscfColumnKind.name(child.kind()));
+        if (!(child instanceof AbstractFixed64Column fixedChild)) {
+            throw new UnsupportedOperationException(
+                "longCursor() requires a fixed-64 child column, got: " + EscfColumnKind.name(child.kind())
+            );
         }
         final int numRows = docCount;
         final int[] offs = rowOffsets.ints;
         final int base = rowOffsets.offset;
-        final AbstractFixed64Column.DenseLongValuesCursor values = longChild.longValuesCursor();
+        final AbstractFixed64Column.DenseLongValuesCursor values = fixedChild.longValuesCursor();
         final int startElem = offs[base];
         if (numRows > 0 && startElem > 0) {
             values.skip(startElem); // this window starts mid-child because sliceInternal keeps the child unsliced

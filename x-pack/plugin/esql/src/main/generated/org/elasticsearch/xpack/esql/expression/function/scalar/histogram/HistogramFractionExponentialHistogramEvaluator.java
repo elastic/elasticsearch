@@ -71,14 +71,15 @@ public final class HistogramFractionExponentialHistogramEvaluator implements Exp
 
   public DoubleBlock eval(int positionCount, ExponentialHistogramBlock histogramBlock,
       DoubleRangeBlock bucketBlock) {
-    try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount)) {
+    try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       ExponentialHistogramScratch histogramScratch = new ExponentialHistogramScratch();
       DoubleRangeBlockBuilder.DoubleRange bucketScratch = new DoubleRangeBlockBuilder.DoubleRange();
       position: for (int p = 0; p < positionCount; p++) {
+        if (histogramBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
+        }
         switch (histogramBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:
@@ -86,10 +87,11 @@ public final class HistogramFractionExponentialHistogramEvaluator implements Exp
               result.appendNull();
               continue position;
         }
+        if (bucketBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
+        }
         switch (bucketBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:

@@ -16,10 +16,11 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Predicates;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.action.RestActions;
+import org.elasticsearch.search.crossproject.ProjectRoutingRequestInfo;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterService;
@@ -41,6 +42,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
@@ -69,10 +71,17 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public static final ParseField TOOK = new ParseField("took");
     public static final ParseField IS_PARTIAL_FIELD = new ParseField("is_partial");
 
+    /**
+     * Request-breaker label for coordinator memory reserved while planning an external data source.
+     * Admit and release must share it so the held-memory gauge balances.
+     */
+    public static final String EXTERNAL_PLANNING_LABEL = "esql-external-planning";
+
     private static final TransportVersion ESQL_QUERY_PLANNING_DURATION = TransportVersion.fromName("esql_query_planning_duration");
     public static final TransportVersion EXECUTION_METADATA_VERSION = TransportVersion.fromName("esql_execution_metadata");
     public static final TransportVersion EXECUTION_CLUSTER_NAME_VERSION = TransportVersion.fromName("esql_cluster_name");
     public static final TransportVersion EXECUTION_PROFILE_FORMAT_VERSION = TransportVersion.fromName("esql_profile_format");
+    public static final TransportVersion EXECUTION_DROP_SKIP_UNAVAILABLE_VERSION = TransportVersion.fromName("esql_drop_skip_unavailable");
 
     public enum IncludeExecutionMetadata {
         ALWAYS,
@@ -90,6 +99,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public final ConcurrentMap<String, Cluster> clusterInfo;
     // Is the clusterInfo map initialization in progress? If so, we should not try to serialize it.
     private transient volatile boolean clusterInfoInitializing;
+    private transient volatile Map<String, Cluster.Status> planningClusterStatuses;
+    private final transient Set<String> clustersReturningEvents = ConcurrentHashMap.newKeySet();
     // Are we doing subplans? No need to serialize this because it is only relevant for the coordinator node.
     private transient boolean inSubplan = false;
     // Is the current subplan a subquery-join (IN-subquery) subplan? Used to distinguish from INLINE STATS subplans.
@@ -100,6 +111,19 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private volatile boolean isPartial; // Does this request have partial results?
     private transient volatile boolean isStopped; // Have we received stop command?
     /**
+     * Set once coordinator compute has started ({@code ComputeService.runCompute}). STOP that arrives
+     * earlier may still skip dispatch; STOP after this bit is set must cut live work rather than
+     * replace a later {@code execute()} (INLINE STATS, subplans) with an empty result.
+     */
+    private transient volatile boolean computeStarted;
+    /**
+     * Sticky "a stop hook cut live work" bit. {@link #addStopHook} can fire a hook immediately when
+     * {@link #isStopped} is already true; that call consumes the hook's one-shot transition, so a
+     * later {@link #runStopHooks()} would otherwise see only {@code false} and leave {@code is_partial}
+     * unset on a coordinator-only plan.
+     */
+    private transient volatile boolean stopCutLiveWork;
+    /**
      * Hooks that {@code TransportEsqlAsyncStopAction} fires to interrupt query execution for plans that have no
      * exchange-sink path back to the coordinator. Each hook should return {@code true} only when it actually
      * cut a live unit of work (e.g. transitioned a {@link org.elasticsearch.compute.operator.Driver} from
@@ -109,6 +133,34 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * concurrently with late registrations.
      */
     private final transient List<BooleanSupplier> stopHooks = new CopyOnWriteArrayList<>();
+
+    // Project routing telemetry — coordinator-only, not serialized
+    private transient ProjectRoutingRequestInfo projectRoutingInfo;
+    /**
+     * Request-breaker reservation for external-datasource planning. Coordinator-only, like the other transient
+     * fields on this class: {@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does
+     * not read it. {@code PlanExecutor.esql} closes it once, when the session completes.
+     */
+    private transient ExternalPlanningReservation externalPlanning;
+    private transient boolean hasLinkedProjects;
+    /**
+     * Whether the analyzed plan contained an external relation. Runtime-only coordinator state: it is not serialized
+     * ({@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does not read it). Gates query
+     * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
+     */
+    private transient volatile boolean externalSource;
+    // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
+    private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
+    // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
+    // the first one is added, which is never for most queries.
+    private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
+    /**
+     * The index expression each source pattern contributed to a cluster, one entry per pattern. {@link Cluster#getIndexExpression()}
+     * joins them with commas for display, which loses where one pattern ends and the next starts. Exclusions only apply within
+     * their own pattern, so checking whether a cluster was asked for a concrete index needs them apart. Coordinator-only, not
+     * serialized.
+     */
+    private final transient Map<String, List<String>> indexExpressionsByCluster = new ConcurrentHashMap<>();
 
     private final EsqlQueryProfile queryProfile;
 
@@ -143,7 +195,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             this.includeExecutionMetadata = in.readBoolean() ? IncludeExecutionMetadata.CCS_ONLY : IncludeExecutionMetadata.NEVER;
         }
         this.isPartial = in.readBoolean();
-        this.skipOnFailurePredicate = Predicates.always();
+        this.skipOnFailurePredicate = clusterAlias -> {
+            throw new UnsupportedOperationException("shouldSkipOnFailure(String clusterAlias) must be used on coordinator only");
+        };
         this.queryProfile = in.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)
             ? EsqlQueryProfile.readFrom(in)
             : new EsqlQueryProfile();
@@ -181,6 +235,21 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return includeExecutionMetadata;
     }
 
+    /** Stores routing metadata captured from the first field-caps round. */
+    public void setProjectRoutingInfo(@Nullable ProjectRoutingRequestInfo info, boolean hasLinkedProjects) {
+        this.projectRoutingInfo = info;
+        this.hasLinkedProjects = hasLinkedProjects;
+    }
+
+    @Nullable
+    public ProjectRoutingRequestInfo getProjectRoutingInfo() {
+        return projectRoutingInfo;
+    }
+
+    public boolean isHasLinkedProjects() {
+        return hasLinkedProjects;
+    }
+
     /**
      * Call when ES|QL execution is complete in order to set the overall took time for an ES|QL query.
      */
@@ -194,6 +263,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return queryProfile.total().timeTook();
     }
 
+    /**
+     * The {@link #overallTook()} of a query that has ended, or the time since it started for one that has not reached
+     * {@link #markEndQuery()}, such as a query that failed during planning. Used where a duration is needed on every outcome.
+     */
+    public TimeValue tookOrElapsed() {
+        TimeValue took = overallTook();
+        return took != null ? took : queryProfile.total().timeSinceStarted();
+    }
+
     public Set<String> clusterAliases() {
         return clusterInfo.keySet();
     }
@@ -203,6 +281,82 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     }
 
     /**
+     * Installs the query's external-planning reservation. One query, one reservation, set from
+     * {@code PlanExecutor.esql} before the session starts. Not serialized.
+     */
+    public void externalPlanning(ExternalPlanningReservation reservation) {
+        this.externalPlanning = reservation;
+    }
+
+    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. Not serialized. */
+    public void markExternalSource() {
+        this.externalSource = true;
+    }
+
+    /** @return whether the analyzed plan contained an external relation, whether or not anything was scanned */
+    public boolean externalSource() {
+        return externalSource;
+    }
+
+    /** Records a dataset the query resolved, and its data source. */
+    public void addDataset(String dataset, String dataSource) {
+        dataSourceByDataset.put(dataset, dataSource);
+    }
+
+    /** @return the datasets the query resolved */
+    public Set<String> datasets() {
+        return Set.copyOf(dataSourceByDataset.keySet());
+    }
+
+    /** @return the data sources of the datasets the query resolved */
+    public Set<String> dataSources() {
+        return Set.copyOf(dataSourceByDataset.values());
+    }
+
+    /**
+     * Adds what a compute that failed did before it failed. A failure carries no {@link DriverCompletionInfo}, so this is where the
+     * work of a query that failed or was cancelled is kept, to be reported with it. Each compute that fails adds its own work
+     * once. Only the counters are kept. Not serialized.
+     */
+    public void addFailedWork(DriverCompletionInfo work) {
+        DriverCompletionInfo counters = new DriverCompletionInfo(
+            work.documentsFound(),
+            work.valuesLoaded(),
+            work.rowsEmitted(),
+            work.bytesRead(),
+            work.externalBytesRead(),
+            work.readNanos(),
+            work.readCpuNanos(),
+            work.cpuNanos(),
+            work.driverNanos(),
+            work.searchLoad(),
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
+        failedWork.updateAndGet(accumulator -> accumulator == null ? new DriverCompletionInfo.AtomicAccumulator() : accumulator)
+            .accumulate(counters);
+    }
+
+    /** @return the work added by {@link #addFailedWork}, which is nothing for a query that did not fail */
+    public DriverCompletionInfo failedWork() {
+        DriverCompletionInfo.AtomicAccumulator accumulator = failedWork.get();
+        return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
+    }
+
+    /** @return the reservation installed for this query, or {@code null} when planning has nothing to charge */
+    @Nullable
+    public ExternalPlanningReservation externalPlanning() {
+        return externalPlanning;
+    }
+
+    /**
+     * Checks if a failure from a remote cluster should be skipped.
+     * Must be used on coordinator only.
+     *
      * @param clusterAlias to check if we should skip this cluster on failure
      * @return whether it's OK to skip the cluster on failure.
      * @throws NoSuchRemoteClusterException if clusterAlias is unknown to this node's RemoteClusterService
@@ -230,8 +384,41 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             || (isPartial && clusterInfo.values().stream().anyMatch(c -> c.getFailures().isEmpty() == false));
     }
 
+    /**
+     * Forgets every cluster and the index expressions registered for them, so the clusters can be registered again from scratch.
+     */
+    public void clearClusters() {
+        clusterInfo.clear();
+        indexExpressionsByCluster.clear();
+    }
+
     public Cluster getCluster(String clusterAlias) {
         return clusterInfo.get(clusterAlias);
+    }
+
+    public void capturePlanningClusterStatuses(Map<String, Cluster.Status> statuses) {
+        planningClusterStatuses = Map.copyOf(statuses);
+    }
+
+    public void clearClustersReturningEvents() {
+        clustersReturningEvents.clear();
+    }
+
+    public boolean hasPlanningClusterStatuses() {
+        return planningClusterStatuses != null;
+    }
+
+    public Cluster.Status planningClusterStatus(String clusterAlias) {
+        Map<String, Cluster.Status> snapshot = planningClusterStatuses;
+        return snapshot == null ? null : snapshot.get(clusterAlias);
+    }
+
+    public void noteClusterReturnedEvents(String clusterAlias) {
+        clustersReturningEvents.add(clusterAlias);
+    }
+
+    public boolean clusterReturnedEvents(String clusterAlias) {
+        return clustersReturningEvents.contains(clusterAlias);
     }
 
     public Map<String, Cluster> getClusters() {
@@ -242,6 +429,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * This creates an initial Cluster object with indexExpression and skipUnavailable.
      */
     public void initCluster(String clusterAlias, String localCusterName, String indexExpression) {
+        if (Strings.isNullOrBlank(indexExpression) == false) {
+            indexExpressionsByCluster.computeIfAbsent(clusterAlias, k -> new CopyOnWriteArrayList<>()).add(indexExpression);
+        }
         swapCluster(clusterAlias, (ca, previous) -> {
             var expr = indexExpression;
             if (previous != null) {
@@ -250,8 +440,21 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
                     : previous.getIndexExpression() + "," + indexExpression;
             }
             var displayClusterAlias = Objects.equals(clusterAlias, RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) ? localCusterName : null;
-            return new Cluster(clusterAlias, displayClusterAlias, expr, shouldSkipOnFailure(clusterAlias));
+            return new Cluster(clusterAlias, displayClusterAlias, expr);
         });
+    }
+
+    /**
+     * The index expressions registered for the cluster through {@link #initCluster}, one per source pattern, or the cluster's
+     * joined {@link Cluster#getIndexExpression()} when none were registered on this instance (for example after deserialization).
+     */
+    public List<String> getIndexExpressions(String clusterAlias) {
+        List<String> expressions = indexExpressionsByCluster.get(clusterAlias);
+        if (expressions != null) {
+            return List.copyOf(expressions);
+        }
+        Cluster cluster = clusterInfo.get(clusterAlias);
+        return cluster == null || Strings.isNullOrBlank(cluster.getIndexExpression()) ? List.of() : List.of(cluster.getIndexExpression());
     }
 
     /**
@@ -276,8 +479,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public Cluster swapCluster(String clusterAlias, BiFunction<String, Cluster, Cluster> remappingFunction) {
         return clusterInfo.compute(clusterAlias, (unused, oldCluster) -> {
             final Cluster newCluster = remappingFunction.apply(clusterAlias, oldCluster);
-            if (newCluster != null && isPartial == false) {
-                isPartial = newCluster.isPartial();
+            if (newCluster != null && newCluster.isPartial()) {
+                isPartial = true;
             }
             return newCluster;
         });
@@ -381,12 +584,35 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     }
 
     /**
+     * Records that coordinator compute has started for this query. Sticky; later STOP must cut
+     * live work instead of skipping a subsequent {@code execute()} with an empty result.
+     */
+    public void markComputeStarted() {
+        computeStarted = true;
+    }
+
+    public boolean hasComputeStarted() {
+        return computeStarted;
+    }
+
+    /**
      * Registers a hook that {@link #runStopHooks()} fires when the user requests async STOP for this query.
      * The hook should return {@code true} only on the transition from running to finishing — see
      * {@link #stopHooks} for the rationale.
+     * <p>
+     * If {@link #markAsStopped()} has already run, the hook is invoked immediately. STOP is a one-shot
+     * broadcast of the hooks registered at that moment; a driver that starts afterwards would otherwise
+     * never learn the query was stopped. A {@code true} from that immediate call is sticky on
+     * {@link #runStopHooks()} so STOP still observes the cut if it races after this registration.
      */
     public void addStopHook(BooleanSupplier hook) {
         stopHooks.add(hook);
+        if (isStopped && hook.getAsBoolean()) {
+            stopCutLiveWork = true;
+            // STOP may already have sampled {@link #runStopHooks()}; is_partial is sticky so the
+            // cut is still visible on the response.
+            markPartial();
+        }
     }
 
     /**
@@ -415,11 +641,16 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * loudly.
      */
     public boolean runStopHooks() {
-        boolean anyCut = false;
+        boolean anyCut = stopCutLiveWork;
         for (BooleanSupplier hook : stopHooks) {
             anyCut |= hook.getAsBoolean();
         }
-        return anyCut;
+        if (anyCut) {
+            stopCutLiveWork = true;
+        }
+        // Re-read after the loop: a concurrent {@link #addStopHook} can consume a one-shot
+        // transition and set the sticky bit after the snapshot above.
+        return anyCut || stopCutLiveWork;
     }
 
     public void clusterInfoInitializing(boolean clusterInfoInitializing) {
@@ -461,7 +692,6 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         @Nullable
         private final String displayClusterAlias;
         private final String indexExpression; // original index expression from the user for this cluster
-        private final boolean skipUnavailable;
         private final Cluster.Status status;
         private final Integer totalShards;
         private final Integer successfulShards;
@@ -492,22 +722,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
          * @param clusterAlias clusterAlias as defined in the remote cluster settings or RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY
          *                     for the local cluster
          * @param indexExpression the original (not resolved/concrete) indices expression provided for this cluster.
-         * @param skipUnavailable whether this Cluster is marked as skip_unavailable in remote cluster settings
          */
-        public Cluster(String clusterAlias, String displayClusterAlias, String indexExpression, boolean skipUnavailable) {
-            this(
-                clusterAlias,
-                displayClusterAlias,
-                indexExpression,
-                skipUnavailable,
-                Cluster.Status.RUNNING,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null
-            );
+        public Cluster(String clusterAlias, String displayClusterAlias, String indexExpression) {
+            this(clusterAlias, displayClusterAlias, indexExpression, Cluster.Status.RUNNING, null, null, null, null, null, null);
         }
 
         /**
@@ -515,14 +732,12 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
          * @param clusterAlias clusterAlias as defined in the remote cluster settings or RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY
          *                     for the local cluster
          * @param indexExpression the original (not resolved/concrete) indices expression provided for this cluster.
-         * @param skipUnavailable whether cluster is marked as skip_unavailable in remote cluster settings
          * @param status current status of the search on this Cluster
          */
         public Cluster(
             String clusterAlias,
             String displayClusterAlias,
             String indexExpression,
-            boolean skipUnavailable,
             Cluster.Status status,
             Integer totalShards,
             Integer successfulShards,
@@ -537,7 +752,6 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             this.clusterAlias = clusterAlias;
             this.displayClusterAlias = displayClusterAlias;
             this.indexExpression = indexExpression;
-            this.skipUnavailable = skipUnavailable;
             this.status = status;
             this.totalShards = totalShards;
             this.successfulShards = successfulShards;
@@ -557,7 +771,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             this.skippedShards = in.readOptionalInt();
             this.failedShards = in.readOptionalInt();
             this.took = in.readOptionalTimeValue();
-            this.skipUnavailable = in.readBoolean();
+            if (in.getTransportVersion().supports(EXECUTION_DROP_SKIP_UNAVAILABLE_VERSION) == false) {
+                in.readBoolean();
+            }
             this.failures = Collections.unmodifiableList(in.readCollectionAsList(ShardSearchFailure::readShardSearchFailure));
         }
 
@@ -574,7 +790,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             out.writeOptionalInt(skippedShards);
             out.writeOptionalInt(failedShards);
             out.writeOptionalTimeValue(took);
-            out.writeBoolean(skipUnavailable);
+            if (out.getTransportVersion().supports(EXECUTION_DROP_SKIP_UNAVAILABLE_VERSION) == false) {
+                out.writeBoolean(false);
+            }
             out.writeCollection(failures);
         }
 
@@ -611,7 +829,6 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
                     original.getClusterAlias(),
                     original.getDisplayClusterAlias(),
                     original.getIndexExpression(),
-                    original.isSkipUnavailable(),
                     status != null ? status : original.getStatus(),
                     totalShards != null ? totalShards : original.getTotalShards(),
                     successfulShards != null ? successfulShards : original.getSuccessfulShards(),
@@ -725,10 +942,6 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
                 .collect(joining(","));
         }
 
-        public boolean isSkipUnavailable() {
-            return skipUnavailable;
-        }
-
         public Cluster.Status getStatus() {
             return status;
         }
@@ -812,10 +1025,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
                 + took
                 + ", indexExpression='"
                 + indexExpression
-                + '\''
-                + ", skipUnavailable="
-                + skipUnavailable
-                + '}';
+                + "'}";
         }
     }
 }

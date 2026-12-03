@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.runner;
 
+import org.gradle.tooling.BuildException;
 import org.gradle.tooling.BuildLauncher;
 import org.gradle.tooling.CancellationTokenSource;
 import org.gradle.tooling.GradleConnectionException;
@@ -89,6 +90,7 @@ public class GradleRunner {
         canceller.install();
 
         TaskTracker tracker = new TaskTracker(canceller);
+        ProblemsTracker problemsTracker = new ProblemsTracker();
 
         GradleConnector connector = GradleConnector.newConnector().forProjectDirectory(projectDir);
         if (gradleHome != null) {
@@ -104,10 +106,25 @@ public class GradleRunner {
                 .setStandardOutput(System.out)
                 .setStandardError(System.err)
                 .withCancellationToken(tokenSource.token())
-                .addProgressListener(tracker, OperationType.TASK, OperationType.TEST);
+                .addProgressListener(tracker, OperationType.TASK, OperationType.TEST)
+                .addProgressListener(problemsTracker, OperationType.PROBLEMS);
 
             launcher.run();
+        } catch (BuildException e) {
+            // The build itself failed; Gradle already reported the failure on the build output.
+            exitCode = EXIT_BUILD_FAILURE;
         } catch (GradleConnectionException e) {
+            // The build could not be run at all, e.g. because of an argument the Tooling API does not
+            // support (such as --no-daemon) or because the daemon died. Gradle prints nothing in this case,
+            // so we print the root cause.
+            System.err.println("Gradle runner failed: " + e.getMessage());
+            Throwable rootCause = e;
+            while (rootCause.getCause() != null) {
+                rootCause = rootCause.getCause();
+            }
+            if (rootCause != e) {
+                System.err.println("Caused by: " + rootCause);
+            }
             exitCode = EXIT_BUILD_FAILURE;
         } catch (Exception e) {
             System.err.println("Gradle runner failed: " + e.getMessage());
@@ -122,6 +139,7 @@ public class GradleRunner {
         }
 
         writeStatusReport(tracker, projectDir);
+        writeProblemsReport(problemsTracker, projectDir);
 
         if (GcpPreemptionWatchdog.isPreempted()) {
             int preemptionExitCode = getPreemptionExitCode();
@@ -145,6 +163,16 @@ public class GradleRunner {
             report.writeTo(reportFile);
         } catch (Exception e) {
             System.err.println("Failed to write task status report: " + e.getMessage());
+        }
+    }
+
+    private static void writeProblemsReport(ProblemsTracker tracker, File projectDir) {
+        try {
+            File reportFile = new File(projectDir, "build/problems-status.json");
+            ProblemsReport report = tracker.buildReport();
+            report.writeTo(reportFile);
+        } catch (Exception e) {
+            System.err.println("Failed to write problems status report: " + e.getMessage());
         }
     }
 

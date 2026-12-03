@@ -10,15 +10,27 @@
 package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.recycler.Recycler;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 /**
  * Unit tests for {@link EscfColumnBuilder}, covering both {@link CollisionPolicy}s: the
@@ -69,6 +81,231 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumn col = EscfColumn.from(data);
         assertEquals("alpha", col.getStringValue(0).string());
         assertEquals("gamma", col.getStringValue(1).string());
+    }
+
+    public void testUtf8ValueStringKind() {
+        EscfColumnBuilder b = builder();
+        b.addUtf8String(utf8Value("alpha"));
+        b.addAbsent();
+        b.addUtf8String(utf8Value(""));
+        b.addUtf8String(utf8Value("gamma"));
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.STRING, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals("alpha", col.getStringValue(0).string());
+        assertTrue(col.isAbsent(1));
+        assertEquals("", col.getStringValue(2).string());
+        assertEquals("gamma", col.getStringValue(3).string());
+    }
+
+    /** Enough strings to fill several stream pages, so that some of them do not fit in the page they start in. */
+    public void testUtf8ValueStringsAcrossPages() {
+        EscfColumnBuilder b = builder();
+        List<String> expected = new ArrayList<>();
+        int totalBytes = 0;
+        while (totalBytes < 5 * PageCacheRecycler.BYTE_PAGE_SIZE) {
+            String value = randomRealisticUnicodeOfLengthBetween(0, 3000);
+            expected.add(value);
+            totalBytes += value.getBytes(StandardCharsets.UTF_8).length;
+            b.addUtf8String(utf8Value(value));
+        }
+        EscfColumnData data = b.finish(expected.size());
+        assertEquals(EscfColumnKind.STRING, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals("row " + i, expected.get(i), col.getStringValue(i).string());
+        }
+    }
+
+    /**
+     * A value larger than a page always goes through the scratch buffer. Written as raw bytes, the same value leaves the
+     * same pages and offsets but no scratch buffer, so the difference in memory is the scratch buffer alone.
+     */
+    public void testRamBytesUsedCountsStringScratch() {
+        String value = randomAlphaOfLength(2 * PageCacheRecycler.BYTE_PAGE_SIZE);
+        try (EscfColumnBuilder viaScratch = builder(); EscfColumnBuilder direct = builder()) {
+            viaScratch.addUtf8String(utf8Value(value));
+            direct.addString(utf8(value));
+            assertThat(viaScratch.ramBytesUsed() - direct.ramBytesUsed(), greaterThanOrEqualTo((long) value.length()));
+        }
+    }
+
+    public void testUtf8ValuePromotesToUnion() {
+        EscfColumnBuilder b = builder();
+        b.addLong(7);
+        b.addUtf8String(utf8Value("text"));
+        b.addDouble(2.5);
+        b.addUtf8String(utf8Value("more"));
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(7L, col.getLongValue(0));
+        assertEquals(SourceValueType.STRING, col.getTypeByte(1));
+        assertEquals("text", col.getStringValue(1).string());
+        assertEquals(2.5, col.getDoubleValue(2), 0.0);
+        assertEquals(SourceValueType.STRING, col.getTypeByte(3));
+        assertEquals("more", col.getStringValue(3).string());
+    }
+
+    /** A string row discarded with {@link EscfColumnBuilder#discardRow} leaves the column as if it had never been written. */
+    public void testDiscardRowUndoesUtf8String() {
+        assertDiscardRowUndoes(EscfColumnBuilderTests::randomUtf8StringRow, () -> randomRowWriter(0));
+    }
+
+    /** A string array row discarded with {@link EscfColumnBuilder#discardRow} leaves the column as if it had never been written. */
+    public void testDiscardRowUndoesUtf8StringArray() {
+        assertDiscardRowUndoes(EscfColumnBuilderTests::randomUtf8StringArrayRow, () -> randomRowWriter(0));
+    }
+
+    public void testDiscardRowUndoesLong() {
+        assertDiscardRowUndoes(() -> randomRowWriter(0), EscfColumnBuilderTests::randomUtf8StringRow);
+    }
+
+    /** Some doubles carry a spelling, so a discarded row may extend the spellings sidecar, or be the one that creates it. */
+    public void testDiscardRowUndoesDouble() {
+        assertDiscardRowUndoes(EscfColumnBuilderTests::randomDoubleRow, EscfColumnBuilderTests::randomUtf8StringRow);
+    }
+
+    /** Only a {@code true} sets a bit, so each value gets its own run. */
+    public void testDiscardRowUndoesBoolean() {
+        for (boolean value : new boolean[] { true, false }) {
+            assertDiscardRowUndoes(() -> (b, row) -> b.addBoolean(value), () -> randomRowWriter(0));
+        }
+    }
+
+    public void testDiscardRowUndoesLongArray() {
+        assertDiscardRowUndoes(() -> randomRowWriter(4), EscfColumnBuilderTests::randomUtf8StringRow);
+    }
+
+    /**
+     * A double column without spellings gets its spellings sidecar from the first spelled value; discarding that row leaves no
+     * sidecar behind, whether or not a later row creates one again.
+     */
+    public void testDiscardRowUndoesSpelledDoubleThatCreatesSpellings() {
+        for (boolean laterSpelling : new boolean[] { false, true }) {
+            try (EscfColumnBuilder expected = builder(); EscfColumnBuilder actual = builder()) {
+                int rows = between(1, 20);
+                for (int r = 0; r < rows; r++) {
+                    double value = randomDouble();
+                    expected.addDouble(value);
+                    actual.addDouble(value);
+                }
+                actual.addDouble(1.5, utf8("1.50"));
+                actual.discardRow(rows);
+                XContentString.UTF8Bytes spelling = laterSpelling ? utf8("2.50") : null;
+                expected.addDouble(2.5, spelling);
+                actual.addDouble(2.5, spelling);
+                assertSameColumnData("later spelling " + laterSpelling, expected.finish(rows + 1), actual.finish(rows + 1));
+            }
+        }
+    }
+
+    /** Before its first value a column only counts its absent rows. */
+    public void testDiscardRowUndoesAbsentRowOfColumnWithoutValues() {
+        try (EscfColumnBuilder expected = builder(); EscfColumnBuilder actual = builder()) {
+            int rows = between(0, 20);
+            expected.addAbsents(rows);
+            actual.addAbsents(rows);
+            actual.addAbsent();
+            actual.discardRow(rows);
+            RowWriter value = randomFrom(randomRowWriter(0), randomUtf8StringRow());
+            value.write(expected, rows);
+            value.write(actual, rows);
+            assertSameColumnData("discarded absent row " + rows, expected.finish(rows + 1), actual.finish(rows + 1));
+        }
+    }
+
+    /**
+     * Writes the same rows to two builders, except for one row that only {@code actual} gets and then discards, and checks
+     * that both finish identically. Runs for a column of the kind of {@code valueRows} and for a union (a row from
+     * {@code otherKindRows} first), so that the discarded write never changes the kind, each with a value and with an absent
+     * row as the discarded row. The row after the discarded one is absent, so that anything the discard leaves behind shows.
+     */
+    private static void assertDiscardRowUndoes(Supplier<RowWriter> valueRows, Supplier<RowWriter> otherKindRows) {
+        for (boolean union : new boolean[] { false, true }) {
+            for (boolean discardValue : new boolean[] { true, false }) {
+                Supplier<RowWriter> otherRows = () -> switch (between(0, 2)) {
+                    case 0 -> (b, row) -> b.addAbsent();
+                    case 1 -> union ? otherKindRows.get() : valueRows.get();
+                    default -> valueRows.get();
+                };
+                List<RowWriter> before = new ArrayList<>();
+                if (union) {
+                    before.add(otherKindRows.get());
+                }
+                before.add(valueRows.get());
+                for (int i = between(0, 20); i > 0; i--) {
+                    before.add(otherRows.get());
+                }
+                RowWriter discarded = discardValue ? valueRows.get() : (b, row) -> b.addAbsent();
+                List<RowWriter> after = new ArrayList<>();
+                after.add((b, row) -> b.addAbsent());
+                for (int i = between(0, 20); i > 0; i--) {
+                    after.add(otherRows.get());
+                }
+                try (EscfColumnBuilder expected = builder(); EscfColumnBuilder actual = builder()) {
+                    int rows = 0;
+                    for (RowWriter writer : before) {
+                        writer.write(expected, rows);
+                        writer.write(actual, rows);
+                        rows++;
+                    }
+                    discarded.write(actual, rows);
+                    actual.discardRow(rows);
+                    for (RowWriter writer : after) {
+                        writer.write(expected, rows);
+                        writer.write(actual, rows);
+                        rows++;
+                    }
+                    String description = (union ? "union, " : "") + (discardValue ? "discarded value at " : "discarded absent at ") + before
+                        .size();
+                    assertSameColumnData(description, expected.finish(rows), actual.finish(rows));
+                }
+            }
+        }
+    }
+
+    private static RowWriter randomDoubleRow() {
+        double value = randomDouble();
+        // A spelling the canonical rendering does not produce, as the encoder stores one.
+        XContentString.UTF8Bytes spelling = randomBoolean() ? utf8(Double.toString(value) + "0") : null;
+        return (b, row) -> b.addDouble(value, spelling);
+    }
+
+    /** Sometimes long enough to cross stream pages. */
+    private static String randomPageCrossingString() {
+        return randomRealisticUnicodeOfLengthBetween(0, rarely() ? 3 * PageCacheRecycler.BYTE_PAGE_SIZE : 50);
+    }
+
+    private static RowWriter randomUtf8StringRow() {
+        String value = randomPageCrossingString();
+        return (b, row) -> b.addUtf8String(utf8Value(value));
+    }
+
+    private static RowWriter randomUtf8StringArrayRow() {
+        String[] values = new String[between(1, 5)];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = randomPageCrossingString();
+        }
+        return (b, row) -> {
+            Utf8Value[] elements = new Utf8Value[values.length];
+            for (int i = 0; i < values.length; i++) {
+                elements[i] = utf8Value(values[i]);
+            }
+            b.addUtf8StringArray(elements);
+        };
+    }
+
+    public void testUtf8ValueMergesIntoStringArrayColumn() {
+        EscfColumnBuilder b = mergeBuilder();
+        b.setString(0, bytesRef("x"));
+        b.setString(0, bytesRef("y")); // second element for doc 0 → ARRAY
+        b.addUtf8String(utf8Value("z"));
+        EscfColumnData data = b.finish(2);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(2, elemCount(data, 0));
+        assertEquals(1, elemCount(data, 1));
+        assertEquals("z", readArrayElem(data, 1, 0));
     }
 
     public void testBoolKind() {
@@ -124,6 +361,34 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(col.isAbsent(0));
         assertTrue(col.isAbsent(1));
         assertEquals(SourceValueType.ABSENT, col.getTypeByte(0));
+        assertFalse(col.hasPresentDoc());
+    }
+
+    public void testHasPresentDoc() {
+        EscfColumnBuilder dense = builder();
+        dense.addBoolean(true);
+        dense.addBoolean(false);
+        assertTrue(EscfColumn.from(dense.finish(2)).hasPresentDoc());
+
+        int docCount = between(2, 200);
+        int presentDoc = between(0, docCount - 1);
+        EscfColumnBuilder sparse = builder();
+        for (int doc = 0; doc < docCount; doc++) {
+            if (doc == presentDoc) {
+                sparse.addLong(doc);
+            } else {
+                sparse.addAbsent();
+            }
+        }
+        EscfColumn sparseColumn = EscfColumn.from(sparse.finish(docCount));
+        assertFalse(sparseColumn.isDense());
+        assertTrue(sparseColumn.hasPresentDoc());
+        // a window that does not contain the present document
+        if (presentDoc > 0) {
+            assertFalse(sparseColumn.sliceInternal(0, presentDoc).hasPresentDoc());
+        }
+
+        assertFalse(EscfColumn.from(builder().finish(0)).hasPresentDoc());
     }
 
     public void testDenseColumnKeepsNullValidity() {
@@ -706,7 +971,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(3); // all absent
         assertEquals(3, data.docCount());
         assertTrue(EscfColumn.from(data).isAbsent(0));
-        b.discard();
+        // finish() moved ownership into `data`, so closing the builder afterwards must be a no-op.
+        b.close();
+        assertEquals(3, data.docCount());
+        assertTrue(EscfColumn.from(data).isAbsent(0));
     }
 
     /**
@@ -821,7 +1089,55 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(List.of(1L, 2L, 3L), unionArrayLongs(col, 1));
     }
 
-    // ── Helpers ──
+    // A double's stored spelling (#163555) lives in the dense DOUBLE column's sidecar. Part 1 keeps it only there:
+    // a column that is promoted to a union drops its spellings, pinned below until part 2 carries them in union rows.
+
+    public void testPromotionToUnionDropsTheSpelling() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addDouble(1.9, utf8("1.90"));
+        b.addDouble(2.5);
+        b.addAbsent();
+        b.addString(utf8("x"));
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        assertNull("a union has no spellings sidecar", data.lexicalForms());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(0));
+        assertEquals(1.9, col.getDoubleValue(0), 0.0);
+        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
+        assertEquals(2.5, col.getDoubleValue(1), 0.0);
+        assertTrue(col.isAbsent(2));
+        assertEquals("x", col.getStringValue(3).string());
+    }
+
+    public void testDoubleColumnWithSpellingStaysDouble() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addAbsent();
+        b.addDouble(2.5);
+        b.addDouble(1.9, utf8("1.90"));
+        b.addAbsent();
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.DOUBLE, data.kind());
+        assertNotNull(data.lexicalForms());
+        EscfColumn col = EscfColumn.from(data);
+        assertTrue(col.isAbsent(0));
+        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
+        assertEquals("2.5", col.getStringValue(1).string());
+        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(2));
+        assertEquals("1.90", col.getStringValue(2).string());
+        assertEquals(1.9, col.getDoubleValue(2), 0.0);
+        assertTrue(col.isAbsent(3));
+    }
+
+    public void testRawFixed64CarriesTheSpelling() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.setRawFixed64(0, EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(1.9), bytesRef("1.90"));
+        b.setRawFixed64(1, EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(2.5), null);
+        EscfColumn col = EscfColumn.from(b.finish(2));
+        assertEquals(EscfColumnKind.DOUBLE, col.kind());
+        assertEquals("1.90", col.getStringValue(0).string());
+        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
+    }
 
     private static List<Long> unionArrayLongs(EscfColumn col, int row) {
         ArrayReader r = col.getArrayValue(row);
@@ -832,7 +1148,694 @@ public class EscfColumnBuilderTests extends ESTestCase {
         return out;
     }
 
+    public void testRepeatLastRowKeepsSpellings() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addDouble(1.9, utf8("1.90"));
+        b.repeatLastRow(2);
+        b.addDouble(2.5);
+        b.repeatLastRow(1);
+        EscfColumnData data = b.finish(5);
+        assertEquals(EscfColumnKind.DOUBLE, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        for (int r = 0; r < 3; r++) {
+            assertEquals("row " + r, "1.90", col.getStringValue(r).string());
+            assertEquals("row " + r, 1.9, col.getDoubleValue(r), 0.0);
+        }
+        for (int r = 3; r < 5; r++) {
+            assertEquals("row " + r, "2.5", col.getStringValue(r).string());
+            assertEquals("row " + r, 2.5, col.getDoubleValue(r), 0.0);
+        }
+    }
+
+    public void testRepeatLastRowLong() {
+        EscfColumnBuilder b = builder();
+        b.addLong(7);
+        b.addLong(42);
+        b.repeatLastRow(98);
+        EscfColumnData data = b.finish(100);
+        assertEquals(EscfColumnKind.LONG, data.kind());
+        assertNull("repeating a present row keeps the column dense", data.validity());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(7L, col.getLongValue(0));
+        for (int r = 1; r < 100; r++) {
+            assertEquals("row " + r, 42L, col.getLongValue(r));
+        }
+    }
+
+    public void testRepeatLastRowStringAfterAbsent() {
+        EscfColumnBuilder b = builder();
+        b.addAbsent();
+        b.addString(utf8("alpha"));
+        b.repeatLastRow(3);
+        EscfColumnData data = b.finish(5);
+        assertEquals(EscfColumnKind.STRING, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertTrue(col.isAbsent(0));
+        for (int r = 1; r < 5; r++) {
+            assertFalse("row " + r, col.isAbsent(r));
+            assertEquals("row " + r, "alpha", col.getStringValue(r).string());
+        }
+    }
+
+    public void testRepeatLastRowBool() {
+        EscfColumnBuilder b = builder();
+        b.addBoolean(false);
+        b.addBoolean(true);
+        b.repeatLastRow(2);
+        b.addBoolean(false);
+        b.repeatLastRow(2);
+        EscfColumnData data = b.finish(8);
+        assertEquals(EscfColumnKind.BOOL, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        boolean[] expected = { false, true, true, true, false, false, false, false };
+        for (int r = 0; r < expected.length; r++) {
+            assertEquals("row " + r, expected[r], col.getBooleanValue(r));
+        }
+    }
+
+    /**
+     * A bool column only grows its value bitset up to the last {@code true}, so a long tail of {@code false} can
+     * leave the bitset shorter than the column. Repeating such a row must not read past its end.
+     */
+    public void testRepeatLastRowBoolFalseTail() {
+        EscfColumnBuilder b = builder();
+        b.addBoolean(true);
+        for (int r = 1; r < 100; r++) {
+            b.addBoolean(false);
+        }
+        b.repeatLastRow(50);
+        EscfColumnData data = b.finish(150);
+        EscfColumn col = EscfColumn.from(data);
+        assertTrue(col.getBooleanValue(0));
+        for (int r = 1; r < 150; r++) {
+            assertFalse("row " + r, col.getBooleanValue(r));
+        }
+    }
+
+    public void testRepeatLastRowArray() {
+        EscfColumnBuilder b = builder();
+        b.beginArray(0);
+        b.appendString(utf8("a"));
+        b.appendString(utf8("bb"));
+        b.endArray();
+        b.repeatLastRow(2);
+        b.beginArray(3); // the repeat must have advanced the row cursor past the copies
+        b.appendString(utf8("ccc"));
+        b.endArray();
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.STRING, data.child().kind());
+        for (int r = 0; r < 3; r++) {
+            assertEquals("row " + r, 2, elemCount(data, r));
+            assertEquals("row " + r, "a", readArrayElem(data, r, 0));
+            assertEquals("row " + r, "bb", readArrayElem(data, r, 1));
+        }
+        assertEquals(1, elemCount(data, 3));
+        assertEquals("ccc", readArrayElem(data, 3, 0));
+    }
+
+    public void testRepeatLastRowUnion() {
+        EscfColumnBuilder b = builder();
+        b.addLong(1);
+        b.addNull(); // promotes to union
+        b.repeatLastRow(2);
+        b.addString(utf8("tail"));
+        b.repeatLastRow(1);
+        EscfColumnData data = b.finish(6);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(SourceValueType.LONG, col.getTypeByte(0));
+        assertEquals(1L, col.getLongValue(0));
+        for (int r = 1; r < 4; r++) {
+            assertEquals("row " + r, SourceValueType.NULL, col.getTypeByte(r));
+        }
+        for (int r = 4; r < 6; r++) {
+            assertEquals("row " + r, SourceValueType.STRING, col.getTypeByte(r));
+            assertEquals("row " + r, "tail", col.getStringValue(r).string());
+        }
+    }
+
+    /** A repeat whose copies span several recycler pages exercises the page-crossing self-copy. */
+    public void testRepeatLastRowAcrossPages() {
+        String value = randomAlphaOfLength(3000);
+        EscfColumnBuilder b = builder();
+        b.addString(utf8(value));
+        b.repeatLastRow(49); // 150 kB of payload, far beyond a single 16 kB page
+        EscfColumnData data = b.finish(50);
+        EscfColumn col = EscfColumn.from(data);
+        for (int r = 0; r < 50; r++) {
+            assertEquals("row " + r, value, col.getStringValue(r).string());
+        }
+    }
+
+    /**
+     * Repeating a row of a column that was promoted from a scalar to an ARRAY, where the array child adopted
+     * the scalar's value buffer and its element offsets.
+     */
+    public void testRepeatLastRowAfterPromotionToArray() {
+        EscfColumnBuilder longs = mergeBuilder();
+        longs.setLong(0, 1);
+        longs.setLong(0, 2); // same row -> promoteToArray
+        longs.repeatLastRow(2);
+        EscfColumnData longData = longs.finish(3);
+        assertEquals(EscfColumnKind.LONG, longData.child().kind());
+        for (int r = 0; r < 3; r++) {
+            assertEquals("row " + r, 2, elemCount(longData, r));
+            assertEquals("row " + r, 1L, readArrayLong(longData, r, 0));
+            assertEquals("row " + r, 2L, readArrayLong(longData, r, 1));
+        }
+
+        EscfColumnBuilder strings = mergeBuilder();
+        strings.setString(0, utf8("a"));
+        strings.setString(0, utf8("bb"));
+        strings.repeatLastRow(2);
+        EscfColumnData stringData = strings.finish(3);
+        assertEquals(EscfColumnKind.STRING, stringData.child().kind());
+        for (int r = 0; r < 3; r++) {
+            assertEquals("row " + r, 2, elemCount(stringData, r));
+            assertEquals("row " + r, "a", readArrayElem(stringData, r, 0));
+            assertEquals("row " + r, "bb", readArrayElem(stringData, r, 1));
+        }
+    }
+
+    /** Repeating an absent row adds absent rows; there is no payload to replicate. */
+    public void testRepeatLastRowAbsent() {
+        EscfColumnBuilder b = builder();
+        b.addLong(7);
+        b.addAbsent();
+        b.repeatLastRow(3);
+        b.addLong(9);
+        EscfColumnData data = b.finish(6);
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(7L, col.getLongValue(0));
+        for (int r = 1; r < 5; r++) {
+            assertTrue("row " + r, col.isAbsent(r));
+        }
+        assertFalse(col.isAbsent(5));
+        assertEquals(9L, col.getLongValue(5));
+    }
+
+    /** The same, before any value has been written, where the absent rows are still only a leading count. */
+    public void testRepeatLastRowLeadingAbsent() {
+        EscfColumnBuilder b = builder();
+        b.addAbsent();
+        b.repeatLastRow(2);
+        b.addLong(5);
+        EscfColumnData data = b.finish(4);
+        EscfColumn col = EscfColumn.from(data);
+        for (int r = 0; r < 3; r++) {
+            assertTrue("row " + r, col.isAbsent(r));
+        }
+        assertEquals(5L, col.getLongValue(3));
+    }
+
+    public void testRepeatLastRowZeroTimesIsNoop() {
+        EscfColumnBuilder b = builder();
+        b.addLong(5);
+        b.repeatLastRow(0);
+        EscfColumnData data = b.finish(1);
+        assertEquals(1, data.docCount());
+        assertEquals(5L, EscfColumn.from(data).getLongValue(0));
+    }
+
+    /**
+     * The byte-level repeat must produce exactly the column an equivalent run of per-row writes produces,
+     * for every internal builder kind and both collision policies. Compares the finished columns factor by
+     * factor so that encoding drift (offsets, type vector, payload) is caught, not just the decoded values.
+     */
+    public void testRepeatLastRowMatchesExplicitWrites() {
+        for (CollisionPolicy policy : CollisionPolicy.values()) {
+            for (int flavor = 0; flavor < ROW_FLAVORS; flavor++) {
+                List<RepeatStep> steps = new ArrayList<>();
+                int docCount = 0;
+                for (int s = 0, stepCount = between(1, 6); s < stepCount; s++) {
+                    int absentsBefore = rarely() ? between(1, 3) : 0;
+                    RepeatStep step = new RepeatStep(
+                        absentsBefore,
+                        randomRowWriter(flavor),
+                        between(0, 20),
+                        absentsBefore > 0 && randomBoolean()
+                    );
+                    steps.add(step);
+                    docCount += step.rows();
+                }
+                docCount += rarely() ? between(1, 3) : 0; // trailing absents, filled by finish()
+
+                final String description = policy + " flavor " + flavor;
+                try (EscfColumnBuilder expected = new EscfColumnBuilder(policy); EscfColumnBuilder actual = new EscfColumnBuilder(policy)) {
+                    int row = 0;
+                    for (RepeatStep step : steps) {
+                        if (step.repeatTheGap()) {
+                            // The repeat lands on the absent gap rather than on the value that follows it.
+                            expected.addAbsents(step.absentsBefore() + step.repeat());
+                            actual.addAbsents(step.absentsBefore());
+                            actual.repeatLastRow(step.repeat());
+                            row += step.absentsBefore() + step.repeat();
+                            step.writeRow().write(expected, row);
+                            step.writeRow().write(actual, row);
+                            row++;
+                        } else {
+                            expected.addAbsents(step.absentsBefore());
+                            actual.addAbsents(step.absentsBefore());
+                            row += step.absentsBefore();
+                            for (int i = 0; i <= step.repeat(); i++) {
+                                step.writeRow().write(expected, row + i);
+                            }
+                            step.writeRow().write(actual, row);
+                            actual.repeatLastRow(step.repeat());
+                            row += step.repeat() + 1;
+                        }
+                    }
+                    try (EscfColumnData a = expected.finish(docCount); EscfColumnData c = actual.finish(docCount)) {
+                        assertSameColumnData(description, a, c);
+                    }
+                }
+            }
+        }
+    }
+
+    private static final int ROW_FLAVORS = 8;
+
+    /**
+     * One step of a generated column: a gap of absent rows, a row to write, and how often to repeat. The repeat
+     * applies to the written row, or to the absent gap when {@code repeatTheGap} is set; either way the step
+     * contributes the same number of rows.
+     */
+    private record RepeatStep(int absentsBefore, RowWriter writeRow, int repeat, boolean repeatTheGap) {
+        int rows() {
+            return absentsBefore + 1 + repeat;
+        }
+    }
+
+    /** Writes a single row, at {@code row} for the positional surface; append-surface writers ignore it. */
+    @FunctionalInterface
+    private interface RowWriter {
+        void write(EscfColumnBuilder builder, int row);
+    }
+
+    /**
+     * A writer for one row of column flavor {@code flavor}. The values are drawn once, up front, so that
+     * applying the writer repeatedly produces byte-identical rows.
+     */
+    private static RowWriter randomRowWriter(int flavor) {
+        switch (flavor) {
+            case 0 -> {
+                long v = randomLong();
+                return (b, row) -> b.addLong(v);
+            }
+            case 1 -> {
+                double v = randomDouble();
+                return (b, row) -> b.addDouble(v);
+            }
+            case 2 -> {
+                // Occasionally long enough that a repeat crosses recycler pages.
+                String v = randomAlphaOfLength(randomBoolean() ? between(0, 20) : between(1000, 3000));
+                return (b, row) -> b.addString(utf8(v));
+            }
+            case 3 -> {
+                boolean v = randomBoolean();
+                return (b, row) -> b.addBoolean(v);
+            }
+            case 4 -> {
+                long[] v = randomLongArray();
+                return (b, row) -> b.addLongArray(v, v.length);
+            }
+            case 5 -> {
+                String[] v = new String[between(0, 4)];
+                for (int i = 0; i < v.length; i++) {
+                    v[i] = randomAlphaOfLength(between(0, 30));
+                }
+                return (b, row) -> {
+                    b.beginArray(row);
+                    for (String s : v) {
+                        b.appendString(utf8(s));
+                    }
+                    b.endArray();
+                };
+            }
+            case 6 -> {
+                // Heterogeneous rows: whichever kind comes second promotes the column to a union.
+                return switch (between(0, 3)) {
+                    case 0 -> randomRowWriter(0);
+                    case 1 -> randomRowWriter(2);
+                    case 2 -> randomRowWriter(3);
+                    default -> (b, row) -> b.addNull();
+                };
+            }
+            case 7 -> {
+                // Scalar and array rows in one column: merged into an ARRAY under MERGE, a union under SPLIT.
+                return randomBoolean() ? randomRowWriter(0) : randomRowWriter(4);
+            }
+            default -> throw new AssertionError("no such row flavor: " + flavor);
+        }
+    }
+
+    private static long[] randomLongArray() {
+        long[] values = new long[between(0, 4)];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = randomLong();
+        }
+        return values;
+    }
+
+    private static void assertSameColumnData(String description, EscfColumnData expected, EscfColumnData actual) {
+        assertEquals(description + ": kind", expected.kind(), actual.kind());
+        assertEquals(description + ": docCount", expected.docCount(), actual.docCount());
+        assertEquals(description + ": type vector", expected.typeVector(), actual.typeVector());
+        assertArrayEquals(description + ": offsets", expected.offsets(), actual.offsets());
+        for (int r = 0; r < expected.docCount(); r++) {
+            assertEquals(description + ": present at " + r, isPresent(expected.validity(), r), isPresent(actual.validity(), r));
+            assertEquals(description + ": value at " + r, isTrue(expected.values(), r), isTrue(actual.values(), r));
+        }
+        if (expected.data() == null || actual.data() == null) {
+            assertEquals(description + ": data", expected.data(), actual.data());
+        } else {
+            assertArrayEquals(description + ": data", BytesReference.toBytes(expected.data()), BytesReference.toBytes(actual.data()));
+        }
+        if (expected.child() == null || actual.child() == null) {
+            assertEquals(description + ": child", expected.child(), actual.child());
+        } else {
+            assertSameColumnData(description + ": child", expected.child(), actual.child());
+        }
+        if (expected.lexicalForms() == null || actual.lexicalForms() == null) {
+            assertEquals(description + ": spellings", expected.lexicalForms(), actual.lexicalForms());
+        } else {
+            assertSameColumnData(description + ": spellings", expected.lexicalForms(), actual.lexicalForms());
+        }
+    }
+
+    /** A {@code null} validity bitset means every row is present. */
+    private static boolean isPresent(FixedBitSet validity, int row) {
+        return validity == null || validity.get(row);
+    }
+
+    /** The BOOL value bitset is only grown up to its last {@code true}, so rows beyond its length are {@code false}. */
+    private static boolean isTrue(FixedBitSet values, int row) {
+        return values != null && row < values.length() && values.get(row);
+    }
+
+    /**
+     * A builder released without {@link EscfColumnBuilder#finish} must hand every page it obtained back to
+     * the recycler, for each of the internal builder kinds (fixed-numeric, var-width, array, union) and
+     * across the promotion paths, where a stream is adopted by the promoted builder and the old field
+     * nulled out.
+     */
+    public void testCloseWithoutFinishReleasesEveryPage() {
+        assertAllPagesReleasedOnClose("fixed numeric", b -> b.addLong(randomLong()));
+        assertAllPagesReleasedOnClose("var width", b -> b.addString(utf8(randomAlphaOfLength(2000))));
+        assertAllPagesReleasedOnClose("array", b -> {
+            b.beginArray(0);
+            b.appendLong(randomLong());
+            b.endArray();
+        });
+        assertAllPagesReleasedOnClose("union", b -> {
+            b.addLong(randomLong());
+            b.addString(utf8("mixed"));
+        });
+        // Promotion paths: the promoted builder adopts the original stream, so a naive close would either
+        // double-release the adopted pages or leak the replaced ones.
+        assertAllPagesReleasedOnClose("scalar to array", b -> {
+            b.setLong(0, 1L);
+            b.setLong(0, 2L); // same row -> promoteToArray
+        });
+        assertAllPagesReleasedOnClose("var scalar to array", b -> {
+            b.setString(0, utf8("a"));
+            b.setString(0, utf8("b")); // same row -> promoteToArray
+        });
+        assertAllPagesReleasedOnClose("array to union", b -> {
+            b.beginArray(0);
+            b.appendLong(1L);
+            b.endArray();
+            b.setString(1, utf8("scalar")); // child-kind clash -> rewriteArrayToUnion
+        });
+    }
+
+    /** After {@link EscfColumnBuilder#finish}, the pages belong to the column data: closing the builder frees nothing. */
+    public void testFinishTransfersPageOwnership() {
+        CountingRecycler recycler = new CountingRecycler();
+        EscfColumnData data;
+        try (EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.MERGE, recycler)) {
+            for (int i = 0; i < 100; i++) {
+                b.addString(utf8(randomAlphaOfLength(500)));
+            }
+            data = b.finish(100);
+        }
+        assertThat("finish() moved the pages, so closing the builder must not release them", recycler.released(), equalTo(0));
+        assertTrue("obtained at least one page", recycler.obtained() > 0);
+        // The data is still readable after the builder was closed.
+        assertEquals(100, data.docCount());
+        assertEquals(EscfColumnKind.STRING, data.kind());
+
+        data.close();
+        assertThat("closing the column data releases every page", recycler.released(), equalTo(recycler.obtained()));
+    }
+
+    private static void assertAllPagesReleasedOnClose(String description, Consumer<EscfColumnBuilder> writes) {
+        CountingRecycler recycler = new CountingRecycler();
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.MERGE, recycler);
+        writes.accept(b);
+        assertTrue(description + ": expected at least one page to be obtained", recycler.obtained() > 0);
+        b.close();
+        assertThat(description, recycler.released(), equalTo(recycler.obtained()));
+        // close() is idempotent, so a try-with-resources around a discarded builder cannot double-release.
+        b.close();
+        assertThat(description + " (second close)", recycler.released(), equalTo(recycler.obtained()));
+    }
+
+    /**
+     * Wraps the non-recycling recycler to count page obtain/release. Necessary because
+     * {@link org.elasticsearch.transport.BytesRefRecycler#NON_RECYCLING_INSTANCE} allocates fresh arrays
+     * and drops them on close, which makes a leak invisible to every other test in this class.
+     */
+    private static final class CountingRecycler implements Recycler<BytesRef> {
+        private final Recycler<BytesRef> delegate = BytesRefRecycler.NON_RECYCLING_INSTANCE;
+        private int obtained;
+        private int released;
+
+        int obtained() {
+            return obtained;
+        }
+
+        int released() {
+            return released;
+        }
+
+        @Override
+        public Recycler.V<BytesRef> obtain() {
+            final Recycler.V<BytesRef> page = delegate.obtain();
+            obtained++;
+            return new Recycler.V<>() {
+                private boolean closed;
+
+                @Override
+                public BytesRef v() {
+                    return page.v();
+                }
+
+                @Override
+                public boolean isRecycled() {
+                    return page.isRecycled();
+                }
+
+                @Override
+                public void close() {
+                    assertFalse("page released twice", closed);
+                    closed = true;
+                    released++;
+                    page.close();
+                }
+            };
+        }
+
+        @Override
+        public int pageSize() {
+            return delegate.pageSize();
+        }
+    }
+
     /** Builds in SPLIT mode; scalar/union cases behave identically under MERGE. */
+    /** Arrays of floats added with {@code addFloatArray} keep their elements in a 4-byte FLOAT child, next to absent and empty rows. */
+    public void testFloatArrayKeepsFloatChild() {
+        EscfColumnBuilder b = builder();
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(0.1f, -0f, Float.MIN_VALUE));
+        b.addAbsent();
+        b.addFloatArray(SourceValueType.UNION_ARRAY, new byte[0]); // an empty array, as the encoder packs it
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(Float.MAX_VALUE));
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.FLOAT, data.child().kind());
+        assertEquals("4 bytes per element", 4 * Float.BYTES, data.child().data().length());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(EscfColumnKind.FLOAT, col.leafValueKind());
+        assertFloatBits(new float[] { 0.1f, -0f, Float.MIN_VALUE }, col.numericArrayAsFloats(0, 3));
+        assertEquals(List.of(0.1f, -0f, Float.MIN_VALUE), arrayFloats(col, 0));
+        assertTrue(col.isAbsent(1));
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(2));
+        assertEquals(List.of(), arrayFloats(col, 2));
+        assertEquals(List.of(Float.MAX_VALUE), arrayFloats(col, 3));
+        ArrayReader r = col.getArrayValue(0);
+        assertTrue(r.next());
+        assertEquals(SourceValueType.FLOAT, r.type());
+        // read as a DOUBLE child holding the widened float reads
+        assertEquals((double) 0.1f, r.doubleValue(), 0d);
+        assertEquals(Double.toString(0.1f), r.textValue().string());
+    }
+
+    /** {@code addFloatArray} adds any array but one of floats only as {@code addArray} adds it. */
+    public void testFloatArrayOfOtherElementsIsAddedAsArray() {
+        EscfColumnBuilder longs = builder();
+        longs.addFloatArray(
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.LONG, new long[] { 3 }, new Object[1], 1)
+        );
+        assertEquals(EscfColumnKind.LONG, longs.finish(1).child().kind());
+
+        EscfColumnBuilder doubles = builder();
+        long[] bits = { Double.doubleToRawLongBits(0.1) };
+        doubles.addFloatArray(
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[1], 1)
+        );
+        assertEquals(EscfColumnKind.DOUBLE, doubles.finish(1).child().kind());
+    }
+
+    /**
+     * A FLOAT child rewritten to a union keeps its rows as inline arrays of DOUBLEs, so the union, and the row sizes estimated
+     * from it, are the same as when the arrays were added with {@code addArray} and kept in a DOUBLE child.
+     */
+    public void testFloatArrayRewriteToUnion() {
+        EscfColumnBuilder floats = builder();
+        EscfColumnBuilder doubles = builder();
+        for (float[] row : new float[][] { { 1.5f, 0.1f }, { -2f } }) {
+            floats.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(row));
+            doubles.addArray(SourceValueType.FIXED_ARRAY, packedFloats(row));
+        }
+        floats.addNull();
+        doubles.addNull();
+        EscfColumnData floatData = floats.finish(3);
+        EscfColumnData doubleData = doubles.finish(3);
+        assertEquals(EscfColumnKind.UNION, floatData.kind());
+        assertEquals(doubleData.data(), floatData.data());
+        EscfColumn col = EscfColumn.from(floatData);
+        EscfColumn doubleCol = EscfColumn.from(doubleData);
+        for (int r = 0; r < 3; r++) {
+            assertEquals("row " + r, doubleCol.sizeInBytes(r), col.sizeInBytes(r));
+        }
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(List.of(1.5d, (double) 0.1f), arrayDoubles(col, 0));
+        assertEquals(List.of(-2d), arrayDoubles(col, 1));
+        assertTrue(col.isNull(2));
+    }
+
+    /**
+     * Vectors spanning several stream pages are widened the same when a late null rewrites their FLOAT child to a union. The first
+     * two vectors are sized so that the second one always straddles the end of the first page.
+     */
+    public void testFloatArrayAcrossPagesRewriteToUnion() {
+        EscfColumnBuilder floats = builder();
+        EscfColumnBuilder doubles = builder();
+        int floatsPerPage = PageCacheRecycler.BYTE_PAGE_SIZE / Float.BYTES;
+        int rows = between(2, 6);
+        for (int r = 0; r < rows; r++) {
+            int length = switch (r) {
+                case 0 -> floatsPerPage / 2 + 1;
+                case 1 -> floatsPerPage; // from the middle of the first page into the second
+                default -> between(1000, 4096);
+            };
+            float[] vector = new float[length];
+            for (int e = 0; e < vector.length; e++) {
+                vector[e] = randomFloat() * 2 - 1;
+            }
+            floats.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(vector));
+            doubles.addArray(SourceValueType.FIXED_ARRAY, packedFloats(vector));
+        }
+        floats.addNull();
+        doubles.addNull();
+        EscfColumnData floatData = floats.finish(rows + 1);
+        EscfColumnData doubleData = doubles.finish(rows + 1);
+        assertEquals(EscfColumnKind.UNION, floatData.kind());
+        assertEquals(doubleData.data(), floatData.data());
+    }
+
+    public void testFloatArrayRepeatLastRow() {
+        EscfColumnBuilder b = builder();
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(7f));
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(0.25f, 0.5f));
+        b.repeatLastRow(3);
+        EscfColumnData data = b.finish(5);
+        assertEquals(EscfColumnKind.FLOAT, data.child().kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(List.of(7f), arrayFloats(col, 0));
+        for (int r = 1; r < 5; r++) {
+            assertEquals("row " + r, List.of(0.25f, 0.5f), arrayFloats(col, r));
+        }
+    }
+
+    /** Element appends of raw float bits, as the scatterer copies a FLOAT child, and a mid-array element of another kind. */
+    public void testAppendFloatBits() {
+        EscfColumnBuilder b = builder();
+        b.beginArray(0);
+        b.appendFloatBits(Float.floatToRawIntBits(0.5f));
+        b.appendFloatBits(Float.floatToRawIntBits(-0.75f));
+        b.endArray();
+        b.beginArray(1);
+        b.appendFloatBits(Float.floatToRawIntBits(3f));
+        b.appendString(bytesRef("x"));
+        b.endArray();
+        EscfColumnData data = b.finish(2);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        // the union keeps the floats widened to DOUBLEs, as it did before FLOAT children existed
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(List.of(0.5d, -0.75d), arrayDoubles(col, 0));
+        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
+        ArrayReader r = col.getArrayValue(1);
+        assertTrue(r.next());
+        assertEquals(SourceValueType.DOUBLE, r.type());
+        assertEquals(3d, r.doubleValue(), 0d);
+        assertTrue(r.next());
+        assertEquals("x", r.textValue().string());
+        assertFalse(r.next());
+    }
+
+    /** A FIXED_ARRAY of FLOAT elements as the encoder packs it: the shared type byte, then the raw LE float bits. */
+    private static byte[] packedFloats(float... values) {
+        long[] bits = new long[values.length];
+        for (int i = 0; i < values.length; i++) {
+            bits[i] = Float.floatToRawIntBits(values[i]);
+        }
+        return SourceBatchEncodeHelper.packFixedArray(SourceValueType.FLOAT, bits, new Object[values.length], values.length);
+    }
+
+    private static List<Float> arrayFloats(EscfColumn col, int row) {
+        ArrayReader r = col.getArrayValue(row);
+        List<Float> out = new ArrayList<>();
+        while (r.next()) {
+            assertEquals(SourceValueType.FLOAT, r.type());
+            out.add(r.floatValue());
+        }
+        return out;
+    }
+
+    private static List<Double> arrayDoubles(EscfColumn col, int row) {
+        ArrayReader r = col.getArrayValue(row);
+        List<Double> out = new ArrayList<>();
+        while (r.next()) {
+            assertEquals(SourceValueType.DOUBLE, r.type());
+            out.add(r.doubleValue());
+        }
+        return out;
+    }
+
+    /** Compares the raw bits, so that {@code -0f} and {@code 0f} differ. */
+    private static void assertFloatBits(float[] expected, float[] actual) {
+        assertNotNull(actual);
+        assertEquals(expected.length, actual.length);
+        for (int i = 0; i < expected.length; i++) {
+            assertEquals("element " + i, Float.floatToRawIntBits(expected[i]), Float.floatToRawIntBits(actual[i]));
+        }
+    }
+
     private static EscfColumnBuilder builder() {
         return new EscfColumnBuilder(CollisionPolicy.SPLIT);
     }
@@ -875,5 +1878,13 @@ public class EscfColumnBuilderTests extends ESTestCase {
     private static XContentString.UTF8Bytes utf8(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         return new XContentString.UTF8Bytes(bytes, 0, bytes.length);
+    }
+
+    /** A value in the middle of a larger array, so that the offset is exercised. */
+    private static Utf8Value utf8Value(String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        byte[] padded = new byte[bytes.length + 7];
+        System.arraycopy(bytes, 0, padded, 3, bytes.length);
+        return Utf8Value.of(padded, 3, bytes.length);
     }
 }

@@ -69,13 +69,14 @@ public final class HistogramPercentileTDigestEvaluator implements ExpressionEval
   }
 
   public DoubleBlock eval(int positionCount, TDigestBlock valueBlock, DoubleBlock percentileBlock) {
-    try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount)) {
+    try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       TDigestHolder valueScratch = new TDigestHolder();
       position: for (int p = 0; p < positionCount; p++) {
+        if (valueBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
+        }
         switch (valueBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:
@@ -83,10 +84,11 @@ public final class HistogramPercentileTDigestEvaluator implements ExpressionEval
               result.appendNull();
               continue position;
         }
+        if (percentileBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
+        }
         switch (percentileBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:

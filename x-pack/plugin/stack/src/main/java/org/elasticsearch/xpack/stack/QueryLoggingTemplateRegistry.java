@@ -39,7 +39,14 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     // version 6: fix dynamic_templates to use one array entry per template
     // version 7: params support
     // version 8: params is indexable
-    public static final int INDEX_TEMPLATE_VERSION = 8;
+    // version 9: lower priority
+    // version 10: ES|QL query settings
+    // version 11: view_settings, flattened since its keys are user-chosen view names
+    // version 12: search load
+    // version 13: time_range_filter.from/to dates
+    // version 14: map service.name, process.thread.name, and log.file.path as keyword
+    // version 15: datasets and data_sources
+    public static final int INDEX_TEMPLATE_VERSION = 15;
 
     public static final String QUERY_LOGGING_TEMPLATE_VERSION_VARIABLE = "xpack.stack.querylog.template.version";
 

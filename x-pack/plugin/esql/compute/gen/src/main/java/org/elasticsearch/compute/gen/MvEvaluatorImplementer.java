@@ -219,9 +219,9 @@ public class MvEvaluatorImplementer {
             builderType = builderType(blockType(resultType));
         }
         builder.beginControlFlow(
-            "try ($T builder = driverContext.blockFactory().$L(positionCount))",
+            "try ($T builder = driverContext.blockFactory().$L)",
             builderType,
-            Methods.buildFromFactory(builderType)
+            Methods.buildResultFromFactory(builderType, true)
         );
 
         if (workType != null && false == workType.equals(fieldType) && workType.isPrimitive() == false) {
@@ -239,13 +239,13 @@ public class MvEvaluatorImplementer {
 
         builder.beginControlFlow("for (int p = 0; p < positionCount; p++)");
         {
-            builder.addStatement("int valueCount = v.getValueCount(p)");
             if (nullable) {
-                builder.beginControlFlow("if (valueCount == 0)");
+                builder.beginControlFlow("if (v.isNull(p))");
                 builder.addStatement("builder.appendNull()");
                 builder.addStatement("continue");
                 builder.endControlFlow();
             }
+            builder.addStatement("int valueCount = v.getValueCount(p)");
             if (warnExceptions.isEmpty() == false) {
                 builder.beginControlFlow("try");
                 body.accept(builder);

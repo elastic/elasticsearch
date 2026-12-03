@@ -91,6 +91,7 @@ import org.elasticsearch.cluster.ClusterInfoServiceUtils;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
+import org.elasticsearch.cluster.ClusterStateUpdateTask;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.coordination.ElasticsearchNodeCommand;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
@@ -103,6 +104,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
@@ -113,6 +115,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.network.NetworkModule;
@@ -147,6 +150,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettingProvider;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.MergeSchedulerConfig;
@@ -192,6 +196,7 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.client.RandomizingClient;
 import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.store.MockFSIndexStore;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -227,6 +232,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -239,7 +245,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
@@ -366,7 +371,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
      *
      * @see ESIntegTestCase
      */
-    public static final String TESTS_ENABLE_MOCK_MODULES = "tests.enable_mock_modules";
+    public static final String TESTS_ENABLE_MOCK_MODULES = ReproduceInfoPrinter.TESTS_ENABLE_MOCK_MODULES;
 
     private static final boolean MOCK_MODULES_ENABLED = "true".equals(System.getProperty(TESTS_ENABLE_MOCK_MODULES, "true"));
     /**
@@ -472,15 +477,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
             }
 
             randomSettingsBuilder.put(SETTING_NUMBER_OF_SHARDS, numberOfShards()).put(SETTING_NUMBER_OF_REPLICAS, numberOfReplicas());
-
-            // if the test class is annotated with SuppressCodecs("*"), it means don't use lucene's codec randomization
-            // otherwise, use it, it has assertions and so on that can find bugs.
-            SuppressCodecs annotation = getClass().getAnnotation(SuppressCodecs.class);
-            if (annotation != null && annotation.value().length == 1 && "*".equals(annotation.value()[0])) {
-                randomSettingsBuilder.put("index.codec", randomFrom(CodecService.DEFAULT_CODEC, CodecService.BEST_COMPRESSION_CODEC));
-            } else {
-                randomSettingsBuilder.put("index.codec", CodecService.LUCENE_DEFAULT_CODEC);
-            }
+            randomSettingsBuilder.put("index.codec", randomFrom(CodecService.DEFAULT_CODEC, CodecService.BEST_COMPRESSION_CODEC));
 
             for (String setting : randomSettingsBuilder.keys()) {
                 assertThat("non index. prefix setting set on index template, its a node setting...", setting, startsWith("index."));
@@ -916,14 +913,14 @@ public abstract class ESIntegTestCase extends ESTestCase {
     /**
      * Waits for the specified data stream to have the expected number of backing indices.
      */
-    public static List<String> waitForDataStreamBackingIndices(String dataStreamName, int expectedSize) {
+    public static List<Index> waitForDataStreamBackingIndices(String dataStreamName, int expectedSize) {
         return waitForDataStreamIndices(dataStreamName, expectedSize, false);
     }
 
     /**
      * Waits for the specified data stream to have the expected number of backing or failure indices.
      */
-    public static List<String> waitForDataStreamIndices(String dataStreamName, int expectedSize, boolean failureStore) {
+    public static List<Index> waitForDataStreamIndices(String dataStreamName, int expectedSize, boolean failureStore) {
         // We listen to the cluster state on the master node to ensure all other nodes have already acked the new cluster state.
         // This avoids inconsistencies in subsequent API calls which might hit a non-master node.
         final var listener = ClusterServiceUtils.addMasterTemporaryStateListener(clusterState -> {
@@ -934,18 +931,18 @@ public abstract class ESIntegTestCase extends ESTestCase {
             return dataStream.getDataStreamIndices(failureStore).getIndices().size() == expectedSize;
         });
         safeAwait(listener, TimeValue.timeValueSeconds(30));
-        final var backingIndexNames = getDataStreamBackingIndexNames(dataStreamName, failureStore);
+        final var backingIndices = getDataStreamBackingIndices(dataStreamName, failureStore);
         assertEquals(
             Strings.format(
                 "Retrieved number of data stream indices doesn't match expectation for data stream [%s]. Expected %d but got %s",
                 dataStreamName,
                 expectedSize,
-                backingIndexNames
+                backingIndices
             ),
             expectedSize,
-            backingIndexNames.size()
+            backingIndices.size()
         );
-        return backingIndexNames;
+        return backingIndices;
     }
 
     /**
@@ -959,6 +956,13 @@ public abstract class ESIntegTestCase extends ESTestCase {
      * Returns a list of the data stream's backing or failure index names.
      */
     public static List<String> getDataStreamBackingIndexNames(String dataStreamName, boolean failureStore) {
+        return getDataStreamBackingIndices(dataStreamName, failureStore).stream().map(Index::getName).toList();
+    }
+
+    /**
+     * Returns a list of the data stream's backing or failure indices.
+     */
+    public static List<Index> getDataStreamBackingIndices(String dataStreamName, boolean failureStore) {
         GetDataStreamAction.Response response = safeGet(
             client().execute(
                 GetDataStreamAction.INSTANCE,
@@ -968,7 +972,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
         assertThat(response.getDataStreams().size(), equalTo(1));
         DataStream dataStream = response.getDataStreams().getFirst().getDataStream();
         assertThat(dataStream.getName(), equalTo(dataStreamName));
-        return dataStream.getDataStreamIndices(failureStore).getIndices().stream().map(Index::getName).toList();
+        return dataStream.getDataStreamIndices(failureStore).getIndices();
     }
 
     /**
@@ -1288,6 +1292,33 @@ public abstract class ESIntegTestCase extends ESTestCase {
         ClusterServiceUtils.awaitClusterState(statePredicate, internalCluster().getInstance(ClusterService.class, viaNode));
     }
 
+    /**
+     * Executes a noop cluster state update (only bumping a version) so that a new cluster state version is published.
+     * This is useful in tests that disrupt cluster state publication. We want nodes that were disrupted to receive
+     * the latest state and as such publications they missed for clean test teardown. This helper achieves that and is cheap.
+     */
+    public static void bumpClusterStateVersion() {
+        safeAwait(
+            l -> internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
+                .submitUnbatchedStateUpdateTask("bump cluster state version", new ClusterStateUpdateTask() {
+                    @Override
+                    public ClusterState execute(ClusterState currentState) {
+                        return ClusterState.builder(currentState).build();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        l.onFailure(e);
+                    }
+
+                    @Override
+                    public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
+                        l.onResponse(null);
+                    }
+                })
+        );
+    }
+
     public static String getNodeId(String nodeName) {
         return internalCluster().getInstance(ClusterService.class, nodeName).localNode().getId();
     }
@@ -1392,7 +1423,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
         final var sourceEnabled = mapperService.mappingLookup().isSourceEnabled();
         // Some integration tests use synthetic source/id, so the original source/id stored field might have been trimmed during merges.
         // Here we set up a source loader similar to what search fetch phase use to force loading the source, or id, before comparing docs.
-        final var sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP);
+        final var sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP, null);
         final var storedFieldLoader = StoredFieldLoader.create(true, sourceLoader.requiredStoredFields());
 
         // Some indices merge away the _id field
@@ -1405,7 +1436,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
             || engineConfig.getIndexSettings().seqNoIndexOptions().equals(SeqNoFieldMapper.SeqNoIndexOptions.DOC_VALUES_ONLY);
 
         final var docs = new ArrayList<DocIdSeqNoAndSource>();
-        try (var searcher = engine.acquireSearcher(reason, Engine.SearcherScope.INTERNAL)) {
+        try (var searcher = engine.acquireSearcher(reason, Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)) {
             final var reader = searcher.getDirectoryReader();
             for (LeafReaderContext leaf : reader.leaves()) {
                 final var leafReader = leaf.reader();
@@ -1432,7 +1463,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
                 int[] docIdsArray = segmentDocIds.stream().mapToInt(Integer::intValue).toArray();
                 var leafStoredFieldLoader = storedFieldLoader.getLoader(leaf, docIdsArray);
-                var leafSourceLoader = sourceLoader.leaf(leafReader, docIdsArray);
+                var leafSourceLoader = sourceLoader.leaf(leafReader.getContext(), docIdsArray);
                 var leafIdLoader = idLoader.leaf(leafStoredFieldLoader, leafReader, docIdsArray);
 
                 primaryTermDocValues = leafReader.getNumericDocValues(SeqNoFieldMapper.PRIMARY_TERM_NAME);
@@ -1633,29 +1664,13 @@ public abstract class ESIntegTestCase extends ESTestCase {
                             + nbDocsOnReplica
                             + "]";
 
-                        if (nbDocsOnPrimary != nbDocsOnReplica) {
-                            // Number of docs is the same on primary/replica so compare and prints the complete list of docs
-                            assertThat(message, docsOnReplica, equalTo(docsOnPrimary));
-                        } else {
-                            // Primary/replica don't have the same number of docs, compare each doc and only prints the different docs
-                            // This can help when only a subset of documents are different, but it can print all remaining docs if a doc
-                            // is missing in one of the shard.
-                            var diffOnPrimary = new ArrayList<DocIdSeqNoAndSource>();
-                            var diffOnReplica = new ArrayList<DocIdSeqNoAndSource>();
-                            for (int doc = 0; doc < nbDocsOnPrimary; doc++) {
-                                var docOnPrimary = docsOnPrimary.get(doc);
-                                var docOnReplica = docsOnReplica.get(doc);
-                                if (Objects.equals(docOnPrimary, docOnReplica) == false) {
-                                    diffOnPrimary.add(docOnPrimary);
-                                    diffOnReplica.add(docOnReplica);
-                                    break;
-                                }
-                            }
-                            assertThat(
-                                message + ", num_docs_different=[" + diffOnPrimary.size() + "]",
-                                diffOnReplica,
-                                equalTo(diffOnPrimary)
-                            );
+                        if (docsOnPrimary.equals(docsOnReplica) == false) {
+                            // Only compute and print docs missing from either shard when the complete lists differ.
+                            final var primaryDocs = new HashSet<>(docsOnPrimary);
+                            final var replicaDocs = new HashSet<>(docsOnReplica);
+                            final var docsOnlyOnPrimary = docsOnPrimary.stream().filter(doc -> replicaDocs.contains(doc) == false).toList();
+                            final var docsOnlyOnReplica = docsOnReplica.stream().filter(doc -> primaryDocs.contains(doc) == false).toList();
+                            fail(message + ", docs_only_on_primary=" + docsOnlyOnPrimary + ", docs_only_on_replica=" + docsOnlyOnReplica);
                         }
                     }
                 }
@@ -2909,17 +2924,20 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
         @Override
         public Collection<IndexSettingProvider> getAdditionalIndexSettingProviders(IndexSettingProvider.Parameters parameters) {
-            return List.of(
-                (
-                    indexName,
-                    dataStreamName,
-                    templateIndexMode,
-                    projectMetadata,
-                    resolvedAt,
-                    indexTemplateAndCreateRequestSettings,
-                    combinedTemplateMappings,
-                    indexVersion,
-                    additionalSettings) -> {
+            return List.of(new IndexSettingProvider() {
+                @Override
+                public void provideAdditionalSettings(
+                    String indexName,
+                    String dataStreamName,
+                    IndexMode templateIndexMode,
+                    boolean registryInstalledTemplate,
+                    ProjectMetadata projectMetadata,
+                    Instant resolvedAt,
+                    Settings indexTemplateAndCreateRequestSettings,
+                    List<CompressedXContent> combinedTemplateMappings,
+                    IndexVersion indexVersion,
+                    Settings.Builder additionalSettings
+                ) {
                     if (IndexMode.isTsdb(templateIndexMode)) {
                         // Don't randomly enable columnar id mode, if time series index mode has been enabled.
                         // Enabling columnar id isn't possible because tsdb always uses synthetic id.
@@ -2949,7 +2967,12 @@ public abstract class ESIntegTestCase extends ESTestCase {
                         additionalSettings.put("index.mapping.use_columnar_id_mode_by_default", true);
                     }
                 }
-            );
+
+                @Override
+                public Set<String> affectedSettings() {
+                    return Set.of("index.mapping.use_columnar_id_mode_by_default");
+                }
+            });
         }
 
     }
@@ -3358,6 +3381,35 @@ public abstract class ESIntegTestCase extends ESTestCase {
         final var circuitBreaker = internalCluster().getInstance(CircuitBreakerService.class, targetNode).getBreaker(breakerName);
         final long totalAllocated = fullyAllocate(circuitBreaker);
         return () -> circuitBreaker.addWithoutBreaking(-totalAllocated);
+    }
+
+    /**
+     * Bytes the request breaker of {@code node} holds.
+     */
+    protected static long getRequestBreakerUsed(String node) {
+        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST).getUsed();
+    }
+
+    /**
+     * Bytes the request breakers of all nodes hold.
+     */
+    protected static long getRequestBreakerUsed() {
+        long used = 0;
+        for (CircuitBreakerService service : internalCluster().getInstances(CircuitBreakerService.class)) {
+            used += service.getBreaker(CircuitBreaker.REQUEST).getUsed();
+        }
+        return used;
+    }
+
+    /**
+     * How many times the request breakers of all nodes have tripped.
+     */
+    protected static long getRequestBreakerTrippedCount() {
+        long tripped = 0;
+        for (CircuitBreakerService service : internalCluster().getInstances(CircuitBreakerService.class)) {
+            tripped += service.getBreaker(CircuitBreaker.REQUEST).getTrippedCount();
+        }
+        return tripped;
     }
 
     /**

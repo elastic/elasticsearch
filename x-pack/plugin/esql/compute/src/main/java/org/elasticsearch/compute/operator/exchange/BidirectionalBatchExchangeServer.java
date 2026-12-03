@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.SinkOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportService;
@@ -336,7 +337,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
                 BatchExchangeStatusResponse response;
                 if (failure == null) {
                     DriverCompletionInfo completionInfo = batchDriver != null
-                        ? DriverCompletionInfo.excludingProfiles(List.of(batchDriver), 0L)
+                        ? DriverCompletionInfo.excludingProfiles(List.of(batchDriver), 0L, new QueryLoad(), false)
                         : DriverCompletionInfo.EMPTY;
                     response = new BatchExchangeStatusResponse(completionInfo.bytesRead(), completionInfo.warnings());
                 } else {
@@ -406,7 +407,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
             }
             sendBatchExchangeStatusResponse(e);
         }))) {
-            // Sink ref: collects the original error (e.g. TransportSerializationException wrapping
+            // Sink ref: collects the original error (e.g. RemoteTransportException wrapping
             // CircuitBreakingException) when the remote sink fetch fails during page deserialization.
             // The FailureCollector unwraps TransportException to get the real cause.
             ActionListener<Void> sinkRef = responseCoordinator.acquire();

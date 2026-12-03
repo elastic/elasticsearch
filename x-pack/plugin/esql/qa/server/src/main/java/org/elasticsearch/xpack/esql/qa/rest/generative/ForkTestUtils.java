@@ -15,16 +15,11 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.loadCsvSpecValues;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FORK_V9;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INTO_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_WITH_LOOKUP_JOIN;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_UNMAPPED_LOAD_NULL_FALLBACK;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_V5;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.PROMQL_COMMAND_V0;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITH_VIEW;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
@@ -48,31 +43,19 @@ public class ForkTestUtils {
             testCase.requiredCapabilities.contains(FORK_V9.capabilityName())
         );
 
-        // FORK is not supported with unmapped_fields="load", see https://github.com/elastic/elasticsearch/issues/142033
         assumeFalse(
-            "FORK is not supported with unmapped_fields=\"load\"",
-            testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_V5.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_WITH_LOOKUP_JOIN.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_UNMAPPED_LOAD_NULL_FALLBACK.capabilityName())
-        );
-        assumeFalse(
-            "Tests using subqueries are skipped since nested fork/subquery is not supported yet",
-            testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
-        );
-
-        assumeFalse(
-            "Tests using subqueries are skipped since nested fork/subquery is not supported yet",
-            testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITHOUT_VIEW.capabilityName())
-        );
-
-        assumeFalse(
-            "Tests using subqueries are skipped since nested fork/subquery/view is not supported yet",
-            testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITH_VIEW.capabilityName())
+            "Tests using INTO are not supported in FORK tests",
+            testCase.requiredCapabilities.contains(INTO_COMMAND.capabilityName())
         );
 
         assumeFalse(
             "Tests using PROMQL are not supported for now",
             testCase.requiredCapabilities.contains(PROMQL_COMMAND_V0.capabilityName())
+        );
+
+        assumeFalse(
+            "Tests using the exemplars setting are skipped since FORK duplicates their TS ... | STATS command",
+            testCase.requiredCapabilities.contains(EXEMPLARS_SETTING_RELEASE.capabilityName())
         );
 
         assumeFalse(
@@ -89,11 +72,6 @@ public class ForkTestUtils {
             "Tests using query approximation are skipped since they contain FORKs",
             testCase.requiredCapabilities.contains(APPROXIMATION_V7.capabilityName())
                 || testCase.requiredCapabilitiesLocalCluster.contains(APPROXIMATION_V7.capabilityName())
-        );
-
-        assumeFalse(
-            "Tests using VIEWS not supported for now (until we merge VIEWS and Subqueries/FORK including branch merging)",
-            testCase.requiredCapabilities.contains(VIEWS_WITH_BRANCHING.capabilityName())
         );
 
         assumeTrue("Cluster needs to support FORK", hasCapabilities(adminClient, List.of(FORK_V9.capabilityName())));

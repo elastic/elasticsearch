@@ -36,6 +36,7 @@ import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
+import org.elasticsearch.search.vectors.QueryTransformCache;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -58,15 +59,21 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     public sealed interface QueryTarget {
         int dimension();
 
+        /**
+         * Transformations of the query vector shared with the other leaves of the same query, or
+         * {@link QueryTransformCache#NONE} if there are none to share.
+         */
+        QueryTransformCache transformCache();
+
         /** A byte vector query target. */
-        record ByteQuery(byte[] vector) implements QueryTarget {
+        record ByteQuery(byte[] vector, QueryTransformCache transformCache) implements QueryTarget {
             public int dimension() {
                 return vector.length;
             }
         }
 
         /** A float vector query target. */
-        record FloatQuery(float[] vector) implements QueryTarget {
+        record FloatQuery(float[] vector, QueryTransformCache transformCache) implements QueryTarget {
             public int dimension() {
                 return vector.length;
             }
@@ -99,6 +106,11 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     private static final double BOOST_EXPONENT = 0.30;
     private static final int BOOST_K_REF = 10;
     private static final double BOOST_K_EXPONENT = 0.10;
+    /**
+     * the {@code versionOnDiskMerge} of a codec whose meta never records {@code on_disk_merge}; negative, so a bare
+     * {@code versionMeta >= versionOnDiskMerge} is always true and every use site must check {@code >= 0} first
+     */
+    protected static final int NO_ON_DISK_MERGE_IN_META = -1;
 
     protected final IndexInput ivfCentroids, ivfClusters;
     private final SegmentReadState state;
@@ -108,6 +120,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     private final String centroidExtension;
     private final String clusterExtension;
     private final int versionDirectIo;
+    private final int versionOnDiskMerge;
     private final float dynamicVisitRatio;
     protected int versionMeta = -1;
 
@@ -122,6 +135,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int versionStart,
         int versionCurrent,
         int versionDirectIo,
+        int versionOnDiskMerge,
         float dynamicVisitRatio
     ) throws IOException {
         this.state = state;
@@ -131,6 +145,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         this.centroidExtension = centroidExtension;
         this.clusterExtension = clusterExtension;
         this.versionDirectIo = versionDirectIo;
+        this.versionOnDiskMerge = versionOnDiskMerge;
         this.dynamicVisitRatio = dynamicVisitRatio;
         String meta = IndexFileNames.segmentFileName(state.segmentInfo.name, state.segmentSuffix, metaExtension);
 
@@ -173,6 +188,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         this.centroidExtension = other.centroidExtension;
         this.clusterExtension = other.clusterExtension;
         this.versionDirectIo = other.versionDirectIo;
+        this.versionOnDiskMerge = other.versionOnDiskMerge;
         this.dynamicVisitRatio = other.dynamicVisitRatio;
         this.versionMeta = other.versionMeta;
         this.ivfCentroids = other.ivfCentroids;
@@ -244,16 +260,17 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
                 throw new CorruptIndexException("Invalid field number: " + fieldNumber, meta);
             }
 
-            E fieldEntry = readField(meta, info, versionMeta);
-            genericFields.loadField(fieldNumber, fieldEntry, loadReader);
+            final String rawVectorFormat = meta.readString();
+            final boolean useDirectIOReads = versionMeta >= versionDirectIo && meta.readByte() == 1;
+            final boolean onDiskMerge = versionOnDiskMerge >= 0 && versionMeta >= versionOnDiskMerge && meta.readByte() == 1;
+            E fieldEntry = readField(meta, info, rawVectorFormat, useDirectIOReads);
+            genericFields.loadField(fieldNumber, fieldEntry, onDiskMerge, loadReader);
 
             fields.put(info.number, fieldEntry);
         }
     }
 
-    private E readField(IndexInput input, FieldInfo info, int versionMeta) throws IOException {
-        final String rawVectorFormat = input.readString();
-        final boolean useDirectIOReads = versionMeta >= versionDirectIo && input.readByte() == 1;
+    private E readField(IndexInput input, FieldInfo info, String rawVectorFormat, boolean useDirectIOReads) throws IOException {
         final VectorEncoding vectorEncoding = readVectorEncoding(input);
         final VectorSimilarityFunction similarityFunction = readSimilarityFunction(input);
         if (similarityFunction != info.getVectorSimilarityFunction()) {
@@ -381,7 +398,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     @Override
     public final void search(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         if (hasIvfStructure(field)) {
-            doSearch(field, new QueryTarget.FloatQuery(target), knnCollector, acceptDocs);
+            doSearch(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
             getReaderForField(field).search(field, target, knnCollector, acceptDocs);
         }
@@ -390,7 +407,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     @Override
     public final void search(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         if (hasIvfStructure(field)) {
-            doSearch(field, new QueryTarget.ByteQuery(target), knnCollector, acceptDocs);
+            doSearch(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
             // No IVF structure — byte fields on legacy codecs (which skip byte IVF indexing) fall
             // through here. Inline brute-force matches main's behavior and is required for CheckIndex
@@ -411,13 +428,13 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * Shared IVF search implementation. Uses the sealed {@link QueryTarget} to dispatch between
      * native byte[] quantization and float[] quantization paths.
      */
-    private void doSearch(String field, QueryTarget queryTarget, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+    private void doSearch(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         final FieldInfo fieldInfo = state.fieldInfos.fieldInfo(field);
         final E entry = fields.get(fieldInfo.number);
         if (hasNoVectors(fieldInfo, entry)) {
             return;
         }
-        final int queryDimension = queryTarget.dimension();
+        final int queryDimension = target.dimension();
         if (fieldInfo.getVectorDimension() != queryDimension) {
             throw new IllegalArgumentException(
                 "vector query dimension: " + queryDimension + " differs from field dimension: " + fieldInfo.getVectorDimension()
@@ -455,12 +472,19 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int k = knnCollector.k();
         int numCands = k;
         float visitRatio = dynamicVisitRatio;
+        QueryTransformCache transformCache = QueryTransformCache.NONE;
         // Search strategy may be null if this is being called from checkIndex (e.g. from a test)
         if (knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfSearchStrategy) {
             visitRatio = ivfSearchStrategy.getVisitRatio();
             numCands = ivfSearchStrategy.getNumCands();
             k = ivfSearchStrategy.getK();
+            transformCache = ivfSearchStrategy.getQueryTransformCache();
         }
+        // the query target, with the transformations of its vector shared across the leaves of the query, if any
+        final QueryTarget queryTarget = switch (target) {
+            case QueryTarget.FloatQuery fq -> new QueryTarget.FloatQuery(fq.vector(), transformCache);
+            case QueryTarget.ByteQuery bq -> new QueryTarget.ByteQuery(bq.vector(), transformCache);
+        };
 
         if (visitRatio == dynamicVisitRatio) {
             visitRatio = Math.min(

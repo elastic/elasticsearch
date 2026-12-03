@@ -11,8 +11,12 @@ package org.elasticsearch.foreign;
 
 import junit.framework.TestCase;
 
+import org.elasticsearch.core.SuppressForbidden;
+
+import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
+import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.util.Locale;
@@ -31,14 +35,22 @@ public class DefaultMethodHandleResolverTests extends TestCase {
      * Uses {@code getpid} on POSIX and {@code GetCurrentProcessId} on Windows — both take no
      * arguments and return a positive int, making them ideal for a self-contained native call.
      */
+    @SuppressForbidden(reason = "looks up kernel32 directly to obtain a symbol for the resolver under test")
     public void testDefaultResolverBuildsWorkingMethodHandle() throws Throwable {
         Linker linker = Linker.nativeLinker();
-        String symName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")
-            ? "GetCurrentProcessId"
-            : "getpid";
-        var addr = linker.defaultLookup()
-            .find(symName)
-            .orElseThrow(() -> new AssertionError(symName + " not found in default linker lookup"));
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+
+        SymbolLookup lookup;
+        String symName;
+        if (isWindows) {
+            symName = "GetCurrentProcessId";
+            lookup = SymbolLookup.libraryLookup("kernel32", Arena.global());
+        } else {
+            symName = "getpid";
+            lookup = linker.defaultLookup();
+        }
+
+        var addr = lookup.find(symName).orElseThrow(() -> new AssertionError(symName + " not found in default linker lookup"));
 
         ResolvedSymbol symbol = new ResolvedSymbol(symName, addr);
         FunctionDescriptor descriptor = FunctionDescriptor.of(ValueLayout.JAVA_INT);

@@ -10,6 +10,7 @@ emp_no:integer |_index:keyword |_version:long
 aliasWithSameName
 required_capability: metadata_fields
 from employees metadata _index, _version | sort emp_no | limit 2 | eval _index = _index, _version = _version | keep emp_no, _index, _version;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 emp_no:integer |_index:keyword |_version:long
 10001          |employees      |1
@@ -62,6 +63,7 @@ emp_no:integer |_index:keyword
 metaIndexAliasedInAggs
 required_capability: index_metadata_field
 from employees metadata _index | eval _i = _index | stats max = max(emp_no) by _i;
+warningRegex:Column name \[_i\] starts with \[_\], which is reserved for internal columns
 
 
 max:integer |_i:keyword
@@ -79,6 +81,7 @@ min:integer |_version:long
 metaVersionAliasedInAggs
 required_capability: metadata_fields
 from employees metadata _version | eval _v = _version | stats min = min(emp_no) by _v;
+warningRegex:Column name \[_v\] starts with \[_\], which is reserved for internal columns
 
 min:integer |_v:long
 10001       |1
@@ -115,6 +118,7 @@ max:long |_index:keyword
 inAggsAndAsGroupsAliased
 required_capability: metadata_fields
 from employees metadata _index, _version | eval _i = _index, _v = _version | stats max = max(_v) by _i;
+warningRegex:Column name \[_i\] starts with \[_\], which is reserved for internal columns
 
 max:long |_i:keyword
 1        |employees
@@ -157,6 +161,7 @@ min:integer |i:double
 overwritten
 required_capability: metadata_fields
 from employees metadata _index, _version | sort emp_no | eval _index = 3, _version = "version" | keep emp_no, _index, _version | limit 3;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 emp_no:integer |_index:integer |_version:keyword
 10001          |3              |version
@@ -198,4 +203,73 @@ FROM employees METADATA _tier | KEEP _tier | LIMIT 1;
 
 _tier:keyword
 data_content
+;
+
+classAndNameOnAnIndex
+required_capability: metadata_class_and_name
+from employees metadata _class, _name | sort emp_no | limit 2 | keep emp_no, _class, _name;
+
+emp_no:integer |_class:keyword |_name:keyword
+10001          |index          |employees
+10002          |index          |employees
+;
+
+nameWithoutIndexRequested
+required_capability: metadata_class_and_name
+from employees metadata _name | sort emp_no | limit 2 | keep emp_no, _name;
+
+emp_no:integer |_name:keyword
+10001          |employees
+10002          |employees
+;
+
+classAlongsideIndex
+required_capability: metadata_class_and_name
+from employees metadata _index, _class, _name | sort emp_no | limit 2 | keep emp_no, _index, _class, _name;
+
+emp_no:integer |_index:keyword |_class:keyword |_name:keyword
+10001          |employees      |index          |employees
+10002          |employees      |index          |employees
+;
+
+classInComparison
+required_capability: metadata_class_and_name
+from employees metadata _class | where _class == "index" | stats count = count(*);
+
+count:long
+100
+;
+
+classInAggs
+required_capability: metadata_class_and_name
+from employees metadata _class, _name | stats max = max(emp_no) by _class, _name;
+
+max:integer |_class:keyword |_name:keyword
+10100       |index          |employees
+;
+
+renameClassAndName
+required_capability: metadata_class_and_name
+from employees metadata _class, _name | sort emp_no | limit 2 | rename _class as kind, _name as relation | keep emp_no, kind, relation;
+
+emp_no:integer |kind:keyword |relation:keyword
+10001          |index        |employees
+10002          |index        |employees
+;
+
+classAndNameInAnExpression
+required_capability: metadata_class_and_name
+from employees metadata _class, _name | sort emp_no | limit 2 | eval qualified = concat(_class, ":", _name) | keep emp_no, qualified;
+
+emp_no:integer |qualified:keyword
+10001          |index:employees
+10002          |index:employees
+;
+
+dropBothNamesLeavesTheQueryWorking
+required_capability: metadata_class_and_name
+from employees metadata _class, _name | drop _class, _name | stats count = count(*);
+
+count:long
+100
 ;

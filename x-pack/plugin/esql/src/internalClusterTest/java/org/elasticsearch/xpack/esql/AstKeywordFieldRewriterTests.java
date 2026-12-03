@@ -72,6 +72,16 @@ public class AstKeywordFieldRewriterTests extends ESTestCase {
         );
     }
 
+    /**
+     * Skips the calling test on release builds, where {@code FILLNULL} is unavailable.
+     */
+    private static void assumeFillNullSupported() {
+        assumeTrue(
+            "FILLNULL is a snapshot-only grammar feature (EsqlCapabilities.Cap.FILLNULL)",
+            EsqlCapabilities.Cap.FILLNULL.isEnabled()
+        );
+    }
+
     /** An empty resolved scope returns the original query with {@code modified == false}. */
     public void testEmptyInitialScopeReturnsUnmodifiedQuery() {
         String query = "FROM employees | KEEP first_name";
@@ -156,8 +166,8 @@ public class AstKeywordFieldRewriterTests extends ESTestCase {
     public void testStatsClearsScopeAndAliasesBareGroupingKey() {
         RewriteResult result = rewrite("FROM employees | STATS c = COUNT(*) BY gender", Set.of("gender"));
         assertTrue(result.modified());
-        assertThat(result.rewrittenQuery(), containsString("BY __kw_gender = field_extract(gender, \"v\")"));
-        assertThat(result.rewrittenQuery(), containsString("\n| RENAME __kw_gender AS gender"));
+        assertThat(result.rewrittenQuery(), containsString("BY kw_by_gender = field_extract(gender, \"v\")"));
+        assertThat(result.rewrittenQuery(), containsString("\n| RENAME kw_by_gender AS gender"));
         // Plain STATS clears the scope: gender is handled in-segment, not by a tail EVAL.
         assertThat(result.rewrittenQuery(), not(containsString("\n| EVAL gender = field_extract(gender, \"v\")")));
         assertThat(result.rewrittenFieldNames(), hasItem("gender"));
@@ -167,10 +177,10 @@ public class AstKeywordFieldRewriterTests extends ESTestCase {
     public void testInlineStatsPreservesScopeMinusReboundNames() {
         RewriteResult result = rewrite("FROM employees | INLINE STATS m = MAX(salary) BY gender", Set.of("gender", "first_name"));
         assertTrue(result.modified());
-        assertThat(result.rewrittenQuery(), containsString("BY __kw_gender = field_extract(gender, \"v\")"));
+        assertThat(result.rewrittenQuery(), containsString("BY kw_by_gender = field_extract(gender, \"v\")"));
         // INLINE STATS preserves the input row, so the original flattened gender is dropped before the rename-back.
         assertThat(result.rewrittenQuery(), containsString("\n| DROP gender"));
-        assertThat(result.rewrittenQuery(), containsString("\n| RENAME __kw_gender AS gender"));
+        assertThat(result.rewrittenQuery(), containsString("\n| RENAME kw_by_gender AS gender"));
         // first_name was not rebound, so it stays in scope and is recovered by the tail EVAL.
         assertThat(result.rewrittenQuery(), containsString("\n| EVAL first_name = field_extract(first_name, \"v\")"));
         assertThat(result.rewrittenFieldNames(), hasItem("gender"));
@@ -205,6 +215,49 @@ public class AstKeywordFieldRewriterTests extends ESTestCase {
         assertTrue(result.modified());
         // The hoist rebinds the field before the command; the MV_EXPAND argument itself stays a bare attribute.
         assertThat(result.rewrittenQuery(), containsString("EVAL first_name = field_extract(first_name, \"v\")\n| MV_EXPAND first_name"));
+        assertThat(result.rewrittenFieldNames(), hasItem("first_name"));
+    }
+
+    /**
+     * An in-scope {@code FILLNULL} target is hoisted into a preceding {@code EVAL} and then leaves scope.
+     */
+    public void testFillNullTargetHoistedBeforeCommand() {
+        assumeFillNullSupported();
+        RewriteResult result = rewrite("FROM employees | FILLNULL DEFAULT ON first_name | KEEP first_name", Set.of("first_name"));
+        assertTrue(result.modified());
+        // The hoist rebinds the field before the command; the FILLNULL target itself stays a bare attribute.
+        assertThat(
+            result.rewrittenQuery(),
+            containsString("EVAL first_name = field_extract(first_name, \"v\")\n| FILLNULL DEFAULT ON first_name")
+        );
+        assertThat(result.rewrittenFieldNames(), hasItem("first_name"));
+    }
+
+    /**
+     * An in-scope field matched by a {@code FILLNULL} wildcard pattern target is hoisted into a preceding {@code EVAL}
+     * (the pattern itself is left untouched in the command), just like an explicit-name target.
+     */
+    public void testFillNullWildcardPatternTargetHoistedBeforeCommand() {
+        assumeFillNullSupported();
+        RewriteResult result = rewrite("FROM employees | FILLNULL DEFAULT ON first_* | KEEP first_name", Set.of("first_name"));
+        assertTrue(result.modified());
+        // The wildcard `first_*` matches the in-scope `first_name`, which is rebound before the command; the pattern stays.
+        assertThat(
+            result.rewrittenQuery(),
+            containsString("EVAL first_name = field_extract(first_name, \"v\")\n| FILLNULL DEFAULT ON first_*")
+        );
+        assertThat(result.rewrittenFieldNames(), hasItem("first_name"));
+    }
+
+    /** The wildcard-target hoist behaves the same with an explicit fill value as with {@code DEFAULT}. */
+    public void testFillNullWildcardPatternTargetHoistedWithExplicitValue() {
+        assumeFillNullSupported();
+        RewriteResult result = rewrite("FROM employees | FILLNULL \"x\" ON first_* | KEEP first_name", Set.of("first_name"));
+        assertTrue(result.modified());
+        assertThat(
+            result.rewrittenQuery(),
+            containsString("EVAL first_name = field_extract(first_name, \"v\")\n| FILLNULL \"x\" ON first_*")
+        );
         assertThat(result.rewrittenFieldNames(), hasItem("first_name"));
     }
 
@@ -257,10 +310,15 @@ public class AstKeywordFieldRewriterTests extends ESTestCase {
         assertThat(result.skipEvents(), hasItem(new SkipEvent(SkipSite.LOOKUP_JOIN_ON, "language_code")));
     }
 
-    /** An in-scope left-hand side of the {@code :} match operator is recorded as a {@code MATCH_OPERATOR_LHS} skip. */
-    public void testMatchOperatorLeftHandSideRecordedAsSkipEvent() {
+    /**
+     * The left-hand side of the {@code :} match operator is a {@code primaryExpression}, so an in-scope
+     * reference there is wrapped in {@code field_extract(field, "v")} in place rather than skipped.
+     */
+    public void testMatchOperatorLeftHandSideIsWrapped() {
         RewriteResult result = rewrite("FROM employees | WHERE first_name : \"Georgi\" | STATS c = COUNT(*)", Set.of("first_name"));
-        assertThat(result.skipEvents(), hasItem(new SkipEvent(SkipSite.MATCH_OPERATOR_LHS, "first_name")));
+        assertTrue(result.modified());
+        assertThat(result.rewrittenQuery(), containsString("WHERE field_extract(first_name, \"v\") : \"Georgi\""));
+        assertThat(result.rewrittenFieldNames(), hasItem("first_name"));
     }
 
     /** A {@code FORK} field flattened in every branch survives into the post-fork scope (the intersection). */
@@ -285,8 +343,8 @@ public class AstKeywordFieldRewriterTests extends ESTestCase {
         );
         assertTrue(result.modified());
         // Branch 1 produces first_name as keyword via the STATS grouping alias + rename-back.
-        assertThat(result.rewrittenQuery(), containsString("BY __kw_first_name = field_extract(first_name, \"v\")"));
-        assertThat(result.rewrittenQuery(), containsString("RENAME __kw_first_name AS first_name"));
+        assertThat(result.rewrittenQuery(), containsString("BY kw_by_first_name = field_extract(first_name, \"v\")"));
+        assertThat(result.rewrittenQuery(), containsString("RENAME kw_by_first_name AS first_name"));
         // Branch 2 still has first_name flattened, so it is recovered there to match branch 1's keyword type.
         assertThat(result.rewrittenQuery(), containsString("WHERE emp_no > 10\n| EVAL first_name = field_extract(first_name, \"v\")"));
         assertThat(result.rewrittenFieldNames(), hasItem("first_name"));

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql;
 
+import com.carrotsearch.randomizedtesting.SeedUtils;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.TimeoutSuite;
 
@@ -14,17 +15,25 @@ import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.analysis.common.CommonAnalysisPlugin;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.analysis.CharFilterFactory;
 import org.elasticsearch.index.analysis.TokenizerFactory;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
@@ -62,7 +71,7 @@ import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
 import org.elasticsearch.xpack.core.inference.action.PutInferenceModelAction;
 import org.elasticsearch.xpack.enrich.EnrichPlugin;
 import org.elasticsearch.xpack.esql.CsvTestUtils.ActualResults;
-import org.elasticsearch.xpack.esql.CsvTestUtils.ExpectedResults;
+import org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
@@ -70,12 +79,15 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsRequest;
+import org.elasticsearch.xpack.esql.action.QueryParamsTestUtils;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
 import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
+import org.elasticsearch.xpack.esql.view.GetViewAction;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.elasticsearch.xpack.inference.LocalStateInferencePlugin;
 import org.elasticsearch.xpack.ml.job.categorization.FirstLineWithLettersCharFilter;
@@ -90,6 +102,7 @@ import org.elasticsearch.xpack.spatial.SpatialPlugin;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
 import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
 import org.elasticsearch.xpack.wildcard.Wildcard;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -101,10 +114,10 @@ import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -141,17 +154,28 @@ public class CsvIT extends ESTestCase {
     private static final EsqlCapabilities ALL_CAPS = EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, true);
     private static final int BULK_INDEX_BATCH_SIZE = 10_000;
 
-    private static final Set<String> GROUPS_WITH_VIEWS = Set.of("views", "approximation", "unmapped-load");
+    private static final String ML_ANOMALIES_DATASET = ".ml-anomalies-shared";
+    private static final Set<String> GROUPS_WITH_VIEWS = Set.of(
+        "views",
+        "approximation",
+        "unmapped-load",
+        "unmapped-load-all",
+        "fillnull",
+        "metadata-views-and-subqueries",
+        "named_subquery"
+    );
 
     private static InternalTestCluster cluster;
     private static String currentGroupName = null;
 
     /**
-     * Hook for tests that want to load datasets with a transformed mapping and/or transformed source documents,
-     * and/or to rewrite the csv-spec query before it is sent to the cluster &mdash; for example to exercise
-     * ES|QL behavior with a different field type than the dataset's mapping declares.
+     * Hook for differential tests: variants of the csv-spec corpus that run each query against a transformed setup and compare the
+     * outcome with the original expectations, adjusted where the variant is meant to differ. A variant can load datasets with a
+     * transformed mapping and/or transformed source documents, rewrite the csv-spec query before it is sent to the cluster, and
+     * transform the expected and actual results before they are compared &mdash; for example to exercise ES|QL behavior with a
+     * different field type than the dataset's mapping declares, or with a different {@code unmapped_fields} mode.
      */
-    public interface IndexLoadStrategy {
+    public interface DifferentialTestStrategy {
         /**
          * Returns the mapping JSON to use when creating the index for {@code dataset}.
          * The {@code originalMapping} is the mapping after {@link CsvTestsDataLoader#readMappingFile(CsvTestsDataLoader.TestDataset)}
@@ -176,7 +200,7 @@ public class CsvIT extends ESTestCase {
          * {@code <fileName>.<testName>} pair the test runner uses to identify the case (the
          * same form {@link org.junit.AssumptionViolatedException} log lines surface) so a
          * variant can consult a per-test silencing registry without threading the test
-         * instance into the strategy. The default {@link #IDENTITY_INDEX_LOAD_STRATEGY}
+         * instance into the strategy. The default {@link #IDENTITY_DIFFERENTIAL_TEST_STRATEGY}
          * returns the original query unchanged regardless of {@code testId}.
          * <p>
          * Implementations may throw {@link org.junit.AssumptionViolatedException} (typically via
@@ -192,7 +216,19 @@ public class CsvIT extends ESTestCase {
          * Transforms the expected results loaded from the csv-spec entry before they are compared
          * against the actual query output.
          */
-        ExpectedResults transformExpectedResults(String testId, CsvSpecReader.CsvTestCase testCase, ExpectedResults expected);
+        TestResults transformExpectedResults(String testId, CsvSpecReader.CsvTestCase testCase, TestResults expected);
+
+        /**
+         * Transforms the actual column names, types and values before they are compared against the expected results.
+         */
+        default TestResults transformActualResults(
+            String testId,
+            CsvSpecReader.CsvTestCase testCase,
+            TestResults expected,
+            TestResults actual
+        ) {
+            return actual;
+        }
 
         /**
          * Normalizes a single warning string before warnings are compared. The <em>same</em>
@@ -212,9 +248,26 @@ public class CsvIT extends ESTestCase {
          * Called once after the index for {@code dataset} has been fully populated.
          */
         default void afterIndexLoaded(CsvTestsDataLoader.TestDataset dataset, Client client) throws IOException {}
+
+        /**
+         * When {@code true}, multi-value fields in the result rows are compared as unordered
+         * sets rather than ordered lists. Use this for index modes (e.g. columnar) where the
+         * storage layer returns multi-valued fields in source insertion order rather than the
+         * doc-values order that the standard mode uses, causing spurious ordering differences
+         * that are not behavioural regressions. The default is {@code false} (ordered comparison).
+         */
+        default boolean ignoreValueOrder() {
+            return false;
+        }
+
+        /**
+         * Lets a variant turn a failure that is tracked by an issue into a skip by throwing {@link org.junit.AssumptionViolatedException};
+         * otherwise the failure propagates. Receives any throwable of the test body, skips included.
+         */
+        default void onFailure(String testId, CsvSpecReader.CsvTestCase testCase, Throwable failure) {}
     }
 
-    public static final IndexLoadStrategy IDENTITY_INDEX_LOAD_STRATEGY = new IndexLoadStrategy() {
+    public static final DifferentialTestStrategy IDENTITY_DIFFERENTIAL_TEST_STRATEGY = new DifferentialTestStrategy() {
         @Override
         public String transformMapping(CsvTestsDataLoader.TestDataset dataset, String originalMapping) {
             return originalMapping;
@@ -236,7 +289,7 @@ public class CsvIT extends ESTestCase {
         }
 
         @Override
-        public ExpectedResults transformExpectedResults(String testId, CsvSpecReader.CsvTestCase testCase, ExpectedResults expected) {
+        public TestResults transformExpectedResults(String testId, CsvSpecReader.CsvTestCase testCase, TestResults expected) {
             return expected;
         }
     };
@@ -246,10 +299,10 @@ public class CsvIT extends ESTestCase {
      * Defaults to the identity strategy (no transformation). Subclasses can replace this in their
      * own {@link BeforeClass} method, which by JUnit's contract runs after the parent's {@link #setupCluster()}.
      * <p>
-     * {@link #setupCluster()} resets the field to {@link #IDENTITY_INDEX_LOAD_STRATEGY} on every run so that
+     * {@link #setupCluster()} resets the field to {@link #IDENTITY_DIFFERENTIAL_TEST_STRATEGY} on every run so that
      * a stale subclass strategy from a prior class in the same JVM never leaks into a sibling test class.
      */
-    protected static IndexLoadStrategy indexLoadStrategy = IDENTITY_INDEX_LOAD_STRATEGY;
+    protected static DifferentialTestStrategy differentialTestStrategy = IDENTITY_DIFFERENTIAL_TEST_STRATEGY;
 
     private final String fileName;
     private final String groupName;
@@ -280,16 +333,16 @@ public class CsvIT extends ESTestCase {
         assertThat("Not enough specs found " + urls, urls, hasSize(greaterThan(0)));
 
         var specs = SpecReader.readScriptSpec(urls, CsvSpecReader::specParser);
+        var seed = Optional.ofNullable(System.getProperty("tests.seed")).map(SeedUtils::parseSeed).orElseGet(System::nanoTime);
         // forbidden aip require to pass random explicitly, however LuceneTestCase#random() is not yet initialized.
-        // Falling back to a new instance as repeatable scenario order is not essential here.
-        Collections.shuffle(specs, new Random(0));
+        Collections.shuffle(specs, new Random(seed));
         Collections.sort(specs, Comparator.comparing(spec -> GROUPS_WITH_VIEWS.contains((String) spec[1])));
         return specs;
     }
 
     @BeforeClass
     public static void setupCluster() throws Exception {
-        indexLoadStrategy = IDENTITY_INDEX_LOAD_STRATEGY;
+        differentialTestStrategy = IDENTITY_DIFFERENTIAL_TEST_STRATEGY;
         long start = System.currentTimeMillis();
         logger.info("Creating test cluster");
         var nodeDirectory = createTempDir();
@@ -331,6 +384,7 @@ public class CsvIT extends ESTestCase {
                 AnalyticsPlugin.class,
                 CommonAnalysisPlugin.class,
                 ConstantKeywordMapperPlugin.class,
+                DataStreamsPlugin.class,
                 EnrichPlugin.class,
                 IngestCommonPlugin.class,
                 LocalStateInferencePlugin.class,
@@ -346,6 +400,13 @@ public class CsvIT extends ESTestCase {
             TEST_ENTITLEMENTS::addEntitledNodePaths
         );
         cluster.beforeTest(random());
+        // The loaders are static, so they outlive the cluster of the previous class that ran in this JVM. What they recorded as loaded
+        // is not in this new cluster, and the next unloadAll() would delete views that it does not have.
+        indices.reset();
+        enrich.reset();
+        inference.reset();
+        views.reset();
+        aliases.reset();
 
         long stop = System.currentTimeMillis();
         logger.info("Started test cluster in {} ms", stop - start);
@@ -354,6 +415,44 @@ public class CsvIT extends ESTestCase {
     @AfterClass
     public static void cleanupCluster() throws IOException {
         cluster.close();
+    }
+
+    @After
+    public void resetNameIndexThreshold() {
+        Analyzer.ResolveRefs.resetNameIndexThreshold();
+    }
+
+    @After
+    public void resetBatchIndexing() {
+        if (batchIndexingForced) {
+            batchIndexingForced = false;
+            setBatchIndexing(null);
+        }
+    }
+
+    private boolean batchIndexingForced;
+
+    /**
+     * The test cluster randomly turns the {@code indices.batch_indexing} kill switch off to cover the non-batch path, but INTO only
+     * writes through batch indexing. Turn it on for the INTO tests alone so the other tests keep that coverage.
+     */
+    private void forceBatchIndexingForInto() {
+        if (BatchIndexingEnabled.FEATURE_FLAG.isEnabled()
+            && testCase.requiredCapabilities.contains(EsqlCapabilities.Cap.INTO_COMMAND.capabilityName())) {
+            batchIndexingForced = true;
+            setBatchIndexing(true);
+        }
+    }
+
+    private static void setBatchIndexing(Boolean enabled) {
+        Settings.Builder settings = Settings.builder();
+        settings.put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), enabled == null ? null : enabled.toString());
+        cluster.client()
+            .admin()
+            .cluster()
+            .prepareUpdateSettings(TimeValue.THIRTY_SECONDS, TimeValue.THIRTY_SECONDS)
+            .setPersistentSettings(settings)
+            .get();
     }
 
     public final void test() throws Throwable {
@@ -365,6 +464,12 @@ public class CsvIT extends ESTestCase {
         assumeFalseLogging(
             "CSV tests cannot handle EXTERNAL sources (requires QA integration tests)",
             testCase.query.trim().toUpperCase(java.util.Locale.ROOT).startsWith("EXTERNAL")
+        );
+        assumeFalseLogging(
+            "CSV tests cannot handle EQL sources (delegates to _search over real indices; requires QA integration tests)",
+            // Key on the capability, not the query text: a SET-prefixed EQL query (e.g. unmapped-fields tests) does
+            // not start with "EQL", but every EQL-command spec declares this capability.
+            testCase.requiredCapabilities.contains(EsqlCapabilities.Cap.EQL_COMMAND.capabilityName())
         );
         assumeFalseLogging(
             "CSV tests cannot handle dataset-backed FROM <dataset> sources (requires QA integration tests)",
@@ -379,6 +484,9 @@ public class CsvIT extends ESTestCase {
         CsvTestUtils.checkMissingTestCapabilities(ENABLED_CAPS, testCase.missingCapabilitiesLocalCluster);
         CsvTestUtils.checkPragma(testCase.pragmas);
 
+        forceBatchIndexingForInto();
+        Analyzer.ResolveRefs.setNameIndexThresholdForTests(randomBoolean() ? 0 : Integer.MAX_VALUE);
+
         currentGroupName = groupName;
         // verify no prior failures
         indices.ensureNoFailures();
@@ -386,8 +494,14 @@ public class CsvIT extends ESTestCase {
         inference.ensureNoFailures();
         views.ensureNoFailures();
 
-        IndexLoadStrategy.TransformedQuery transformed = indexLoadStrategy.transformQuery(groupName + "." + testName, testCase);
+        DifferentialTestStrategy.TransformedQuery transformed = differentialTestStrategy.transformQuery(
+            groupName + "." + testName,
+            testCase
+        );
         EsqlQueryRequest request = syncEsqlQueryRequest(transformed.query());
+        if (testCase.paramsJson() != null) {
+            request.params(QueryParamsTestUtils.parseParams(testCase.paramsJson()));
+        }
         if (testCase.requestTimeRangeGte != null && testCase.requestTimeRangeGte.isEmpty() == false) {
             request.filter(new RangeQueryBuilder("@timestamp").gte(testCase.requestTimeRangeGte).lte(testCase.requestTimeRangeLte));
         }
@@ -395,6 +509,10 @@ public class CsvIT extends ESTestCase {
         Settings.Builder pragmaSettings = Settings.builder();
         if (randomBoolean()) {
             pragmaSettings.put("max_concurrent_shards_per_node", randomBoolean() ? 1 : between(2, 10));
+        }
+        // by default the fetch phase runs only where it pays off, the pragma runs it for every plan that can use it
+        if (EsqlCapabilities.Cap.FETCH_PHASE.isEnabled() && randomBoolean()) {
+            pragmaSettings.put(QueryPragmas.FETCH_PHASE.getKey(), true);
         }
         pragmaSettings.put(transformed.extraPragmas());
         testCase.pragmas.forEach(pragmaSettings::put);
@@ -407,7 +525,7 @@ public class CsvIT extends ESTestCase {
         // Using a longer timeout here as test infrastructure might populate data lazily while request is in progress.
         try (var response = listener.actionGet(5, TimeUnit.MINUTES)) {
             assertFalse("response must not be partial: " + response.getExecutionInfo(), response.isPartial());
-            ExpectedResults expected = indexLoadStrategy.transformExpectedResults(
+            TestResults expected = differentialTestStrategy.transformExpectedResults(
                 groupName + "." + testName,
                 testCase,
                 loadCsvSpecValues(testCase.expectedResults)
@@ -421,27 +539,37 @@ public class CsvIT extends ESTestCase {
                 Map.of()
             );
 
-            CsvAssert.assertMetadata(expected, actual.columnNames(), actual.columnTypes(), logger);
+            var actualResults = differentialTestStrategy.transformActualResults(
+                groupName + "." + testName,
+                testCase,
+                expected,
+                new TestResults(actual.columnNames(), actual.columnTypes(), actual.values())
+            );
+
+            var assertionLogger = logResults() ? logger : null;
+            CsvAssert.assertMetadata(expected, actualResults.columnNames(), actualResults.columnTypes(), assertionLogger);
             CsvAssert.assertDataWithValueConverter(
                 expected,
-                actual.values(),
+                actualResults.values(),
                 testCase.ignoreOrder,
+                differentialTestStrategy.ignoreValueOrder(),
                 false,
-                false,
-                logResults() ? logger : null
+                assertionLogger
             );
             var warnings = listener.warnings.stream()
                 .map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false))
                 .filter(w -> w.startsWith("No limit defined, adding default limit of") == false)
-                .map(indexLoadStrategy::normalizeWarning)
+                .map(differentialTestStrategy::normalizeWarning)
                 .toList();
             // Apply the same normalization to the expected warnings so a variant that rewrites the
             // query can reconcile warnings whose expression text or source position shifted purely
             // as a side effect of the rewrite. For the identity strategy this is a no-op.
-            testCase.adjustExpectedWarnings(indexLoadStrategy::normalizeWarning);
+            testCase.adjustExpectedWarnings(differentialTestStrategy::normalizeWarning);
             testCase.assertWarnings(false).assertWarnings(warnings, null);
             CsvAssert.assertDocumentsFound(testCase.expectedDocumentsFound, response.documentsFound());
+            CsvAssert.assertApproximationApplied(testCase.expectedApproximationApplied, response.approximationApplied());
         } catch (Throwable t) {
+            differentialTestStrategy.onFailure(groupName + "." + testName, testCase, t);
             t.setStackTrace(prependSpec(t.getStackTrace()));
             throw t;
         }
@@ -537,6 +665,14 @@ public class CsvIT extends ESTestCase {
     }
 
     private static void loadViews() {
+        if ("ml-anomalies".equals(currentGroupName)) {
+            // The reserved .ml-anomalies view is created asynchronously by the master once a .ml-anomalies-* index exists.
+            // Indices are otherwise loaded lazily when resolving fields, which is too late for a view: the query would
+            // already have been resolved as an unknown index.
+            var dataset = CSV_DATASET.get(ML_ANOMALIES_DATASET);
+            indices.maybeLoad(dataset.indexName(), dataset);
+            awaitView(".ml-anomalies");
+        }
         // TODO We should instead load views once and never unload them
         if (GROUPS_WITH_VIEWS.contains(currentGroupName)) {
             CsvTestsDataLoader.VIEW_CONFIGS.forEach((name, view) -> {
@@ -546,6 +682,18 @@ public class CsvIT extends ESTestCase {
             });
         } else {
             views.unloadAll();
+        }
+    }
+
+    private static void awaitView(String name) {
+        try {
+            assertBusy(() -> {
+                var request = new GetViewAction.Request(TEST_REQUEST_TIMEOUT);
+                request.indices(name);
+                assertThat(cluster.client().execute(GetViewAction.INSTANCE, request).actionGet().getViews(), hasSize(1));
+            });
+        } catch (Exception e) {
+            throw new AssertionError("view [" + name + "] was not created", e);
         }
     }
 
@@ -626,18 +774,48 @@ public class CsvIT extends ESTestCase {
             for (String inferenceId : dataset.inferenceEndpoints()) {
                 inference.maybeLoad(inferenceId, INFERENCE_CONFIGS.get(inferenceId));
             }
-            String mapping = indexLoadStrategy.transformMapping(dataset, CsvTestsDataLoader.readMappingFile(dataset));
-            Settings settings = indexLoadStrategy.transformSettings(dataset, dataset.loadSettings());
-            assertAcked(cluster.client().admin().indices().prepareCreate(dataset.indexName()).setMapping(mapping).setSettings(settings));
+            String mapping = differentialTestStrategy.transformMapping(dataset, CsvTestsDataLoader.readMappingFile(dataset));
+            Settings settings = differentialTestStrategy.transformSettings(dataset, dataset.loadSettings());
+            if (dataset.dataStream()) {
+                assertAcked(
+                    cluster.client()
+                        .execute(
+                            TransportPutComposableIndexTemplateAction.TYPE,
+                            new TransportPutComposableIndexTemplateAction.Request(
+                                CsvTestsDataLoader.DATA_STREAM_TEMPLATE_PREFIX + dataset.indexName()
+                            ).indexTemplate(
+                                ComposableIndexTemplate.builder()
+                                    .indexPatterns(List.of(dataset.indexName()))
+                                    .template(Template.builder().settings(settings).mappings(new CompressedXContent(mapping)).build())
+                                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                                    .build()
+                            )
+                        )
+                );
+                assertAcked(
+                    cluster.client()
+                        .execute(
+                            CreateDataStreamAction.INSTANCE,
+                            new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, dataset.indexName())
+                        )
+                );
+            } else {
+                assertAcked(
+                    cluster.client().admin().indices().prepareCreate(dataset.indexName()).setMapping(mapping).setSettings(settings)
+                );
+            }
             if (dataset.dataFileName() != null) {
                 var bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
 
                 for (var document : CsvTestsDataLoader.readCsvDocuments(dataset.streamData(), dataset.allowSubFields())) {
-                    String source = indexLoadStrategy.transformDocument(dataset, document.json().toString());
+                    String source = differentialTestStrategy.transformDocument(dataset, document.json().toString());
                     var indexRequestBuilder = cluster.client()
                         .prepareIndex(dataset.indexName())
                         .setId(document.id())
                         .setSource(source, XContentType.JSON);
+                    if (dataset.dataStream()) {
+                        indexRequestBuilder.setCreate(true);
+                    }
                     if (document.slice() != null) {
                         indexRequestBuilder.setRouting(document.slice());
                         indexRequestBuilder.setRoutingFromSlice(true);
@@ -661,7 +839,7 @@ public class CsvIT extends ESTestCase {
                     );
                 }
             }
-            indexLoadStrategy.afterIndexLoaded(dataset, cluster.client());
+            differentialTestStrategy.afterIndexLoaded(dataset, cluster.client());
         }
     };
 
@@ -750,42 +928,6 @@ public class CsvIT extends ESTestCase {
             );
         }
     };
-
-    private abstract static class ResourceLoader<T> {
-        private final Set<String> loaded = new HashSet<>();
-        private Throwable failure = null;
-
-        protected abstract void load(T resource) throws Throwable;
-
-        protected void unload(String name) {
-            throw new UnsupportedOperationException("Unloading is not supported");
-        }
-
-        public void maybeLoad(String name, T resource) {
-            assertNotNull("Resource [" + name + "] is not found!", resource);
-            if (failure == null && loaded.add(name)) {
-                try {
-                    load(resource);
-                } catch (Throwable t) {
-                    failure = t;
-                    throw new RuntimeException("Resource loading failure", failure);
-                }
-            }
-        }
-
-        public void unloadAll() {
-            for (String name : loaded) {
-                unload(name);
-            }
-            loaded.clear();
-        }
-
-        public void ensureNoFailures() {
-            if (failure != null) {
-                throw new RuntimeException("Resource loading failure", failure);
-            }
-        }
-    }
 
     private static void createCustomRegexConfig(Path configDir) throws IOException {
         // create a subdir for the user-agent with custom regex files so we can test the USER_AGENT with the regex_file option

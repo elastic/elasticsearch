@@ -18,12 +18,15 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.hamcrest.Matchers;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 //@TestLogging(value = "org.elasticsearch.xpack.esql:TRACE,org.elasticsearch.compute:TRACE", reason = "debug")
 public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
@@ -226,6 +229,112 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * The filter of an aggregate function is evaluated against the Lucene document of each row. When it is not shared by all
+     * the aggregate functions it stays in the aggregation, so the query has to be rejected when the aggregation runs on rows
+     * that are no longer tied to a document, instead of failing while it executes.
+     */
+    public void testMatchInStatsFilterAfterCommands() {
+        String stats = " | STATS c = count(*) WHERE match(content, \"fox\"), d = count(*)";
+
+        for (String commands : List.of(
+            "LIMIT 10",
+            "SORT id | LIMIT 10",
+            "STATS m = max(id) BY content",
+            "CHANGE_POINT id ON id",
+            // the optimizer replaces the alias with the indexed field
+            "RENAME content AS c2 | LIMIT 10 | EVAL content = c2"
+        )) {
+            var error = expectThrows(VerificationException.class, () -> run("FROM test | " + commands + stats));
+            assertThat(commands, error.getMessage(), containsString("[MATCH] function cannot be used after "));
+        }
+
+        // these keep the rows tied to their documents
+        List<String> allowed = new ArrayList<>(List.of("MV_EXPAND id", "EVAL x = id + 1", "KEEP content, id", "WHERE id > 0", "SORT id"));
+        if (EsqlCapabilities.Cap.INLINE_STATS.isEnabled()) {
+            // the optimized plan is the one to accept these, with the aggregation of INLINE STATS on the right of a join
+            allowed.add("INLINE STATS m = max(id)");
+            allowed.add("INLINE STATS m = max(id) BY id");
+        }
+        for (String commands : allowed) {
+            try (var resp = run("FROM test | " + commands + stats)) {
+                assertColumnNames(resp.columns(), List.of("c", "d"));
+                assertValues(resp.values(), List.of(List.of(2L, 6L)));
+            }
+        }
+    }
+
+    /**
+     * The subquery of IN runs as a query of its own: its LIMIT or STATS doesn't detach the rows of the main query from their
+     * documents.
+     */
+    public void testMatchInStatsFilterWithInSubquery() {
+        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
+        String limited = "id IN (FROM test_keyword | SORT id | LIMIT 3 | KEEP id)";
+        String max = "id IN (FROM test_keyword | STATS id = max(id))";
+        String match = "match(content, \"fox\")";
+        Map<String, List<Object>> queries = Map.of(
+            "WHERE " + limited + " | STATS c = count(*) WHERE " + match + ", d = count(*)",
+            List.of(1L, 3L),
+            "WHERE " + max + " | STATS c = count(*) WHERE " + match + ", d = count(*)",
+            List.of(1L, 1L),
+            "STATS c = count(*) WHERE " + match + " AND " + limited + ", d = count(*)",
+            List.of(1L, 6L),
+            "STATS c = count(*) WHERE " + match + ", d = count(*) WHERE " + limited,
+            List.of(2L, 3L),
+            "STATS c = count(*) WHERE " + match + ", d = count(*) WHERE " + max,
+            List.of(2L, 1L),
+            "WHERE " + limited + " | WHERE " + match + " | STATS c = count(*), d = count(*)",
+            List.of(1L, 1L)
+        );
+        for (var query : queries.entrySet()) {
+            try (var resp = run("FROM test | " + query.getKey())) {
+                assertColumnNames(resp.columns(), List.of("c", "d"));
+                assertValues(resp.values(), List.of(query.getValue()));
+            }
+        }
+
+        // the same command in the main query takes the aggregation away from the documents
+        for (String limit : List.of("LIMIT 10 | WHERE " + limited, "WHERE " + limited + " | LIMIT 10")) {
+            String query = "FROM test | " + limit + " | STATS c = count(*) WHERE qstr(\"content:fox\"), d = count(*)";
+            var error = expectThrows(VerificationException.class, () -> run(query).close());
+            assertThat(limit, error.getMessage(), containsString("[QSTR] function cannot be used after LIMIT"));
+        }
+    }
+
+    /**
+     * When the subquery of IN returns nothing, the source of the main query is replaced with an empty one on the coordinator,
+     * where there are no shards to run a Lucene query against, nor rows to run it for.
+     */
+    public void testFullTextAfterEmptyInSubquery() {
+        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
+        String empty = "id IN (FROM test_keyword | WHERE id > 100 | SORT id | LIMIT 3 | KEEP id)";
+        for (String search : List.of("match(content, \"fox\")", "match(id, 1)", "match_phrase(content, \"brown fox\")")) {
+            String where = "FROM test | WHERE " + empty + " | WHERE " + search + " | STATS c = count(*), d = count(*)";
+            try (var resp = run(where)) {
+                assertThat(where, getValuesList(resp), equalTo(List.of(List.of(0L, 0L))));
+            }
+        }
+        for (String search : List.of("match(content, \"fox\")", "match_phrase(content, \"brown fox\")", "qstr(\"content:fox\")")) {
+            String stats = "FROM test | WHERE " + empty + " | STATS c = count(*) WHERE " + search + ", d = count(*)";
+            try (var resp = run(stats)) {
+                assertThat(stats, getValuesList(resp), equalTo(List.of(List.of(0L, 0L))));
+            }
+        }
+        // the scores of the search need the shards too
+        for (String scored : List.of(
+            "WHERE match(content, \"fox\") | KEEP id, _score",
+            // the search of a column scores without shards, which keeps the filter scoring, the indexed search with it
+            "EVAL c2 = CONCAT(content, \"\") | WHERE match(content, \"fox\") OR match(c2, \"fox\") | KEEP id, _score",
+            "WHERE match(content, \"fox\") | EVAL s = score(match(content, \"dog\")) | KEEP id, s"
+        )) {
+            String query = "FROM test METADATA _score | WHERE " + empty + " | " + scored;
+            try (var resp = run(query)) {
+                assertThat(query, getValuesList(resp), equalTo(List.of()));
+            }
+        }
+    }
+
     public void testMatchWithStats() {
         var errorQuery = """
             FROM test
@@ -275,6 +384,68 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
             assertColumnTypes(resp.columns(), List.of("integer", "double"));
             // Runtime match scores one point per matched query term.
             assertValues(resp.values(), List.of(List.of(1, 1.0), List.of(6, 1.0)));
+        }
+    }
+
+    public void testWhereRuntimeMatchOnToTextOverIndexedKeywordField() {
+        var query = """
+            FROM test_keyword
+            | WHERE match(to_text(content), "FOX")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(6)));
+        }
+    }
+
+    public void testWhereRuntimeMatchOnToTextOverIndexedKeywordFieldViaEvalAlias() {
+        var query = """
+            FROM test_keyword
+            | EVAL c = to_text(content)
+            | WHERE match(c, "FOX")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(6)));
+        }
+    }
+
+    public void testWhereRuntimeMatchOnToStringOverIndexedTextField() {
+        var query = """
+            FROM test
+            | WHERE match(to_string(content), "fox")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of());
+        }
+    }
+
+    public void testWhereRuntimeMatchOnToStringOverIndexedTextFieldViaEvalAlias() {
+        var query = """
+            FROM test
+            | EVAL c = to_string(content)
+            | WHERE match(c, "fox")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of());
         }
     }
 
@@ -339,6 +510,63 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         assertThat(error.getMessage(), containsString("[MATCH] function is only supported in WHERE and STATS commands"));
     }
 
+    public void testRuntimeMatchAfterLimit() {
+        var query = """
+            FROM test
+            | EVAL summary = to_text(concat("content: ", content))
+            | SORT id
+            | LIMIT 3
+            | WHERE match(summary, "fox")
+            | KEEP id
+            """;
+
+        // The LIMIT keeps ids 1-3, of which only 1 mentions a fox. Id 6 does too, so a filter that ran before the
+        // LIMIT - or that the LIMIT failed to constrain - would return it as well.
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1)));
+        }
+    }
+
+    public void testRuntimeMatchAfterStats() {
+        var query = """
+            FROM test
+            | STATS ids = count(*) BY summary = to_text(concat("content: ", content))
+            | WHERE match(summary, "fox")
+            | KEEP summary, ids
+            | SORT summary
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("summary", "ids"));
+            assertColumnTypes(resp.columns(), List.of("text", "long"));
+            assertValues(
+                resp.values(),
+                List.of(List.of("content: The quick brown fox jumps over the lazy dog", 1L), List.of("content: This is a brown fox", 1L))
+            );
+        }
+    }
+
+    public void testRuntimeMatchAfterLimitWithScore() {
+        var query = """
+            FROM test METADATA _score
+            | EVAL summary = to_text(concat("content: ", content))
+            | SORT id
+            | LIMIT 3
+            | WHERE match(summary, "fox")
+            | KEEP id, _score
+            """;
+
+        // The LIMIT is a pipeline breaker, so this filter runs on the coordinator. Runtime scoring needs no shard
+        // context, so the matched term must still score its point there, exactly as it does on a data node.
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id", "_score"));
+            assertColumnTypes(resp.columns(), List.of("integer", "double"));
+            assertValues(resp.values(), List.of(List.of(1, 1.0)));
+        }
+    }
+
     public void testMatchAfterMvExpand() {
         var query = """
             FROM test
@@ -376,6 +604,191 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    public void testMatchOnToTextOverLookupJoinField() {
+        var client = client().admin().indices();
+        assertAcked(
+            client.prepareCreate("kw_lookup_tags")
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.mode", "lookup"))
+                .setMapping("id", "type=integer", "tags", "type=keyword")
+        );
+        client().prepareBulk()
+            .add(new IndexRequest("kw_lookup_tags").source("id", 1, "tags", "fox"))
+            .add(new IndexRequest("kw_lookup_tags").source("id", 2, "tags", "dog"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        ensureYellow("kw_lookup_tags");
+
+        var rejected = """
+            FROM test
+            | LOOKUP JOIN kw_lookup_tags ON id
+            | WHERE MATCH(tags, "fox")
+            """;
+        var error = expectThrows(VerificationException.class, () -> run(rejected));
+        assertThat(
+            error.getMessage(),
+            containsString("[MATCH] function cannot operate on [tags], supplied by an index [kw_lookup_tags] in non-STANDARD mode [lookup]")
+        );
+
+        var accepted = """
+            FROM test
+            | LOOKUP JOIN kw_lookup_tags ON id
+            | WHERE MATCH(TO_TEXT(tags), "fox")
+            | KEEP id, tags
+            | SORT id
+            """;
+        try (var resp = run(accepted)) {
+            assertColumnNames(resp.columns(), List.of("id", "tags"));
+            assertColumnTypes(resp.columns(), List.of("integer", "keyword"));
+            assertValues(resp.values(), List.of(List.of(1, "fox")));
+        }
+    }
+
+    public void testMatchOnToTextOverTimeSeriesField() {
+        Settings settings = Settings.builder().put("mode", "time_series").putList("routing_path", List.of("host")).build();
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("ts_hosts")
+                .setSettings(settings)
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "status",
+                    "type=keyword",
+                    "cpu",
+                    "type=long,time_series_metric=gauge"
+                )
+        );
+        client().prepareBulk()
+            .add(new IndexRequest("ts_hosts").source("@timestamp", "2024-01-01T00:00:00Z", "host", "a", "status", "fox", "cpu", 1))
+            .add(new IndexRequest("ts_hosts").source("@timestamp", "2024-01-01T00:00:01Z", "host", "b", "status", "red fox", "cpu", 2))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        ensureYellow("ts_hosts");
+
+        // Exact/keyword semantics: "red fox" isn't exactly "fox", so only host=a matches.
+        var direct = """
+            TS ts_hosts
+            | WHERE MATCH(status, "fox")
+            | KEEP host, status
+            | SORT host
+            """;
+        try (var resp = run(direct)) {
+            assertColumnNames(resp.columns(), List.of("host", "status"));
+            assertColumnTypes(resp.columns(), List.of("keyword", "keyword"));
+            assertValues(resp.values(), List.of(List.of("a", "fox")));
+        }
+
+        // Analyzed/text semantics: "red fox" contains "fox" as an analyzed token, so both hosts match.
+        var converted = """
+            TS ts_hosts
+            | WHERE MATCH(TO_TEXT(status), "fox")
+            | KEEP host, status
+            | SORT host
+            """;
+        try (var resp = run(converted)) {
+            assertColumnNames(resp.columns(), List.of("host", "status"));
+            assertColumnTypes(resp.columns(), List.of("keyword", "keyword"));
+            assertValues(resp.values(), List.of(List.of("a", "fox"), List.of("b", "red fox")));
+        }
+    }
+
+    public void testMatchOnToStringOverLookupJoinField() {
+        var client = client().admin().indices();
+        assertAcked(
+            client.prepareCreate("txt_lookup_tags")
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.mode", "lookup"))
+                .setMapping("id", "type=integer", "tags", "type=text")
+        );
+        client().prepareBulk()
+            .add(new IndexRequest("txt_lookup_tags").source("id", 1, "tags", "fox"))
+            .add(new IndexRequest("txt_lookup_tags").source("id", 2, "tags", "red fox"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        ensureYellow("txt_lookup_tags");
+
+        var rejected = """
+            FROM test
+            | LOOKUP JOIN txt_lookup_tags ON id
+            | WHERE MATCH(tags, "fox")
+            """;
+        var error = expectThrows(VerificationException.class, () -> run(rejected));
+        assertThat(
+            error.getMessage(),
+            containsString(
+                "[MATCH] function cannot operate on [tags], supplied by an index [txt_lookup_tags] in non-STANDARD mode [lookup]"
+            )
+        );
+
+        // Exact/keyword semantics: "red fox" contains "fox" as an analyzed token but isn't exactly "fox", so only id=1 matches.
+        var accepted = """
+            FROM test
+            | LOOKUP JOIN txt_lookup_tags ON id
+            | WHERE MATCH(TO_STRING(tags), "fox")
+            | KEEP id, tags
+            | SORT id
+            """;
+        try (var resp = run(accepted)) {
+            assertColumnNames(resp.columns(), List.of("id", "tags"));
+            assertColumnTypes(resp.columns(), List.of("integer", "text"));
+            assertValues(resp.values(), List.of(List.of(1, "fox")));
+        }
+    }
+
+    public void testMatchOnToStringOverTimeSeriesField() {
+        Settings settings = Settings.builder().put("mode", "time_series").putList("routing_path", List.of("host")).build();
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("ts_hosts_text")
+                .setSettings(settings)
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "status",
+                    "type=text",
+                    "cpu",
+                    "type=long,time_series_metric=gauge"
+                )
+        );
+        client().prepareBulk()
+            .add(new IndexRequest("ts_hosts_text").source("@timestamp", "2024-01-01T00:00:00Z", "host", "a", "status", "fox", "cpu", 1))
+            .add(new IndexRequest("ts_hosts_text").source("@timestamp", "2024-01-01T00:00:01Z", "host", "b", "status", "red fox", "cpu", 2))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        ensureYellow("ts_hosts_text");
+
+        // Analyzed/text semantics: "red fox" contains "fox" as an analyzed token, so both hosts match.
+        var direct = """
+            TS ts_hosts_text
+            | WHERE MATCH(status, "fox")
+            | KEEP host, status
+            | SORT host
+            """;
+        try (var resp = run(direct)) {
+            assertColumnNames(resp.columns(), List.of("host", "status"));
+            assertColumnTypes(resp.columns(), List.of("keyword", "text"));
+            assertValues(resp.values(), List.of(List.of("a", "fox"), List.of("b", "red fox")));
+        }
+
+        // Exact/keyword semantics: "red fox" contains "fox" as an analyzed token but isn't exactly "fox", so only host=a matches.
+        var converted = """
+            TS ts_hosts_text
+            | WHERE MATCH(TO_STRING(status), "fox")
+            | KEEP host, status
+            | SORT host
+            """;
+        try (var resp = run(converted)) {
+            assertColumnNames(resp.columns(), List.of("host", "status"));
+            assertColumnTypes(resp.columns(), List.of("keyword", "text"));
+            assertValues(resp.values(), List.of(List.of("a", "fox")));
+        }
+    }
+
     public void testMatchOnJoinFieldWithLookupJoin() {
         var query = """
             FROM test
@@ -402,6 +815,10 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testWhereFalseBeforeInlineStatsWithMatch() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
         var query = """
             FROM test
             | WHERE false
@@ -409,11 +826,16 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
             | WHERE match(content, "fox")
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertThat(error.getMessage(), containsString("[MATCH] function cannot be used after INLINE"));
+        try (var resp = run(query)) {
+            assertValues(resp.values(), List.of());
+        }
     }
 
     public void testImpossibleFilterBeforeInlineStatsWithMatch() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
         var query = """
             FROM test
             | EVAL a = 1, b = a + 1, c = b + a
@@ -422,11 +844,16 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
             | WHERE match(content, "fox")
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertThat(error.getMessage(), containsString("[MATCH] function cannot be used after INLINE"));
+        try (var resp = run(query)) {
+            assertValues(resp.values(), List.of());
+        }
     }
 
     public void testWhereFalseBeforeInlineStatsWithMatchAndStats() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
         var query = """
             FROM test
             | WHERE false
@@ -435,11 +862,18 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
             | STATS c = COUNT(*)
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertThat(error.getMessage(), containsString("[MATCH] function cannot be used after INLINE"));
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("c"));
+            assertColumnTypes(resp.columns(), List.of("long"));
+            assertValues(resp.values(), List.of(List.of(0L)));
+        }
     }
 
     public void testWhereFalseBeforeGroupedInlineStatsWithMatch() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
         var query = """
             FROM test
             | WHERE false
@@ -447,8 +881,172 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
             | WHERE match(content, "fox")
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertThat(error.getMessage(), containsString("[MATCH] function cannot be used after INLINE"));
+        try (var resp = run(query)) {
+            assertValues(resp.values(), List.of());
+        }
+    }
+
+    public void testMatchAfterInlineStats() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id)
+            | WHERE match(content, "fox")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(6)));
+        }
+    }
+
+    public void testMatchAfterGroupedInlineStats() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id) BY id
+            | WHERE match(content, "fox")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(6)));
+        }
+    }
+
+    public void testMatchAfterInlineStatsKeepingAggValue() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id)
+            | WHERE match(content, "fox")
+            | KEEP id, max_id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id", "max_id"));
+            assertColumnTypes(resp.columns(), List.of("integer", "integer"));
+            assertValues(resp.values(), List.of(List.of(1, 6), List.of(6, 6)));
+        }
+    }
+
+    public void testNotMatchAfterInlineStats() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id)
+            | WHERE NOT match(content, "brown fox")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(5)));
+        }
+    }
+
+    public void testMatchNotPushableAfterInlineStats() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id)
+            | WHERE match(content, "fox") OR length(content) < 20
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(2), List.of(6)));
+        }
+    }
+
+    public void testMatchAfterInlineStatsWithAggExpressionFilter() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        // max_plus = id + 1 per row (grouped BY id); id > 2 lets the second condition pass
+        var query = """
+            FROM test
+            | INLINE STATS max_plus = MAX(id) + 1 BY id
+            | WHERE match(content, "fox") OR max_plus > 3
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(3), List.of(4), List.of(5), List.of(6)));
+        }
+    }
+
+    public void testMatchAfterMultipleInlineStats() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id)
+            | INLINE STATS min_id = MIN(id)
+            | WHERE match(content, "fox")
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(1), List.of(6)));
+        }
+    }
+
+    public void testMatchAfterInlineStatsWithAggValueFilter() {
+        assumeTrue(
+            "requires full-text functions after INLINE STATS support",
+            EsqlCapabilities.Cap.FULL_TEXT_FUNCTIONS_AFTER_INLINE_STATS.isEnabled()
+        );
+        // INLINE STATS BY id makes max_id = id per row; only id >= 6 passes the second condition
+        var query = """
+            FROM test
+            | INLINE STATS max_id = MAX(id) BY id
+            | WHERE match(content, "fox") AND max_id >= 6
+            | KEEP id
+            | SORT id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("integer"));
+            assertValues(resp.values(), List.of(List.of(6)));
+        }
     }
 
     public void testMatchWithLookupJoinOnMatch() {
@@ -602,7 +1200,7 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testMatchRuntimeEvalNonTextTypeWithOptionsThrowsError() {
+    public void testMatchRuntimeEvalNonTextTypeWithUnsupportedOptionThrowsError() {
         var query = """
              FROM test
              | EVAL new_id = to_long(id)
@@ -611,31 +1209,74 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         var error = expectThrows(VerificationException.class, () -> run(query));
         assertThat(
             error.getMessage(),
-            containsString("Options are not supported for [MATCH] function call on non-index-mapped, non-TEXT field [new_id]")
+            containsString("[analyzer] option is not supported for [MATCH] on non-index-mapped, non-TEXT field [new_id]")
         );
     }
 
-    public void testMatchRuntimeEvalWithIncompatibleLongValueThrowsError() {
+    public void testMatchRuntimeEvalWithIncompatibleLongValueIsLenientByDefault() {
         var query = """
             FROM test
             | EVAL new_id = to_long(id)
             | WHERE match(new_id, "not_a_number")
+            | KEEP id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
+    }
+
+    public void testMatchRuntimeEvalWithIncompatibleLongValueAndLenientFalseThrowsError() {
+        var query = """
+            FROM test
+            | EVAL new_id = to_long(id)
+            | WHERE match(new_id, "not_a_number", {"lenient": false})
             """;
 
         var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 3:23: [MATCH] query value [\"not_a_number\"] does not match the type ([long]) of non-index-mapped field [new_id]",
-            error.getMessage()
+        assertThat(
+            error.getMessage(),
+            containsString("[MATCH] query value [\"not_a_number\"] does not match the type ([long]) of non-index-mapped field [new_id]")
         );
     }
 
-    public void testMatchRuntimeWithAnalyzerOption() {
-        // The whitespace analyzer does not lowercase, so "Fox" only matches the value that kept the capital F.
+    public void testMatchRuntimeEvalWithIncompatibleLongValueAndLenientTrue() {
         var query = """
-            ROW content = to_text(["the Fox jumped", "the fox jumped"])
+            FROM test
+            | EVAL new_id = to_long(id)
+            | WHERE match(new_id, "not_a_number", {"lenient": true})
+            | KEEP id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
+    }
+
+    public void testMatchRuntimeEvalWithConvertibleStringQueryMatches() {
+        // Lenient's happy path: a text query that converts to the numeric field type matches.
+        var query = """
+            FROM test
+            | EVAL new_id = id
+            | WHERE match(new_id, "1", {"lenient": true})
+            | KEEP id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertValues(resp.values(), List.of(List.of(1)));
+        }
+    }
+
+    public void testMatchRuntimeWithAnalyzerOption() {
+        // The whitespace values analyzer, declared through to_text, does not lowercase, and the query analyzer
+        // defaults to it: "Fox" only matches the value that kept the capital F.
+        var query = """
+            ROW content = to_text(["the Fox jumped", "the fox jumped"], {"analyzer": "whitespace"})
             | MV_EXPAND content
-            | WHERE match(content, "Fox", {"analyzer": "whitespace"})
+            | WHERE match(content, "Fox")
             """;
         try (var resp = run(query)) {
             assertColumnNames(resp.columns(), List.of("content"));
@@ -643,9 +1284,24 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testMatchRuntimeAnalyzerOptionAppliesToQueryStringOnly() {
+        // match's analyzer option keeps the query's "Fox" uppercase while the values stay standard-analyzed
+        // (lowercased): the case-mismatched query matches nothing.
+        var query = """
+            ROW content = to_text(["the Fox jumped", "the fox jumped"])
+            | MV_EXPAND content
+            | WHERE match(content, "Fox", {"analyzer": "whitespace"})
+            """;
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("content"));
+            assertValues(resp.values(), List.of());
+        }
+    }
+
     public void testUnmappedWithAnalyzerOption() {
-        // The whitespace analyzer does not lowercase: only the value with a lowercase "this" token (id 4) matches,
-        // on both the mapped and the unmapped (loaded from _source) index.
+        // The whitespace analyzer applies to the query string only, so the lowercase "this" query token matches
+        // the standard-analyzed (lowercased) values of ids 1-4 on both the mapped and the unmapped (loaded from
+        // _source) index.
         var query = """
             SET unmapped_fields = "LOAD";
             FROM test, test_unmapped METADATA _index
@@ -657,8 +1313,104 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         try (var resp = run(query)) {
             assertColumnNames(resp.columns(), List.of("id", "_index"));
             assertColumnTypes(resp.columns(), List.of("integer", "keyword"));
-            assertValues(resp.values(), List.of(List.of(4, "test"), List.of(4, "test_unmapped")));
+            assertValues(
+                resp.values(),
+                List.of(
+                    List.of(1, "test"),
+                    List.of(1, "test_unmapped"),
+                    List.of(2, "test"),
+                    List.of(2, "test_unmapped"),
+                    List.of(3, "test"),
+                    List.of(3, "test_unmapped"),
+                    List.of(4, "test"),
+                    List.of(4, "test_unmapped")
+                )
+            );
         }
+    }
+
+    public void testPotentiallyUnmappedKeywordFieldWithToTextAnalyzer() {
+        // content is keyword in test_keyword and unmapped in test_unmapped. Neither leg's values were analyzed at
+        // index time, and the field cannot be pushed down (it is potentially unmapped), so the runtime column is a
+        // legitimate declaration site: the whitespace values analyzer keeps case, and the query analyzer defaults
+        // to it, so "This" only matches values that kept the capital T.
+        var query = """
+            SET unmapped_fields = "LOAD";
+            FROM test_keyword, test_unmapped METADATA _index
+            | EVAL t = to_text(content, {"analyzer": "whitespace"})
+            | WHERE match(t, "This")
+            | KEEP id, _index
+            | SORT id, _index
+            """;
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id", "_index"));
+            assertValues(
+                resp.values(),
+                List.of(
+                    List.of(1, "test_keyword"),
+                    List.of(1, "test_unmapped"),
+                    List.of(2, "test_keyword"),
+                    List.of(2, "test_unmapped"),
+                    List.of(3, "test_keyword"),
+                    List.of(3, "test_unmapped")
+                )
+            );
+        }
+    }
+
+    public void testPotentiallyUnmappedTextFieldWithToTextAnalyzerThrowsError() {
+        // same for a text field mapped in one index and unmapped in another
+        var query = """
+            SET unmapped_fields = "LOAD";
+            FROM test, test_unmapped
+            | EVAL t = to_text(content, {"analyzer": "whitespace"})
+            | WHERE match(t, "fox")
+            """;
+        var error = expectThrows(VerificationException.class, () -> run(query));
+        assertThat(error.getMessage(), containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [content]"));
+    }
+
+    public void testFullyUnmappedFieldWithToTextAnalyzer() {
+        // content has no mapping anywhere in test_unmapped, so the runtime column is a legitimate declaration
+        // site: the whitespace values analyzer keeps case, and the query analyzer defaults to it, so "This" only
+        // matches values that kept the capital T. (id is unmapped too and loads as keyword.)
+        var query = """
+            SET unmapped_fields = "LOAD";
+            FROM test_unmapped
+            | EVAL t = to_text(content, {"analyzer": "whitespace"})
+            | WHERE match(t, "This")
+            | KEEP id
+            | SORT id
+            """;
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertColumnTypes(resp.columns(), List.of("keyword"));
+            assertValues(resp.values(), List.of(List.of("1"), List.of("2"), List.of("3")));
+        }
+    }
+
+    public void testMatchRuntimeWithIndexSettingsAnalyzerThrowsError() {
+        // A custom analyzer defined in an index's settings only exists in that index; runtime analyzer resolution
+        // never consults index settings, so its name is rejected like any unregistered analyzer.
+        var indexName = "test_custom_analyzer";
+        var settings = Settings.builder()
+            .put("index.analysis.analyzer.my_custom_analyzer.type", "custom")
+            .put("index.analysis.analyzer.my_custom_analyzer.tokenizer", "standard")
+            .build();
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate(indexName)
+                .setSettings(settings)
+                .setMapping("id", "type=integer", "content", "type=text")
+        );
+        var query = """
+            FROM test
+            | EVAL new_content = to_text(concat(content, " extra"), {"analyzer": "my_custom_analyzer"})
+            | WHERE match(new_content, "fox")
+            """;
+        var error = expectThrows(VerificationException.class, () -> run(query));
+        assertThat(error.getMessage(), containsString("[my_custom_analyzer] is not a registered analyzer"));
     }
 
     public void testPotentiallyUnmappedFieldWithAnalyzerOption() {
@@ -692,7 +1444,7 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         var error = expectThrows(VerificationException.class, () -> run(query));
         assertThat(
             error.getMessage(),
-            containsString("Options are not supported for [MATCH] function call on non-index-mapped, non-TEXT field [content]")
+            containsString("[fuzziness] option is not supported for [MATCH] on non-index-mapped, non-TEXT field [content]")
         );
     }
 
@@ -718,95 +1470,156 @@ public class MatchFunctionIT extends AbstractEsqlIntegTestCase {
         assertThat(error.getMessage(), containsString("[MATCH] function failed to build query for non-index-mapped field [new_content]"));
     }
 
-    public void testMatchRuntimeRowWithIncompatibleIpValueThrowsError() {
+    public void testMatchRuntimeRowWithIncompatibleIpValueIsLenientByDefault() {
         var query = """
             ROW my_ip = to_ip("192.168.1.1")
             | WHERE match(my_ip, "not_an_ip")
+            | KEEP my_ip
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 2:22: [MATCH] query value [\"not_an_ip\"] does not match the type ([ip]) of non-index-mapped field [my_ip]",
-            error.getMessage()
-        );
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("my_ip"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
     }
 
-    public void testMatchRuntimeEvalWithIncompatibleIntegerValueThrowsError() {
+    public void testMatchRuntimeEvalWithIncompatibleIntegerValueIsLenientByDefault() {
         var query = """
             FROM test
             | EVAL new_id = to_integer(id)
             | WHERE match(new_id, "not_a_number")
+            | KEEP id
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 3:23: [MATCH] query value [\"not_a_number\"] does not match the type ([integer]) of non-index-mapped field "
-                + "[new_id]",
-            error.getMessage()
-        );
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
     }
 
-    public void testMatchRuntimeEvalWithIncompatibleDoubleValueThrowsError() {
+    public void testMatchRuntimeEvalWithIncompatibleDoubleValueIsLenientByDefault() {
         var query = """
             FROM test
             | EVAL new_id = to_double(id)
             | WHERE match(new_id, "not_a_number")
+            | KEEP id
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 3:23: [MATCH] query value [\"not_a_number\"] does not match the type ([double]) of non-index-mapped field [new_id]",
-            error.getMessage()
-        );
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
     }
 
-    public void testMatchRuntimeEvalWithIncompatibleUnsignedLongValueThrowsError() {
+    public void testMatchRuntimeEvalWithIncompatibleUnsignedLongValueIsLenientByDefault() {
         var query = """
             FROM test
             | EVAL new_id = to_unsigned_long(id)
             | WHERE match(new_id, "not_a_number")
+            | KEEP id
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 3:23: [MATCH] query value [\"not_a_number\"] does not match the type ([unsigned_long]) of non-index-mapped field "
-                + "[new_id]",
-            error.getMessage()
-        );
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
     }
 
-    public void testMatchRuntimeRowWithIncompatibleDatetimeValueThrowsError() {
+    public void testMatchRuntimeRowWithIncompatibleDatetimeValueIsLenientByDefault() {
         var query = """
             ROW my_date = to_datetime("2024-01-01")
             | WHERE match(my_date, "not_a_date")
+            | KEEP my_date
             """;
 
-        var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 2:24: [MATCH] query value [\"not_a_date\"] does not match the type ([datetime]) of non-index-mapped field "
-                + "[my_date]",
-            error.getMessage()
-        );
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("my_date"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
     }
 
-    public void testMatchRuntimeRowWithIncompatibleDateNanosValueThrowsError() {
+    public void testMatchRuntimeRowWithIncompatibleDateNanosValueIsLenientByDefault() {
         var query = """
             ROW my_date = to_date_nanos("2024-01-01")
             | WHERE match(my_date, "not_a_date")
+            | KEEP my_date
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("my_date"));
+            assertThat(getValuesList(resp), Matchers.empty());
+        }
+    }
+
+    public void testMatchOnMappedTextAfterForkThrowsError() {
+        // The LIMIT in each branch stops the filter being pushed into them, so the search runs on the merged column
+        // and would analyze a mapped text field's values with the standard analyzer instead of the field's own.
+        var query = """
+            FROM test
+            | FORK (WHERE match(content, "fox") | SORT id | LIMIT 5)
+                   (WHERE match(content, "dog") | SORT id | LIMIT 5)
+            | WHERE match(content, "brown")
             """;
 
         var error = expectThrows(VerificationException.class, () -> run(query));
-        assertEquals(
-            "Found 1 problem\n"
-                + "line 2:24: [MATCH] query value [\"not_a_date\"] does not match the type ([date_nanos]) of non-index-mapped field "
-                + "[my_date]",
-            error.getMessage()
-        );
+        assertThat(error.getMessage(), containsString("[MATCH] function cannot search column [content] after FORK"));
+        assertThat(error.getMessage(), containsString("Search [content] in the FORK branches instead"));
+        assertThat(error.getMessage(), containsString("TO_TEXT(content, {\"analyzer\": ...})"));
+    }
+
+    public void testMatchOnMappedTextAfterForkWithDeclaredAnalyzer() {
+        // Declaring the values analyzer makes the same merge searchable. Whitespace lowercases neither side, so
+        // document 4 - retrieved by the dog branch, and the only other row containing "this" - is dropped for
+        // spelling it in lower case. Under the standard analyzer it would come back.
+        var query = """
+            FROM test
+            | FORK (WHERE match(content, "fox") | SORT id | LIMIT 5)
+                   (WHERE match(content, "dog") | SORT id | LIMIT 5)
+            | EVAL t = to_text(content, {"analyzer": "whitespace"})
+            | WHERE match(t, "This")
+            | KEEP _fork, id, content
+            | SORT _fork, id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("_fork", "id", "content"));
+            assertValues(
+                resp.values(),
+                List.of(
+                    List.of("fork1", 1, "This is a brown fox"),
+                    List.of("fork2", 2, "This is a brown dog"),
+                    List.of("fork2", 3, "This dog is really brown")
+                )
+            );
+        }
+    }
+
+    public void testMatchOnMappedTextAfterForkWithoutPipelineBreaker() {
+        // No pipeline breaker in either branch, so the filter is pushed into them and this stays an indexed search
+        // that honors the field's mapped analyzer - nothing for the FORK restriction to reject.
+        var query = """
+            FROM test
+            | FORK (WHERE match(content, "fox"))
+                   (WHERE match(content, "dog"))
+            | WHERE match(content, "brown")
+            | KEEP _fork, id
+            | SORT _fork, id
+            """;
+
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("_fork", "id"));
+            assertValues(
+                resp.values(),
+                List.of(
+                    List.of("fork1", 1),
+                    List.of("fork1", 6),
+                    List.of("fork2", 2),
+                    List.of("fork2", 3),
+                    List.of("fork2", 4),
+                    List.of("fork2", 6)
+                )
+            );
+        }
     }
 
     static void createAndPopulateIndices(Consumer<String[]> ensureYellow) {

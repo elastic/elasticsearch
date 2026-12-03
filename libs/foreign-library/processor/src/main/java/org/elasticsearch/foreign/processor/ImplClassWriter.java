@@ -20,6 +20,7 @@ import org.elasticsearch.foreign.processor.model.ScalarFieldModel;
 import org.elasticsearch.foreign.processor.model.StructInterfaceModel;
 import org.elasticsearch.foreign.processor.model.StructModel;
 import org.elasticsearch.foreign.processor.model.StructRecordModel;
+import org.elasticsearch.foreign.processor.model.UpcallModel;
 
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassFile;
@@ -32,6 +33,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.annotation.processing.Filer;
 import javax.lang.model.element.TypeElement;
@@ -45,6 +47,7 @@ import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_MemoryLayou
 import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_MemorySegment;
 import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_MemorySegmentAdapter;
 import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_Object;
+import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_Reference;
 import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_String;
 import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_StructLayout;
 import static org.elasticsearch.foreign.processor.ClassWriterUtil.CD_VarHandle;
@@ -91,6 +94,7 @@ class ImplClassWriter {
     private static final ClassDesc CD_LinkerHelper = ClassDesc.of(LinkerHelper.class.getName());
     private static final ClassDesc CD_LinkerAdapter = ClassDesc.of("org.elasticsearch.foreign.adapter.LinkerAdapter"); // not a dependency
     private static final ClassDesc CD_LoaderHelper = ClassDesc.of(LoaderHelper.class.getName());
+    private static final ClassDesc CD_System = ClassDesc.of("java.lang.System");
     private static final ClassDesc CD_Objects = ClassDesc.of("java.util.Objects");
     private static final ClassDesc CD_Math = ClassDesc.of("java.lang.Math");
     private static final ClassDesc CD_IllegalArgumentException = ClassDesc.of("java.lang.IllegalArgumentException");
@@ -129,7 +133,12 @@ class ImplClassWriter {
         CD_String
     );
     private static final MethodTypeDesc MTD_unsupportedFallback = MethodTypeDesc.of(CD_MethodHandle, CD_MethodHandle, CD_String);
-    private static final MethodTypeDesc MTD_MemorySegmentAdapter_getString = MethodTypeDesc.of(CD_String, CD_MemorySegment, CD_long);
+    private static final MethodTypeDesc MTD_LinkerHelper_readString = MethodTypeDesc.of(CD_String, CD_MemorySegment);
+    private static final MethodTypeDesc MTD_LinkerHelper_rawAddress = MethodTypeDesc.of(CD_long, CD_MemorySegment);
+    private static final MethodTypeDesc MTD_LinkerHelper_assertNative = MethodTypeDesc.of(CD_void, CD_MemorySegment);
+    private static final MethodTypeDesc MTD_LinkerHelper_assertRawAddressNative = MethodTypeDesc.of(CD_void, CD_MemorySegment);
+    private static final MethodTypeDesc MTD_LinkerHelper_assertLive = MethodTypeDesc.of(CD_void, CD_MemorySegment);
+    private static final MethodTypeDesc MTD_Reference_reachabilityFence = MethodTypeDesc.of(CD_void, CD_Object);
     private static final MethodTypeDesc MTD_Arena_ofConfined = MethodTypeDesc.of(CD_Arena);
     private static final MethodTypeDesc MTD_Arena_close = MethodTypeDesc.of(CD_void);
     private static final MethodTypeDesc MTD_MemorySegmentAdapter_allocateString = MethodTypeDesc.of(CD_MemorySegment, CD_Arena, CD_String);
@@ -141,6 +150,20 @@ class ImplClassWriter {
     );
     private static final MethodTypeDesc MTD_criticalWith = MethodTypeDesc.of(CD_LinkerOptionArray, CD_LinkerOptionArray);
     private static final MethodTypeDesc MTD_captureState = MethodTypeDesc.of(CD_MemorySegment);
+    private static final MethodTypeDesc MTD_upcallHandle = MethodTypeDesc.of(
+        CD_MethodHandle,
+        CD_Lookup,
+        CD_Class,
+        CD_String,
+        CD_FunctionDescriptor
+    );
+    private static final MethodTypeDesc MTD_upcallStub = MethodTypeDesc.of(
+        CD_MemorySegment,
+        CD_MethodHandle,
+        CD_Object,
+        CD_FunctionDescriptor,
+        CD_Arena
+    );
 
     private final Filer filer;
     private final int classFileVersion;
@@ -188,13 +211,23 @@ class ImplClassWriter {
                 cb.withInterfaceSymbols(superDesc);
             }
 
-            // MethodHandle fields: one per @Function method
+            // MethodHandle fields: one per @Function method, plus a FunctionDescriptor/MethodHandle
+            // pair per @Upcall-typed parameter.
             for (var nm : functionMethods) {
-                cb.withField(
-                    fieldNames.get(nm),
-                    CD_MethodHandle,
-                    fb -> fb.withFlags(AccessFlag.PRIVATE, AccessFlag.STATIC, AccessFlag.FINAL)
-                );
+                String fieldName = fieldNames.get(nm);
+                cb.withField(fieldName, CD_MethodHandle, fb -> fb.withFlags(AccessFlag.PRIVATE, AccessFlag.STATIC, AccessFlag.FINAL));
+                for (UpcallModel upcall : nm.upcalls()) {
+                    cb.withField(
+                        upcallFdFieldName(fieldName, upcall),
+                        CD_FunctionDescriptor,
+                        fb -> fb.withFlags(AccessFlag.PRIVATE, AccessFlag.STATIC, AccessFlag.FINAL)
+                    );
+                    cb.withField(
+                        upcallMhFieldName(fieldName, upcall),
+                        CD_MethodHandle,
+                        fb -> fb.withFlags(AccessFlag.PRIVATE, AccessFlag.STATIC, AccessFlag.FINAL)
+                    );
+                }
             }
 
             // Backs the `assert`s emitted for @VectorSegment/@MatrixSegment(aligned = true) checks.
@@ -207,18 +240,22 @@ class ImplClassWriter {
             // <clinit>: load the library, resolve the assertions flag, and initialize each MethodHandle field
             cb.withMethodBody("<clinit>", MethodTypeDesc.of(CD_void), ClassFile.ACC_STATIC, clinit -> {
                 if (model.libraryName().isEmpty() == false) {
-                    emitLoadLibrary(clinit, model.libraryName());
+                    emitLoadLibrary(clinit, model.libraryName(), model.system());
                 }
                 emitAssertionsDisabledInit(clinit, generatedDesc);
                 for (var nm : functionMethods) {
+                    String fieldName = fieldNames.get(nm);
                     emitMhFieldInit(
                         clinit,
                         generatedDesc,
                         nm,
                         model.symbolResolverClassName(),
                         model.methodHandleResolverClassName(),
-                        fieldNames.get(nm)
+                        fieldName
                     );
+                    for (UpcallModel upcall : nm.upcalls()) {
+                        emitUpcallFieldInit(clinit, generatedDesc, upcall, fieldName);
+                    }
                 }
                 clinit.return_();
             });
@@ -277,13 +314,37 @@ class ImplClassWriter {
         return fieldNames;
     }
 
+    /**
+     * Field-name base shared by a method's downcall {@code MethodHandle} field and its per-upcall
+     * fields, derived by stripping the {@code $mh} suffix that every {@code fieldName} produced by
+     * {@link #computeFieldNames} ends with.
+     */
+    private static String upcallFieldBase(String fieldName) {
+        assert fieldName.endsWith("$mh");
+        return fieldName.substring(0, fieldName.length() - "$mh".length());
+    }
+
+    /** Name of the static {@code FunctionDescriptor} field for the SAM of an {@code @Upcall} parameter. */
+    private static String upcallFdFieldName(String fieldName, UpcallModel upcall) {
+        return upcallFieldBase(fieldName) + "$upcall" + upcall.paramIndex() + "Fd";
+    }
+
+    /** Name of the static {@code MethodHandle} field for the SAM of an {@code @Upcall} parameter. */
+    private static String upcallMhFieldName(String fieldName, UpcallModel upcall) {
+        return upcallFieldBase(fieldName) + "$upcall" + upcall.paramIndex() + "Mh";
+    }
+
     // -------------------------------------------------------------------------
     // <clinit> helpers
     // -------------------------------------------------------------------------
 
-    private static void emitLoadLibrary(CodeBuilder cb, String libName) {
+    private static void emitLoadLibrary(CodeBuilder cb, String libName, boolean system) {
         cb.ldc(libName);
-        cb.invokestatic(CD_LoaderHelper, "loadLibrary", MethodTypeDesc.of(CD_void, CD_String));
+        if (system) {
+            cb.invokestatic(CD_System, "loadLibrary", MethodTypeDesc.of(CD_void, CD_String));
+        } else {
+            cb.invokestatic(CD_LoaderHelper, "loadLibrary", MethodTypeDesc.of(CD_void, CD_String));
+        }
     }
 
     /**
@@ -352,7 +413,7 @@ class ImplClassWriter {
         cb.invokeinterface(ClassDesc.of(SYMBOL_RESOLVER_INTERFACE_FQN), "resolve", MTD_resolve);
 
         // descriptor
-        emitFunctionDescriptor(cb, nm.returnType(), nm.paramTypes());
+        emitFunctionDescriptor(cb, nm.returnType(), nm.paramTypes(), nm.rawAddressParamIndices());
 
         // Linker.nativeLinker()
         cb.invokestatic(CD_Linker, "nativeLinker", MTD_nativeLinker, true);
@@ -375,24 +436,55 @@ class ImplClassWriter {
         cb.putstatic(generatedDesc, fieldName, CD_MethodHandle);
     }
 
-    private static void emitFunctionDescriptor(CodeBuilder cb, NativeType returnType, List<NativeType> paramTypes) {
+    /**
+     * Builds the SAM's {@code FunctionDescriptor} and, from it, the upcall {@code MethodHandle} via
+     * {@code LinkerHelper.upcallHandle(MethodHandles.lookup(), <SamType>.class, "<samMethod>", fd)},
+     * storing both in the callback's dedicated static fields.
+     *
+     * <p>The generated bytecode is equivalent to:
+     * <pre>{@code
+     * foo$upcall1Fd = FunctionDescriptor.of(...);
+     * foo$upcall1Mh = LinkerHelper.upcallHandle(MethodHandles.lookup(), SamType.class, "samMethod", foo$upcall1Fd);
+     * }</pre>
+     */
+    private static void emitUpcallFieldInit(CodeBuilder cb, ClassDesc generatedDesc, UpcallModel upcall, String fieldName) {
+        String fdFieldName = upcallFdFieldName(fieldName, upcall);
+        String mhFieldName = upcallMhFieldName(fieldName, upcall);
+
+        emitFunctionDescriptor(cb, upcall.returnType(), upcall.paramTypes(), Set.of());
+        cb.putstatic(generatedDesc, fdFieldName, CD_FunctionDescriptor);
+
+        cb.invokestatic(CD_MethodHandles, "lookup", MethodTypeDesc.of(CD_Lookup));
+        cb.ldc(ClassDesc.of(upcall.samQualifiedName()));
+        cb.ldc(upcall.samMethodName());
+        cb.getstatic(generatedDesc, fdFieldName, CD_FunctionDescriptor);
+        cb.invokestatic(CD_LinkerHelper, "upcallHandle", MTD_upcallHandle);
+        cb.putstatic(generatedDesc, mhFieldName, CD_MethodHandle);
+    }
+
+    private static void emitFunctionDescriptor(
+        CodeBuilder cb,
+        NativeType returnType,
+        List<NativeType> paramTypes,
+        Set<Integer> rawAddressParamIndices
+    ) {
         if (returnType == NativeType.VOID) {
-            emitParamLayoutArray(cb, paramTypes);
+            emitParamLayoutArray(cb, paramTypes, rawAddressParamIndices);
             cb.invokestatic(CD_FunctionDescriptor, "ofVoid", MTD_FunctionDescriptor_ofVoid, true);
         } else {
             emitValueLayout(cb, returnType.layoutType());
-            emitParamLayoutArray(cb, paramTypes);
+            emitParamLayoutArray(cb, paramTypes, rawAddressParamIndices);
             cb.invokestatic(CD_FunctionDescriptor, "of", MTD_FunctionDescriptor_of, true);
         }
     }
 
-    private static void emitParamLayoutArray(CodeBuilder cb, List<NativeType> paramTypes) {
+    private static void emitParamLayoutArray(CodeBuilder cb, List<NativeType> paramTypes, Set<Integer> rawAddressParamIndices) {
         cb.loadConstant(paramTypes.size());
         cb.anewarray(CD_MemoryLayout);
         for (int i = 0; i < paramTypes.size(); i++) {
             cb.dup();
             cb.loadConstant(i);
-            emitValueLayout(cb, paramTypes.get(i).layoutType());
+            emitValueLayout(cb, rawAddressParamIndices.contains(i) ? NativeType.LONG : paramTypes.get(i).layoutType());
             cb.aastore();
         }
     }
@@ -493,14 +585,26 @@ class ImplClassWriter {
         int accessFlag = nm.isProtected() ? ClassFile.ACC_PROTECTED : ClassFile.ACC_PUBLIC;
         cb.withMethodBody(nm.methodName(), buildJavaMethodDesc(nm, libraryPrefix), accessFlag, code -> {
             emitBoundsChecks(code, generatedDesc, nm);
+            emitNativeSegmentChecks(code, nm);
             boolean hasStringParams = nm.paramTypes().contains(NativeType.STRING);
+            boolean hasUpcalls = nm.upcalls().isEmpty() == false;
             if (hasStringParams) {
                 emitNativeFunctionMethodWithStringParams(code, generatedDesc, nm, fieldName);
+            } else if (hasUpcalls) {
+                emitNativeFunctionMethodWithUpcalls(code, generatedDesc, nm, fieldName);
             } else {
                 code.trying(tryBlock -> {
                     emitInvokeExact(tryBlock, generatedDesc, nm, fieldName);
+                    if (nm.rawAddressParamIndices().isEmpty() == false) {
+                        emitRawAddressReachabilityFences(tryBlock, nm);
+                    }
                     emitTypedReturn(tryBlock, nm.returnType());
                 }, catchBuilder -> catchBuilder.catchingAll(catchBlock -> {
+                    // The exception stays on the stack while the fences run, then is wrapped below.
+                    // This is the exceptional half of the generated finally behavior.
+                    if (nm.rawAddressParamIndices().isEmpty() == false) {
+                        emitRawAddressReachabilityFences(catchBlock, nm);
+                    }
                     // throw new AssertionError(t) — stack on entry: [t]
                     catchBlock.new_(CD_AssertionError);
                     catchBlock.dup_x1();
@@ -513,8 +617,26 @@ class ImplClassWriter {
     }
 
     /**
+     * Emits the assertion that every {@code @RawAddress} parameter, and every {@code MemorySegment} parameter of a
+     * non-critical binding, is a native segment.
+     */
+    private static void emitNativeSegmentChecks(CodeBuilder cb, MethodModel nm) {
+        List<NativeType> paramTypes = nm.paramTypes();
+        int[] slots = computeParamSlots(paramTypes);
+        for (int i = 0; i < paramTypes.size(); i++) {
+            if (nm.rawAddressParamIndices().contains(i)) {
+                cb.aload(slots[i]);
+                cb.invokestatic(CD_LinkerHelper, "assertRawAddressNative", MTD_LinkerHelper_assertRawAddressNative);
+            } else if (paramTypes.get(i) == NativeType.ADDRESS && nm.isCritical() == false) {
+                cb.aload(slots[i]);
+                cb.invokestatic(CD_LinkerHelper, "assertNative", MTD_LinkerHelper_assertNative);
+            }
+        }
+    }
+
+    /**
      * Emits the fixed {@code Objects.checkFromIndexSize(0L, <shape>, segment.byteSize())} template for
-     * every {@code @VectorSegment}/{@code @MatrixSegment}-annotated parameter, in parameter order, at
+     * every {@code @VectorSegment}/{@code @MatrixSegment}/{@code @SlicedSegment}-annotated parameter, in parameter order, at
      * the very top of the method body — before the try block, so a failing check propagates its own
      * {@link IndexOutOfBoundsException} rather than being wrapped in {@link AssertionError}.
      */
@@ -525,6 +647,7 @@ class ImplClassWriter {
             switch (check) {
                 case BoundsCheckModel.VectorSegmentCheck v -> emitVectorSegmentCheck(cb, generatedDesc, paramTypes, slots, v);
                 case BoundsCheckModel.MatrixSegmentCheck m -> emitMatrixSegmentCheck(cb, generatedDesc, paramTypes, slots, m);
+                case BoundsCheckModel.SlicedSegmentCheck s -> emitSlicedSegmentCheck(cb, paramTypes, slots, s);
             }
         }
     }
@@ -616,6 +739,18 @@ class ImplClassWriter {
         cb.invokespecial(CD_IllegalArgumentException, "<init>", MethodTypeDesc.of(CD_void, CD_String));
         cb.athrow();
         cb.labelBinding(paddingOk);
+    }
+
+    /** Emits {@code Objects.checkFromIndexSize((long) offset, (long) size, segment.byteSize())}. */
+    private static void emitSlicedSegmentCheck(
+        CodeBuilder cb,
+        List<NativeType> paramTypes,
+        int[] slots,
+        BoundsCheckModel.SlicedSegmentCheck check
+    ) {
+        emitLongParamLoad(cb, paramTypes.get(check.offsetParamIndex()), slots[check.offsetParamIndex()]);
+        emitLongParamLoad(cb, paramTypes.get(check.sizeParamIndex()), slots[check.sizeParamIndex()]);
+        emitCheckFromIndexSize(cb, slots[check.segParamIndex()]);
     }
 
     /** Converts a bit count on the stack into a whole-byte count, rounding up: {@code Math.ceilDiv(bits, 8)}. */
@@ -747,22 +882,31 @@ class ImplClassWriter {
             tryBlock.getstatic(generatedDesc, fieldName, CD_MethodHandle);
             emitCaptureStateSegment(tryBlock, nm.capturedError());
             slot = 1;
+            int[] slots = new int[paramTypes.size()];
             marshaledSlot = arenaSlot + 1;
-            for (NativeType paramType : paramTypes) {
+            paramIndex = 0;
+            for (int i = 0; i < paramTypes.size(); ++i) {
+                NativeType paramType = paramTypes.get(i);
+                slots[i] = slot;
                 if (paramType == NativeType.STRING) {
                     tryBlock.aload(marshaledSlot);
                     marshaledSlot++;
                     slot++;
                 } else {
-                    slot += emitLoadParam(tryBlock, paramType, slot);
+                    slot += emitLoadParam(tryBlock, paramType, slot, nm.rawAddressParamIndices().contains(paramIndex));
                 }
+                paramIndex++;
             }
             tryBlock.invokevirtual(CD_MethodHandle, "invokeExact", buildInvokeExactDesc(nm));
+            emitRawAddressLivenessAssert(nm, tryBlock, slots);
 
             // Store return value before closing the arena (avoids having a live value on the
             // stack when we call arena.close()).
             if (returnType != NativeType.VOID) {
                 emitStore(tryBlock, returnType, resultSlot);
+            }
+            if (nm.rawAddressParamIndices().isEmpty() == false) {
+                emitRawAddressReachabilityFences(tryBlock, nm);
             }
 
             tryBlock.aload(arenaSlot);
@@ -773,9 +917,74 @@ class ImplClassWriter {
             }
             emitTypedReturn(tryBlock, returnType);
         }, catchBuilder -> catchBuilder.catchingAll(catchBlock -> {
-            // Stack on entry: [t]. Close arena, then wrap in AssertionError.
+            // Stack on entry: [t]. Fence raw segments, close arena, then wrap in AssertionError.
+            if (nm.rawAddressParamIndices().isEmpty() == false) {
+                emitRawAddressReachabilityFences(catchBlock, nm);
+            }
             catchBlock.aload(arenaSlot);
             catchBlock.invokeinterface(CD_Arena, "close", MTD_Arena_close);
+            catchBlock.new_(CD_AssertionError);
+            catchBlock.dup_x1();
+            catchBlock.swap();
+            catchBlock.invokespecial(CD_AssertionError, "<init>", MethodTypeDesc.of(CD_void, CD_Object));
+            catchBlock.athrow();
+        }));
+    }
+
+    private static void emitRawAddressLivenessAssert(MethodModel nm, CodeBuilder codeBuilder, int[] slots) {
+        for (int i = 0; i < nm.paramTypes().size(); i++) {
+            var rawAddress = nm.rawAddressParamIndices().contains(i);
+            if (rawAddress) {
+                codeBuilder.aload(slots[i]);
+                codeBuilder.invokestatic(CD_LinkerHelper, "assertLive", MTD_LinkerHelper_assertLive);
+            }
+        }
+    }
+
+    /**
+     * Generates a method body for a method with one or more {@code @Upcall}-typed parameters.
+     * Before the downcall try block, installs a global-lifetime FFM upcall stub for each callback
+     * parameter via {@code LinkerHelper.upcallStub(mh, instance, fd, Arena.global())} and stores
+     * the resulting {@code MemorySegment} in a local. Each {@code UPCALL} parameter slot is
+     * replaced by its stub segment in the downcall.
+     */
+    private static void emitNativeFunctionMethodWithUpcalls(CodeBuilder code, ClassDesc generatedDesc, MethodModel nm, String fieldName) {
+        List<NativeType> paramTypes = nm.paramTypes();
+        int[] slots = computeParamSlots(paramTypes);
+
+        int nextSlot = 1;
+        for (NativeType t : paramTypes) {
+            nextSlot += slotWidth(t);
+        }
+
+        // Install a global-lifetime stub for each callback param and stash its MemorySegment.
+        Map<Integer, Integer> stubSlots = new HashMap<>();
+        for (UpcallModel upcall : nm.upcalls()) {
+            code.getstatic(generatedDesc, upcallMhFieldName(fieldName, upcall), CD_MethodHandle);
+            code.aload(slots[upcall.paramIndex()]);
+            code.getstatic(generatedDesc, upcallFdFieldName(fieldName, upcall), CD_FunctionDescriptor);
+            code.invokestatic(CD_Arena, "global", MTD_Arena_ofConfined, true);
+            code.invokestatic(CD_LinkerHelper, "upcallStub", MTD_upcallStub);
+            int stubSlot = nextSlot++;
+            code.astore(stubSlot);
+            stubSlots.put(upcall.paramIndex(), stubSlot);
+        }
+
+        code.trying(tryBlock -> {
+            tryBlock.getstatic(generatedDesc, fieldName, CD_MethodHandle);
+            emitCaptureStateSegment(tryBlock, nm.capturedError());
+            for (int i = 0; i < paramTypes.size(); i++) {
+                NativeType t = paramTypes.get(i);
+                if (t == NativeType.UPCALL) {
+                    tryBlock.aload(stubSlots.get(i));
+                } else {
+                    emitLoadParam(tryBlock, t, slots[i], false);
+                }
+            }
+            tryBlock.invokevirtual(CD_MethodHandle, "invokeExact", buildInvokeExactDesc(nm));
+            emitTypedReturn(tryBlock, nm.returnType());
+        }, catchBuilder -> catchBuilder.catchingAll(catchBlock -> {
+            // throw new AssertionError(t) — stack on entry: [t]
             catchBlock.new_(CD_AssertionError);
             catchBlock.dup_x1();
             catchBlock.swap();
@@ -818,18 +1027,37 @@ class ImplClassWriter {
         emitCaptureStateSegment(cb, nm.capturedError());
 
         int slot = 1;
-        for (var paramType : nm.paramTypes()) {
-            slot += emitLoadParam(cb, paramType, slot);
+        int[] slots = new int[nm.paramTypes().size()];
+        for (int i = 0; i < nm.paramTypes().size(); i++) {
+            NativeType paramType = nm.paramTypes().get(i);
+            slots[i] = slot;
+            slot += emitLoadParam(cb, paramType, slot, nm.rawAddressParamIndices().contains(i));
         }
 
         cb.invokevirtual(CD_MethodHandle, "invokeExact", buildInvokeExactDesc(nm));
+
+        emitRawAddressLivenessAssert(nm, cb, slots);
+    }
+
+    private static void emitRawAddressReachabilityFences(CodeBuilder cb, MethodModel nm) {
+        int[] slots = computeParamSlots(nm.paramTypes());
+        for (int index : nm.rawAddressParamIndices()) {
+            cb.aload(slots[index]);
+            cb.invokestatic(CD_Reference, "reachabilityFence", MTD_Reference_reachabilityFence);
+        }
     }
 
     /**
      * Loads a single parameter onto the stack. Returns the number of local-variable slots consumed
      * (2 for {@code long}/{@code double}, 1 for everything else).
      */
-    private static int emitLoadParam(CodeBuilder cb, NativeType paramType, int slot) {
+    private static int emitLoadParam(CodeBuilder cb, NativeType paramType, int slot, boolean rawAddress) {
+        if (rawAddress) {
+            assert paramType == NativeType.ADDRESS : "@RawAddress parameter must be a MemorySegment";
+            cb.aload(slot);
+            cb.invokestatic(CD_LinkerHelper, "rawAddress", MTD_LinkerHelper_rawAddress);
+            return slotWidth(paramType);
+        }
         switch (paramType) {
             case INT, SHORT, BYTE, BOOLEAN -> cb.iload(slot);
             case LONG -> cb.lload(slot);
@@ -875,26 +1103,15 @@ class ImplClassWriter {
     /**
      * Marshals a {@code MemorySegment} returned by the native call into a Java {@code String},
      * returning {@code null} for a null pointer. Stack on entry: {@code [segment]}.
+     *
+     * <p>The whole null-check + reinterpret + UTF-8 read is delegated to {@code LinkerHelper.readString}
+     * rather than inlined here so the restricted {@code MemorySegment.reinterpret} runs in the entitled
+     * {@code org.elasticsearch.foreign} module. Inlining it would attribute the {@code load_native_libraries}
+     * check to this generated {@code $Impl}, forcing every library that binds a string-returning function to
+     * hold that entitlement.
      */
     private static void emitStringReturn(CodeBuilder cb) {
-        var notNull = cb.newLabel();
-        cb.dup();
-        cb.invokeinterface(CD_MemorySegment, "address", MethodTypeDesc.of(CD_long));
-        cb.lconst_0();
-        cb.lcmp();
-        cb.ifne(notNull);
-        // null pointer path: pop segment, return null
-        cb.pop();
-        cb.aconst_null();
-        cb.areturn();
-        cb.labelBinding(notNull);
-        // Otherwise reinterpret the segment to a known size and read it as a UTF-8 string. We route
-        // the read through MemorySegmentAdapter so the mrjar shim picks the right API for the runtime
-        // JDK (MemorySegment.getString in JDK 22+, getUtf8String in JDK 21).
-        cb.ldc(Long.MAX_VALUE);
-        cb.invokeinterface(CD_MemorySegment, "reinterpret", MethodTypeDesc.of(CD_MemorySegment, CD_long));
-        cb.ldc(0L);
-        cb.invokestatic(CD_MemorySegmentAdapter, "getString", MTD_MemorySegmentAdapter_getString);
+        cb.invokestatic(CD_LinkerHelper, "readString", MTD_LinkerHelper_readString);
         cb.areturn();
     }
 
@@ -1040,21 +1257,38 @@ class ImplClassWriter {
     // Descriptor helpers
     // -------------------------------------------------------------------------
 
-    /** Builds the Java-facing method descriptor, using Java types for all parameters and the return type. */
+    /**
+     * Builds the Java-facing method descriptor, using Java types for all parameters and the return
+     * type. An {@code @Upcall}-typed parameter keeps its declared callback interface type (resolved
+     * from {@link MethodModel#upcalls()} by parameter index) rather than the {@code UPCALL}
+     * marshaling type.
+     */
     private static MethodTypeDesc buildJavaMethodDesc(MethodModel nm, String libraryPrefix) {
         List<NativeType> paramTypes = nm.paramTypes();
         List<String> paramStructNames = nm.paramStructSimpleNames();
+        Map<Integer, String> upcallSamByIndex = new HashMap<>();
+        for (UpcallModel upcall : nm.upcalls()) {
+            upcallSamByIndex.put(upcall.paramIndex(), upcall.samQualifiedName());
+        }
         List<ClassDesc> paramDescs = new ArrayList<>();
         for (int i = 0; i < paramTypes.size(); i++) {
-            paramDescs.add(javaClassDescForParam(paramTypes.get(i), paramStructNames.get(i), libraryPrefix));
+            NativeType paramType = paramTypes.get(i);
+            ClassDesc desc;
+            if (paramType == NativeType.UPCALL) {
+                desc = ClassDesc.of(upcallSamByIndex.get(i));
+            } else {
+                desc = javaClassDescForParam(paramType, paramStructNames.get(i), libraryPrefix);
+            }
+            paramDescs.add(desc);
         }
         return MethodTypeDesc.of(javaClassDesc(nm.returnType()), paramDescs);
     }
 
     private static ClassDesc javaClassDescForParam(NativeType paramType, String structSimpleName, String libraryPrefix) {
         if (paramType == NativeType.ADDRESSABLE && structSimpleName != null) {
-            // Param is a struct interface that may not extend Addressable; use the struct interface type
-            // in the Java method descriptor so callers can pass the struct directly.
+            // Param is a struct interface, or a record/class implementing Addressable, that isn't
+            // declared as the literal Addressable type; use its own type in the Java method
+            // descriptor so callers can pass it directly.
             return ClassDesc.of(libraryPrefix + "$" + structSimpleName);
         }
         return javaClassDesc(paramType);
@@ -1070,8 +1304,8 @@ class ImplClassWriter {
         if (nm.capturedError() != MethodModel.CapturedError.NONE) {
             paramDescs.add(CD_MemorySegment);
         }
-        for (var paramType : nm.paramTypes()) {
-            paramDescs.add(nativeClassDesc(paramType));
+        for (int i = 0; i < nm.paramTypes().size(); i++) {
+            paramDescs.add(nm.rawAddressParamIndices().contains(i) ? CD_long : nativeClassDesc(nm.paramTypes().get(i)));
         }
         return MethodTypeDesc.of(nativeClassDesc(nm.returnType()), paramDescs);
     }
@@ -1089,7 +1323,7 @@ class ImplClassWriter {
     private static ClassDesc nativeClassDesc(NativeType type) {
         return switch (type) {
             case VOID -> CD_void;
-            case ADDRESS, STRING -> CD_MemorySegment;
+            case ADDRESS, STRING, UPCALL -> CD_MemorySegment;
             case ADDRESSABLE -> CD_long;
             default -> primitiveClassDesc(type);
         };

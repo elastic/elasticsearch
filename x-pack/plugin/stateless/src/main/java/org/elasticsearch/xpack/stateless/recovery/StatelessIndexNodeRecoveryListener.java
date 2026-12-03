@@ -17,11 +17,13 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
@@ -30,8 +32,10 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
+import org.elasticsearch.xpack.stateless.engine.HollowCommitMetadata;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator;
@@ -107,7 +111,8 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
     @Override
     public void afterFilesRestoredFromRepository(IndexShard indexShard) {
         final var store = indexShard.store();
-        store.incRef();
+        // Store ref is held by IndicesService for the recovery lifetime.
+        assert store.hasReferences();
         try {
             final var userData = store.readLastCommittedSegmentsInfo().getUserData();
             final String startFile = userData.get(TRANSLOG_RECOVERY_START_FILE);
@@ -130,31 +135,21 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
-        } finally {
-            store.decRef();
         }
     }
 
     @Override
     public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
         final Store store = indexShard.store();
+        // Store ref is held by IndicesService for the recovery lifetime.
+        assert store.hasReferences();
         try {
-            store.incRef();
-            boolean success = false;
-            try {
-                final var existingBlobContainer = initializeBlobContainer(indexShard, store);
-                assert indexShard.routingEntry().isSearchable() == false;
-                var releaseAfterListener = ActionListener.releaseAfter(listener, store::decRef);
-                if (IndexReshardingMetadata.isSplitTarget(indexShard.shardId(), indexSettings.getIndexMetadata().getReshardingMetadata())) {
-                    beforeRecoveryOnSplitTarget(indexShard, existingBlobContainer, releaseAfterListener, indexSettings);
-                } else {
-                    beforeRecoveryOnIndexingShard(indexShard, existingBlobContainer, releaseAfterListener);
-                }
-                success = true;
-            } finally {
-                if (success == false) {
-                    store.decRef();
-                }
+            final var existingBlobContainer = initializeBlobContainer(indexShard, store);
+            assert indexShard.routingEntry().isSearchable() == false;
+            if (IndexReshardingMetadata.isSplitTarget(indexShard.shardId(), indexSettings.getIndexMetadata().getReshardingMetadata())) {
+                beforeRecoveryOnSplitTarget(indexShard, existingBlobContainer, listener, indexSettings);
+            } else {
+                beforeRecoveryOnIndexingShard(indexShard, existingBlobContainer, listener);
             }
         } catch (Exception e) {
             listener.onFailure(e);
@@ -164,7 +159,7 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
     private void beforeRecoveryOnSplitTarget(
         final IndexShard indexShard,
         final BlobContainer existingBlobContainer,
-        final ActionListener<Void> releaseAfterListener,
+        final ActionListener<Void> listener,
         final IndexSettings indexSettings
     ) {
         splitTargetService.startSplitTargetShardRecovery(
@@ -172,8 +167,8 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
             indexSettings.getIndexMetadata(),
             new ThreadedActionListener<>(
                 threadPool.generic(),
-                releaseAfterListener.delegateFailureAndWrap(
-                    (listener1, unused) -> beforeRecoveryOnIndexingShard(indexShard, existingBlobContainer, releaseAfterListener)
+                listener.delegateFailureAndWrap(
+                    (listener1, unused) -> beforeRecoveryOnIndexingShard(indexShard, existingBlobContainer, listener1)
                 )
             )
         );
@@ -187,19 +182,35 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
         final var lastCommitBlobs = recoveryInfoFromSource == null ? null : recoveryInfoFromSource.lastCommitBlobs();
         final var lastCommitIsHollow = recoveryInfoFromSource != null && recoveryInfoFromSource.lastCommitIsHollow();
         final var hasRecentIdLookup = recoveryInfoFromSource != null && recoveryInfoFromSource.hasRecentIdLookup();
+        final var hollowRecoveryState = recoveryInfoFromSource == null ? null : recoveryInfoFromSource.hollowRecoveryState();
+        final Set<BccBlob> region0Blobs;
+        if (lastCommitIsHollow) {
+            region0Blobs = sourceBlobsInfo == null ? null : Set.of(sourceBlobsInfo.latestBccBlob());
+        } else {
+            region0Blobs = lastCommitBlobs;
+        }
         final long readIndexingShardStateStartMillis = threadPool.relativeTimeInMillis();
         SubscribableListener.<ObjectStoreService.IndexingShardState>newForked(l -> {
+            if (hollowRecoveryState != null) {
+                assert sourceBlobsInfo != null && sourceBlobsInfo.latestBccBlob().equals(hollowRecoveryState.commit().toBccBlob())
+                    : sourceBlobsInfo + " vs " + hollowRecoveryState.commit();
+                ActionListener.completeWith(
+                    l,
+                    () -> ObjectStoreService.IndexingShardState.forHollowCommit(hollowRecoveryState.commit(), sourceBlobsInfo.otherBlobs())
+                );
+                return;
+            }
             if (shardContainer == null) {
                 ActionListener.completeWith(l, () -> ObjectStoreService.IndexingShardState.EMPTY);
                 return;
             }
 
             final var directory = IndexBlobStoreCacheDirectory.unwrapDirectory(indexShard.store().directory());
-            if (lastCommitBlobs != null && lastCommitIsHollow == false) {
+            if (region0Blobs != null) {
                 warmingService.warmCacheForBCCHeadersRead(
                     indexShard,
                     directory,
-                    lastCommitBlobs,
+                    region0Blobs,
                     ActionListener.wrap(
                         v -> {},
                         e -> logger.warn("[{}] failed to pre-warm region 0 before BCC header reads", indexShard.shardId(), e)
@@ -223,7 +234,13 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
             relocationMetricsCollector.recordRelocationTargetReadIndexingShardStateDuration(
                 threadPool.relativeTimeInMillis() - readIndexingShardStateStartMillis
             );
-            recoverBatchedCompoundCommitOnIndexShard(indexShard, state, hasRecentIdLookup, l);
+            recoverBatchedCompoundCommitOnIndexShard(
+                indexShard,
+                state,
+                hasRecentIdLookup,
+                hollowRecoveryState == null ? null : hollowRecoveryState.metadata(),
+                l
+            );
         }).addListener(listener);
     }
 
@@ -266,16 +283,10 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
     }
 
     @Override
-    public void beforeIndexShardClosed(ShardId shardId, IndexShard indexShard, Settings indexSettings) {
+    public void afterIndexShardClosed(ShardId shardId, IndexShard indexShard, Settings indexSettings) {
         // Can be null if there was a problem creating the shard.
         if (indexShard != null) {
             splitTargetService.cancelSplits(indexShard);
-        }
-    }
-
-    @Override
-    public void afterIndexShardClosed(ShardId shardId, IndexShard indexShard, Settings indexSettings) {
-        if (indexShard != null) {
             splitSourceService.cancelSplits(indexShard);
         }
     }
@@ -284,6 +295,7 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
         IndexShard indexShard,
         ObjectStoreService.IndexingShardState indexingShardState,
         boolean hasRecentIdLookup,
+        @Nullable HollowCommitMetadata transferredHollowCommit,
         ActionListener<Void> listener
     ) {
         ActionListener.completeWith(listener, () -> {
@@ -322,9 +334,11 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                     );
                 }
             }
-            final var segmentInfos = SegmentInfos.readLatestCommit(indexDirectory);
-            final var translogUUID = segmentInfos.userData.get(Translog.TRANSLOG_UUID_KEY);
-            final var checkPoint = segmentInfos.userData.get(SequenceNumbers.LOCAL_CHECKPOINT_KEY);
+            final var userData = transferredHollowCommit != null
+                ? transferredHollowCommit.userData()
+                : SegmentInfos.readLatestCommit(indexDirectory).userData;
+            final var translogUUID = userData.get(Translog.TRANSLOG_UUID_KEY);
+            final var checkPoint = userData.get(SequenceNumbers.LOCAL_CHECKPOINT_KEY);
             if (translogUUID != null) {
                 Translog.createEmptyTranslog(
                     indexShard.shardPath().resolveTranslog(),
@@ -335,6 +349,8 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                     null
                 );
             } else {
+                // bootstrapping creates a new commit, which the transferred hollow commit metadata would not describe
+                assert transferredHollowCommit == null : indexShard.shardId() + " bootstrapping a transferred hollow commit";
                 bootstrap(indexShard, store);
             }
 
@@ -366,10 +382,11 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                 );
             });
 
-            statelessCommitService.addConsumerForNewUploadedBcc(
-                indexShard.shardId(),
-                info -> translogReplicator.markShardCommitUploaded(indexShard.shardId(), info.translogReleaseEndFile())
-            );
+            statelessCommitService.addConsumerForNewUploadedBcc(indexShard.shardId(), info -> {
+                assert translogReplicator.isRegistered(indexShard.shardId()) || indexShard.state() == IndexShardState.CLOSED
+                    : indexShard.shardId() + " not registered with translog replicator in state " + indexShard.state();
+                translogReplicator.markShardCommitUploaded(indexShard.shardId(), info.translogReleaseEndFile());
+            });
             return null;
         });
     }

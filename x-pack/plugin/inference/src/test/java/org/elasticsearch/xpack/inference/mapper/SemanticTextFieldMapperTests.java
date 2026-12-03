@@ -29,6 +29,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
@@ -70,6 +71,7 @@ import org.elasticsearch.inference.Model;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.metadata.EndpointMetadata;
+import org.elasticsearch.inference.metadata.EndpointMetadataClusterState;
 import org.elasticsearch.license.License;
 import org.elasticsearch.search.LeafNestedDocuments;
 import org.elasticsearch.search.NestedDocuments;
@@ -79,6 +81,7 @@ import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.vectors.SparseVectorQueryWrapper;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.inference.results.EmbeddingResults;
 import org.elasticsearch.xpack.inference.highlight.SemanticTextHighlighter;
@@ -287,6 +290,7 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
             null,
             null,
             null,
+            false,
             false,
             false,
             Map.of()
@@ -784,6 +788,52 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
         }
     }
 
+    /**
+     * In the legacy format a document carries the inference results in the field, and each of them tells a field that has no model
+     * settings what its model settings are. They must agree before any of them is fixed in the mapping.
+     */
+    public void testConflictingModelSettingsInOneDocumentAreRejected() throws IOException {
+        assumeTrue("only the legacy format carries the inference results in the field", useLegacyFormat);
+        final String fieldName = "semantic";
+        final String inferenceId = "test_service";
+        MapperService mapperService = createSemanticMapperService(semanticMapping(fieldName, inferenceId));
+        EndpointClusterState threeDimensions = new EndpointClusterState(
+            "test_service",
+            TaskType.TEXT_EMBEDDING,
+            3,
+            SimilarityMeasure.COSINE,
+            DenseVectorFieldMapper.ElementType.FLOAT
+        );
+        EndpointClusterState fourDimensions = new EndpointClusterState(
+            "test_service",
+            TaskType.TEXT_EMBEDDING,
+            4,
+            SimilarityMeasure.COSINE,
+            DenseVectorFieldMapper.ElementType.FLOAT
+        );
+        SemanticTextField first = randomSemanticText(
+            true,
+            fieldName,
+            modelFromSettings(inferenceId, threeDimensions),
+            null,
+            List.of("a"),
+            XContentType.JSON
+        );
+        SemanticTextField second = randomSemanticText(
+            true,
+            fieldName,
+            modelFromSettings(inferenceId, fourDimensions),
+            null,
+            List.of("b"),
+            XContentType.JSON
+        );
+        XContentBuilder builder = XContentFactory.jsonBuilder().startObject().startArray(fieldName).value(first).value(second).endArray();
+        SourceToParse source = new SourceToParse("test", BytesReference.bytes(builder.endObject()), XContentType.JSON);
+
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapperService.documentMapper().parse(source));
+        assertThat(e.getCause().getMessage(), containsString("Incompatible model settings for field [" + fieldName + "]"));
+    }
+
     public void testUpdateModelSettings() throws IOException {
         for (int depth = 1; depth < 5; depth++) {
             String fieldName = randomFieldName(depth);
@@ -925,6 +975,38 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
             merge(mapperService, semanticMapping(fieldName, inferenceId));
             assertSemanticField(mapperService, fieldName, true, sparseSettings, null, null);
             assertInferenceEndpoints(mapperService, fieldName, inferenceId, inferenceId);
+        }
+    }
+
+    /**
+     * A mapping update that omits {@code inference_id} keeps the existing one.
+     */
+    public void testUpdateWithoutInferenceIdKeepsExistingInferenceId() throws IOException {
+        for (int randomizedRun = 0; randomizedRun < 3; randomizedRun++) {
+            final String fieldName = randomAlphaOfLengthBetween(5, 15);
+            final String inferenceId = randomAlphaOfLengthBetween(5, 15);
+
+            // Randomly back the inference id with a registered endpoint
+            EndpointClusterState modelSettings = null;
+            if (randomBoolean()) {
+                modelSettings = createRandomModelSettings();
+                givenModelSettings(inferenceId, modelSettings);
+            }
+
+            final MapperService mapperService = createSemanticMapperService(semanticMapping(fieldName, inferenceId));
+
+            final boolean indexDocument = randomBoolean();
+            if (indexDocument) {
+                if (modelSettings == null) {
+                    modelSettings = createRandomModelSettings();
+                }
+                performDynamicUpdate(mapperService, fieldName, inferenceId, modelSettings);
+            }
+
+            merge(mapperService, semanticMapping(fieldName, null));
+
+            assertInferenceEndpoints(mapperService, fieldName, inferenceId, inferenceId);
+            assertSemanticField(mapperService, fieldName, indexDocument, modelSettings, null, null);
         }
     }
 
@@ -1470,25 +1552,26 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
             null,
             null,
             null,
-            endpointMetadata
+            EndpointMetadataClusterState.from(endpointMetadata)
         );
 
         // The dynamic update path discards endpoint metadata; only the core model settings are persisted in the mapping
         MapperService mapperService = createSemanticMapperService(semanticMapping(fieldName, inferenceId));
         performDynamicUpdate(mapperService, fieldName, inferenceId, modelSettings);
         SemanticTextFieldMapper mapper = getSemanticFieldMapper(mapperService, fieldName);
-        assertThat(mapper.fieldType().getModelSettings().endpointMetadata(), equalTo(EndpointMetadata.EMPTY_INSTANCE));
+        assertThat(mapper.fieldType().getModelSettings().endpointMetadata(), equalTo(EndpointMetadataClusterState.EMPTY_INSTANCE));
     }
 
     public void testMappingWithEndpointMetadata() throws IOException {
         final EndpointMetadata endpointMetadata = EndpointMetadataTests.randomNonEmptyInstance();
+        final EndpointMetadataClusterState endpointMetadataClusterState = EndpointMetadataClusterState.from(endpointMetadata);
         final EndpointClusterState modelSettingsWithMetadata = new EndpointClusterState(
             "test-service",
             TaskType.SPARSE_EMBEDDING,
             null,
             null,
             null,
-            endpointMetadata
+            endpointMetadataClusterState
         );
 
         MapperService originalMapperService = createSemanticMapperService(
@@ -1497,7 +1580,7 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
             })
         );
         SemanticTextFieldMapper originalMapper = getSemanticFieldMapper(originalMapperService, "field");
-        assertThat(originalMapper.fieldType().getModelSettings().endpointMetadata(), equalTo(endpointMetadata));
+        assertThat(originalMapper.fieldType().getModelSettings().endpointMetadata(), equalTo(endpointMetadataClusterState));
 
         // An XContent serialization cycle should remove the endpoint metadata
         CompressedXContent mappingSource = originalMapperService.documentMapper().mappingSource();
@@ -1505,14 +1588,14 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
         parsedMapperService.merge("_doc", mappingSource, MapperService.MergeReason.MAPPING_UPDATE);
 
         SemanticTextFieldMapper parsedMapper = getSemanticFieldMapper(parsedMapperService, "field");
-        assertThat(parsedMapper.fieldType().getModelSettings().endpointMetadata(), equalTo(EndpointMetadata.EMPTY_INSTANCE));
+        assertThat(parsedMapper.fieldType().getModelSettings().endpointMetadata(), equalTo(EndpointMetadataClusterState.EMPTY_INSTANCE));
     }
 
     private static DenseVectorFieldMapper.DenseVectorIndexOptions defaultBbqHnswDenseVectorIndexOptions() {
         int m = Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN;
         int efConstruction = Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH;
         DenseVectorFieldMapper.RescoreVector rescoreVector = new DenseVectorFieldMapper.RescoreVector(DEFAULT_RESCORE_OVERSAMPLE);
-        return new DenseVectorFieldMapper.BBQHnswIndexOptions(m, efConstruction, false, rescoreVector, -1);
+        return new DenseVectorFieldMapper.BBQHnswIndexOptions(m, efConstruction, false, rescoreVector, -1, false);
     }
 
     public void testDefaultIndexOptions() throws IOException {
@@ -1544,7 +1627,7 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
         SemanticIndexOptions expectedIndexOptions = new SemanticIndexOptions(
             SemanticIndexOptions.SupportedIndexOptions.DENSE_VECTOR,
             new ExtendedDenseVectorIndexOptions(
-                new DenseVectorFieldMapper.Int4HnswIndexOptions(20, 90, false, null, -1),
+                new DenseVectorFieldMapper.Int4HnswIndexOptions(20, 90, false, null, -1, false),
                 DenseVectorFieldMapper.ElementType.FLOAT  // Explicitly override element type to hold it constant
             )
         );
@@ -1575,7 +1658,7 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
             new SemanticIndexOptions(
                 SemanticIndexOptions.SupportedIndexOptions.DENSE_VECTOR,
                 new ExtendedDenseVectorIndexOptions(
-                    new DenseVectorFieldMapper.Int4HnswIndexOptions(16, 100, false, null, -1),
+                    new DenseVectorFieldMapper.Int4HnswIndexOptions(16, 100, false, null, -1, false),
                     DenseVectorFieldMapper.ElementType.FLOAT
                 )
             )
@@ -1684,7 +1767,7 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
         SemanticIndexOptions int4HnswWithFloatIndexOptions = new SemanticIndexOptions(
             SemanticIndexOptions.SupportedIndexOptions.DENSE_VECTOR,
             new ExtendedDenseVectorIndexOptions(
-                new DenseVectorFieldMapper.Int4HnswIndexOptions(20, 90, false, null, -1),
+                new DenseVectorFieldMapper.Int4HnswIndexOptions(20, 90, false, null, -1, false),
                 DenseVectorFieldMapper.ElementType.FLOAT
             )
         );
@@ -1952,5 +2035,12 @@ public class SemanticTextFieldMapperTests extends AbstractSemanticMapperTestCase
         if (useLegacyFormat && indexVersion.onOrAfter(IndexVersions.SEMANTIC_TEXT_LEGACY_FORMAT_FORBIDDEN)) {
             throw new AssertionError("Index version " + indexVersion + " does not support legacy semantic text format");
         }
+    }
+
+    @Override
+    protected boolean supportsDynamicallyAddedMultiFields() {
+        // a semantic_text field can not be created without its inference configuration, so it can not stand in for an existing field in an
+        // update
+        return false;
     }
 }

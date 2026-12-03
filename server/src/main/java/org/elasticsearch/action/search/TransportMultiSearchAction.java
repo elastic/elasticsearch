@@ -24,6 +24,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.document.DocumentField;
@@ -40,17 +41,20 @@ import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.fetch.subphase.highlight.HighlightField;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.suggest.Suggest;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.Text;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.common.lucene.Lucene.writeExplanation;
@@ -60,6 +64,12 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
     public static final String NAME = "indices:data/read/msearch";
     public static final ActionType<MultiSearchResponse> TYPE = new ActionType<>(NAME);
     private static final Logger logger = LogManager.getLogger(TransportMultiSearchAction.class);
+
+    /** Breaker label for a buffered sub-search response; maps to {@link ChildMemoryCircuitBreaker#CATEGORY_MSEARCH}. */
+    static final String MSEARCH_RESPONSE_BREAKER_LABEL = ChildMemoryCircuitBreaker.CATEGORY_MSEARCH + "[response]";
+
+    /** Breaker label for bytes reserved for a buffered failure item; maps to {@link ChildMemoryCircuitBreaker#CATEGORY_MSEARCH}. */
+    static final String MSEARCH_FAILURE_BREAKER_LABEL = ChildMemoryCircuitBreaker.CATEGORY_MSEARCH + "[failure]";
 
     /**
      * Fixed per-response overhead charged against the circuit breaker for every sub-search
@@ -237,7 +247,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         // Each completed sub-search stays in {@code responses} until the last one finishes. Incremental bytes (hits,
         // suggest, etc.) and failure-item bytes are reserved here; query-phase aggregation bytes are handed off from
         // {@link QueryPhaseResultConsumer} and released together when the combined {@link MultiSearchResponse} is delivered.
-        final MultiSearchBreakerAccounting breakerAccounting = new MultiSearchBreakerAccounting();
+        final MultiSearchBreakerAccounting breakerAccounting = new MultiSearchBreakerAccounting((CancellableTask) task);
         final ActionListener<MultiSearchResponse> breakerReleasingListener = ActionListener.runAfter(
             listener,
             breakerAccounting::releaseAll
@@ -253,7 +263,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * that shard of the indices the search requests go to are more or less evenly distributed across all nodes in the cluster. But I think
      * it is a good enough default for most cases, if not then the default should be overwritten in the request itself.
      */
-    static int defaultMaxConcurrentSearches(final int allocatedProcessors, final ClusterState state) {
+    public static int defaultMaxConcurrentSearches(final int allocatedProcessors, final ClusterState state) {
         int numDateNodes = state.getNodes().getDataNodes().size();
         // we bound the default concurrency to preserve some search thread pool capacity for other searches
         final int defaultSearchThreadPoolSize = Math.min(ThreadPool.searchOrGetThreadPoolSize(allocatedProcessors), 10);
@@ -263,15 +273,18 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
     /**
      * Estimates coordinator heap for a single sub-search {@link SearchResponse} while it is buffered in the msearch
      * {@link AtomicArray}. Used with {@link CircuitBreaker#REQUEST} in post-receipt reservation: the estimate is taken
-     * when the response arrives, not from request metadata alone.
+     * when the response arrives, not from request metadata alone. {@link SearchResponseMerger} also uses it for the cluster
+     * responses of a cross-cluster search while they wait to be merged.
      * <p>
      * Included:
      * <ul>
      *   <li>Response shell ({@link #BASE_RESPONSE_OVERHEAD}).</li>
-     *   <li>Top-level and nested hits ({@link #estimateHitBytes}).</li>
+     *   <li>Top-level and nested hits ({@link #estimateHitBytes}), unless the response holds the coordinating node's
+     *       fetch charge for them ({@link SearchResponse#hasCoordinatorFetchCharge()}), which stays on the request
+     *       breaker while the response is buffered.</li>
      *   <li>Merged aggregations when {@link SearchResponse#getQueryPhaseAggregationBreakerBytes()} is zero
-     *       (no handoff from {@link QueryPhaseResultConsumer}), via
-     *       {@link DelayableWriteable#getUncompressedSerializedSize}. When handoff bytes are non-zero, aggregations
+     *       (no handoff from {@link QueryPhaseResultConsumer}), by the size they were read with off the wire if known, otherwise
+     *       via {@link DelayableWriteable#getUncompressedSerializedSize}. When handoff bytes are non-zero, aggregations
      *       are already on the request breaker from query-phase reduce and are not counted again here.
      *       A {@code top_hits} aggregation embeds hits in the agg tree, so the same document bytes may be
      *       counted both there and in top-level hits — a known over-estimate.</li>
@@ -289,7 +302,11 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      *       — each serialised via {@link CountingStreamOutput} then multiplied by
      *       {@link #SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR} to account for Java object overhead
      *       beyond wire bytes (collection nodes in suggest/profile structures, Text shells in
-     *       highlights). CCS clusters are only counted when per-cluster tracking is active
+     *       highlights). Completion option hits are left out of the suggest results when the fetch phase charged them. A
+     *       cross-cluster search that minimizes roundtrips doesn't run that phase for its remote clusters, so their option hits
+     *       are counted here. If it also searched the local cluster, the local option hits are counted twice, since the merged
+     *       response doesn't record which option hits its charge covers.
+     *       CCS clusters are only counted when per-cluster tracking is active
      *       ({@link SearchResponse.Clusters#hasClusterObjects()} is true); for non-CCS searches the
      *       Clusters object holds only three integers already absorbed by {@link #BASE_RESPONSE_OVERHEAD}.
      *       For CCS, per-cluster {@link ShardSearchFailure} entries may overlap with top-level shard
@@ -307,7 +324,8 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * {@link AtomicArray}), but it cannot prevent a single large response from consuming
      * significant heap before the check fires.
      * <p>
-     * Cost scales with hit count; highlight and explanation serialisation dominate for rich responses.
+     * Cost scales with hit count, and with the aggregations when they weren't read off the wire; highlight, explanation and
+     * aggregation serialisation dominate for rich responses.
      * This method runs on the response-handling thread.
      */
     public static long estimateActualBytes(SearchResponse response) {
@@ -317,15 +335,26 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         CountingStreamOutput counter = new CountingStreamOutput();
         counter.setTransportVersion(TransportVersion.current());
 
-        for (SearchHit hit : response.getHits().getHits()) {
-            bytes += estimateHitBytes(hit, counter);
+        if (response.hasCoordinatorFetchCharge() == false) {
+            for (SearchHit hit : response.getHits().getHits()) {
+                bytes += estimateHitBytes(hit, counter);
+            }
         }
 
-        if (response.hasAggregations() && response.getQueryPhaseAggregationBreakerBytes() == 0) {
-            try {
-                bytes += DelayableWriteable.getUncompressedSerializedSize(response.getAggregations());
-            } catch (Exception e) {
-                logger.warn("msearch circuit breaker: failed to estimate aggregation bytes", e);
+        // Aggregations the response already holds a charge for are not counted again.
+        if (response.hasAggregations()
+            && response.getQueryPhaseAggregationBreakerBytes() == 0
+            && response.hasAggregationCharge() == false) {
+            long serializedAggregations = response.serializedAggregationsBytes();
+            if (serializedAggregations >= 0) {
+                // The size the sender wrote, in its own version's format. At the current version it is what counting would give.
+                bytes += serializedAggregations;
+            } else {
+                try {
+                    bytes += DelayableWriteable.getUncompressedSerializedSize(response.getAggregations());
+                } catch (Exception e) {
+                    logger.warn("msearch circuit breaker: failed to estimate aggregation bytes", e);
+                }
             }
         }
 
@@ -333,11 +362,12 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
 
         Suggest suggest = response.getSuggest();
         if (suggest != null) {
-            bytes += SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * tryCountSerializedBytes(
-                counter,
-                suggest,
-                "msearch circuit breaker: failed to estimate suggest bytes"
-            );
+            // The fetch phase charges the completion options with the other hits. A cross-cluster search that minimizes roundtrips doesn't
+            // fetch its remote clusters' hits here, so their option hits are counted. The local ones are counted too, even though they
+            // are already charged.
+            boolean optionHitsCharged = response.hasCoordinatorFetchCharge()
+                && Boolean.TRUE.equals(response.getClusters().isCcsMinimizeRoundtrips()) == false;
+            bytes += estimateSuggestBytes(counter, suggest, optionHitsCharged);
         }
 
         SearchProfileResults profileResults = response.getSearchProfileResults();
@@ -361,6 +391,33 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         }
 
         return bytes;
+    }
+
+    /**
+     * Estimates the suggest results like {@link #tryCountSerializedBytes}, leaving out the completion option hits if
+     * {@code optionHitsCharged}, since the coordinating node's fetch charge already covers them.
+     */
+    private static long estimateSuggestBytes(CountingStreamOutput counter, Suggest suggest, boolean optionHitsCharged) {
+        // Counts the suggestion and its option hits in one try, so a hit that fails to count never subtracts the fallback.
+        try {
+            counter.reset();
+            suggest.writeTo(counter);
+            long bytes = counter.position();
+            if (optionHitsCharged) {
+                // Null when there are no completion option hits.
+                List<SearchHit> optionHits = suggest.collectCompletionOptionHits(false);
+                for (SearchHit hit : optionHits == null ? List.<SearchHit>of() : optionHits) {
+                    counter.reset();
+                    hit.writeTo(counter);
+                    bytes -= counter.position();
+                }
+            }
+            return SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * Math.max(0L, bytes);
+        } catch (Exception e) {
+            counter.reset();
+            logger.warn("msearch circuit breaker: failed to estimate suggest bytes", e);
+            return SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * SERIALISED_BYTES_FAILURE_FALLBACK;
+        }
     }
 
     /**
@@ -429,7 +486,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * Estimates coordinator heap for a {@link ShardSearchFailure} array, including
      * {@link ShardSearchFailure#reason()} — a distinct heap object duplicating the cause chain.
      */
-    private static long estimateShardFailureBytes(ShardSearchFailure[] failures) {
+    private static long estimateShardFailureBytes(List<ShardSearchFailure> failures) {
         long bytes = 0;
         for (ShardSearchFailure failure : failures) {
             bytes += PER_SHARD_FAILURE_OVERHEAD + estimateExceptionBytes(failure.getCause());
@@ -462,7 +519,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * Uses {@link SearchHit#getDocumentFields()} and {@link SearchHit#getMetadataFields()} rather than
      * {@link SearchHit#getFields()}, which allocates a new {@code HashMap} on every call.
      */
-    private static long estimateHitBytes(SearchHit hit, CountingStreamOutput counter) {
+    static long estimateHitBytes(SearchHit hit, CountingStreamOutput counter) {
         long bytes = PER_HIT_OBJECT_OVERHEAD;
         bytes += hit.rawSourceLength();
         bytes += (long) (hit.getDocumentFields().size() + hit.getMetadataFields().size()) * PER_FIELD_OVERHEAD;
@@ -601,6 +658,12 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         // responseCounter. CircuitBreakingException is caught below and returned as a failure item without throwing.
         client.search(request.request, subscribeListener.map(searchResponse -> {
             long queryPhaseAggHandoff = searchResponse.getQueryPhaseAggregationBreakerBytes();
+            if (breakerAccounting.isAborting()) {
+                if (queryPhaseAggHandoff > 0) {
+                    circuitBreaker.addWithoutBreaking(-queryPhaseAggHandoff);
+                }
+                return new MultiSearchResponse.Item(null, breakerAccounting.abortCause());
+            }
             long bytes = 0;
             // addedToAccounting: breakerAccounting.add() was called — releaseAll() owns the release
             // of both incremental bytes and the handoff. If false, the outer catch releases the
@@ -611,12 +674,12 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
             try {
                 bytes = estimateActualBytes(searchResponse);
                 try {
-                    circuitBreaker.addEstimateBytesAndMaybeBreak(bytes, "<msearch_response>");
+                    circuitBreaker.addEstimateBytesAndMaybeBreak(bytes, MSEARCH_RESPONSE_BREAKER_LABEL);
                 } catch (CircuitBreakingException e) {
                     if (queryPhaseAggHandoff > 0) {
                         circuitBreaker.addWithoutBreaking(-queryPhaseAggHandoff);
                     }
-                    // No mustIncRef() yet — respondAndRelease on the search path will decRef the response.
+                    breakerAccounting.triggerAbort(e);
                     return new MultiSearchResponse.Item(null, e);
                 }
                 breakerAccounting.add(bytes, queryPhaseAggHandoff);
@@ -648,7 +711,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
 
             private void handleResponse(final int responseSlot, MultiSearchResponse.Item item) {
                 if (item.isFailure()) {
-                    item = accountOrSubstituteFailureItem(breakerAccounting, item);
+                    item = accountFailureItemOrAbort(breakerAccounting, item);
                 }
                 responses.set(responseSlot, item);
                 if (responseCounter.decrementAndGet() == 0) {
@@ -658,10 +721,25 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
             }
 
             private void finish() {
+                CircuitBreakingException abortCause = breakerAccounting.abortCause();
+                if (abortCause != null) {
+                    releaseBufferedResponses();
+                    listener.onFailure(abortCause);
+                    return;
+                }
                 ActionListener.respondAndRelease(
                     listener,
                     new MultiSearchResponse(responses.toArray(new MultiSearchResponse.Item[responses.length()]), buildTookInMillis())
                 );
+            }
+
+            private void releaseBufferedResponses() {
+                for (int i = 0; i < responses.length(); i++) {
+                    MultiSearchResponse.Item item = responses.get(i);
+                    if (item != null && item.getResponse() != null) {
+                        item.getResponse().decRef();
+                    }
+                }
             }
 
             /**
@@ -686,50 +764,31 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
     }
 
     /**
-     * Reserves breaker bytes for a failure item. A failure item can't simply be discarded like an
-     * over-sized response can, but its size (e.g. a {@link SearchPhaseExecutionException} with many
-     * {@link ShardSearchFailure} entries) is unbounded, so a genuine trip is handled by substituting the
-     * small, bounded {@link CircuitBreakingException} itself via {@link #accountBoundedFailureSubstitute}
-     * instead of force-adding the original. Any other exception is treated as a breaker bug rather than a
-     * legitimate trip: it's logged, and the original bytes are force-added so a defect here can't hang
-     * the msearch.
+     * Reserves breaker bytes for a failure item. A failure item's size is unbounded, so a genuine trip aborts the whole
+     * msearch rather than being force-added. Any other exception is a breaker bug, not a legitimate trip: it's logged
+     * and the bytes are force-added so a defect here can't hang the msearch.
      */
-    private MultiSearchResponse.Item accountOrSubstituteFailureItem(
+    private MultiSearchResponse.Item accountFailureItemOrAbort(
         MultiSearchBreakerAccounting breakerAccounting,
         MultiSearchResponse.Item item
     ) {
+        if (breakerAccounting.isAborting()) {
+            return item;
+        }
         long bytes = estimateFailureBytes(item.getFailure());
         try {
-            circuitBreaker.addEstimateBytesAndMaybeBreak(bytes, "<msearch_failure>");
+            circuitBreaker.addEstimateBytesAndMaybeBreak(bytes, MSEARCH_FAILURE_BREAKER_LABEL);
         } catch (CircuitBreakingException tripped) {
-            return accountBoundedFailureSubstitute(breakerAccounting, tripped);
+            breakerAccounting.triggerAbort(tripped);
+            return item;
         } catch (Exception unexpected) {
             logger.warn("msearch circuit breaker: failed to reserve bytes for failure item", unexpected);
-            circuitBreaker.addWithoutBreaking(bytes);
+            circuitBreaker.addWithoutBreaking(bytes, MSEARCH_FAILURE_BREAKER_LABEL);
             breakerAccounting.add(bytes, 0);
             return item;
         }
         breakerAccounting.add(bytes, 0);
         return item;
-    }
-
-    /**
-     * Accounts for a small, bounded {@link CircuitBreakingException} substituted for a failure item that
-     * didn't fit. If even this substitute doesn't fit, it's force-added rather than dropped: not risk-free,
-     * but its size is capped, unlike the original's, so forcing it through risks far less overshoot.
-     */
-    private MultiSearchResponse.Item accountBoundedFailureSubstitute(
-        MultiSearchBreakerAccounting breakerAccounting,
-        CircuitBreakingException substitute
-    ) {
-        long substituteBytes = estimateFailureBytes(substitute);
-        try {
-            circuitBreaker.addEstimateBytesAndMaybeBreak(substituteBytes, "<msearch_failure>");
-        } catch (CircuitBreakingException stillTripped) {
-            circuitBreaker.addWithoutBreaking(substituteBytes);
-        }
-        breakerAccounting.add(substituteBytes, 0);
-        return new MultiSearchResponse.Item(null, substitute);
     }
 
     record SearchRequestSlot(SearchRequest request, int responseSlot) {
@@ -739,12 +798,18 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
     /**
      * Tracks REQUEST breaker bytes reserved while sub-search responses are buffered: incremental estimates from
      * {@link #estimateActualBytes} plus query-phase aggregation bytes handed off from {@link QueryPhaseResultConsumer}.
-     * Also tracks bytes reserved for failure items via {@link #accountOrSubstituteFailureItem}, whether from a genuine
-     * sub-search failure or from a {@link CircuitBreakingException} substituted for an over-sized item.
+     * Also owns the abort state: when a reservation genuinely trips the breaker the whole msearch is aborted rather than
+     * force-adding unbounded bytes, ultimately failing with a single top-level 429 ({@link CircuitBreakingException}).
      */
     final class MultiSearchBreakerAccounting {
         private final AtomicLong incrementalBytes = new AtomicLong();
         private final AtomicLong queryPhaseAggregationHandoffBytes = new AtomicLong();
+        private final AtomicReference<CircuitBreakingException> abortCause = new AtomicReference<>();
+        private final CancellableTask task;
+
+        MultiSearchBreakerAccounting(CancellableTask task) {
+            this.task = task;
+        }
 
         void add(long incremental, long queryPhaseAggregationHandoff) {
             incrementalBytes.addAndGet(incremental);
@@ -752,10 +817,31 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         }
 
         void releaseAll() {
-            long release = incrementalBytes.get() + queryPhaseAggregationHandoffBytes.get();
-            if (release > 0) {
-                circuitBreaker.addWithoutBreaking(-release);
+            // Release incremental estimates under a msearch label so they cancel the response/failure admits on the
+            // per-category gauge (both msearch[response] and msearch[failure] map to the same msearch category). Handoff
+            // bytes were admitted elsewhere (query-phase reduce) so they stay unlabeled.
+            long incremental = incrementalBytes.get();
+            if (incremental > 0) {
+                circuitBreaker.addWithoutBreaking(-incremental, MSEARCH_RESPONSE_BREAKER_LABEL);
             }
+            long handoff = queryPhaseAggregationHandoffBytes.get();
+            if (handoff > 0) {
+                circuitBreaker.addWithoutBreaking(-handoff);
+            }
+        }
+
+        void triggerAbort(CircuitBreakingException cause) {
+            if (abortCause.compareAndSet(null, cause)) {
+                taskManager.cancelTaskAndDescendants(task, "msearch circuit breaker tripped", false, ActionListener.noop());
+            }
+        }
+
+        boolean isAborting() {
+            return abortCause.get() != null;
+        }
+
+        CircuitBreakingException abortCause() {
+            return abortCause.get();
         }
     }
 }

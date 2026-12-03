@@ -18,15 +18,16 @@ import org.apache.lucene.index.MultiTerms;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.search.AutomatonQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.util.AttributeSource;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton.AUTOMATON_TYPE;
@@ -35,6 +36,7 @@ import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumn;
@@ -61,6 +63,7 @@ import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.SearchAfterTermsEnum;
 import org.elasticsearch.index.mapper.SortedSetDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TermBasedFieldType;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.ValueFetcher;
@@ -68,7 +71,6 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromOrdsBlo
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
-import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.versionfield.VersionEncoder.EncodedVersion;
 
@@ -79,9 +81,9 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_REWRITE;
-import static org.apache.lucene.search.RegexpQuery.DEFAULT_PROVIDER;
 import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 import static org.elasticsearch.xpack.versionfield.VersionEncoder.encodeVersion;
 
@@ -204,15 +206,20 @@ public class VersionStringFieldMapper extends FieldMapper {
                     "[regexp] queries cannot be executed when '" + ALLOW_EXPENSIVE_QUERIES.getKey() + "' is set to false."
                 );
             }
-            return new RegexpQuery(
-                new Term(name(), new BytesRef(value)),
+            Term term = new Term(name(), new BytesRef(value));
+            Automaton automaton = AutomatonQueries.toRegexpAutomaton(
+                term,
                 syntaxFlags,
                 matchFlags,
-                DEFAULT_PROVIDER,
                 maxDeterminizedStates,
-                method == null ? CONSTANT_SCORE_REWRITE : method,
-                true
-            ) {
+                context.getCircuitBreaker()
+            );
+            return new AutomatonQuery(term, automaton, false, method == null ? CONSTANT_SCORE_REWRITE : method) {
+
+                @Override
+                public String toString(String field) {
+                    return (term.field().equals(field) ? "" : term.field() + ":") + "/" + term.text() + "/";
+                }
 
                 @Override
                 protected TermsEnum getTermsEnum(Terms terms, AttributeSource atts) throws IOException {
@@ -414,13 +421,13 @@ public class VersionStringFieldMapper extends FieldMapper {
     }
 
     @Override
-    public boolean supportsColumnarParse(IndexSettings indexSettings) {
-        // version fields have no store/script/null_value/ignore_malformed/dimension parameters
-        // and are always both indexed and doc-valued, so only copy_to and multi-fields need gating.
-        return indexSettings.getMode().isStrictColumnar()
-            && hasScript() == false
-            && copyTo().copyToFields().isEmpty()
-            && multiFields().iterator().hasNext() == false;
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        // version fields have no store/null_value/ignore_malformed/dimension parameters and are always
+        // both indexed and doc-valued. script, copy_to, mode gate, and legacy-version gate are handled
+        // by the base class. TIME_SERIES is allowed by the mode gate: the emitted doc-values field is
+        // always plain SortedSetDocValuesField.TYPE (see mapColumnBatch and parseCreateField), with no
+        // doc-values-skipper variant, so the Lucene output does not vary with the index mode.
+        return true;
     }
 
     /**
@@ -458,35 +465,36 @@ public class VersionStringFieldMapper extends FieldMapper {
      * this case is muted with {@code @AwaitsFix} until that option is available.
      */
     @Override
-    public void mapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
         final int docCount = ctx.docCount();
         // retainValues=false: every value is encoded within one loop iteration, before the cursor advances.
         final ObjectTupleCursor<BytesRef> cursor = EscfColumnTransforms.utf8Cursor(source, false);
-        // TODO: make the batch supply a recycler to wire up recycling instead of NON_RECYCLING_INSTANCE.
-        final EscfColumnBuilder encoded = new EscfColumnBuilder(CollisionPolicy.MERGE, BytesRefRecycler.NON_RECYCLING_INSTANCE);
-        encoded.lockScalar(EscfColumnKind.STRING);
+        try (EscfColumnBuilder encoded = new EscfColumnBuilder(CollisionPolicy.MERGE, ctx.recycler())) {
+            encoded.lockScalar(EscfColumnKind.STRING);
 
-        int doc;
-        while ((doc = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-            final BytesRef utf8Value = cursor.value();
-            if (utf8Value == null) {
-                // JSON null emits nothing, mirroring parseCreateField's VALUE_NULL / textOrNull() == null
-                // early returns. version has no null_value parameter.
-                continue;
+            int doc;
+            while ((doc = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+                final BytesRef utf8Value = cursor.value();
+                if (utf8Value == null) {
+                    // JSON null emits nothing, mirroring parseCreateField's VALUE_NULL / textOrNull() == null
+                    // early returns. version has no null_value parameter.
+                    continue;
+                }
+                // Repeated setString for the same doc promotes the row to an ARRAY cell (CollisionPolicy.MERGE),
+                // which becomes a SPARSE column emitting one tuple per element — matching the row path, which
+                // adds one Field + one SortedSetDocValuesField per array element.
+                encoded.setString(doc, encodeVersionValue(utf8Value));
             }
-            // Repeated setString for the same doc promotes the row to an ARRAY cell (CollisionPolicy.MERGE),
-            // which becomes a SPARSE column emitting one tuple per element — matching the row path, which
-            // adds one Field + one SortedSetDocValuesField per array element.
-            encoded.setString(doc, encodeVersionValue(utf8Value));
-        }
 
-        if (encoded.isEmpty() == false) {
-            // One serialization, two field-type wrappers with disjoint Lucene feature masks: the frozen
-            // mapper FieldType carries inversion (docValuesType == NONE) and SortedSetDocValuesField.TYPE
-            // carries doc values (indexOptions == NONE).
-            final EscfColumnData data = encoded.finish(docCount);
-            ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), fieldType));
-            ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), SortedSetDocValuesField.TYPE));
+            if (encoded.isEmpty() == false) {
+                // One serialization, two field-type wrappers with disjoint Lucene feature masks: the frozen
+                // mapper FieldType carries inversion (docValuesType == NONE) and SortedSetDocValuesField.TYPE
+                // carries doc values (indexOptions == NONE). Ownership is registered once for the two wrappers.
+                final EscfColumnData data = encoded.finish(docCount);
+                ctx.addResource(data);
+                ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), fieldType));
+                ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), SortedSetDocValuesField.TYPE));
+            }
         }
     }
 
@@ -543,11 +551,6 @@ public class VersionStringFieldMapper extends FieldMapper {
             return getWriteableName();
         }
     };
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName()).init(this);
-    }
 
     @Override
     protected SyntheticSourceSupport syntheticSourceSupport() {

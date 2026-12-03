@@ -252,6 +252,7 @@ row a = [1.1, 2.1, 2.1] | eval da = mv_dedupe(a);
 
 mvSliceEmp
 required_capability: mv_sort
+skip_columnar: MV_SLICE uses positional indexing; columnar mode returns MV values in source order rather than sorted doc-values order
 request_stored: skip
 
 from employees
@@ -487,6 +488,22 @@ ROW deg = [90.0, 180.0, 270.0]
           deg:double | rad:double
 [90.0, 180.0, 270.0] | [1.5707963267948966, 3.141592653589793, 4.71238898038469]
 // end::to_radians-result[]
+;
+
+toDegreesAndToRadiansOfDoubleField
+required_capability: fn_to_degrees_fix_double_field
+required_capability: fn_to_radians_fix_double_field
+
+FROM employees
+| WHERE emp_no < 10003
+| EVAL deg = ROUND(TO_DEGREES(height), 2), rad = ROUND(TO_RADIANS(height), 4)
+| KEEP emp_no, height, deg, rad
+| SORT emp_no
+;
+
+emp_no:integer | height:double | deg:double | rad:double
+10001          | 2.03          | 116.31     | 0.0354
+10002          | 2.08          | 119.18     | 0.0363
 ;
 
 mvSort

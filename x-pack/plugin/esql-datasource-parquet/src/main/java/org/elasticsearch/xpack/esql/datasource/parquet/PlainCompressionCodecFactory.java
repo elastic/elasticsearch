@@ -23,9 +23,11 @@ import org.xerial.snappy.Snappy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.Map;
-import java.util.zip.GZIPInputStream;
+import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -34,9 +36,11 @@ import java.util.zip.GZIPOutputStream;
  * FFI binding to libzstd in {@code esql-datasource-compression-libs} (the same binding Lucene's
  * {@code ZstdCompressionMode} uses since 8.14), avoiding zstd-jni's
  * {@code GetPrimitiveArrayCritical} G1GC region pinning. Snappy and the LZ4 fallback still use
- * JNI (snappy-java, aircompressor); GZIP uses the JDK. Decompressors and compressors are created
- * lazily on first use so native libraries are only loaded when a Parquet file actually uses that
- * codec.
+ * JNI (snappy-java, aircompressor); GZIP uses the JDK. Data-page GZIP inflate reuses one
+ * {@link java.util.zip.Inflater} owned by {@link PrefetchedPageReader}; the gzip decompressor
+ * itself stays a singleton. Dictionary pages and {@code decompress(BytesInput, int)} still
+ * allocate a {@link java.util.zip.GZIPInputStream}. Decompressors and compressors are created lazily on first
+ * use so native libraries are only loaded when a Parquet file actually uses that codec.
  *
  * <p>This replaces Parquet-MR's default {@code CodecFactory} which requires Hadoop's
  * {@code Configuration} and pulls in ~50MB of Hadoop JARs.
@@ -48,13 +52,14 @@ import java.util.zip.GZIPOutputStream;
  * G1GC region pinning). When either buffer is heap, the decompressor falls back to the
  * byte-array path. Two call sites reach these decompressors:
  * <ul>
- *   <li>{@code PrefetchedPageReader} explicitly calls the {@code decompress(ByteBuffer, int,
- *       ByteBuffer, int)} overload with both sides guaranteed direct: all {@code StorageObject}
- *       backends return direct {@link java.nio.ByteBuffer}s from {@code readBytesAsync}, and
- *       {@link ColumnChunkPrefetcher} promotes any heap buffer to direct as defense-in-depth for
- *       future backends. Page slices derived from that direct buffer are already direct when they
- *       reach {@code PrefetchedPageReader}, so the direct-to-direct fast path is always taken with
- *       no per-page copy.</li>
+ *   <li>{@code PrefetchedPageReader} decompresses compressed pages onto a grow-only heap
+ *       {@code byte[]} via {@link HeapDestDecompressor#decompressInto}. Uncompressed pages
+ *       alias the prefetched I/O {@link BytesInput} and are not charged. The reusable dest's
+ *       live capacity is charged to the request breaker until the reader closes.
+ *       Snappy's heap JNI still uses {@code GetPrimitiveArrayCritical}; that is the cost of
+ *       a heap destination versus glibc RSS from direct malloc. LZ4/Zstd do not take that
+ *       JNI pin path. {@code decompress(BytesInput, int)} still allocates for parquet-mr's
+ *       non-prefetched path and for dictionary pages.</li>
  *   <li>Parquet-MR's {@code ColumnChunkPageReadStore.ColumnChunkPageReader.readPage()} (the
  *       non-prefetched path) invokes only the {@code decompress(BytesInput, int)} overload — it
  *       never reaches the {@code ByteBuffer} overload, regardless of the allocator or the
@@ -86,6 +91,23 @@ import java.util.zip.GZIPOutputStream;
  */
 public final class PlainCompressionCodecFactory implements CompressionCodecFactory {
 
+    /**
+     * Codecs this factory can decompress. The constructor registers exactly this set; an
+     * assertion there (and a unit test) fail if the decompressor map drifts.
+     * {@code BROTLI} and {@code LZO} are the parquet-mr {@link CompressionCodecName} values that
+     * are absent here — they need native libraries this factory exists to keep off the classpath.
+     */
+    private static final Set<CompressionCodecName> SUPPORTED_DECOMPRESSION_CODECS = Collections.unmodifiableSet(
+        EnumSet.of(
+            CompressionCodecName.UNCOMPRESSED,
+            CompressionCodecName.SNAPPY,
+            CompressionCodecName.GZIP,
+            CompressionCodecName.ZSTD,
+            CompressionCodecName.LZ4_RAW,
+            CompressionCodecName.LZ4
+        )
+    );
+
     private final Map<CompressionCodecName, LazyInitializable<BytesInputDecompressor, RuntimeException>> decompressors;
     private final Map<CompressionCodecName, LazyInitializable<BytesInputCompressor, RuntimeException>> compressors;
 
@@ -104,6 +126,7 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
         // and ES|QL must not emit it. getCompressor(LZ4) continues to throw.
         dec.put(CompressionCodecName.LZ4, lazy(Lz4HadoopFramedBytesDecompressor::new));
         this.decompressors = dec;
+        assert dec.keySet().equals(SUPPORTED_DECOMPRESSION_CODECS) : "decompressor map must match supportedDecompressionCodecs()";
 
         Map<CompressionCodecName, LazyInitializable<BytesInputCompressor, RuntimeException>> com = new EnumMap<>(
             CompressionCodecName.class
@@ -118,6 +141,38 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
 
     private static <T> LazyInitializable<T, RuntimeException> lazy(CheckedSupplier<T, RuntimeException> supplier) {
         return new LazyInitializable<>(supplier);
+    }
+
+    /**
+     * Codecs this factory can decompress. Iteration is {@link CompressionCodecName} declaration
+     * order. Used by footer validation so the refusal set cannot drift from the decompressor map.
+     */
+    static Set<CompressionCodecName> supportedDecompressionCodecs() {
+        return SUPPORTED_DECOMPRESSION_CODECS;
+    }
+
+    /**
+     * Client-facing refusal for a codec this factory does not implement. Raised as an
+     * {@link IllegalArgumentException} at the footer and row-group boundaries so
+     * {@code ExternalFailures.classify} maps it to HTTP 400. Does not embed a storage URI:
+     * a path in the message would be withheld from the user, hiding the codec name.
+     */
+    static String unsupportedDecompressionDetail(String columnPath, CompressionCodecName codec, int rowGroupOrdinal) {
+        StringBuilder supported = new StringBuilder();
+        for (CompressionCodecName name : SUPPORTED_DECOMPRESSION_CODECS) {
+            if (supported.length() > 0) {
+                supported.append(", ");
+            }
+            supported.append(name.name());
+        }
+        return "column ["
+            + columnPath
+            + "] in row group ["
+            + rowGroupOrdinal
+            + "] uses compression codec ["
+            + codec
+            + "], which is not supported; supported codecs are "
+            + supported;
     }
 
     @Override
@@ -164,15 +219,84 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
         input.position(origPos + compressedSize);
     }
 
+    /**
+     * Heap decompress into a caller-owned dest. {@code dest.length} may exceed {@code destLen};
+     * implementations write exactly {@code destLen} bytes at {@code dest[0..destLen)} and must
+     * not treat {@code dest.length} as the output cap (Zstd's full-buffer {@code decompressHeap}
+     * overload does that). {@link #decompress(BytesInput, int)} allocates a right-sized array and
+     * delegates here so parquet-mr and dictionary pages keep working.
+     *
+     * <p>{@link NoopDecompressor} does not implement this: uncompressed pages never decompress.
+     */
+    interface HeapDestDecompressor extends BytesInputDecompressor {
+        @Override
+        default BytesInput decompress(BytesInput bytes, int decompressedSize) throws IOException {
+            byte[] out = UninitializedArrays.newByteArray(decompressedSize);
+            decompressInto(bytes, out, decompressedSize);
+            return BytesInput.from(out);
+        }
+
+        void decompressInto(BytesInput compressed, byte[] dest, int destLen) throws IOException;
+    }
+
+    private static void requireDestCapacity(byte[] dest, int destLen) {
+        if (destLen < 0 || destLen > dest.length) {
+            throw new IllegalArgumentException(
+                "decompress destLen [" + destLen + "] is out of range for dest.length [" + dest.length + "]"
+            );
+        }
+    }
+
+    private static void requireExactUncompressedSize(int written, int destLen, String codec) throws IOException {
+        if (written != destLen) {
+            throw new IOException(codec + " decompression produced " + written + " bytes, expected " + destLen + " from page header");
+        }
+    }
+
+    private static void decodeRawLz4(Lz4Decompressor lz4, byte[] src, int srcOff, int srcLen, byte[] dest, int destLen, String codec)
+        throws IOException {
+        int written;
+        try {
+            written = lz4.decompress(src, srcOff, srcLen, dest, 0, destLen);
+        } catch (MalformedInputException e) {
+            throw new IOException(codec + " decompression failed: malformed block", e);
+        }
+        requireExactUncompressedSize(written, destLen, codec);
+    }
+
+    private static void decodeRawLz4(
+        Lz4Decompressor lz4,
+        ByteBuffer input,
+        int compressedSize,
+        ByteBuffer output,
+        int decompressedSize,
+        String codec
+    ) throws IOException {
+        int inPos = input.position();
+        int outPos = output.position();
+        ByteBuffer in = input.duplicate();
+        in.position(inPos).limit(inPos + compressedSize);
+        ByteBuffer out = output.duplicate();
+        out.position(outPos).limit(outPos + decompressedSize);
+        try {
+            lz4.decompress(in, out);
+        } catch (MalformedInputException e) {
+            throw new IOException(codec + " decompression failed: malformed block", e);
+        }
+        requireExactUncompressedSize(out.position() - outPos, decompressedSize, codec);
+        output.position(outPos + decompressedSize);
+        input.position(inPos + compressedSize);
+    }
+
     // ------------------------------- decompressors -------------------------------
 
     /**
      * Pass-through decompressor for files written with {@link CompressionCodecName#UNCOMPRESSED}.
      *
-     * <p>Visible at package level so {@link PrefetchedPageReader#decompressToDirectBuffer} can
-     * detect this case via {@code instanceof} and skip the {@code allocateDirect} + memcopy that
-     * the {@code ByteBuffer} overload below would otherwise perform. The marker check is a narrow
-     * coupling to the only built-in pass-through codec.
+     * <p>Visible at package level so {@link PrefetchedPageReader} can detect this case via
+     * {@code instanceof} and return the compressed input as-is (no heap copy, no breaker charge)
+     * instead of routing through {@code decompress(BytesInput, int)}. The marker check is a
+     * narrow coupling to the only built-in pass-through codec.
      */
     static class NoopDecompressor implements BytesInputDecompressor {
         @Override
@@ -193,36 +317,37 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
     }
 
     /**
-     * Snappy decompressor. Two JNI overloads are used depending on input shape:
-     * <ul>
-     *   <li>{@code Snappy.uncompress(byte[], int, int, byte[], int)} when the compressed input is
-     *       backed by a Java heap array (the common case for the prefetch path: column chunks
-     *       arrive as {@link ByteBuffer#wrap(byte[], int, int)}-style {@code BytesInput}s).</li>
-     *   <li>{@code Snappy.uncompress(ByteBuffer, ByteBuffer)} when both input and output are
-     *       direct buffers — the only case where the JNI binding can avoid a copy.</li>
-     * </ul>
-     * The JNI call returns the number of decompressed bytes written but does not advance the
-     * output buffer position; we advance it manually for the {@code ByteBuffer} overload.
+     * Snappy decompressor. Heap {@code BytesInput} uses
+     * {@code Snappy.uncompress(byte[], ...)} ({@code GetPrimitiveArrayCritical}). That G1 pin is
+     * the cost of a heap destination versus glibc RSS from the old direct malloc path.
+     * Direct-to-direct {@code Snappy.uncompress(ByteBuffer, ByteBuffer)} remains on the
+     * {@code ByteBuffer} overload for tests and the parquet-mr SPI.
      */
-    private static class SnappyBytesDecompressor implements BytesInputDecompressor {
+    private static class SnappyBytesDecompressor implements HeapDestDecompressor {
         @Override
-        public BytesInput decompress(BytesInput bytes, int decompressedSize) throws IOException {
-            byte[] out = UninitializedArrays.newByteArray(decompressedSize);
-            // PrefetchedPageReader (the optimized path) uses the ByteBuffer overload with Arrow
-            // buffers on both sides. This BytesInput overload is what everything else reaches:
-            // parquet-mr's ColumnChunkPageReadStore.readPage() on the baseline path, and
-            // ParquetFileReader.readDictionary during dictionary filtering on the optimized path.
+        public void decompressInto(BytesInput compressed, byte[] dest, int destLen) throws IOException {
+            requireDestCapacity(dest, destLen);
+            // JNI Snappy.uncompress uses dest.length as the write allowance. On a reused dest that
+            // is larger than this page, a stream whose uncompressed size exceeds destLen would
+            // clobber dest[destLen..). Check the stream length first, then uncompress.
             // Fast path: avoid BytesInput.toByteArray() for heap-buffer-backed inputs — the default
             // toByteArray() funnels through a sized ByteArrayOutputStream, adding one allocation
             // and one System.arraycopy that the JNI Snappy binding does not need.
-            ByteBuffer input = bytes.toByteBuffer();
+            ByteBuffer input = compressed.toByteBuffer();
             if (input.hasArray()) {
-                Snappy.uncompress(input.array(), input.arrayOffset() + input.position(), input.remaining(), out, 0);
+                snappyUncompress(input.array(), input.arrayOffset() + input.position(), input.remaining(), dest, destLen);
             } else {
-                byte[] in = bytes.toByteArray();
-                Snappy.uncompress(in, 0, in.length, out, 0);
+                byte[] in = compressed.toByteArray();
+                snappyUncompress(in, 0, in.length, dest, destLen);
             }
-            return BytesInput.from(out);
+        }
+
+        private static void snappyUncompress(byte[] src, int srcOff, int srcLen, byte[] dest, int destLen) throws IOException {
+            int declared = Snappy.uncompressedLength(src, srcOff, srcLen);
+            if (declared != destLen) {
+                throw new IOException("Snappy uncompressed length " + declared + " bytes, expected " + destLen + " from page header");
+            }
+            requireExactUncompressedSize(Snappy.uncompress(src, srcOff, srcLen, dest, 0), destLen, "Snappy");
         }
 
         @Override
@@ -244,21 +369,17 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
         public void release() {}
     }
 
-    private static class GzipBytesDecompressor implements BytesInputDecompressor {
+    /**
+     * Singleton gzip decompressor. Mutable {@link java.util.zip.Inflater} state lives on
+     * {@link PrefetchedPageReader}, not here: {@link #getDecompressor} must keep returning one
+     * instance. Data pages call {@link GzipPageInflater#inflate}; this class is the
+     * {@link java.util.zip.GZIPInputStream} fallback for dictionary pages and the parquet-mr
+     * {@code decompress(BytesInput, int)} path.
+     */
+    static class GzipBytesDecompressor implements HeapDestDecompressor {
         @Override
-        public BytesInput decompress(BytesInput bytes, int decompressedSize) throws IOException {
-            byte[] out = UninitializedArrays.newByteArray(decompressedSize);
-            try (GZIPInputStream gis = new GZIPInputStream(bytes.toInputStream())) {
-                int off = 0;
-                while (off < decompressedSize) {
-                    int read = gis.read(out, off, decompressedSize - off);
-                    if (read < 0) {
-                        throw new IOException("Premature end of GZIP stream: expected " + decompressedSize + " bytes, got " + off);
-                    }
-                    off += read;
-                }
-            }
-            return BytesInput.from(out);
+        public void decompressInto(BytesInput compressed, byte[] dest, int destLen) throws IOException {
+            GzipPageInflater.decompressWithInputStream(compressed, dest, destLen);
         }
 
         @Override
@@ -273,15 +394,14 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
     /**
      * Zstd decompressor.
      *
-     * <p>Both code paths — the direct→direct hot path invoked by parquet-mr's
-     * {@code ColumnChunkPageReadStore} and our own {@code PrefetchedPageReader}, and the cold
-     * {@code BytesInput}/{@code byte[]} path — delegate to {@link PanamaZstd}, the shared Panama
-     * FFI binding that lives in {@code esql-datasource-compression-libs} (so Iceberg/ORC adopters
-     * can route their direct paths through the same code). This eliminates zstd-jni from the
-     * production runtime classpath entirely. The cold path uses {@code PanamaZstd.decompressHeap}
-     * which is bound with {@code Linker.Option.critical(true)}, so heap segments cross into
-     * libzstd without an off-heap staging copy — equivalent to zstd-jni's
-     * {@code GetPrimitiveArrayCritical} path but without G1's region pinning.
+     * <p>The hot path for {@code PrefetchedPageReader} and parquet-mr's
+     * {@code ColumnChunkPageReadStore} is {@code BytesInput}/{@code byte[]} via
+     * {@link PanamaZstd#decompressHeap}, bound with {@code Linker.Option.critical(true)} so heap
+     * segments cross into libzstd without an off-heap staging copy and without zstd-jni's G1
+     * region pinning. Production data pages use {@link #decompressInto}; {@code decompress(BytesInput,
+     * int)} still allocates for parquet-mr and dictionary pages.
+     * The {@code ByteBuffer} overload remains for the parquet-mr SPI and tests; it still uses a
+     * direct-to-direct Panama path when both sides are direct.
      *
      * <p>When the Panama binding is unavailable on a platform ({@link PanamaZstd#isAvailable()}
      * returns {@code false}), both paths fail with the same {@link IllegalStateException} from
@@ -290,31 +410,36 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
      * it merely deferred the same error. Aligns with {@code ZstdDecompressionCodec}'s
      * hard-fail-on-construction stance.
      */
-    private static class ZstdBytesDecompressor implements BytesInputDecompressor {
+    private static class ZstdBytesDecompressor implements HeapDestDecompressor {
         private final PanamaZstd panamaZstd = PanamaZstd.instance();
 
         @Override
-        public BytesInput decompress(BytesInput bytes, int decompressedSize) throws IOException {
-            byte[] out = UninitializedArrays.newByteArray(decompressedSize);
+        public void decompressInto(BytesInput compressed, byte[] dest, int destLen) throws IOException {
+            requireDestCapacity(dest, destLen);
             int written;
             try {
-                // BytesInput.toByteArray() may copy or alias depending on the BytesInput
-                // implementation; we accept whatever parquet-mr hands us. The
-                // PanamaZstd.decompressHeap downcall is critical(true), so the heap segments
-                // cross into libzstd with no off-heap staging copy — same behavior as zstd-jni's
-                // GetPrimitiveArrayCritical path, minus the G1 region pinning.
-                written = panamaZstd.decompressHeap(out, bytes.toByteArray());
+                // PanamaZstd.decompressHeap is critical(true): heap segments cross into libzstd
+                // with no off-heap staging copy. Pass destLen as dstSize, not dest.length: a
+                // reused dest may be larger than this page, and the two-arg decompressHeap(dest,
+                // src) uses dest.length as the cap.
+                ByteBuffer input = compressed.toByteBuffer();
+                if (input.hasArray()) {
+                    written = panamaZstd.decompressHeap(
+                        dest,
+                        0,
+                        destLen,
+                        input.array(),
+                        input.arrayOffset() + input.position(),
+                        input.remaining()
+                    );
+                } else {
+                    byte[] src = compressed.toByteArray();
+                    written = panamaZstd.decompressHeap(dest, 0, destLen, src, 0, src.length);
+                }
             } catch (RuntimeException e) {
                 throw new IOException("Zstd decompression failed", e);
             }
-            // Guard against silent corruption: out is allocated via UninitializedArrays so any
-            // shortfall would leak uninitialized bytes into the BytesInput we hand back.
-            if (written != decompressedSize) {
-                throw new IOException(
-                    "Zstd decompression produced " + written + " bytes, expected " + decompressedSize + " from page header"
-                );
-            }
-            return BytesInput.from(out);
+            requireExactUncompressedSize(written, destLen, "Zstd");
         }
 
         @Override
@@ -350,28 +475,32 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
     }
 
     /**
-     * LZ4 raw decompressor. Aircompressor's {@code Lz4Decompressor} works with both heap and
-     * direct {@code ByteBuffer}s, so no fallback is needed.
+     * LZ4 raw decompressor. Aircompressor's {@code Lz4Decompressor} works with array-backed and
+     * direct {@code ByteBuffer}s; inputs that are neither (for example read-only heap buffers)
+     * are routed through the byte-array path.
      */
-    private static class Lz4RawBytesDecompressor implements BytesInputDecompressor {
+    private static class Lz4RawBytesDecompressor implements HeapDestDecompressor {
         private final Lz4Decompressor lz4 = new Lz4Decompressor();
 
         @Override
-        public BytesInput decompress(BytesInput bytes, int decompressedSize) throws IOException {
-            byte[] in = bytes.toByteArray();
-            byte[] out = UninitializedArrays.newByteArray(decompressedSize);
-            lz4.decompress(in, 0, in.length, out, 0, decompressedSize);
-            return BytesInput.from(out);
+        public void decompressInto(BytesInput compressed, byte[] dest, int destLen) throws IOException {
+            requireDestCapacity(dest, destLen);
+            ByteBuffer input = compressed.toByteBuffer();
+            if (input.hasArray()) {
+                decodeRawLz4(lz4, input.array(), input.arrayOffset() + input.position(), input.remaining(), dest, destLen, "LZ4_RAW");
+            } else {
+                byte[] in = compressed.toByteArray();
+                decodeRawLz4(lz4, in, 0, in.length, dest, destLen, "LZ4_RAW");
+            }
         }
 
         @Override
         public void decompress(ByteBuffer input, int compressedSize, ByteBuffer output, int decompressedSize) throws IOException {
-            int origLimit = input.limit();
-            int origPos = input.position();
-            input.limit(origPos + compressedSize);
-            lz4.decompress(input, output);
-            input.limit(origLimit);
-            input.position(origPos + compressedSize);
+            if (input.hasArray() == false && input.isDirect() == false) {
+                decompressViaHeapCopy(this, input, compressedSize, output, decompressedSize);
+                return;
+            }
+            decodeRawLz4(lz4, input, compressedSize, output, decompressedSize, "LZ4_RAW");
         }
 
         @Override
@@ -403,34 +532,66 @@ public final class PlainCompressionCodecFactory implements CompressionCodecFacto
      * reason {@link PlainCompressionCodecFactory} exists: keep the ~50 MB Hadoop jar off the
      * runtime classpath.
      *
+     * <p>Some writers (notably early parquet-cpp / Arrow) store a bare raw LZ4 block under this
+     * codec id without the Hadoop frame. The framing is therefore chosen per payload: the framed
+     * decode is attempted first and, if it fails, the payload is decoded as a single raw LZ4 block
+     * of the page's declared uncompressed size. A bare block that passes every framed check would be
+     * misread, which requires a declared page size of 256 MiB or more plus a run of chance matches.
+     * When both attempts fail, the framed exception is thrown with the raw failure suppressed.
+     *
      * <p>This codec is deliberately read-only. The parquet-format spec deprecated it in November
      * 2021 in favor of {@code LZ4_RAW} (see PARQUET-2032); ES|QL accepts files written during the
      * deprecation window (notably ClickHouse {@code FORMAT Parquet} exports from v23.3 through
      * mid-2024, and Spark 3.0–3.4 with explicit {@code lz4} compression) but never emits the
      * deprecated codec itself. No entry is registered in the compressors map.
      */
-    private static class Lz4HadoopFramedBytesDecompressor implements BytesInputDecompressor {
+    private static class Lz4HadoopFramedBytesDecompressor implements HeapDestDecompressor {
         private final Lz4Decompressor lz4 = new Lz4Decompressor();
 
         @Override
-        public BytesInput decompress(BytesInput bytes, int decompressedSize) throws IOException {
-            byte[] in = bytes.toByteArray();
-            byte[] out = UninitializedArrays.newByteArray(decompressedSize);
-            decompressHadoopFramed(in, 0, in.length, out, 0, decompressedSize);
-            return BytesInput.from(out);
+        public void decompressInto(BytesInput compressed, byte[] dest, int destLen) throws IOException {
+            requireDestCapacity(dest, destLen);
+            byte[] in = compressed.toByteArray();
+            try {
+                decompressHadoopFramed(in, 0, in.length, dest, 0, destLen);
+            } catch (IOException framed) {
+                try {
+                    decodeRawLz4(lz4, in, 0, in.length, dest, destLen, "LZ4");
+                } catch (IOException raw) {
+                    framed.addSuppressed(raw);
+                    throw framed;
+                }
+            }
         }
 
         @Override
         public void decompress(ByteBuffer input, int compressedSize, ByteBuffer output, int decompressedSize) throws IOException {
-            // The frame envelope and sub-block headers are parsed via ByteBuffer slicing, then each
-            // sub-block is handed to aircompressor's ByteBuffer decompress overload — preserving the
-            // direct-buffer fast path when both buffers are off-heap and avoiding any extra copy of
-            // the compressed payload regardless of buffer kind. The byte-array fallback is reserved
-            // for inputs that are neither direct nor heap-backed (rare).
             if (input.hasArray() == false && input.isDirect() == false) {
                 decompressViaHeapCopy(this, input, compressedSize, output, decompressedSize);
                 return;
             }
+            int origPos = input.position();
+            try {
+                decompressHadoopFramed(input, compressedSize, output, decompressedSize);
+            } catch (IOException framed) {
+                input.position(origPos);
+                try {
+                    decodeRawLz4(lz4, input, compressedSize, output, decompressedSize, "LZ4");
+                } catch (IOException raw) {
+                    input.position(origPos + compressedSize);
+                    framed.addSuppressed(raw);
+                    throw framed;
+                }
+            }
+        }
+
+        private void decompressHadoopFramed(ByteBuffer input, int compressedSize, ByteBuffer output, int decompressedSize)
+            throws IOException {
+            // The frame envelope and sub-block headers are parsed via ByteBuffer slicing, then each
+            // sub-block is handed to aircompressor's ByteBuffer decompress overload — preserving the
+            // direct-buffer fast path when both buffers are off-heap and avoiding any extra copy of
+            // the compressed payload regardless of buffer kind. Inputs that are neither direct nor
+            // heap-backed (rare) are routed through the byte-array path by the caller.
             int origLimit = input.limit();
             int origPos = input.position();
             int compressedEnd = origPos + compressedSize;

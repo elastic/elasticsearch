@@ -95,30 +95,6 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         );
     }
 
-    @Deprecated
-    public GetResult get(
-        String id,
-        String[] gFields,
-        boolean realtime,
-        long version,
-        VersionType versionType,
-        FetchSourceContext fetchSourceContext,
-        boolean forceSyntheticSource
-    ) throws IOException {
-        return get(
-            id,
-            null,
-            gFields,
-            realtime,
-            version,
-            versionType,
-            fetchSourceContext,
-            forceSyntheticSource,
-            SplitShardCountSummary.UNSET,
-            false
-        );
-    }
-
     public GetResult get(
         String id,
         String routing,
@@ -144,6 +120,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             forceSyntheticSource,
             splitShardCountSummary,
             refresh,
+            true,
             indexShard::get
         );
     }
@@ -174,6 +151,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             forceSyntheticSource,
             splitShardCountSummary,
             refresh,
+            true,
             mget::get
         );
     }
@@ -207,6 +185,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         boolean forceSyntheticSource,
         SplitShardCountSummary splitShardCountSummary,
         boolean refresh,
+        boolean includeIgnoredByDefault,
         BiFunction<Engine.Get, SplitShardCountSummary, Engine.GetResult> engineGetOperator
     ) throws IOException {
         currentMetric.inc();
@@ -237,7 +216,8 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                         gFields,
                         normalizeFetchSourceContent(fetchSourceContext, gFields),
                         get,
-                        forceSyntheticSource
+                        forceSyntheticSource,
+                        includeIgnoredByDefault
                     );
                 }
             }
@@ -312,6 +292,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             forceSyntheticSource,
             splitShardCountSummary,
             refresh,
+            true,
             indexShard::getFromTranslog
         );
     }
@@ -335,9 +316,10 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             ifPrimaryTerm,
             fetchSourceContext,
             false,
-            SplitShardCountSummary.UNSET,
+            splitShardCountSummary,
             false,
-            indexShard::get
+            false,
+            (get, summary) -> indexShard.getForUpdate(get)
         );
     }
 
@@ -379,6 +361,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             false,
             splitShardCountSummary,
             false,
+            false,
             // ownership transfers inside doGet's try-with-resources: a throw before this point leaves the get result
             // with the PreResolved, whose owner releases it
             (engineGet, summary) -> validatePreResolved(engineGet, preResolved.takeGetResult())
@@ -410,8 +393,11 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         currentMetric.inc();
         final long now = System.nanoTime();
         try {
-            // must not carry seq_no OCC: a conflict thrown here would abort pre-resolution for the whole bulk;
-            // the conditions are validated per item when the pre-resolved get is consumed
+            // Must not carry seq_no OCC: a conflict thrown here would abort pre-resolution for the whole bulk;
+            // the conditions are validated per item when the pre-resolved get is consumed.
+            // No special handling to account for resharding is needed here.
+            // This is called in scope of `TransportShardBulkAction` under a primary permit,
+            // meaning that resharding split can not happen concurrently.
             var engineGet = newEngineGet(
                 id,
                 routing,
@@ -421,7 +407,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                 UNASSIGNED_SEQ_NO,
                 UNASSIGNED_PRIMARY_TERM
             );
-            final Engine.GetResult getResult = indexShard.get(engineGet, splitShardCountSummary);
+            final Engine.GetResult getResult = indexShard.getForUpdate(engineGet);
 
             // counted in addition to the consuming get: the id resolution and the fetch are accounted separately
             if (getResult.exists()) {
@@ -452,7 +438,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         try {
             long now = System.nanoTime();
             fetchSourceContext = normalizeFetchSourceContent(fetchSourceContext, fields);
-            GetResult getResult = innerGetFetch(id, fields, fetchSourceContext, engineGetResult, false);
+            GetResult getResult = innerGetFetch(id, fields, fetchSourceContext, engineGetResult, false, false);
             if (getResult.isExists()) {
                 existsMetric.inc(System.nanoTime() - now);
             } else {
@@ -487,7 +473,8 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         String[] storedFields,
         FetchSourceContext fetchSourceContext,
         Engine.GetResult get,
-        boolean forceSyntheticSource
+        boolean forceSyntheticSource,
+        boolean includeIgnoredByDefault
     ) throws IOException {
         assert get.exists() : "method should only be called if document could be retrieved";
         // check first if stored fields to be loaded don't contain an object field
@@ -527,7 +514,18 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                 mapperMetrics.sourceFieldMetrics(),
                 mappingLookup.getMapping().ignoredSourceFormat()
             )
-            : mappingLookup.newSourceLoader(sourceFilter, mapperMetrics.sourceFieldMetrics());
+            : mappingLookup.newSourceLoader(sourceFilter, mapperMetrics.sourceFieldMetrics(), null);
+        // _ignored is returned like _routing whenever the document has it, matching the default metadata fields of search hits,
+        // so a GET reports the same ignored fields before and after a refresh. A realtime get on a stored-source index that is
+        // served from the translog indexes the operation into an in-memory segment to read it.
+        // Internal callers that never expose it (get-for-update, term vectors) skip it unless it is requested via stored_fields.
+        final boolean includeIgnored = storedFieldSet.contains(IgnoredFieldMapper.NAME) || includeIgnoredByDefault;
+        final boolean supportDocValuesForIgnoredMetaField = indexSettings.getIndexVersionCreated()
+            .onOrAfter(IndexVersions.DOC_VALUES_FOR_IGNORED_META_FIELD);
+        if (includeIgnored && supportDocValuesForIgnoredMetaField == false) {
+            // indices with a created version older than DOC_VALUES_FOR_IGNORED_META_FIELD keep _ignored as a stored field
+            storedFieldSet.add(IgnoredFieldMapper.NAME);
+        }
         StoredFieldLoader storedFieldLoader = buildStoredFieldLoader(storedFieldSet, fetchSourceContext, loader);
         LeafStoredFieldLoader leafStoredFieldLoader = storedFieldLoader.getLoader(docIdAndVersion.reader.getContext(), null);
         try {
@@ -536,9 +534,6 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             throw new ElasticsearchException("Failed to get id [" + id + "]", e);
         }
 
-        final boolean supportDocValuesForIgnoredMetaField = indexSettings.getIndexVersionCreated()
-            .onOrAfter(IndexVersions.DOC_VALUES_FOR_IGNORED_META_FIELD);
-
         // put stored fields into result objects
         if (leafStoredFieldLoader.storedFields().isEmpty() == false) {
             Set<String> needed = new HashSet<>();
@@ -546,6 +541,9 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                 Collections.addAll(needed, storedFields);
             }
             needed.add(RoutingFieldMapper.NAME); // we always return _routing if we see it, even if you don't ask for it.....
+            if (includeIgnored) {
+                needed.add(IgnoredFieldMapper.NAME);
+            }
             documentFields = new HashMap<>();
             metadataFields = new HashMap<>();
             for (Map.Entry<String, List<Object>> entry : leafStoredFieldLoader.storedFields().entrySet()) {
@@ -568,10 +566,9 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             }
         }
 
-        // NOTE: when _ignored is requested via `stored_fields` we need to load it from doc values instead of loading it from stored fields.
-        // The _ignored field used to be stored, but as a result of supporting aggregations on it, it moved from using a stored field to
-        // using doc values.
-        if (supportDocValuesForIgnoredMetaField && storedFields != null && Arrays.asList(storedFields).contains(IgnoredFieldMapper.NAME)) {
+        // Indices created on or after DOC_VALUES_FOR_IGNORED_META_FIELD keep _ignored in doc values (so it can be aggregated on), not
+        // as a stored field.
+        if (includeIgnored && supportDocValuesForIgnoredMetaField) {
             final DocumentField ignoredDocumentField = loadIgnoredMetadataField(docIdAndVersion);
             if (ignoredDocumentField != null) {
                 if (metadataFields == null) {
@@ -601,7 +598,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
 
         BytesReference sourceBytes = null;
         if (mapperService.mappingLookup().isSourceEnabled() && fetchSourceContext.fetchSource()) {
-            Source source = loader.leaf(docIdAndVersion.reader, new int[] { docIdAndVersion.docId })
+            Source source = loader.leaf(docIdAndVersion.reader.getContext(), new int[] { docIdAndVersion.docId })
                 .source(leafStoredFieldLoader, docIdAndVersion.docId);
 
             SourceFilter filter = fetchSourceContext.filter();

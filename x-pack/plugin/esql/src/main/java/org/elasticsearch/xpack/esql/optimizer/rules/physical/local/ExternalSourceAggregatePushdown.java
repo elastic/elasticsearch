@@ -20,8 +20,8 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.MergedSplitStats;
-import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -130,9 +130,12 @@ public final class ExternalSourceAggregatePushdown {
             // Double / BytesRef). Serve only the representation buildBlock's matching arm can materialize without a crash
             // (BOOLEAN: parseBoolean(BytesRef.toString()=hex); BYTES_REF: toBytesRef((Number).toString()); DOUBLE:
             // (Number) cast) or a silent wrong answer; anything else safe-misses so the aggregate re-scans and is correct.
-            // This gate cannot catch a foreign value of the SAME Java type (a sibling column's Long min on a LONG column,
-            // or a keyword min that is exactly this IP column's 16 bytes): that wrong-VALUE channel closes only when the
-            // declared schema enters the cross-node stats fingerprint (tracked in the declared-schema-fingerprint follow-up).
+            // This gate cannot catch a foreign value of the SAME Java type on its own (a sibling column's Long min on
+            // a LONG column, or a keyword min that is exactly this IP column's 16 bytes). That wrong-VALUE channel is
+            // closed upstream now that the resolved read configuration is part of the stats identity: a harvest may
+            // only enrich, and an entry may only serve, a read whose configuration matches, so a differently-declared
+            // dataset's extremum no longer reaches this arm. This gate remains as the crash-safety net for the rails
+            // that legitimately carry no read configuration -- the columnar readers, which harvest without stamping.
             case DOUBLE -> value instanceof Number ? value : null;
             case BOOLEAN -> value instanceof Boolean ? value : null;
             case BYTES_REF -> servableBytesRef(value, type);
@@ -453,10 +456,26 @@ public final class ExternalSourceAggregatePushdown {
     }
 
     /**
+     * MATCH-merged stats plus the AMBIGUOUS splits that still need a scan. {@code matchStats} is
+     * {@link SplitStats#EMPTY} when every classified split is MISS. {@code null} from
+     * {@link #resolveFilteredStats} means abort: missing stats, one-split AMBIGUOUS, or
+     * multi-split with no MATCH (all AMBIGUOUS, or MISS+AMBIGUOUS).
+     */
+    record FilteredStats(org.elasticsearch.xpack.esql.datasources.spi.SplitStats matchStats, List<ExternalSplit> ambiguous) {
+        boolean mixed() {
+            return matchStats != null && matchStats != SplitStats.EMPTY && ambiguous.isEmpty() == false;
+        }
+    }
+
+    /**
      * Resolves effective stats for splits filtered by the given condition. Evaluates
      * the filter against per-split statistics, classifying each split as MATCH, MISS, or
-     * AMBIGUOUS. Returns merged statistics from MATCH-only splits, or null if any split
-     * is AMBIGUOUS or classification fails.
+     * AMBIGUOUS. Returns merged MATCH stats plus the AMBIGUOUS list. Aborts ({@code null})
+     * when a split has no stats, or when a single-split plan is AMBIGUOUS.
+     * <p>
+     * Multi-split coalesced glue is classified per child: MATCH/MISS children fold as before;
+     * if any child is AMBIGUOUS the whole {@link CoalescedSplit} is scanned and none of its
+     * children are folded (folding a MATCH sibling while scanning the parent would double-count).
      * <p>
      * When a single split is present and has its own statistics, those are preferred over
      * file-level metadata to avoid misclassification when split stats differ from the whole.
@@ -465,73 +484,105 @@ public final class ExternalSourceAggregatePushdown {
      * {@link org.elasticsearch.xpack.esql.datasources.FileSplit} and
      * {@link org.elasticsearch.xpack.esql.datasources.CoalescedSplit} transparently.
      */
-    static org.elasticsearch.xpack.esql.datasources.spi.SplitStats resolveFilteredStats(
+    static FilteredStats resolveFilteredStats(
         ExternalSourceExec externalExec,
         Expression filterCondition,
         boolean implicitNullsForAbsentColumn
     ) {
         List<? extends ExternalSplit> splits = externalExec.splits();
+        // Rewrite mixed literals once for all splits — classifyExpression would redo it per call.
+        Expression rewrittenFilter = PushdownLiteralConversion.rewrite(filterCondition);
 
         if (splits.isEmpty() || splits.size() == 1) {
             org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats = null;
+            Map<String, Object> sourceMetadata = externalExec.sourceMetadata();
             if (splits.size() == 1) {
                 stats = splits.getFirst().splitStats();
-            }
-            if (stats == null) {
-                // Fall back to the whole-file cache stats — but honor STATS_PARTIAL exactly as the unfiltered
-                // path does (SplitStats.resolveEffectiveStats): a partial whole-file row_count (e.g. a single
-                // CoalescedSplit whose stat-less child collapsed splitStats() to null) cannot answer a FILTERED
-                // count. Serving it would emit a partial COUNT. Safe-miss instead.
-                Map<String, Object> sourceMetadata = externalExec.sourceMetadata();
-                if (sourceMetadata != null && Boolean.TRUE.equals(sourceMetadata.get(SourceStatisticsSerializer.STATS_PARTIAL))) {
-                    return null;
+                if (stats == null) {
+                    // Same grain as resolveEffectiveStats: listing metadata that covers more files
+                    // than this assignment must not answer INITIAL COUNT on a data node (#161409).
+                    if (SplitStats.refuseListingFallback(splits.getFirst(), sourceMetadata)) {
+                        return null;
+                    }
+                    stats = SplitStats.sourceMetadataStatsIfComplete(sourceMetadata);
                 }
-                stats = externalExec.sourceMetadataStats();
+            } else {
+                stats = SplitStats.sourceMetadataStatsIfComplete(sourceMetadata);
             }
             if (stats == null) {
                 return null;
             }
-            SplitFilterClassifier.SplitMatch result = SplitFilterClassifier.classifyExpression(
-                filterCondition,
+            SplitFilterClassifier.SplitMatch result = SplitFilterClassifier.classifyRewritten(
+                rewrittenFilter,
                 stats,
                 implicitNullsForAbsentColumn
             );
             return switch (result) {
-                case MATCH -> stats;
-                case MISS -> SplitStats.EMPTY;
+                case MATCH -> new FilteredStats(stats, List.of());
+                case MISS -> new FilteredStats(SplitStats.EMPTY, List.of());
                 case AMBIGUOUS -> null;
             };
         }
 
-        List<ExternalSplit> flatSplits = CoalescedSplit.flatten(splits);
         List<org.elasticsearch.xpack.esql.datasources.spi.SplitStats> matchedStats = new ArrayList<>();
-        for (ExternalSplit split : flatSplits) {
-            org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats = split.splitStats();
-            if (stats == null) {
+        List<ExternalSplit> ambiguous = new ArrayList<>();
+        for (ExternalSplit split : splits) {
+            if (split instanceof CoalescedSplit coalesced) {
+                List<org.elasticsearch.xpack.esql.datasources.spi.SplitStats> groupMatch = new ArrayList<>();
+                boolean groupAmbiguous = false;
+                for (ExternalSplit child : coalesced.children()) {
+                    SplitFilterClassifier.SplitMatch childResult = classifySplit(rewrittenFilter, child, implicitNullsForAbsentColumn);
+                    if (childResult == null) {
+                        return null;
+                    }
+                    switch (childResult) {
+                        case MATCH -> groupMatch.add(child.splitStats());
+                        case MISS -> {
+                        }
+                        case AMBIGUOUS -> groupAmbiguous = true;
+                    }
+                }
+                if (groupAmbiguous) {
+                    // Keep the scheduling unit intact; folding a MATCH child and scanning the parent
+                    // would count that child twice.
+                    ambiguous.add(coalesced);
+                } else {
+                    matchedStats.addAll(groupMatch);
+                }
+                continue;
+            }
+            SplitFilterClassifier.SplitMatch result = classifySplit(rewrittenFilter, split, implicitNullsForAbsentColumn);
+            if (result == null) {
                 return null;
             }
-            // The classifier compares the filter literal against the split's stats. Those stats are normalized
-            // to the reconciled query type at split construction (FileSplitProvider), so the compare is in one
-            // unit -- no reconciliation is needed or done here.
-            SplitFilterClassifier.SplitMatch result = SplitFilterClassifier.classifyExpression(
-                filterCondition,
-                stats,
-                implicitNullsForAbsentColumn
-            );
             switch (result) {
-                case MATCH -> matchedStats.add(stats);
+                case MATCH -> matchedStats.add(split.splitStats());
                 case MISS -> {
                 }
-                case AMBIGUOUS -> {
-                    return null;
-                }
+                case AMBIGUOUS -> ambiguous.add(split);
             }
         }
 
         if (matchedStats.isEmpty()) {
-            return SplitStats.EMPTY;
+            return ambiguous.isEmpty() ? new FilteredStats(SplitStats.EMPTY, List.of()) : null;
         }
         // Pure value-fold: matched splits' stats are already normalized to the reconciled type upstream.
-        return new MergedSplitStats(matchedStats);
+        return new FilteredStats(new MergedSplitStats(matchedStats), List.copyOf(ambiguous));
+    }
+
+    /**
+     * {@code null} when {@code split} has no stats (caller aborts). The classifier compares the
+     * rewritten filter against stats already normalized to the reconciled query type.
+     */
+    private static SplitFilterClassifier.SplitMatch classifySplit(
+        Expression rewrittenFilter,
+        ExternalSplit split,
+        boolean implicitNullsForAbsentColumn
+    ) {
+        org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats = split.splitStats();
+        if (stats == null) {
+            return null;
+        }
+        return SplitFilterClassifier.classifyRewritten(rewrittenFilter, stats, implicitNullsForAbsentColumn);
     }
 }

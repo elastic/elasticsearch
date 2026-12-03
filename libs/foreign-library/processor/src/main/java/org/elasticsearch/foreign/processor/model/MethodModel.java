@@ -13,6 +13,7 @@ import org.elasticsearch.foreign.CaptureSystemError;
 import org.elasticsearch.foreign.Critical;
 import org.elasticsearch.foreign.Function;
 import org.elasticsearch.foreign.Platform;
+import org.elasticsearch.foreign.RawAddress;
 import org.elasticsearch.foreign.StructFactory;
 import org.elasticsearch.foreign.Variadic;
 import org.elasticsearch.foreign.WideString;
@@ -48,10 +49,12 @@ import static org.elasticsearch.foreign.processor.model.StructSpecParser.ARRAY_F
  * @param returnType the return type; {@code null} for struct factory methods
  * @param paramTypes the parameter types in order; empty for struct factory methods
  * @param paramStructSimpleNames parallel list to {@code paramTypes}: the simple name of the
- *        enclosed struct interface for ADDRESSABLE parameters that are struct-typed (rather than
- *        explicitly {@code Addressable}-typed), or {@code null} for all other parameters. Used by
- *        code generation to emit the correct Java method descriptor when a struct does not declare
- *        {@code extends Addressable}.
+ *        enclosed struct interface, or enclosed record/class implementing {@code Addressable},
+ *        for ADDRESSABLE parameters whose declared type is not the literal {@code Addressable}
+ *        type, or {@code null} for all other parameters. Used by code generation to emit the
+ *        correct Java method descriptor when the declared parameter type is a {@code @StructSpecification}
+ *        that does not extend {@code Addressable}, or is a concrete {@code Addressable} implementer
+ *        rather than {@code Addressable} itself.
  * @param isCritical whether the method is annotated with {@code @Critical}
  * @param fallbackAdapterClassName fully-qualified name of the JDK 21 {@code @Critical} fallback adapter class,
  *        or {@code null} if none was specified
@@ -66,9 +69,14 @@ import static org.elasticsearch.foreign.processor.model.StructSpecParser.ARRAY_F
  * @param isProtected {@code true} when the method is declared {@code protected} (only possible for abstract-class
  *        specs); always {@code false} for interface-based specs
  * @param boundsChecks native-call bounds checks from parameter annotations, one entry per annotated parameter
+ * @param upcalls per-parameter metadata for each {@code @Upcall}-typed parameter, in parameter order;
+ *        empty when the method has none. A method cannot combine {@code @Upcall} parameters with
+ *        {@code String} parameters (see {@link #from}) since no current or planned binding needs both
  * @param wideStringParamIndices 0-based indices of {@code String} parameters annotated with {@code @WideString},
  *        marshaled as UTF-16LE rather than the implicit UTF-8 default; empty for {@code @StructFactory} methods
  *        and for {@code @Function} methods with no wide-string parameters
+ * @param rawAddressParamIndices 0-based indices of {@code MemorySegment} parameters annotated with
+ *        {@code @RawAddress}, marshaled as native {@code long} addresses rather than FFM address segments
  */
 public record MethodModel(
     String methodName,
@@ -85,7 +93,9 @@ public record MethodModel(
     String packedElementSimpleName,
     boolean isProtected,
     List<BoundsCheckModel> boundsChecks,
-    Set<Integer> wideStringParamIndices
+    List<UpcallModel> upcalls,
+    Set<Integer> wideStringParamIndices,
+    Set<Integer> rawAddressParamIndices
 ) {
 
     /**
@@ -120,7 +130,10 @@ public record MethodModel(
      * @param method the method element to model
      * @param env the processing environment
      * @param enclosingStructNames simple names of {@code @StructSpecification} types enclosed in the same interface,
-     *        used to validate {@code @StructFactory} return types
+     *        plus any enclosed record/class that directly implements {@code Addressable} without that
+     *        annotation (e.g. an opaque pointer wrapper); used to validate
+     *        {@code @StructFactory} return types and to recognize struct- or {@code Addressable}-typed
+     *        parameters on {@code @Function} methods that are not the literal {@code Addressable} type
      * @param unavailableOn enum constant names of platforms where the enclosing {@code @LibrarySpecification} is
      *        unavailable, used to reject {@code @WideString} parameters on libraries unavailable on Windows and to
      *        derive the {@code @CaptureSystemError} capture channel ({@code errno} vs {@code GetLastError}) from the
@@ -166,10 +179,30 @@ public record MethodModel(
                 return null;
             }
             for (var param : method.getParameters()) {
+                if (ModelUtil.classifyType(param.asType()) == NativeType.UPCALL) {
+                    messager.printMessage(
+                        Kind.ERROR,
+                        "@StructFactory method '"
+                            + methodName
+                            + "' must not have an @Upcall-typed parameter '"
+                            + param.getSimpleName()
+                            + "'",
+                        method
+                    );
+                    return null;
+                }
                 if (param.getAnnotation(WideString.class) != null) {
                     messager.printMessage(
                         Kind.ERROR,
                         "@StructFactory method '" + methodName + "' must not have @WideString on any parameter",
+                        method
+                    );
+                    return null;
+                }
+                if (param.getAnnotation(RawAddress.class) != null) {
+                    messager.printMessage(
+                        Kind.ERROR,
+                        "@StructFactory method '" + methodName + "' must not have @RawAddress on any parameter",
                         method
                     );
                     return null;
@@ -186,7 +219,7 @@ public record MethodModel(
 
         // @Function method
         NativeType returnType = ModelUtil.classifyType(method.getReturnType());
-        if (returnType == null) {
+        if (returnType == null || returnType == NativeType.UPCALL) {
             messager.printMessage(
                 Kind.ERROR,
                 "Unsupported return type '" + method.getReturnType() + "' on method '" + methodName + "'",
@@ -198,6 +231,7 @@ public record MethodModel(
         List<NativeType> paramTypes = new ArrayList<>();
         List<String> paramStructSimpleNames = new ArrayList<>();
         Set<Integer> wideStringParamIndices = new LinkedHashSet<>();
+        Set<Integer> rawAddressParamIndices = new LinkedHashSet<>();
         int paramIndex = 0;
         for (var param : method.getParameters()) {
             NativeType paramType = ModelUtil.classifyType(param.asType());
@@ -234,6 +268,21 @@ public record MethodModel(
                 }
                 wideStringParamIndices.add(paramIndex);
             }
+            if (param.getAnnotation(RawAddress.class) != null) {
+                if (paramType != NativeType.ADDRESS) {
+                    messager.printMessage(
+                        Kind.ERROR,
+                        "@RawAddress may only be applied to MemorySegment parameters, got "
+                            + param.asType()
+                            + " on parameter '"
+                            + param.getSimpleName()
+                            + "'",
+                        param
+                    );
+                    return null;
+                }
+                rawAddressParamIndices.add(paramIndex);
+            }
             paramIndex++;
         }
 
@@ -244,6 +293,50 @@ public record MethodModel(
                 method
             );
             return null;
+        }
+
+        List<UpcallModel> upcalls = List.of();
+        List<Integer> upcallIndices = new ArrayList<>();
+        for (int i = 0; i < paramTypes.size(); i++) {
+            if (paramTypes.get(i) == NativeType.UPCALL) {
+                upcallIndices.add(i);
+            }
+        }
+
+        if (upcallIndices.isEmpty() == false) {
+            if (rawAddressParamIndices.isEmpty() == false) {
+                messager.printMessage(Kind.ERROR, "@RawAddress on '" + methodName + "' cannot be combined with @Upcall parameters", method);
+                return null;
+            }
+            if (paramTypes.contains(NativeType.STRING)) {
+                messager.printMessage(
+                    Kind.ERROR,
+                    "Method '"
+                        + methodName
+                        + "' combines an @Upcall-typed parameter with a String parameter; this combination is "
+                        + "not supported",
+                    method
+                );
+                return null;
+            }
+            List<UpcallModel> builtUpcalls = new ArrayList<>();
+            for (int upcallParamIndex : upcallIndices) {
+                var param = method.getParameters().get(upcallParamIndex);
+                TypeElement upcallType = (TypeElement) ((DeclaredType) param.asType()).asElement();
+                UpcallModel upcallModel = UpcallModel.from(
+                    upcallParamIndex,
+                    upcallType,
+                    param,
+                    env.getTypeUtils(),
+                    env.getElementUtils(),
+                    messager
+                );
+                if (upcallModel == null) {
+                    return null;
+                }
+                builtUpcalls.add(upcallModel);
+            }
+            upcalls = Collections.unmodifiableList(builtUpcalls);
         }
 
         boolean isCritical = method.getAnnotation(Critical.class) != null;
@@ -290,7 +383,9 @@ public record MethodModel(
             null,
             isProtected,
             boundsChecks,
-            Collections.unmodifiableSet(wideStringParamIndices)
+            upcalls,
+            Collections.unmodifiableSet(wideStringParamIndices),
+            Collections.unmodifiableSet(rawAddressParamIndices)
         );
     }
 
@@ -416,7 +511,9 @@ public record MethodModel(
             packedElementSimpleName,
             isProtected,
             List.of(),
-            Set.of() // @StructFactory params cannot carry @WideString (enforced above before this call)
+            List.of(),
+            Set.of(), // @StructFactory params cannot carry @WideString (enforced above before this call)
+            Set.of()
         );
     }
 

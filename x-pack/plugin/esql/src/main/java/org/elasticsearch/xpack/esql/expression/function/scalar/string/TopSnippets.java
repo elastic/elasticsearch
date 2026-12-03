@@ -72,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 
 import static java.util.Map.entry;
+import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
@@ -364,10 +365,12 @@ public class TopSnippets extends EsqlScalarFunction
     }
 
     private TopSnippetsOptions topSnippetsOptions() {
-        if (topSnippetsOptions == null) {
-            topSnippetsOptions = parseTopSnippetsOptions();
+        TopSnippetsOptions parsed = topSnippetsOptions;
+        if (parsed == null) {
+            parsed = parseTopSnippetsOptions();
+            topSnippetsOptions = parsed;
         }
-        return topSnippetsOptions;
+        return parsed;
     }
 
     private TopSnippetsOptions parseTopSnippetsOptions() {
@@ -527,17 +530,17 @@ public class TopSnippets extends EsqlScalarFunction
         @Fixed MemoryIndexChunkScorer scorer,
         @Fixed int numSnippets,
         @Fixed boolean docOrder,
-        @Fixed(includeInToString = false) PassageFormatter highlightFormatter
+        @Fixed(includeInToString = false) PassageFormatter highlightFormatter,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch
     ) {
         if (queryString == null) {
             throw new IllegalArgumentException("single-value function encountered multi-value");
         }
-        int valueCount = field.getValueCount(position);
-        if (valueCount == 0) {
+        if (field.isNull(position)) {
             builder.appendNull();
             return;
         }
-        BytesRef scratch = new BytesRef();
+        int valueCount = field.getValueCount(position);
         int firstValueIndex = field.getFirstValueIndex(position);
 
         // Collect all chunks from all field values upfront so we build one index.
@@ -614,6 +617,7 @@ public class TopSnippets extends EsqlScalarFunction
         return new CustomUnifiedHighlighter(
             builder,
             UnifiedHighlighter.OffsetSource.POSTINGS,
+            false,
             null,
             "",
             MemoryIndexChunkScorer.CONTENT_FIELD,
@@ -654,7 +658,8 @@ public class TopSnippets extends EsqlScalarFunction
             scorer,
             options.numSnippets(),
             options.docOrder(),
-            highlightFormatter
+            highlightFormatter,
+            context -> new BytesRef()
         );
     }
 }

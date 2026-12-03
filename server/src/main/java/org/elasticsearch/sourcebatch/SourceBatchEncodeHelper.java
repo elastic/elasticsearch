@@ -9,9 +9,8 @@
 
 package org.elasticsearch.sourcebatch;
 
-import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentString;
 
@@ -24,6 +23,12 @@ import java.util.Arrays;
  * batch encoders.
  */
 public final class SourceBatchEncodeHelper {
+
+    /**
+     * The longest rendering of a double, {@code -2.2250738585072014E-308}: the capacity of a buffer handed to
+     * {@link #lexicalForm} that never has to grow.
+     */
+    public static final int MAX_DOUBLE_RENDERING_LENGTH = 24;
 
     private SourceBatchEncodeHelper() {}
 
@@ -38,7 +43,95 @@ public final class SourceBatchEncodeHelper {
      * array bytes. Returns a {@link PackedArray} describing the wire type and packed bytes.
      */
     public static PackedArray packArray(XContentParser parser) throws IOException {
-        return parseArray(parser);
+        return parseArray(parser, new ArrayScratch(), false, false); // rejectOversizedNumbers false never rejects
+    }
+
+    /**
+     * Like {@link #packArray(XContentParser)}, accumulating the elements in {@code scratch}, which an encoder reuses across arrays
+     * so that each array does not grow fresh buffers. With {@code floatElements}, every number element is parsed straight to a
+     * {@link SourceValueType#FLOAT}, as the row path parses the elements of a {@code float} vector, instead of being typed by
+     * {@link XContentParser#numberType}: this rounds the value once, to the float the row path indexes, and parses it once,
+     * where typing it first and reading it as a double would parse it twice. Non-number elements are packed as without it.
+     */
+    public static PackedArray packArray(XContentParser parser, ArrayScratch scratch, boolean floatElements) throws IOException {
+        return parseArray(parser, scratch, floatElements, false);
+    }
+
+    /**
+     * Reusable element buffers for {@link #packArray(XContentParser, ArrayScratch, boolean)}. Not thread-safe; nested arrays use
+     * their own buffers, so one scratch serves one top-level array at a time.
+     */
+    public static final class ArrayScratch {
+        private static final int INITIAL_CAPACITY = 16;
+
+        private byte[] types = new byte[INITIAL_CAPACITY];
+        private long[] numerics = new long[INITIAL_CAPACITY];
+        private Object[] vars = new Object[INITIAL_CAPACITY];
+
+        private void grow() {
+            int newCap = types.length * 2;
+            types = Arrays.copyOf(types, newCap);
+            numerics = Arrays.copyOf(numerics, newCap);
+            vars = Arrays.copyOf(vars, newCap);
+        }
+
+        /** Drops the references to the variable-length elements of the last array, so the scratch does not retain them. */
+        private void clear(int count) {
+            Arrays.fill(vars, 0, count, null);
+        }
+    }
+
+    /**
+     * The client's spelling of a floating-point token, {@code text}, when it is not the canonical
+     * {@code Double.toString} rendering of {@code value}, which readers fall back to; {@code null} when it is, the
+     * common case, so that nothing is stored for it.
+     */
+    @Nullable
+    public static XContentString.UTF8Bytes lexicalForm(String text, double value, StringBuilder doubleBuffer) {
+        doubleBuffer.setLength(0);
+        if (text.contentEquals(doubleBuffer.append(value))) {
+            return null;
+        }
+        return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Packs accumulated inline-array elements, choosing {@link SourceValueType#FIXED_ARRAY} when all
+     * elements share a fixed-width type and {@code forceUnion} is false.
+     */
+    public static PackedArray packAccumulatedElements(
+        byte[] elemTypes,
+        long[] elemNumeric,
+        Object[] elemVar,
+        int count,
+        boolean forceUnion
+    ) {
+        boolean useFixed = false;
+        byte sharedType = 0;
+        if (forceUnion == false && count > 0) {
+            sharedType = elemTypes[0];
+            useFixed = true;
+            for (int i = 1; i < count; i++) {
+                if (elemTypes[i] != sharedType) {
+                    useFixed = false;
+                    break;
+                }
+            }
+            if (useFixed && SourceValueType.elemDataSize(sharedType) == 0) {
+                useFixed = false;
+            }
+        }
+
+        byte[] packed;
+        byte arrayType;
+        if (useFixed) {
+            packed = packFixedArray(sharedType, elemNumeric, elemVar, count);
+            arrayType = SourceValueType.FIXED_ARRAY;
+        } else {
+            packed = packUnionArray(elemTypes, elemNumeric, elemVar, count);
+            arrayType = SourceValueType.UNION_ARRAY;
+        }
+        return new PackedArray(arrayType, packed);
     }
 
     /**
@@ -82,178 +175,213 @@ public final class SourceBatchEncodeHelper {
      * Parser must be positioned after START_OBJECT.
      */
     public static byte[] serializeKeyValue(XContentParser parser) throws IOException {
-        // TODO: Eventually expose a recycler here and use a recycling instance
-        BytesStreamOutput out = new BytesStreamOutput(64);
+        return serializeKeyValue(parser, false);
+    }
+
+    /**
+     * Serializes an object. With {@code rejectOversizedNumbers}, returns {@code null} only when the parser reports
+     * {@link XContentParser.NumberType#BIG_INTEGER} or {@link XContentParser.NumberType#BIG_DECIMAL}, including inside a
+     * nested object or array. A high-precision JSON decimal the parser reports as {@code DOUBLE} is still rounded into
+     * a double, so this flag does not prevent that loss. When the flag is false, big integers and big decimals are stored
+     * as strings.
+     */
+    @Nullable
+    public static byte[] serializeKeyValue(XContentParser parser, boolean rejectOversizedNumbers) throws IOException {
+        KeyValueWriter writer = KeyValueWriter.forObjectPayload();
         XContentParser.Token token;
         while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
             if (token != XContentParser.Token.FIELD_NAME) {
                 throw new IllegalStateException("Expected FIELD_NAME but got " + token);
             }
-            byte[] keyBytes = parser.currentName().getBytes(StandardCharsets.UTF_8);
-            token = parser.nextToken(); // value token
-
-            // key_length(i32) + key_bytes
-            out.writeIntLE(keyBytes.length);
-            out.writeBytes(keyBytes, 0, keyBytes.length);
-
-            // type(1) + value_data
-            writeElementValue(out, parser, token);
+            String fieldName = parser.currentName();
+            token = parser.nextToken();
+            if (writeElementValue(writer, fieldName, parser, token, rejectOversizedNumbers) == false) {
+                return null;
+            }
         }
-        return BytesReference.toBytes(out.bytes());
+        return writer.toBytes();
     }
 
-    private static PackedArray parseArray(XContentParser parser) throws IOException {
-        byte[] elemTypes = new byte[16];
-        long[] elemNumeric = new long[16];
-        Object[] elemVar = new Object[16];
+    @Nullable
+    private static PackedArray parseArray(
+        XContentParser parser,
+        ArrayScratch scratch,
+        boolean floatElements,
+        boolean rejectOversizedNumbers
+    ) throws IOException {
         int count = 0;
-        boolean forceUnion = false;
-
-        XContentParser.Token token;
-        while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-            if (count >= elemTypes.length) {
-                int newCap = elemTypes.length * 2;
-                elemTypes = Arrays.copyOf(elemTypes, newCap);
-                elemNumeric = Arrays.copyOf(elemNumeric, newCap);
-                elemVar = Arrays.copyOf(elemVar, newCap);
-            }
-            switch (token) {
-                case START_OBJECT -> {
-                    elemTypes[count] = SourceValueType.KEY_VALUE;
-                    elemVar[count] = serializeKeyValue(parser);
+        try {
+            boolean forceUnion = false;
+            XContentParser.Token token;
+            while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
+                if (count >= scratch.types.length) {
+                    scratch.grow();
+                }
+                if (parseElement(
+                    parser,
+                    token,
+                    scratch.types,
+                    scratch.numerics,
+                    scratch.vars,
+                    count,
+                    floatElements,
+                    rejectOversizedNumbers
+                ) == false) {
+                    return null;
+                }
+                if (token == XContentParser.Token.START_OBJECT || token == XContentParser.Token.START_ARRAY) {
                     forceUnion = true;
                 }
-                case START_ARRAY -> {
-                    PackedArray nested = parseArray(parser);
-                    elemTypes[count] = nested.arrayType();
-                    elemVar[count] = nested.packed();
-                    forceUnion = true;
-                }
-                case VALUE_STRING -> {
-                    elemTypes[count] = SourceValueType.STRING;
-                    elemVar[count] = parser.optimizedText().bytes();
-                }
-                case VALUE_NUMBER -> {
-                    XContentParser.NumberType numType = parser.numberType();
-                    switch (numType) {
-                        case INT, LONG -> {
-                            long val = parser.longValue();
-                            if (val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) {
-                                elemTypes[count] = SourceValueType.INT;
-                                elemNumeric[count] = val;
-                            } else {
-                                elemTypes[count] = SourceValueType.LONG;
-                                elemNumeric[count] = val;
-                            }
-                        }
-                        case FLOAT, DOUBLE -> {
-                            double val = parser.doubleValue();
-                            float fval = (float) val;
-                            if ((double) fval == val) {
-                                elemTypes[count] = SourceValueType.FLOAT;
-                                elemNumeric[count] = Float.floatToRawIntBits(fval);
-                            } else {
-                                elemTypes[count] = SourceValueType.DOUBLE;
-                                elemNumeric[count] = Double.doubleToRawLongBits(val);
-                            }
-                        }
-                        default -> {
-                            elemTypes[count] = SourceValueType.STRING;
-                            elemVar[count] = parser.optimizedText().bytes();
-                        }
-                    }
-                }
-                case VALUE_BOOLEAN -> elemTypes[count] = parser.booleanValue() ? SourceValueType.TRUE : SourceValueType.FALSE;
-                case VALUE_NULL -> elemTypes[count] = SourceValueType.NULL;
-                default -> throw new IllegalStateException("Unexpected token in array: " + token);
+                count++;
             }
-            count++;
+            return packAccumulatedElements(scratch.types, scratch.numerics, scratch.vars, count, forceUnion);
+        } finally {
+            scratch.clear(count);
         }
-
-        boolean useFixed = false;
-        byte sharedType = 0;
-        if (forceUnion == false && count > 0) {
-            sharedType = elemTypes[0];
-            useFixed = true;
-            for (int i = 1; i < count; i++) {
-                if (elemTypes[i] != sharedType) {
-                    useFixed = false;
-                    break;
-                }
-            }
-            if (useFixed && SourceValueType.elemDataSize(sharedType) == 0) {
-                useFixed = false;
-            }
-        }
-
-        byte[] packed;
-        byte arrayType;
-        if (useFixed) {
-            packed = packFixedArray(sharedType, elemNumeric, elemVar, count);
-            arrayType = SourceValueType.FIXED_ARRAY;
-        } else {
-            packed = packUnionArray(elemTypes, elemNumeric, elemVar, count);
-            arrayType = SourceValueType.UNION_ARRAY;
-        }
-        return new PackedArray(arrayType, packed);
     }
 
-    private static void writeElementValue(BytesStreamOutput out, XContentParser parser, XContentParser.Token token) throws IOException {
+    /**
+     * Parses the array element at {@code token} into slot {@code i} of the element buffers. Returns {@code false} when
+     * {@code rejectOversizedNumbers} rejects it (see {@link #serializeKeyValue(XContentParser, boolean)}).
+     */
+    private static boolean parseElement(
+        XContentParser parser,
+        XContentParser.Token token,
+        byte[] elemTypes,
+        long[] elemNumeric,
+        Object[] elemVar,
+        int i,
+        boolean floatElements,
+        boolean rejectOversizedNumbers
+    ) throws IOException {
+        switch (token) {
+            case START_OBJECT -> {
+                byte[] nested = serializeKeyValue(parser, rejectOversizedNumbers);
+                if (nested == null) {
+                    return false;
+                }
+                elemTypes[i] = SourceValueType.KEY_VALUE;
+                elemVar[i] = nested;
+            }
+            case START_ARRAY -> {
+                PackedArray nested = parseArray(parser, new ArrayScratch(), false, rejectOversizedNumbers);
+                if (nested == null) {
+                    return false;
+                }
+                elemTypes[i] = nested.arrayType();
+                elemVar[i] = nested.packed();
+            }
+            case VALUE_STRING -> {
+                elemTypes[i] = SourceValueType.STRING;
+                elemVar[i] = parser.optimizedText().bytes();
+            }
+            case VALUE_NUMBER -> {
+                if (floatElements) {
+                    elemTypes[i] = SourceValueType.FLOAT;
+                    elemNumeric[i] = Float.floatToRawIntBits(parser.floatValue());
+                } else {
+                    return readNumber(parser, elemTypes, elemNumeric, elemVar, i, rejectOversizedNumbers);
+                }
+            }
+            case VALUE_BOOLEAN -> elemTypes[i] = parser.booleanValue() ? SourceValueType.TRUE : SourceValueType.FALSE;
+            case VALUE_NULL -> elemTypes[i] = SourceValueType.NULL;
+            default -> throw new IllegalStateException("Unexpected token in array: " + token);
+        }
+        return true;
+    }
+
+    private static boolean writeElementValue(
+        KeyValueWriter writer,
+        String fieldName,
+        XContentParser parser,
+        XContentParser.Token token,
+        boolean rejectOversizedNumbers
+    ) throws IOException {
         switch (token) {
             case VALUE_STRING -> {
                 XContentString.UTF8Bytes str = parser.optimizedText().bytes();
-                out.writeByte(SourceValueType.STRING);
-                out.writeIntLE(str.length());
-                out.writeBytes(str.bytes(), str.offset(), str.length());
+                writer.writeStringField(fieldName, str.bytes(), str.offset(), str.length());
             }
             case VALUE_NUMBER -> {
-                XContentParser.NumberType numType = parser.numberType();
-                switch (numType) {
-                    case INT, LONG -> {
-                        long val = parser.longValue();
-                        if (val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) {
-                            out.writeByte(SourceValueType.INT);
-                            out.writeIntLE((int) val);
-                        } else {
-                            out.writeByte(SourceValueType.LONG);
-                            out.writeLongLE(val);
+                switch (parser.numberType()) {
+                    case INT -> writer.writeIntField(fieldName, parser.intValue());
+                    case LONG -> writer.writeLongField(fieldName, parser.longValue());
+                    case FLOAT -> writer.writeFloatField(fieldName, parser.floatValue());
+                    case DOUBLE -> writer.writeDoubleField(fieldName, parser.doubleValue());
+                    case BIG_INTEGER, BIG_DECIMAL -> {
+                        if (rejectOversizedNumbers) {
+                            return false;
                         }
-                    }
-                    case FLOAT, DOUBLE -> {
-                        double val = parser.doubleValue();
-                        float fval = (float) val;
-                        if ((double) fval == val) {
-                            out.writeByte(SourceValueType.FLOAT);
-                            out.writeIntLE(Float.floatToRawIntBits(fval));
-                        } else {
-                            out.writeByte(SourceValueType.DOUBLE);
-                            out.writeLongLE(Double.doubleToRawLongBits(val));
-                        }
-                    }
-                    default -> {
                         XContentString.UTF8Bytes str = parser.optimizedText().bytes();
-                        out.writeByte(SourceValueType.STRING);
-                        out.writeIntLE(str.length());
-                        out.writeBytes(str.bytes(), str.offset(), str.length());
+                        writer.writeStringField(fieldName, str.bytes(), str.offset(), str.length());
                     }
+                    default -> throw new IllegalStateException("unexpected number type [" + parser.numberType() + "]");
                 }
             }
-            case VALUE_BOOLEAN -> out.writeByte(parser.booleanValue() ? SourceValueType.TRUE : SourceValueType.FALSE);
-            case VALUE_NULL -> out.writeByte(SourceValueType.NULL);
+            case VALUE_BOOLEAN -> writer.writeBooleanField(fieldName, parser.booleanValue());
+            case VALUE_NULL -> writer.writeNullField(fieldName);
             case START_OBJECT -> {
-                byte[] nested = serializeKeyValue(parser);
-                out.writeByte(SourceValueType.KEY_VALUE);
-                out.writeIntLE(nested.length);
-                out.writeBytes(nested, 0, nested.length);
+                writer.beginObjectField(fieldName);
+                XContentParser.Token inner;
+                while ((inner = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
+                    if (inner != XContentParser.Token.FIELD_NAME) {
+                        throw new IllegalStateException("Expected FIELD_NAME but got " + inner);
+                    }
+                    String nestedName = parser.currentName();
+                    inner = parser.nextToken();
+                    if (writeElementValue(writer, nestedName, parser, inner, rejectOversizedNumbers) == false) {
+                        return false;
+                    }
+                }
+                writer.endObjectField();
             }
             case START_ARRAY -> {
-                PackedArray arr = parseArray(parser);
-                out.writeByte(arr.arrayType());
-                out.writeIntLE(arr.packed().length);
-                out.writeBytes(arr.packed(), 0, arr.packed().length);
+                PackedArray array = parseArray(parser, new ArrayScratch(), false, rejectOversizedNumbers);
+                if (array == null) {
+                    return false;
+                }
+                writer.writeArrayField(fieldName, array);
             }
             default -> throw new IllegalStateException("Unexpected token: " + token);
         }
+        return true;
+    }
+
+    private static boolean readNumber(
+        XContentParser parser,
+        byte[] elemTypes,
+        long[] elemNumeric,
+        Object[] elemVar,
+        int count,
+        boolean rejectOversizedNumbers
+    ) throws IOException {
+        switch (parser.numberType()) {
+            case INT -> {
+                elemTypes[count] = SourceValueType.INT;
+                elemNumeric[count] = parser.intValue();
+            }
+            case LONG -> {
+                elemTypes[count] = SourceValueType.LONG;
+                elemNumeric[count] = parser.longValue();
+            }
+            case FLOAT -> {
+                elemTypes[count] = SourceValueType.FLOAT;
+                elemNumeric[count] = Float.floatToRawIntBits(parser.floatValue());
+            }
+            case DOUBLE -> {
+                elemTypes[count] = SourceValueType.DOUBLE;
+                elemNumeric[count] = Double.doubleToRawLongBits(parser.doubleValue());
+            }
+            case BIG_INTEGER, BIG_DECIMAL -> {
+                if (rejectOversizedNumbers) {
+                    return false;
+                }
+                elemTypes[count] = SourceValueType.STRING;
+                elemVar[count] = parser.optimizedText().bytes();
+            }
+            default -> throw new IllegalStateException("unexpected number type [" + parser.numberType() + "]");
+        }
+        return true;
     }
 
     private static int elemDataSize(byte type, Object varData) {

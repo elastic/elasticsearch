@@ -8,12 +8,19 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
+import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 public class SourceStatisticsSerializerTests extends ESTestCase {
@@ -72,7 +79,7 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
     }
 
     /**
-     * esql-planning#1056: a list column is published with a size marker but no null count. Across a
+     * A list column is published with a size marker but no null count. Across a
      * multi-file UNION merge it is "present but null-count-less" in every file and must be poisoned —
      * the merged map keeps the size key (so {@code findColumn} hits) but drops the null_count key, so
      * {@code COUNT} declines and scans instead of being answered as 0. A flat column keeps its count.
@@ -225,17 +232,13 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
     }
 
     /**
-     * A poisoned MIN/MAX taints ONLY that extremum (per-statistic), not the whole column: a sibling cannot
-     * resurrect it (the marker is a PRESENT key that OR-folds, unlike a bare key removal which the next fold
-     * level can't tell from "never observed"), AND the column's COUNT-family (null_count/value_count) survives
-     * -- an incompatible/NaN extremum does not invalidate a count. This is the two-level fold (stripe fragments
-     * -&gt; per-stripe, then per-stripe -&gt; whole-file): a NaN in one fragment must not let another stripe's finite
-     * value become the served file MIN, but COUNT(v) must still short-circuit.
+     * A NaN extremum is skipped by the fold, matching the runtime MIN/MAX aggregators, at both levels of the
+     * two-level fold (stripe fragments -&gt; per-stripe, then per-stripe -&gt; whole-file). The finite extrema are
+     * served and the COUNT-family (null_count/value_count) folds as usual.
      */
-    public void testMergeStatisticsPoisonedExtremumTaintsOnlyExtremumNotCount() {
+    public void testMergeStatisticsNaNFragmentIsSkippedAndCountsHold() {
         // Level 1 (text path, implicitNullsForAbsentColumn=false): two fragments of ONE stripe; the NaN
-        // fragment poisons the finite fragment's MIN/MAX. null_count/value_count are present, as the real
-        // harvest always emits them.
+        // fragment is skipped. null_count/value_count are present, as the real harvest always emits them.
         Map<String, Object> finiteFragment = new HashMap<>();
         finiteFragment.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
         finiteFragment.put(SourceStatisticsSerializer.columnNullCountKey("v"), 0L);
@@ -253,20 +256,24 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         Map<String, Object> poisonedStripe = SourceStatisticsSerializer.mergeStatistics(List.of(finiteFragment, nanFragment), false);
         assertNotNull(poisonedStripe);
         assertEquals(20L, poisonedStripe.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
-        // The extremum value is cleared and a PRESENT unservable marker is set.
-        assertNull("poisoned min value must be cleared", poisonedStripe.get(SourceStatisticsSerializer.columnMinKey("v")));
-        assertNull("poisoned max value must be cleared", poisonedStripe.get(SourceStatisticsSerializer.columnMaxKey("v")));
-        assertEquals(Boolean.TRUE, poisonedStripe.get(SourceStatisticsSerializer.columnMinUnservableKey("v")));
-        assertEquals(Boolean.TRUE, poisonedStripe.get(SourceStatisticsSerializer.columnMaxUnservableKey("v")));
+        // NaN is skipped: the finite fragment's extrema are served and no unservable marker is set.
+        assertEquals(5.0, poisonedStripe.get(SourceStatisticsSerializer.columnMinKey("v")));
+        assertEquals(9.0, poisonedStripe.get(SourceStatisticsSerializer.columnMaxKey("v")));
+        assertNull(poisonedStripe.get(SourceStatisticsSerializer.columnMinUnservableKey("v")));
+        assertNull(poisonedStripe.get(SourceStatisticsSerializer.columnMaxUnservableKey("v")));
         // COUNT-family SURVIVES -- an extremum taint does not invalidate a count.
-        assertEquals("null_count survives an extremum taint", 0L, poisonedStripe.get(SourceStatisticsSerializer.columnNullCountKey("v")));
         assertEquals(
-            "value_count survives an extremum taint",
+            "null_count folds across the NaN fragment",
+            0L,
+            poisonedStripe.get(SourceStatisticsSerializer.columnNullCountKey("v"))
+        );
+        assertEquals(
+            "value_count folds across the NaN fragment",
             20L,
             poisonedStripe.get(SourceStatisticsSerializer.columnValueCountKey("v"))
         );
 
-        // Level 2: fold the poisoned stripe with a finite sibling stripe; MIN/MAX must NOT resurrect, COUNT holds.
+        // Level 2: fold the stripe with a finite sibling stripe; the finite extrema still serve and COUNT holds.
         Map<String, Object> finiteStripe = new HashMap<>();
         finiteStripe.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
         finiteStripe.put(SourceStatisticsSerializer.columnNullCountKey("v"), 0L);
@@ -276,29 +283,18 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
 
         Map<String, Object> wholeFile = SourceStatisticsSerializer.mergeStatistics(List.of(poisonedStripe, finiteStripe), false);
         assertNotNull(wholeFile);
-        assertNull(
-            "a finite sibling stripe must not resurrect a NaN-poisoned MIN",
-            wholeFile.get(SourceStatisticsSerializer.columnMinKey("v"))
-        );
-        assertNull(
-            "a finite sibling stripe must not resurrect a NaN-poisoned MAX",
-            wholeFile.get(SourceStatisticsSerializer.columnMaxKey("v"))
-        );
-        assertEquals(Boolean.TRUE, wholeFile.get(SourceStatisticsSerializer.columnMinUnservableKey("v")));
-        // COUNT-family folds through both levels: value_count = 20 (poisoned stripe) + 10 (sibling) = 30.
-        assertEquals(
-            "value_count still folds and serves through an extremum taint",
-            30L,
-            wholeFile.get(SourceStatisticsSerializer.columnValueCountKey("v"))
-        );
+        assertEquals(5.0, wholeFile.get(SourceStatisticsSerializer.columnMinKey("v")));
+        assertEquals(9.0, wholeFile.get(SourceStatisticsSerializer.columnMaxKey("v")));
+        assertNull(wholeFile.get(SourceStatisticsSerializer.columnMinUnservableKey("v")));
+        // COUNT-family folds through both levels: value_count = 20 (first stripe) + 10 (sibling) = 30.
+        assertEquals("value_count still folds and serves", 30L, wholeFile.get(SourceStatisticsSerializer.columnValueCountKey("v")));
     }
 
     /**
-     * Per-extremum independence: a fragment whose MIN is NaN (unmergeable) but whose MAX is finite must poison
-     * ONLY the min. The two extrema carry independent servability -- the max still serves. Characterization test
-     * pinning current behavior before the fold is refactored to carry servability as a compact-model bit.
+     * A fragment whose MIN is NaN but whose MAX is finite contributes only its MAX: the NaN min is skipped in
+     * favour of the sibling's finite min.
      */
-    public void testMergeStatisticsPoisonedMinLeavesMaxServable() {
+    public void testMergeStatisticsNaNMinIsSkipped() {
         Map<String, Object> nanMinFragment = new HashMap<>();
         nanMinFragment.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
         nanMinFragment.put(SourceStatisticsSerializer.columnNullCountKey("v"), 0L);
@@ -313,12 +309,11 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
 
         Map<String, Object> merged = SourceStatisticsSerializer.mergeStatistics(List.of(nanMinFragment, finiteFragment), false);
         assertNotNull(merged);
-        // MIN poisoned by the NaN operand -> value cleared, marker set.
-        assertNull("NaN min poisons the min value", merged.get(SourceStatisticsSerializer.columnMinKey("v")));
-        assertEquals(Boolean.TRUE, merged.get(SourceStatisticsSerializer.columnMinUnservableKey("v")));
-        // MAX folds independently (8.0, 9.0 both finite) -> serves 9.0, no marker.
-        assertEquals("max is independent of the poisoned min", 9.0, merged.get(SourceStatisticsSerializer.columnMaxKey("v")));
-        assertNull("max is NOT marked unservable", merged.get(SourceStatisticsSerializer.columnMaxUnservableKey("v")));
+        // The NaN min is skipped in favour of the finite min; neither extremum is marked unservable.
+        assertEquals("NaN min is skipped", 5.0, merged.get(SourceStatisticsSerializer.columnMinKey("v")));
+        assertNull(merged.get(SourceStatisticsSerializer.columnMinUnservableKey("v")));
+        assertEquals(9.0, merged.get(SourceStatisticsSerializer.columnMaxKey("v")));
+        assertNull(merged.get(SourceStatisticsSerializer.columnMaxUnservableKey("v")));
         // COUNT-family unaffected by an extremum taint.
         assertEquals(0L, merged.get(SourceStatisticsSerializer.columnNullCountKey("v")));
     }
@@ -610,6 +605,83 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         assertEquals("max marked unservable", Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMaxUnservableKey("c")));
     }
 
+    public void testNormalizeStatsToReconciledNumericToTextMarksUnservable() {
+        // The reconcile's non-widenable fallback can land on TEXT as well as KEYWORD. Both are served under
+        // lexicographic BytesRef order, so a numeric per-file extremum passed through unchanged would serve a
+        // warm MIN/MAX in the wrong order domain. The TEXT half of the representation-change arm must drop and
+        // mark exactly like the KEYWORD half.
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.columnMinKey("c"), 3L);
+        stats.put(SourceStatisticsSerializer.columnMaxKey("c"), 9L);
+        Map<String, DataType> fileTypes = Map.of("c", DataType.LONG);
+        Map<String, DataType> reconciled = Map.of("c", DataType.TEXT);
+        Map<String, Object> out = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, fileTypes, reconciled);
+        assertFalse("numeric min dropped under TEXT reconcile", out.containsKey(SourceStatisticsSerializer.columnMinKey("c")));
+        assertFalse("numeric max dropped under TEXT reconcile", out.containsKey(SourceStatisticsSerializer.columnMaxKey("c")));
+        assertEquals("min marked unservable", Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMinUnservableKey("c")));
+        assertEquals("max marked unservable", Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMaxUnservableKey("c")));
+    }
+
+    public void testNormalizeStatsToReconciledLongToDoubleWidensExtrema() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.columnMinKey("v"), 10L);
+        stats.put(SourceStatisticsSerializer.columnMaxKey("v"), 9007199254740993L);
+        Map<String, DataType> fileTypes = Map.of("v", DataType.LONG);
+        Map<String, DataType> reconciled = Map.of("v", DataType.DOUBLE);
+        Map<String, Object> out = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, fileTypes, reconciled);
+        assertEquals(10.0, out.get(SourceStatisticsSerializer.columnMinKey("v")));
+        assertEquals(9007199254740992.0, out.get(SourceStatisticsSerializer.columnMaxKey("v")));
+    }
+
+    public void testNormalizeStatsToReconciledIntegerToDoubleWidensExtrema() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.columnMinKey("v"), 3);
+        stats.put(SourceStatisticsSerializer.columnMaxKey("v"), 9);
+        Map<String, DataType> fileTypes = Map.of("v", DataType.INTEGER);
+        Map<String, DataType> reconciled = Map.of("v", DataType.DOUBLE);
+        Map<String, Object> out = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, fileTypes, reconciled);
+        assertEquals(3.0, out.get(SourceStatisticsSerializer.columnMinKey("v")));
+        assertEquals(9.0, out.get(SourceStatisticsSerializer.columnMaxKey("v")));
+    }
+
+    public void testNormalizeStatsToReconciledUnsignedLongDoesNotWidenToDouble() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.columnMinKey("v"), 3L);
+        Map<String, DataType> fileTypes = Map.of("v", DataType.UNSIGNED_LONG);
+        Map<String, DataType> reconciled = Map.of("v", DataType.DOUBLE);
+        Map<String, Object> out = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, fileTypes, reconciled);
+        assertEquals(3L, out.get(SourceStatisticsSerializer.columnMinKey("v")));
+    }
+
+    public void testNormalizeThenMergeLongAndDoubleExtremaFolds() {
+        Map<String, Object> longStats = new HashMap<>();
+        longStats.put(SourceStatisticsSerializer.columnMinKey("v"), 9007199254740993L);
+        longStats.put(SourceStatisticsSerializer.columnMaxKey("v"), 9007199254740993L);
+        Map<String, Object> widened = SourceStatisticsSerializer.normalizeStatsToReconciled(
+            longStats,
+            Map.of("v", DataType.LONG),
+            Map.of("v", DataType.DOUBLE)
+        );
+        Object min = SplitStats.mergedMin(widened.get(SourceStatisticsSerializer.columnMinKey("v")), 1.5);
+        Object max = SplitStats.mergedMax(widened.get(SourceStatisticsSerializer.columnMaxKey("v")), 1.5);
+        assertEquals(1.5, min);
+        assertEquals(9007199254740992.0, max);
+    }
+
+    public void testNormalizeStatsToReconciledNanosToMillisNarrowingMarksUnservable() {
+        // Widening reconciliation never narrows DATE_NANOS to DATETIME, but if a file/reconciled pairing in that
+        // direction ever reaches the normalizer, passing the epoch-nanos value through unchanged would serve it
+        // as epoch-millis — a warm MIN/MAX a million times too large. The narrowing arm must safe-miss, never
+        // pass through.
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.columnMinKey("ts"), 2_000_000L); // epoch-nanos in a DATE_NANOS file
+        Map<String, DataType> fileTypes = Map.of("ts", DataType.DATE_NANOS);
+        Map<String, DataType> reconciled = Map.of("ts", DataType.DATETIME);
+        Map<String, Object> out = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, fileTypes, reconciled);
+        assertFalse("nanos value must not pass through as millis", out.containsKey(SourceStatisticsSerializer.columnMinKey("ts")));
+        assertEquals("min marked unservable", Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
+    }
+
     public void testOverlayRekeyMovesWholeFamilyAndOnlyExactColumn() {
         Map<String, Object> stats = new HashMap<>();
         stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
@@ -676,6 +748,318 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
     public void testOverlayIdentityReturnsSameInstance() {
         Map<String, Object> stats = Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
         assertSame(stats, SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, Map.of(), Set.of()));
+    }
+
+    /**
+     * Table-driven pin of {@link SourceStatisticsSerializer#rescaleDeclaredEpochColumns}: physical keys
+     * are rewritten in the declared unit; overlay is the only rekey. INTEGER extrema {@code longValue()};
+     * out-of-range / already-marked / calendar / compound stay poisoned.
+     */
+    public void testRescaleDeclaredEpochColumns() {
+        long rawMin = 1_763_596_800L;
+        long rawMax = 1_763_597_100L;
+        SourceStatisticsSerializer.EpochScale datetimeSeconds = new SourceStatisticsSerializer.EpochScale(DataType.DATETIME, 1_000L);
+        SourceStatisticsSerializer.EpochScale nanosSeconds = new SourceStatisticsSerializer.EpochScale(DataType.DATE_NANOS, 1_000_000_000L);
+
+        // in-range exact, no rename
+        {
+            Map<String, Object> stats = epochStats("start", rawMin, rawMax, 12L);
+            SourceStatisticsSerializer.EpochRescale out = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                stats,
+                Map.of(),
+                Map.of("start", datetimeSeconds),
+                Map.of("start", DataType.LONG)
+            );
+            assertEquals(Set.of("start"), out.unpoisoned());
+            assertEquals(rawMin * 1_000L, out.stats().get(SourceStatisticsSerializer.columnMinKey("start")));
+            assertEquals(rawMax * 1_000L, out.stats().get(SourceStatisticsSerializer.columnMaxKey("start")));
+            assertEquals(12L, out.stats().get(SourceStatisticsSerializer.columnValueCountKey("start")));
+            assertEquals(rawMin, stats.get(SourceStatisticsSerializer.columnMinKey("start"))); // input not mutated
+        }
+
+        // path rename: physical start scaled in place; overlay will rekey to @timestamp
+        {
+            Map<String, Object> stats = epochStats("start", rawMin, rawMax, 12L);
+            SourceStatisticsSerializer.EpochRescale out = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                stats,
+                Map.of("start", "@timestamp"),
+                Map.of("@timestamp", datetimeSeconds),
+                Map.of("start", DataType.LONG)
+            );
+            assertEquals(Set.of("@timestamp"), out.unpoisoned());
+            assertEquals(rawMin * 1_000L, out.stats().get(SourceStatisticsSerializer.columnMinKey("start")));
+            assertEquals(rawMax * 1_000L, out.stats().get(SourceStatisticsSerializer.columnMaxKey("start")));
+            assertNull("helper does not write logical keys", out.stats().get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+            Map<String, Object> overlaid = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(
+                out.stats(),
+                Map.of("start", "@timestamp"),
+                Set.of()
+            );
+            assertEquals(rawMin * 1_000L, overlaid.get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+            assertEquals(rawMax * 1_000L, overlaid.get(SourceStatisticsSerializer.columnMaxKey("@timestamp")));
+            assertNull(overlaid.get(SourceStatisticsSerializer.columnMinKey("start")));
+        }
+
+        // INTEGER extrema
+        {
+            Map<String, Object> stats = new HashMap<>();
+            stats.put(SourceStatisticsSerializer.columnMinKey("ts"), Integer.valueOf(1_704_067_200));
+            stats.put(SourceStatisticsSerializer.columnMaxKey("ts"), Integer.valueOf(1_704_067_299));
+            stats.put(SourceStatisticsSerializer.columnValueCountKey("ts"), 10L);
+            SourceStatisticsSerializer.EpochRescale out = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                stats,
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("ts", DataType.INTEGER)
+            );
+            assertEquals(Set.of("ts"), out.unpoisoned());
+            assertEquals(1_704_067_200L * 1_000L, out.stats().get(SourceStatisticsSerializer.columnMinKey("ts")));
+            assertEquals(1_704_067_299L * 1_000L, out.stats().get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        }
+
+        // min below range / max above range / DATE_NANOS pre-epoch / DATETIME overflow → poison
+        assertTrue(
+            SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                epochStats("ts", Math.ceilDiv(Long.MIN_VALUE, 1_000L) - 1, rawMax, 1L),
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("ts", DataType.LONG)
+            ).unpoisoned().isEmpty()
+        );
+        assertTrue(
+            SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                epochStats("ts", rawMin, Long.MAX_VALUE / 1_000L + 1, 1L),
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("ts", DataType.LONG)
+            ).unpoisoned().isEmpty()
+        );
+        assertTrue(
+            SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                epochStats("ts", -1L, 10L, 1L),
+                Map.of(),
+                Map.of("ts", nanosSeconds),
+                Map.of("ts", DataType.LONG)
+            ).unpoisoned().isEmpty()
+        );
+
+        // existing unservable marker stays; column not unpoisoned
+        {
+            Map<String, Object> stats = epochStats("ts", rawMin, rawMax, 1L);
+            stats.put(SourceStatisticsSerializer.columnMinUnservableKey("ts"), Boolean.TRUE);
+            SourceStatisticsSerializer.EpochRescale out = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                stats,
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("ts", DataType.LONG)
+            );
+            assertTrue(out.unpoisoned().isEmpty());
+            assertSame(stats, out.stats());
+        }
+
+        // absent column / UNSIGNED_LONG / DOUBLE / calendar / compound → never unpoisoned
+        assertTrue(
+            SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                epochStats("other", rawMin, rawMax, 1L),
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("other", DataType.LONG)
+            ).unpoisoned().isEmpty()
+        );
+        assertTrue(
+            SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                epochStats("ts", rawMin, rawMax, 1L),
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("ts", DataType.UNSIGNED_LONG)
+            ).unpoisoned().isEmpty()
+        );
+        assertTrue(
+            SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                epochStats("ts", rawMin, rawMax, 1L),
+                Map.of(),
+                Map.of("ts", datetimeSeconds),
+                Map.of("ts", DataType.DOUBLE)
+            ).unpoisoned().isEmpty()
+        );
+        assertTrue(
+            "calendar formats have no scale",
+            SourceStatisticsSerializer.epochScales(Map.of("ts", "yyyyMMdd"), Map.of("ts", DataType.DATETIME)).isEmpty()
+        );
+        assertTrue(
+            "compound formats have no scale",
+            SourceStatisticsSerializer.epochScales(Map.of("ts", "epoch_second||epoch_millis"), Map.of("ts", DataType.DATETIME)).isEmpty()
+        );
+    }
+
+    public void testRestoreVerifiedExtremaSurvivesFoldPoison() {
+        Map<String, Object> before = epochStats("ts", 1_000L, 2_000L, 12L);
+        Map<String, Object> folded = new HashMap<>();
+        folded.put(SourceStatisticsSerializer.columnMinUnservableKey("ts"), Boolean.TRUE);
+        folded.put(SourceStatisticsSerializer.columnMaxUnservableKey("ts"), Boolean.TRUE);
+        folded.put(SourceStatisticsSerializer.columnValueCountKey("ts"), 12L);
+        folded.put(SourceStatisticsSerializer.columnNullCountKey("ts"), 0L);
+        Map<String, Object> afterFold = SourceStatisticsSerializer.alignHarvestWithFold(before, folded);
+        assertEquals(Boolean.TRUE, afterFold.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
+        assertNull(afterFold.get(SourceStatisticsSerializer.columnMinKey("ts")));
+        Map<String, Object> restored = SourceStatisticsSerializer.restoreVerifiedExtrema(afterFold, before, Set.of("ts"));
+        assertEquals(1_000L, restored.get(SourceStatisticsSerializer.columnMinKey("ts")));
+        assertEquals(2_000L, restored.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        assertNull(restored.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
+        assertEquals(12L, restored.get(SourceStatisticsSerializer.columnValueCountKey("ts")));
+    }
+
+    private static Map<String, Object> epochStats(String column, long min, long max, long valueCount) {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, valueCount);
+        stats.put(SourceStatisticsSerializer.columnMinKey(column), min);
+        stats.put(SourceStatisticsSerializer.columnMaxKey(column), max);
+        stats.put(SourceStatisticsSerializer.columnValueCountKey(column), valueCount);
+        stats.put(SourceStatisticsSerializer.columnNullCountKey(column), 0L);
+        return stats;
+    }
+
+    public void testRewriteColumnAsAllNullCopiesAndStripsLeftoverUnservableMarkers() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        stats.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
+        stats.put(SourceStatisticsSerializer.columnMaxKey("x"), 20L);
+        stats.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        stats.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        stats.put(SourceStatisticsSerializer.columnMinUnservableKey("x"), Boolean.TRUE);
+        stats.put(SourceStatisticsSerializer.columnMaxUnservableKey("x"), Boolean.TRUE);
+        stats.put(SourceStatisticsSerializer.columnMinKey("id"), 1L);
+        Map<String, Object> frozen = Map.copyOf(stats);
+
+        Map<String, Object> out = SourceStatisticsSerializer.rewriteColumnsAsAllNull(frozen, List.of("x"));
+
+        assertNotSame(frozen, out);
+        assertEquals(2L, out.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertEquals(0L, out.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        assertEquals(2L, out.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+        assertEquals(1L, out.get(SourceStatisticsSerializer.columnMinKey("id")));
+        assertEquals(-10L, frozen.get(SourceStatisticsSerializer.columnMinKey("x")));
+    }
+
+    public void testAlignHarvestWithFoldPoisonsAndDropsCountsWhenFoldDroppedTheColumn() {
+        Map<String, Object> harvest = new HashMap<>();
+        harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        harvest.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
+        harvest.put(SourceStatisticsSerializer.columnMaxKey("x"), 200L);
+        harvest.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        harvest.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        harvest.put(SourceStatisticsSerializer.columnMinKey("id"), 1L);
+        Map<String, Object> frozenHarvest = Map.copyOf(harvest);
+
+        Map<String, Object> folded = new HashMap<>();
+        folded.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 4L);
+        folded.put(SourceStatisticsSerializer.columnMinUnservableKey("x"), Boolean.TRUE);
+        folded.put(SourceStatisticsSerializer.columnMaxUnservableKey("x"), Boolean.TRUE);
+
+        Map<String, Object> out = SourceStatisticsSerializer.alignHarvestWithFold(frozenHarvest, folded);
+
+        assertNotSame(frozenHarvest, out);
+        assertEquals(2L, out.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertNull(out.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertEquals(Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertEquals(Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+        assertEquals(1L, out.get(SourceStatisticsSerializer.columnMinKey("id")));
+        assertEquals(-10L, frozenHarvest.get(SourceStatisticsSerializer.columnMinKey("x")));
+    }
+
+    public void testAlignHarvestWithFoldPoisonsExtremaAndKeepsCountsWhenFoldKeptCounts() {
+        Map<String, Object> harvest = new HashMap<>();
+        harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        harvest.put(SourceStatisticsSerializer.columnMinKey("x"), 1L);
+        harvest.put(SourceStatisticsSerializer.columnMaxKey("x"), 2L);
+        harvest.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        harvest.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+
+        Map<String, Object> folded = new HashMap<>();
+        folded.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 4L);
+        folded.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        folded.put(SourceStatisticsSerializer.columnNullCountKey("x"), 2L);
+        folded.put(SourceStatisticsSerializer.columnMinUnservableKey("x"), Boolean.TRUE);
+        folded.put(SourceStatisticsSerializer.columnMaxUnservableKey("x"), Boolean.TRUE);
+
+        Map<String, Object> out = SourceStatisticsSerializer.alignHarvestWithFold(harvest, folded);
+
+        assertNull(out.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertEquals(Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertEquals(2L, out.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        assertEquals(0L, out.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+    }
+
+    public void testAlignHarvestWithFoldKeepsTheExtremumTheFoldStillServes() {
+        Map<String, Object> harvest = new HashMap<>();
+        harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        harvest.put(SourceStatisticsSerializer.columnMinKey("x"), 1.0);
+        harvest.put(SourceStatisticsSerializer.columnMaxKey("x"), 100.0);
+        harvest.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        harvest.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+
+        Map<String, Object> folded = new HashMap<>();
+        folded.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 4L);
+        folded.put(SourceStatisticsSerializer.columnMaxKey("x"), 100.0);
+        folded.put(SourceStatisticsSerializer.columnMinUnservableKey("x"), Boolean.TRUE);
+        folded.put(SourceStatisticsSerializer.columnValueCountKey("x"), 4L);
+        folded.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+
+        Map<String, Object> out = SourceStatisticsSerializer.alignHarvestWithFold(harvest, folded);
+
+        assertNull(out.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertEquals(Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertEquals(100.0, out.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+    }
+
+    public void testAlignHarvestWithFoldKeepsTheMinimumWhenOnlyTheMaximumIsUnservable() {
+        Map<String, Object> harvest = new HashMap<>();
+        harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        harvest.put(SourceStatisticsSerializer.columnMinKey("x"), -100.0);
+        harvest.put(SourceStatisticsSerializer.columnMaxKey("x"), -1.0);
+        harvest.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        harvest.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+
+        Map<String, Object> folded = new HashMap<>();
+        folded.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 4L);
+        folded.put(SourceStatisticsSerializer.columnMinKey("x"), -100.0);
+        folded.put(SourceStatisticsSerializer.columnMaxUnservableKey("x"), Boolean.TRUE);
+        folded.put(SourceStatisticsSerializer.columnValueCountKey("x"), 4L);
+        folded.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+
+        Map<String, Object> out = SourceStatisticsSerializer.alignHarvestWithFold(harvest, folded);
+
+        assertEquals(-100.0, out.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertEquals(Boolean.TRUE, out.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+    }
+
+    public void testAlignHarvestWithFoldIsIdentityWhenFoldServedTheColumn() {
+        Map<String, Object> harvest = new HashMap<>();
+        harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        harvest.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
+        harvest.put(SourceStatisticsSerializer.columnMaxKey("x"), 20L);
+        harvest.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        harvest.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        Map<String, Object> frozen = Map.copyOf(harvest);
+
+        Map<String, Object> folded = new HashMap<>();
+        folded.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 4L);
+        folded.put(SourceStatisticsSerializer.columnMinKey("x"), 1L);
+        folded.put(SourceStatisticsSerializer.columnMaxKey("x"), 2L);
+        folded.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        folded.put(SourceStatisticsSerializer.columnNullCountKey("x"), 2L);
+
+        assertSame(frozen, SourceStatisticsSerializer.alignHarvestWithFold(frozen, folded));
     }
 
     public void testOverlayPinnedColumnsPoisonsExtremaAndDropsCountsKeepingRowCount() {
@@ -762,5 +1146,295 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
     public void testRemoveColumnStatFamiliesIdentityReturnsSameInstanceWhenNothingPinned() {
         Map<String, Object> stats = Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
         assertSame(stats, SourceStatisticsSerializer.removeColumnStatFamilies(stats, Set.of(), false));
+    }
+
+    /**
+     * The serve gate. A query must not be handed statistics measured by a read configured differently — the dual of
+     * the publish gate, and the only thing standing between a mapped dataset under a lenient policy and its inferred
+     * sibling's row count (the declared overlay poisons columns, but the row count is not a column).
+     */
+    public void testRestrictToReadConfigDropsForeignMeasurements() {
+        Map<String, Object> stats = statsWithReadConfig("config-inferred", 100L, 7L);
+
+        Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(stats, "config-declared");
+
+        assertFalse(
+            "a row count measured by a differently-configured read must not be served",
+            restricted.containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT)
+        );
+        assertFalse("nor may its per-column statistics", restricted.containsKey(SourceStatisticsSerializer.columnMinKey("id")));
+    }
+
+    /** The one licensed crossing: under FAIL_FAST the physical record count is the same number for every read. */
+    public void testRestrictToReadConfigKeepsOnlyTheLicensedCount() {
+        Map<String, Object> stats = statsWithReadConfig("config-inferred", 100L, 7L);
+        stats.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
+
+        Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(stats, "config-declared");
+
+        assertEquals("the licensed count crosses", 100L, restricted.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertFalse(
+            "a column extremum depends on the type the column was read at and never crosses",
+            restricted.containsKey(SourceStatisticsSerializer.columnMinKey("id"))
+        );
+    }
+
+    /**
+     * The licence is granted under a decode-semantics revision and honoured only under the same one. A producer
+     * from before the value carried a revision wrote {@code Boolean.TRUE}; one from a later revision writes that
+     * revision. Either way the count measured rows this node would not produce, and the rolling upgrade across a
+     * revision bump is exactly when both appear, so the count is refused rather than served under a rule it never
+     * ran. Without this the fingerprint bump separates only the per-column statistics, since the count is the one
+     * measurement licensed to cross a fingerprint mismatch.
+     */
+    public void testRestrictToReadConfigRefusesACountLicensedUnderAnotherRevision() {
+        for (Object foreign : List.of(Boolean.TRUE, ExternalStats.ROW_COUNT_LICENCE + 1)) {
+            Map<String, Object> stats = statsWithReadConfig("config-inferred", 100L, 7L);
+            stats.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, foreign);
+
+            Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(stats, "config-declared");
+
+            assertFalse(
+                "a count licensed under [" + foreign + "] must not cross: " + restricted,
+                restricted.containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT)
+            );
+        }
+    }
+
+    /** Its own configuration serves everything, or the gate would take every warm read cold. */
+    public void testRestrictToReadConfigPassesItsOwnMeasurements() {
+        Map<String, Object> stats = statsWithReadConfig("config-inferred", 100L, 7L);
+
+        Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(stats, "config-inferred");
+
+        assertEquals(100L, restricted.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertEquals(7L, restricted.get(SourceStatisticsSerializer.columnMinKey("id")));
+    }
+
+    /**
+     * An entry carrying no configuration predates this identity, or came from a rail that records none (the columnar
+     * readers). It behaves exactly as it did before, rather than going cold on an identity it never participated in.
+     */
+    public void testRestrictToReadConfigLeavesConfiglessEntriesAlone() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
+        stats.put(SourceStatisticsSerializer.columnMinKey("id"), 7L);
+
+        Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(stats, "config-declared");
+
+        assertEquals(100L, restricted.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertEquals(7L, restricted.get(SourceStatisticsSerializer.columnMinKey("id")));
+    }
+
+    /**
+     * A fold over files measured by the SAME resolved read configuration was itself measured by it, so the merged
+     * map must carry it. Without this the multi-file fold arrives at the serve gate unstamped, takes the
+     * pass-through meant for the columnar readers that stamp nothing, and hands one dataset a measurement another
+     * dataset's read produced.
+     */
+    public void testMergeStatisticsReattachesAgreedReadConfig() {
+        Map<String, Object> merged = SourceStatisticsSerializer.mergeStatistics(
+            List.of(statsWithReadConfig("aaa", 100L, 7L), statsWithReadConfig("aaa", 200L, 9L))
+        );
+
+        assertEquals(
+            "the fold inherits the configuration every input shared",
+            "aaa",
+            merged.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY)
+        );
+        assertFalse(
+            "and is therefore refused to a differently-configured read",
+            SourceStatisticsSerializer.restrictToReadConfig(merged, "bbb").containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT)
+        );
+        assertEquals(
+            "while its own read is served",
+            300L,
+            SourceStatisticsSerializer.restrictToReadConfig(merged, "aaa").get(SourceStatisticsSerializer.STATS_ROW_COUNT)
+        );
+    }
+
+    /**
+     * The columnar readers harvest without stamping a read configuration. A fold over their contributions must stay
+     * unstamped so the serve gate's deliberate pass-through still applies -- stamping anything here would take
+     * warmth away from a rail that never joins this identity.
+     */
+    public void testMergeStatisticsLeavesUnstampedFoldUnstamped() {
+        Map<String, Object> a = new HashMap<>(Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L));
+        Map<String, Object> b = new HashMap<>(Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 200L));
+
+        Map<String, Object> merged = SourceStatisticsSerializer.mergeStatistics(List.of(a, b));
+
+        assertFalse(
+            "an unstamped fold must not acquire a configuration it never had",
+            merged.containsKey(ExternalStats.READ_CONFIG_FINGERPRINT_KEY)
+        );
+        assertEquals(300L, SourceStatisticsSerializer.restrictToReadConfig(merged, "aaa").get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+    }
+
+    /**
+     * A union_by_name glob legitimately resolves per-file-different read configurations, so the fold belongs to no
+     * single one. Leaving it unstamped would be indistinguishable from the columnar case and would serve it to
+     * everybody; the sentinel makes it known-and-never-matching instead. Mixed PRESENCE -- one stamped input, one
+     * not -- is the same situation and gets the same answer.
+     */
+    public void testMergeStatisticsStampsMixedSentinel() {
+        Map<String, Object> merged = SourceStatisticsSerializer.mergeStatistics(
+            List.of(statsWithReadConfig("aaa", 100L, 7L), statsWithReadConfig("ccc", 200L, 9L))
+        );
+
+        assertEquals(ReadConfigFingerprint.MIXED, merged.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY));
+        assertFalse(
+            "not even a constituent configuration may be served a fold it only partly measured",
+            SourceStatisticsSerializer.restrictToReadConfig(merged, "aaa").containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT)
+        );
+
+        Map<String, Object> unstamped = new HashMap<>(Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 50L));
+        Map<String, Object> mixedPresence = SourceStatisticsSerializer.mergeStatistics(
+            List.of(statsWithReadConfig("aaa", 100L, 7L), unstamped)
+        );
+        assertEquals(ReadConfigFingerprint.MIXED, mixedPresence.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY));
+    }
+
+    /**
+     * The licence that lets a physical record count cross configurations folds as an AND: a sum of
+     * configuration-independent counts is itself configuration-independent, but one unlicensed input makes the sum
+     * depend on how that file's rows were read. Note what still crosses under the licence -- the count, never the
+     * extrema.
+     */
+    public void testMergeStatisticsLicenceRequiresEveryInput() {
+        Map<String, Object> first = statsWithReadConfig("aaa", 100L, 7L);
+        first.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
+        Map<String, Object> second = statsWithReadConfig("ccc", 200L, 9L);
+        second.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
+
+        Map<String, Object> allLicensed = SourceStatisticsSerializer.mergeStatistics(List.of(first, second));
+        assertEquals(ExternalStats.ROW_COUNT_LICENCE, allLicensed.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+        Map<String, Object> served = SourceStatisticsSerializer.restrictToReadConfig(allLicensed, "foreign");
+        assertEquals("the licensed count crosses", 300L, served.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertFalse("the extrema do not", served.containsKey(SourceStatisticsSerializer.columnMinKey("id")));
+
+        Map<String, Object> unlicensed = statsWithReadConfig("aaa", 200L, 9L);
+        Map<String, Object> partly = SourceStatisticsSerializer.mergeStatistics(List.of(first, unlicensed));
+        assertFalse(
+            "one unlicensed input withdraws the licence from the sum",
+            partly.containsKey(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY)
+        );
+    }
+
+    public void testEmbedAndExtractReadableUnitCount() {
+        SourceStatistics stats = new SourceStatistics() {
+            @Override
+            public OptionalLong rowCount() {
+                return OptionalLong.of(10L);
+            }
+
+            @Override
+            public OptionalLong sizeInBytes() {
+                return OptionalLong.of(100L);
+            }
+
+            @Override
+            public OptionalLong readableUnitCount() {
+                return OptionalLong.of(1L);
+            }
+        };
+        Map<String, Object> embedded = SourceStatisticsSerializer.embedStatistics(Map.of(), stats);
+        assertEquals(1L, embedded.get(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT));
+        SourceStatistics extracted = SourceStatisticsSerializer.extractStatistics(embedded).orElseThrow();
+        assertEquals(1L, extracted.readableUnitCount().orElse(-1));
+    }
+
+    public void testFromSourcePrefersTypedThenReconstructsFromFlatMap() {
+        SourceStatistics typed = new SourceStatistics() {
+            @Override
+            public OptionalLong rowCount() {
+                return OptionalLong.of(7L);
+            }
+
+            @Override
+            public OptionalLong sizeInBytes() {
+                return OptionalLong.empty();
+            }
+
+            @Override
+            public OptionalLong readableUnitCount() {
+                return OptionalLong.of(1L);
+            }
+        };
+        SourceMetadata withTyped = new SourceMetadata() {
+            @Override
+            public List<Attribute> schema() {
+                return List.of();
+            }
+
+            @Override
+            public String sourceType() {
+                return "parquet";
+            }
+
+            @Override
+            public String location() {
+                return "s3://b/f.parquet";
+            }
+
+            @Override
+            public Optional<SourceStatistics> statistics() {
+                return Optional.of(typed);
+            }
+        };
+        assertSame(typed, SourceStatisticsSerializer.fromSource(withTyped));
+
+        Map<String, Object> cached = new HashMap<>();
+        cached.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 7L);
+        cached.put(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT, 1L);
+        SourceMetadata cacheHit = new SourceMetadata() {
+            @Override
+            public List<Attribute> schema() {
+                return List.of();
+            }
+
+            @Override
+            public String sourceType() {
+                return "parquet";
+            }
+
+            @Override
+            public String location() {
+                return "s3://b/f.parquet";
+            }
+
+            @Override
+            public Map<String, Object> sourceMetadata() {
+                return cached;
+            }
+        };
+        SourceStatistics reconstructed = SourceStatisticsSerializer.fromSource(cacheHit);
+        assertNotNull(reconstructed);
+        assertEquals(7L, reconstructed.rowCount().orElse(-1));
+        assertEquals(1L, reconstructed.readableUnitCount().orElse(-1));
+        assertNull(SourceStatisticsSerializer.fromSource(null));
+    }
+
+    public void testMergeStatisticsDropsReadableUnitCount() {
+        Map<String, Object> a = new HashMap<>();
+        a.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
+        a.put(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT, 1L);
+        Map<String, Object> b = new HashMap<>();
+        b.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 20L);
+        b.put(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT, 1L);
+        Map<String, Object> merged = SourceStatisticsSerializer.mergeStatistics(List.of(a, b));
+        assertEquals(30L, merged.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        assertFalse(
+            "readable unit count is per-file shape and must not fold into a dataset total",
+            merged.containsKey(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT)
+        );
+    }
+
+    private static Map<String, Object> statsWithReadConfig(String readConfig, long rowCount, long columnMin) {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
+        stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, rowCount);
+        stats.put(SourceStatisticsSerializer.columnMinKey("id"), columnMin);
+        return stats;
     }
 }

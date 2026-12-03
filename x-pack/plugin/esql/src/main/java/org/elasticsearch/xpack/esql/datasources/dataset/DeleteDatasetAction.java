@@ -18,9 +18,12 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.esql.EsqlDatasetActionNames;
+import org.elasticsearch.xpack.core.security.audit.SecurityConfigChangeRequest;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
@@ -39,24 +42,36 @@ public class DeleteDatasetAction extends ActionType<AcknowledgedResponse> {
         super(NAME);
     }
 
-    public static class Request extends AcknowledgedRequest<Request> implements IndicesRequest.Replaceable {
+    public static class Request extends AcknowledgedRequest<Request> implements IndicesRequest.Replaceable, SecurityConfigChangeRequest {
         private String[] names;
+        /**
+         * What the caller sent, as it was sent. Security replaces {@link #names} with the datasets it expanded the request to before
+         * the action runs, so a wildcard is no longer visible there. {@code action.destructive_requires_name} is about the wildcard
+         * the caller wrote, so it is checked on these. They are also what is sent to the master, which authorizes and expands them
+         * again, and what the audit event lists.
+         */
+        private final String[] requestedNames;
         private ResolvedIndexExpressions resolvedIndexExpressions;
 
         public Request(TimeValue masterNodeTimeout, TimeValue ackTimeout, String[] names) {
             super(masterNodeTimeout, ackTimeout);
             this.names = Objects.requireNonNull(names, "names cannot be null");
+            this.requestedNames = this.names;
         }
 
         public Request(StreamInput in) throws IOException {
             super(in);
             this.names = in.readStringArray();
+            this.requestedNames = this.names;
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             super.writeTo(out);
-            out.writeStringArray(names);
+            // What the caller sent, not what security expanded it to on this node: the master authorizes the request again and
+            // expands it again, and a wildcard that was expanded here to concrete names would turn the regular indices it matched
+            // into explicit targets there, which are not datasets.
+            out.writeStringArray(requestedNames);
         }
 
         @Override
@@ -69,6 +84,11 @@ public class DeleteDatasetAction extends ActionType<AcknowledgedResponse> {
 
         public String[] names() {
             return names;
+        }
+
+        /** The names as the caller sent them, before security expanded them. See the field. */
+        public String[] requestedNames() {
+            return requestedNames;
         }
 
         @Override
@@ -102,6 +122,12 @@ public class DeleteDatasetAction extends ActionType<AcknowledgedResponse> {
         @Override
         public ResolvedIndexExpressions getResolvedIndexExpressions() {
             return this.resolvedIndexExpressions;
+        }
+
+        @Override
+        public Map<String, Object> auditFields() {
+            // As submitted, which is what the audit documentation says: the datasets a wildcard reached are not the request
+            return Map.of("names", List.of(requestedNames));
         }
 
         @Override

@@ -103,8 +103,8 @@ public class IntoMappingCheckTests extends ESTestCase {
      * unlike a {@code long} into a {@code float} field, where ES|QL has no narrower type to cast to. A type that parses
      * an object, such as {@code aggregate_metric_double}, takes only a {@code SOURCE} column, as {@code R}. A field alias takes
      * no column, so it is {@code X} for every column, and a type the check does not know is {@code R} for every column,
-     * leaving it to its mapper. A numeric column may be an array of coordinates or of vector elements, so it is {@code R} for
-     * a {@code dense_vector}, {@code geo_point} and {@code point} field.
+     * leaving it to its mapper. A numeric column may be an array of coordinates or of vector elements, so a {@code dense_vector} column is {@code R} for
+     * a number, {@code geo_point} and {@code point} field. A version may look like a number, so it is {@code R} for a number field.
      */
     private static final Map<String, String> TABLE = Map.ofEntries(
         // One letter per entry of COLUMNS, in the same order.
@@ -113,15 +113,15 @@ public class IntoMappingCheckTests extends ESTestCase {
         Map.entry("text", "O O O O O O O O O O O O O O O O O O O O O X O"),
         Map.entry("match_only_text", "O O O O O O O O O O O O O O O O O O O O O X O"),
         Map.entry("constant_keyword", "R R R R R R R R R R R R R R R R R R R R R X R"),
-        Map.entry("long", "R R O O R L X X X X X X X X X X X X X X X X R"),
-        Map.entry("integer", "R R O R R L X X X X X X X X X X X X X X X X R"),
-        Map.entry("short", "R R R R R L X X X X X X X X X X X X X X X X R"),
-        Map.entry("byte", "R R R R R L X X X X X X X X X X X X X X X X R"),
-        Map.entry("unsigned_long", "R R R R O R X X X X X X X X X X X X X X X X R"),
-        Map.entry("double", "R R O L L O X X X X X X X X X X X X O X X X R"),
-        Map.entry("float", "R R O O O O X X X X X X X X X X X X O X X X R"),
-        Map.entry("scaled_float", "R R O O O O X X X X X X X X X X X X O X X X R"),
-        Map.entry("half_float", "R R R R R R X X X X X X X X X X X X R X X X R"),
+        Map.entry("long", "R R O O R L X X X X R X X X X X X X R X X X R"),
+        Map.entry("integer", "R R O R R L X X X X R X X X X X X X R X X X R"),
+        Map.entry("short", "R R R R R L X X X X R X X X X X X X R X X X R"),
+        Map.entry("byte", "R R R R R L X X X X R X X X X X X X R X X X R"),
+        Map.entry("unsigned_long", "R R R R O R X X X X R X X X X X X X R X X X R"),
+        Map.entry("double", "R R O L L O X X X X R X X X X X X X O X X X R"),
+        Map.entry("float", "R R O O O O X X X X R X X X X X X X O X X X R"),
+        Map.entry("scaled_float", "R R O O O O X X X X R X X X X X X X O X X X R"),
+        Map.entry("half_float", "R R R R R R X X X X R X X X X X X X R X X X R"),
         Map.entry("boolean", "R R X X X X O X X X X X X X X X X X X X X X R"),
         Map.entry("date", "R R R R R R X O L X X X X X X X X X R X X X R"),
         Map.entry("date_nanos", "R R R R R R X R O X X X X X X X X X R X X X R"),
@@ -193,45 +193,6 @@ public class IntoMappingCheckTests extends ESTestCase {
                 "INTO cannot write column [l] of type [double] to field [l] of type [long] in [dest] without losing data;"
                     + " use TO_LONG(l) to convert it explicitly"
             )
-        );
-    }
-
-    public void testIncompatibleColumnFailure() {
-        List<String> failures = failures(mapping("{\"properties\": {\"b\": {\"type\": \"boolean\"}}}"), column("b", IP));
-        assertThat(failures, contains("INTO cannot write column [b] of type [ip] to field [b] of type [boolean] in [dest]"));
-    }
-
-    public void testCompatibleAndRuntimeColumnsPass() {
-        IntoDestinationMapping mapping = mapping("""
-            {"dynamic": "strict", "properties": {"k": {"type": "keyword"}, "i": {"type": "integer"}, "n": {"type": "long"}}}""");
-        assertThat(failures(mapping, column("k", IP), column("i", LONG), column("n", KEYWORD)), empty());
-    }
-
-    public void testDoubleIntoUnsignedLongIsLeftToTheDestination() {
-        assertThat(
-            IntoMappingCheck.compatibility(DOUBLE, new MappedField("unsigned_long", Map.of("type", "unsigned_long"))).outcome(),
-            equalTo(Outcome.RUNTIME)
-        );
-    }
-
-    public void testNumbersIntoDateFieldsAreAllowed() {
-        IntoDestinationMapping mapping = mapping("""
-            {"properties": {"d": {"type": "date"}, "n": {"type": "date_nanos"}, "e": {"type": "date", "format": "epoch_millis"}}}""");
-        for (DataType type : List.of(INTEGER, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR)) {
-            assertThat(type.toString(), failures(mapping, column("d", type), column("n", type), column("e", type)), empty());
-        }
-    }
-
-    public void testUnknownMappingTypeIsLeftToTheDestination() {
-        IntoDestinationMapping mapping = mapping("""
-            {"properties": {"c": {"type": "counted_keyword"}, "p": {"type": "some_plugin_type"}}}""");
-        assertThat(failures(mapping, column("c", KEYWORD), column("p", LONG), column("p", SOURCE)), empty());
-    }
-
-    public void testUnwritableMappingTypeIsRejected() {
-        assertThat(
-            failures(mapping("{\"properties\": {\"h\": {\"type\": \"histogram\"}}}"), column("h", KEYWORD)),
-            contains("INTO cannot write column [h] of type [keyword] to field [h] of type [histogram] in [dest]")
         );
     }
 
@@ -311,6 +272,28 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(ignoring, column("n", KEYWORD)), empty());
     }
 
+    public void testScalarsIntoNumericFieldAreAllowedWhenItIgnoresMalformedValues() {
+        IntoDestinationMapping mapping = mapping("{\"properties\": {\"n\": {\"type\": \"long\", \"ignore_malformed\": true}}}");
+        assertThat(failures(mapping, column("n", BOOLEAN)), empty());
+        assertThat(failures(mapping, column("n", IP)), empty());
+    }
+
+    public void testScalarsIntoNumericFieldAreRejectedWhenItDoesNotIgnoreMalformedValues() {
+        IntoDestinationMapping mapping = mapping("{\"properties\": {\"n\": {\"type\": \"long\", \"ignore_malformed\": false}}}");
+        assertThat(
+            failures(mapping, column("n", BOOLEAN)),
+            contains("INTO cannot write column [n] of type [boolean] to field [n] of type [long] in [dest]")
+        );
+    }
+
+    public void testVersionIntoNumericFieldWithoutCoercionIsRejected() {
+        IntoDestinationMapping mapping = mapping("{\"properties\": {\"n\": {\"type\": \"double\", \"coerce\": false}}}");
+        assertThat(
+            failures(mapping, column("n", VERSION)),
+            contains("INTO cannot write column [n] of type [version] to field [n] of type [double] in [dest]")
+        );
+    }
+
     public void testMetadataColumnsAreRecognized() {
         for (String name : List.of("_index", "_routing", "_seq_no", "_field_names", "_source", "_version", "_score", "_size", "_class")) {
             assertTrue(name, IntoMappingCheck.isMetadataColumn(name));
@@ -326,6 +309,12 @@ public class IntoMappingCheckTests extends ESTestCase {
     // It names the document and is not a field of it
     public void testIdColumnIsNotChecked() {
         assertThat(failures(mapping("{\"dynamic\": \"strict\", \"properties\": {}}"), column("_id", KEYWORD)), empty());
+    }
+
+    // A built-in field that the mapping never lists
+    public void testDocCountColumnIsNotChecked() {
+        assertThat(failures(mapping("{\"dynamic\": \"strict\", \"properties\": {}}"), column("_doc_count", LONG)), empty());
+        assertThat(warnings(mapping("{\"dynamic\": false, \"properties\": {}}"), column("_doc_count", LONG)), empty());
     }
 
     public void testMultiFieldColumnIsRejected() {

@@ -264,6 +264,10 @@ public final class IntoMappingCheck {
             // It names the document and is not a field of it. Into checks its type.
             return;
         }
+        if (DocCountFieldMapper.NAME.equals(name)) {
+            // A built-in field that the mapper accepts whatever the mapping says, so the mapping never lists it.
+            return;
+        }
         if (holdsOnlyNulls(column)) {
             return;
         }
@@ -463,11 +467,20 @@ public final class IntoMappingCheck {
         return Boolean.TRUE.equals(setting) || "true".equals(setting);
     }
 
-    /** The outcome of writing a column of {@code type} into {@code field}. {@code type} must be writable. */
+    /**
+     * The outcome of writing a column of {@code type} into {@code field}. {@code type} must be writable. A field that ignores
+     * malformed values accepts a value it cannot parse, so such a pair is left to the destination.
+     */
     static Compatibility compatibility(DataType type, MappedField field) {
+        Compatibility compatibility = compatibilityIfMalformedValuesFail(type, field);
+        boolean ignoresMalformed = isTrue(field.params().get("ignore_malformed")) && IntoValueKind.of(type) != IntoValueKind.SOURCE;
+        return ignoresMalformed && compatibility.outcome() == Outcome.INCOMPATIBLE ? Compatibility.RUNTIME : compatibility;
+    }
+
+    private static Compatibility compatibilityIfMalformedValuesFail(DataType type, MappedField field) {
         IntoValueKind kind = IntoValueKind.of(type);
         Family family = FAMILIES.get(field.type());
-        if (family != null && kind == IntoValueKind.KEYWORD && neverParsesStrings(family, field)) {
+        if (family != null && (kind == IntoValueKind.KEYWORD || type == DataType.VERSION) && neverParsesStrings(family, field)) {
             return Compatibility.INCOMPATIBLE;
         }
         if (family == null) {
@@ -482,42 +495,57 @@ public final class IntoMappingCheck {
                 case INT, LONG -> Compatibility.OK;
                 case UNSIGNED_LONG, KEYWORD -> Compatibility.RUNTIME;
                 case DOUBLE -> Compatibility.lossy("TO_LONG");
-                case DENSE_VECTOR, BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                // A vector is written as an array of numbers, which the field may take.
+                case DENSE_VECTOR -> Compatibility.RUNTIME;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case INTEGER -> switch (kind) {
                 case INT -> Compatibility.OK;
                 case LONG, UNSIGNED_LONG, KEYWORD -> Compatibility.RUNTIME;
                 case DOUBLE -> Compatibility.lossy("TO_INTEGER");
-                case DENSE_VECTOR, BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                // A vector is written as an array of numbers, which the field may take.
+                case DENSE_VECTOR -> Compatibility.RUNTIME;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case SMALL_INTEGER -> switch (kind) {
                 case INT, LONG, UNSIGNED_LONG, KEYWORD -> Compatibility.RUNTIME;
                 case DOUBLE -> Compatibility.lossy("TO_INTEGER");
-                case DENSE_VECTOR, BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                // A vector is written as an array of numbers, which the field may take.
+                case DENSE_VECTOR -> Compatibility.RUNTIME;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case UNSIGNED_LONG -> switch (kind) {
                 case UNSIGNED_LONG -> Compatibility.OK;
                 // The mapper refuses a fractional double rather than truncating it.
                 case INT, LONG, DOUBLE, KEYWORD -> Compatibility.RUNTIME;
-                case DENSE_VECTOR, BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                // A vector is written as an array of numbers, which the field may take.
+                case DENSE_VECTOR -> Compatibility.RUNTIME;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case DOUBLE -> switch (kind) {
                 case INT, DOUBLE, DENSE_VECTOR -> Compatibility.OK;
                 case KEYWORD -> Compatibility.RUNTIME;
                 // Above 2^53 a long loses its low bits as a double.
                 case LONG, UNSIGNED_LONG -> Compatibility.lossy("TO_DOUBLE");
-                case BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             // ES|QL has no narrower floating point type to cast to, so the narrowing is the user's choice of mapping.
             case FLOAT -> switch (kind) {
                 case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR -> Compatibility.OK;
                 case KEYWORD -> Compatibility.RUNTIME;
-                case BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             // A half_float refuses values above 65504.
             case HALF_FLOAT -> switch (kind) {
                 case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, KEYWORD -> Compatibility.RUNTIME;
-                case BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                case STRINGIFIED -> numberFromFormatted(type);
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case BOOLEAN -> switch (kind) {
                 case BOOLEAN -> Compatibility.OK;
@@ -587,6 +615,11 @@ public final class IntoMappingCheck {
             case OBJECT_VALUED -> kind == IntoValueKind.SOURCE ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
             case UNWRITABLE -> Compatibility.INCOMPATIBLE;
         };
+    }
+
+    /** Of the formatted types only a version can look like a number, such as {@code 1.2}, and which values do is up to the values. */
+    private static Compatibility numberFromFormatted(DataType type) {
+        return type == DataType.VERSION ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
     }
 
     /** Whether a column of {@code kind} is written as a number, or as an array of numbers when it is multi-valued. */

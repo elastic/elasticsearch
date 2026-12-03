@@ -7,22 +7,14 @@
 
 package org.elasticsearch.xpack.esql.into;
 
-import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
-import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.common.compress.CompressedXContent;
-import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
-import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
-import org.elasticsearch.xcontent.XContentType;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -35,8 +27,8 @@ import java.util.Set;
  * {@link IntoMappingCheck} can look up each output column by name. It reads only the coordinator's {@link ProjectMetadata},
  * with no transport calls, so it can run inside the analyzer's verifier.
  * <p>
- * An index, alias or data stream resolves to the mapping of its write index, except for a data stream that is due to roll over
- * on its next write, whose first write goes to a new backing index created from the current template.
+ * An index, alias or data stream resolves to the mapping of its write index. A data stream that is due to roll over on its
+ * next write does not resolve, as its first write goes to a new backing index created from the current template.
  * <p>
  * Information disclosure: resolving and checking a destination tells the caller whether it exists, whether it is a data
  * stream, its field names and types and its {@code dynamic} settings. Callers must therefore run this only after the caller's
@@ -50,9 +42,7 @@ public final class IntoDestinationMapping {
     private static final String PROPERTIES = "properties";
     private static final String RUNTIME = "runtime";
     private static final String TYPE = "type";
-    private static final String DOC_TYPE = "_doc";
     private static final String PASSTHROUGH = "passthrough";
-    private static final String SUBOBJECTS = "subobjects";
     private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", PASSTHROUGH);
 
     /** A mapped leaf field: its {@code type} and the rest of its definition, for parameters such as {@code format}. */
@@ -112,7 +102,7 @@ public final class IntoDestinationMapping {
 
     /**
      * Resolves the mapping {@code destinationExpression} writes against, or {@code null} when it cannot be known in advance:
-     * a name that does not exist or an alias without a write index.
+     * a name that does not exist, an alias without a write index or a data stream that is due to roll over.
      */
     @Nullable
     public static IntoDestinationMapping resolve(ProjectMetadata project, String destinationExpression) {
@@ -198,14 +188,9 @@ public final class IntoDestinationMapping {
     @Nullable
     private static IntoDestinationMapping fromExisting(ProjectMetadata project, IndexAbstraction abstraction) {
         if (abstraction instanceof DataStream stream && stream.rolloverOnWrite()) {
-            // The first write rolls the stream over, to a new backing index created from the current template.
-            if (MetadataIndexTemplateService.findV2Template(project, stream.getName(), false) != null) {
-                try {
-                    return fromComposableTemplate(project, stream.getEffectiveIndexTemplate(project), stream.getName());
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }
+            // The first write rolls the stream over, to a new backing index created from the current template, whose mapping is not
+            // worth re-deriving here: the destination refuses what it cannot take at runtime.
+            return null;
         }
         Index writeIndex = abstraction.getWriteIndex();
         if (writeIndex == null) {
@@ -216,134 +201,6 @@ public final class IntoDestinationMapping {
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
         boolean dataStream = abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null;
         return fromMapping(source, dataStream);
-    }
-
-    private static IntoDestinationMapping fromComposableTemplate(
-        ProjectMetadata project,
-        ComposableIndexTemplate template,
-        String destination
-    ) {
-        Map<String, Object> merged = new HashMap<>();
-        for (CompressedXContent mapping : MetadataIndexTemplateService.collectMappings(
-            template,
-            project.componentTemplates(),
-            destination
-        )) {
-            deepMerge(merged, parse(mapping));
-        }
-        boolean dataStream = template.getDataStreamTemplate() != null;
-        if (dataStream) {
-            // collectMappings only adds the default @timestamp for a backing index name, which the stream's name is not.
-            addDefaultTimestamp(merged);
-        }
-        return fromMapping(merged, dataStream);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void addDefaultTimestamp(Map<String, Object> mapping) {
-        Map<String, Object> properties = (Map<String, Object>) mapping.computeIfAbsent(PROPERTIES, k -> new HashMap<>());
-        properties.putIfAbsent(DataStreamTimestampFieldMapper.DEFAULT_PATH, Map.of(TYPE, "date"));
-    }
-
-    /**
-     * Parses a template mapping, which is wrapped in its {@code _doc} type. Its dotted field names are expanded into objects,
-     * as the mapper does, so that two templates naming the same field in different ways merge into one.
-     */
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> parse(CompressedXContent mapping) {
-        Map<String, Object> parsed = XContentHelper.convertToMap(mapping.uncompressed(), true, XContentType.JSON).v2();
-        if (parsed.size() == 1 && parsed.get(DOC_TYPE) instanceof Map<?, ?> unwrapped) {
-            parsed = (Map<String, Object>) unwrapped;
-        }
-        return expandDottedNames(parsed, true);
-    }
-
-    /**
-     * Rewrites a {@code properties} entry {@code "a.b": def} of {@code object} into {@code "a": {"properties": {"b": def}}},
-     * recursively. Under {@code subobjects: false} or a passthrough object a dotted name is a plain field name, so it stays.
-     */
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> expandDottedNames(Map<String, Object> object, boolean parentSubobjects) {
-        boolean subobjects = parentSubobjects
-            && isFalse(object.get("subobjects")) == false
-            && PASSTHROUGH.equals(object.get(TYPE)) == false;
-        Map<String, Object> result = new HashMap<>(object);
-        if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {
-            Map<String, Object> expanded = new HashMap<>();
-            for (Map.Entry<String, Object> entry : ((Map<String, Object>) properties).entrySet()) {
-                Object definition = entry.getValue();
-                if (definition instanceof Map<?, ?> map && isObjectDefinition(map)) {
-                    definition = expandDottedNames((Map<String, Object>) map, subobjects);
-                }
-                putExpanded(expanded, entry.getKey(), definition, subobjects);
-            }
-            result.put(PROPERTIES, expanded);
-        }
-        return result;
-    }
-
-    private static void putExpanded(Map<String, Object> properties, String name, Object definition, boolean subobjects) {
-        int dot = name.indexOf('.');
-        if (subobjects == false || dot < 0) {
-            properties.merge(name, definition, IntoDestinationMapping::mergeField);
-            return;
-        }
-        Map<String, Object> inner = new HashMap<>();
-        putExpanded(inner, name.substring(dot + 1), definition, true);
-        properties.merge(name.substring(0, dot), Map.of(PROPERTIES, inner), IntoDestinationMapping::mergeField);
-    }
-
-    /**
-     * Overlays the object mapping {@code overlay} onto {@code target}, as the mapper composes templates: objects merge
-     * recursively, field by field, and a leaf field's definition replaces the earlier one in full.
-     */
-    @SuppressWarnings("unchecked")
-    private static void deepMerge(Map<String, Object> target, Map<String, Object> overlay) {
-        for (Map.Entry<String, Object> entry : overlay.entrySet()) {
-            if (PROPERTIES.equals(entry.getKey())
-                && target.get(PROPERTIES) instanceof Map<?, ?> existing
-                && entry.getValue() instanceof Map<?, ?> added) {
-                Map<String, Object> properties = new HashMap<>((Map<String, Object>) existing);
-                ((Map<String, Object>) added).forEach(
-                    (name, definition) -> properties.merge(name, definition, IntoDestinationMapping::mergeField)
-                );
-                target.put(PROPERTIES, properties);
-            } else if (RUNTIME.equals(entry.getKey())
-                && target.get(RUNTIME) instanceof Map<?, ?> existing
-                && entry.getValue() instanceof Map<?, ?> added) {
-                    Map<String, Object> runtime = new HashMap<>((Map<String, Object>) existing);
-                    runtime.putAll((Map<String, Object>) added);
-                    target.put(RUNTIME, runtime);
-                } else {
-                    target.put(entry.getKey(), entry.getValue());
-                }
-        }
-    }
-
-    /**
-     * Merges two definitions of one field as {@code MapperService} merges them when it creates an index. Two objects keep the
-     * {@code properties} of the earlier one, and its {@code subobjects}, which affects the whole subtree, and the later one
-     * overrides everything else, such as {@code dynamic}. Any other pair is replaced by the later definition.
-     */
-    @SuppressWarnings("unchecked")
-    private static Object mergeField(Object existing, Object added) {
-        if (isObjectDefinition(existing) && isObjectDefinition(added)) {
-            Map<String, Object> earlier = (Map<String, Object>) existing;
-            Map<String, Object> merged = new HashMap<>();
-            if (earlier.get(PROPERTIES) instanceof Map<?, ?> properties) {
-                merged.put(PROPERTIES, new HashMap<>((Map<String, Object>) properties));
-            }
-            if (earlier.containsKey(SUBOBJECTS)) {
-                merged.put(SUBOBJECTS, earlier.get(SUBOBJECTS));
-            }
-            deepMerge(merged, (Map<String, Object>) added);
-            return merged;
-        }
-        return added;
-    }
-
-    private static boolean isObjectDefinition(Object definition) {
-        return definition instanceof Map<?, ?> map && (map.get(TYPE) == null || OBJECT_TYPES.contains(map.get(TYPE).toString()));
     }
 
     private static boolean isFalse(Object setting) {

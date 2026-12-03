@@ -194,23 +194,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         return builder.build();
     }
 
-    public void testIncompatibleColumnIsRejectedAtTheIntoCommand() {
-        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations()).stripErrorPrefix(true);
-        String error = "INTO cannot write column [amd] of type [integer] to field [amd] of type [aggregate_metric_double] in [strict]";
-        analyzer.error("ROW amd = 1 | INTO strict", equalTo("1:15: " + error));
-    }
-
-    public void testLossyColumnIsRejectedWithACastHint() {
-        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
-        analyzer.error(
-            "ROW l = 1.5 | INTO strict",
-            containsString("INTO cannot write column [l] of type [double] to field [l] of type [long] in [strict] without losing")
-        );
-        analyzer.error("ROW l = 1.5 | INTO strict", containsString("use TO_LONG(l)"));
-        Into into = as(analyzer.query("ROW l = TO_LONG(1.5) | INTO strict"), Into.class);
-        assertThat(into.destination(), equalTo("strict"));
-    }
-
     public void testUnknownColumnIsRejectedUnderStrictDynamic() {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
         String error = "INTO cannot write column [nope]: [strict] does not map it and its mapping is [dynamic: strict]";

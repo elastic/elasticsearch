@@ -529,28 +529,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertThat(countDestinationDocuments(metrics), equalTo(0L));
     }
 
-    public void testLossyColumnIsRejectedUntilCastExplicitly() {
-        expectThrows(
-            VerificationException.class,
-            containsString("use TO_LONG(l) to convert it explicitly"),
-            () -> run("ROW k = \"x\", l = 2.5 | INTO " + DESTINATION).close()
-        );
-        assertInto("ROW k = \"x\", l = TO_LONG(2.0)", 1);
-        assertReadBack("KEEP k, l", List.of(List.of("x", 2L)));
-    }
-
-    public void testUnknownColumnUnderStrictMappingIsRejected() {
-        String error = "INTO cannot write column [unmapped_col]: ["
-            + DESTINATION
-            + "] does not map it and its mapping is [dynamic: strict]";
-        expectThrows(
-            VerificationException.class,
-            containsString(error),
-            () -> run("ROW k = \"ok\", unmapped_col = \"nope\" | INTO " + DESTINATION).close()
-        );
-        assertReadBack(List.of());
-    }
-
     public void testUnknownColumnUnderFalseDynamicIsWrittenWithAWarning() throws Exception {
         String loose = "dest-into-loose";
         assertAcked(

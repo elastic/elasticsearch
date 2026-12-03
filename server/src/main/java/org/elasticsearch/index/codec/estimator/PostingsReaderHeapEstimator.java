@@ -75,12 +75,13 @@ public final class PostingsReaderHeapEstimator {
         static final long AVERAGE_ARRAY_PADDING_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_ALIGNMENT / 2;
 
         /**
-         * A {@code HashMap} entry: the node with its {@code int} hash and the key, value and next references, plus its share of
-         * the table, which is sized to the power of two above size / 0.75 and so holds between 1.3 and 2.7 references per entry.
-         * A bucket that collects eight entries with colliding hashes turns them into tree nodes, which carry four more
-         * references each; field names whose hashes collide are not charged that difference.
+         * A {@code HashMap} entry, sized as the tree node that a bucket of eight entries with colliding hashes turns its nodes
+         * into: the {@code int} hash, the key, value and next references, the two links of a linked entry, the parent, left,
+         * right and prev references and the color flag, plus its share of the table, which is sized to the power of two above
+         * size / 0.75 and so holds between 1.3 and 2.7 references per entry. A plain node is six references and a boolean
+         * smaller, so a map whose keys do not collide is overestimated by that much per entry.
          */
-        static final long HASH_MAP_ENTRY_BYTES = objectBytes(Integer.BYTES + 3 * REFERENCE_BYTES) + 3 * REFERENCE_BYTES;
+        static final long HASH_MAP_ENTRY_BYTES = objectBytes(Integer.BYTES + 9 * REFERENCE_BYTES + 1) + 3 * REFERENCE_BYTES;
         /** A {@code TreeMap} entry: the key, value, left, right and parent references and the {@code boolean} color. */
         static final long TREE_MAP_ENTRY_BYTES = objectBytes(5 * REFERENCE_BYTES + 1);
         /**

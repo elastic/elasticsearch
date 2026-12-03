@@ -86,7 +86,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 import static org.apache.lucene.codecs.perfield.PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY;
-import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -111,7 +110,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
 
     private static final long REFERENCE_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
     private static final long ARRAY_HEADER_BYTES = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER;
-    private static final long HASH_MAP_NODE_BYTES = shallowSizeOf("java.util.HashMap$Node");
     private static final long HASH_MAP_TREE_NODE_BYTES = shallowSizeOf("java.util.HashMap$TreeNode");
     private static final long TREE_MAP_ENTRY_BYTES = shallowSizeOf("java.util.TreeMap$Entry");
     private static final long BYTES_REF_BYTES = RamUsageEstimator.shallowSizeOfInstance(BytesRef.class);
@@ -156,23 +154,17 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         }
     }
 
-    public void testCollidingFieldNamesAreUndercountedByTheTreeNodeExcess() throws IOException {
+    public void testCollidingFieldNamesTreeifyTheReaderMap() throws IOException {
         // NOTE: a HashMap treeifies a bucket only once its table has 64 slots, which takes eleven colliding entries.
-        int numFields = NUM_FIELDS;
-        List<String> names = collidingFieldNames(numFields);
+        List<String> names = collidingFieldNames(NUM_FIELDS);
         assertThat(names.stream().map(String::hashCode).distinct().count(), equalTo(1L));
         List<Document> documents = new ArrayList<>(2);
         for (int doc = 0; doc < 2; doc++) {
             documents.add(suggestFieldsDocument(names, "_" + doc));
         }
         Measurement measurement = measure(new Completion104PostingsFormat(), documents);
-        assertThat(measurement.treeNodes(), equalTo(numFields));
-        long treeNodeExcess = numFields * (HASH_MAP_TREE_NODE_BYTES - HASH_MAP_NODE_BYTES);
-        assertThat(
-            "the estimate charges a plain node per field, so tree nodes are undercounted by their extra references",
-            measurement.perSegmentBytes() - treeNodeExcess,
-            both(greaterThanOrEqualTo(0L)).and(lessThanOrEqualTo(PER_SEGMENT_SLACK_BYTES_PER_FORMAT * measurement.formats()))
-        );
+        assertThat(measurement.treeNodes(), equalTo(NUM_FIELDS));
+        assertEstimateMatchesRetainedHeap(measurement);
     }
 
     public void testCompletionFormatWithLoadedSuggesters() throws IOException {
@@ -458,7 +450,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         assertComposedSizeMatches(
             "HASH_MAP_ENTRY_BYTES",
             PostingsReaderHeapEstimator.ObjectLayout.HASH_MAP_ENTRY_BYTES - tableShare,
-            "java.util.HashMap$Node"
+            "java.util.HashMap$TreeNode"
         );
         assertComposedSizeMatches(
             "BLOOM_FILTER_RECORD_BYTES",
@@ -582,8 +574,8 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
      * @param retained the measured retained heap of the postings reader, excluding what the segment reader owns
      * @param deliberateRoundingBytes what the estimate adds on top of the retained heap by rounding map slots, array padding
      *                                and the root code up to their assumed sizes, by the second term holder it charges a
-     *                                single term field, and by the suggester it charges a completion field that has not
-     *                                loaded one
+     *                                single term field, by the suggester it charges a completion field that has not loaded
+     *                                one, and by the tree node size it charges a plain hash map node
      */
     private record Measurement(
         String label,
@@ -696,7 +688,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             rounding += fields * ASSUMED_HASH_SLOTS_PER_ENTRY * (Integer.BYTES + REFERENCE_BYTES) - intObjectHashMapBufferBytes(fields);
         }
         rounding += 2 * hashMapRoundingBytes(bloomFilterFields) + hashMapRoundingBytes(completionFields);
-        rounding += (completionFields - accumulator.loadedSuggesters) * LOADED_SUGGESTER_BYTES;
+        rounding += (completionFields - accumulator.loadedSuggesters) * LOADED_SUGGESTER_BYTES + accumulator.plainHashMapNodeRounding;
         String trackedBytes = segmentReader.getSegmentInfo().info.getAttribute(
             TrackingPostingsInMemoryBytesCodec.IN_MEMORY_POSTINGS_BYTES_KEY
         );
@@ -930,6 +922,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         private final ByteArrays byteArrays;
         private int loadedSuggesters;
         private int treeNodes;
+        private long plainHashMapNodeRounding;
 
         PostingsReaderAccumulator(ByteArrays byteArrays) {
             this.byteArrays = byteArrays;
@@ -964,7 +957,9 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             if (array instanceof HashMap<?, ?> map) {
                 long entryBytes = 0;
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    entryBytes += RamUsageEstimator.shallowSizeOf(entry);
+                    long nodeBytes = RamUsageEstimator.shallowSizeOf(entry);
+                    entryBytes += nodeBytes;
+                    plainHashMapNodeRounding += HASH_MAP_TREE_NODE_BYTES - nodeBytes;
                     if (entry.getClass().getName().equals("java.util.HashMap$TreeNode")) {
                         treeNodes++;
                     }

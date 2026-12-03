@@ -83,10 +83,10 @@ public class CrossClusterSearchIT extends AbstractCrossClusterSearchTestCase {
     }
 
     /**
-         * A multi-search child that targets local and remote indices with minimize_roundtrips runs the local part as its own search, which
-         * inherits the multi-search buffering. That local search hands its reduced aggregations charge to its response, which is merged with
-         * the remote one and never reaches the multi-search. The charge must still be released once the multi-search response is.
-         */
+     * A multi-search child that targets local and remote indices with minimize_roundtrips runs the local part as its own search, which
+     * inherits the multi-search buffering. That local search hands its reduced aggregations charge to its response, which is merged with
+     * the remote one and never reaches the multi-search. The charge must still be released once the multi-search response is.
+     */
     public void testMultiSearchMinimizeRoundtripsReleasesTheLocalAggregationsCharge() throws Exception {
         Map<String, Object> testClusterInfo = setupTwoClusters();
         String localIndex = (String) testClusterInfo.get("local.index");

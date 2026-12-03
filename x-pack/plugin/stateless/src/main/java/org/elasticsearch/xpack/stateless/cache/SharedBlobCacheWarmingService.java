@@ -400,15 +400,12 @@ public class SharedBlobCacheWarmingService {
         Setting.Property.Dynamic
     );
 
-    /// Whether the fetches of the offline warming of a search shard recovery are ordered, within a priority, by the offset of their region
-    /// in their blob in a runner that the byte range warming tasks share, so that the early regions of every blob go before the later
-    /// regions of the others. When disabled, fetches run in the order they were submitted, and at most
-    /// [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING] fetches of a blob wait in the central runner at a time. When enabled that limit is
-    /// not applied, as the order of the fetches already keeps a blob from delaying the early regions of the others. Applies to the
-    /// fetches submitted after a change of the setting; queued fetches are not reordered, and they do not share the concurrency limit of
-    /// the fetches of the other mode.
-    public static final Setting<Boolean> ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING = Setting.boolSetting(
-        "stateless.blob_cache_warming.order_tasks_by_blob_offset",
+    /// Whether the offline warming of a search shard recovery warms the early regions of every blob before the later regions of the
+    /// others, instead of warming the blobs one after the other, so that a recovery that times out has the start of every blob in the
+    /// cache. While enabled, the limits of the warming that apply to a single blob, like
+    /// [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING], may not apply. Applies to the tasks created after a change of the setting.
+    public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING = Setting.boolSetting(
+        SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".early_regions_first.enabled",
         false,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
@@ -472,7 +469,7 @@ public class SharedBlobCacheWarmingService {
     private final long prewarmingRangeMinimizationStep;
     private volatile boolean prefetchCommitsForSearchShardRecovery;
     private volatile boolean searchOfflineWarmingEnabled;
-    private volatile boolean orderWarmingTasksByBlobOffsetEnabled;
+    private volatile boolean searchOfflineWarmingEarlyRegionsFirstEnabled;
     private volatile boolean prewarmIndexShardForIdLookupsEnabled;
     private volatile long maxUploadPrewarmSize;
     private volatile int warmByteRangePerFileConcurrency;
@@ -612,8 +609,8 @@ public class SharedBlobCacheWarmingService {
             this.searchOfflineWarmingEnabled = value;
         });
         clusterSettings.initializeAndWatch(
-            ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING,
-            value -> this.orderWarmingTasksByBlobOffsetEnabled = value
+            SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING,
+            value -> this.searchOfflineWarmingEarlyRegionsFirstEnabled = value
         );
         clusterSettings.initializeAndWatch(UPLOAD_PREWARM_MAX_SIZE_SETTING, value -> this.maxUploadPrewarmSize = value.getBytes());
         clusterSettings.initializeAndWatch(
@@ -2163,7 +2160,7 @@ public class SharedBlobCacheWarmingService {
             private final ActionListener<Void> listener;
             private final Map<String, Object> bccSizeAttributes;
             // pinned when the task is created, so that the task releases its slot and orders its fetches consistently
-            private final boolean orderFetchesByBlobOffset = orderWarmingTasksByBlobOffsetEnabled;
+            private final boolean earlyRegionsFirst = searchOfflineWarmingEarlyRegionsFirstEnabled;
 
             WarmBlobByteRangeTask(
                 Type type,
@@ -2195,7 +2192,7 @@ public class SharedBlobCacheWarmingService {
                 // runner, and not until the whole range is warmed, as the runner bounds how many regions are fetched at a time.
                 // Otherwise, the blobs of newer recoveries would wait for a slot behind the blobs that are being warmed, and their
                 // early regions would never reach the ordered runner.
-                final var byteRangeWarmedListener = orderFetchesByBlobOffset
+                final var byteRangeWarmedListener = earlyRegionsFirst
                     ? metricsListener
                     : ActionListener.releaseAfter(metricsListener, releasable);
                 try {
@@ -2218,7 +2215,7 @@ public class SharedBlobCacheWarmingService {
                     }));
                 } finally {
                     // Otherwise, the slot is released by byteRangeWarmedListener, when the byte range is warmed
-                    if (orderFetchesByBlobOffset) {
+                    if (earlyRegionsFirst) {
                         releasable.close();
                     }
                 }
@@ -2227,7 +2224,7 @@ public class SharedBlobCacheWarmingService {
             private void fetchRange(FileCacheKey cacheKey, CacheBlobReader cacheBlobReader, ActionListener<Void> l) {
                 final Executor fillExecutor;
                 final StatelessSharedBlobCacheService.RegionFetchScheduler regionScheduler;
-                if (orderFetchesByBlobOffset) {
+                if (earlyRegionsFirst) {
                     // The work of each region, which allocates the region in the cache and fetches it, waits in the ordered runner, so
                     // the early regions of every file go before the later regions of the others. The runner also bounds how many regions
                     // are allocated at a time, as an allocated region cannot be evicted until it is fetched: no per-file limit is needed.

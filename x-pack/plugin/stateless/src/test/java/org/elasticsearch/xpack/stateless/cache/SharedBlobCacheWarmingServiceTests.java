@@ -1018,16 +1018,19 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         // submitted the first page of its file to the central queue. readBlob() awaits this latch before returning
         // so that B's first task is guaranteed to be in the central queue before A's first read completes.
         final CountDownLatch outerTasksDone = new CountDownLatch(2);
-        // Both with and without ordering the fetches by the offset of their region the files must interleave: with the per-file runner
-        // when not ordered, and with the order of the offsets when ordered
-        final boolean orderByBlobOffset = randomBoolean();
+        // Both with and without warming the early regions first the files must interleave: with the per-file runner when disabled,
+        // and with the order of the offsets of the regions when enabled
+        final boolean earlyRegionsFirst = randomBoolean();
 
         try (var fakeNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
             @Override
             protected Settings nodeSettings() {
                 return Settings.builder()
                     .put(super.nodeSettings())
-                    .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), orderByBlobOffset)
+                    .put(
+                        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(),
+                        earlyRegionsFirst
+                    )
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(8))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(rangeSizeInBytes))
@@ -1159,7 +1162,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * When the fetches are not ordered by blob offset, the task that warms the byte range of a blob holds its slot in the warming task
+     * When the early regions are not warmed first, the task that warms the byte range of a blob holds its slot in the warming task
      * runner until the whole range is warmed.
      */
     public void testWarmByteRangeTaskHoldsItsSlotUntilBlobIsWarmed() throws Exception {
@@ -1167,19 +1170,19 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * When the fetches are ordered by blob offset, the task that warms the byte range of a blob releases its slot as soon as the fetches
-     * are submitted to the ordered runner, so that the blobs of newer recoveries do not wait for a slot behind the blobs that are being
+     * When the early regions are warmed first, the task that warms the byte range of a blob releases its slot as soon as its regions are
+     * submitted to the ordered runner, so that the blobs of newer recoveries do not wait for a slot behind the blobs that are being
      * warmed, and their early regions are fetched first.
      */
-    public void testWarmByteRangeTaskReleasesItsSlotWhenFetchesAreSubmittedIfOrderedByBlobOffset() throws Exception {
+    public void testWarmByteRangeTaskReleasesItsSlotWhenRegionsAreSubmittedIfWarmingEarlyRegionsFirst() throws Exception {
         runWarmByteRangeTaskWithBlockedReads(true);
     }
 
     /**
      * Runs the task that warms a blob while the reads of the blob are blocked, and checks that the task has released its slot only if the
-     * fetches are ordered by blob offset. The slot must be released in any case once the warming is done.
+     * early regions are warmed first. The slot must be released in any case once the warming is done.
      */
-    private void runWarmByteRangeTaskWithBlockedReads(boolean orderByBlobOffset) throws Exception {
+    private void runWarmByteRangeTaskWithBlockedReads(boolean earlyRegionsFirst) throws Exception {
         final long primaryTerm = randomLongBetween(10, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
         final long generation = 1L;
@@ -1193,7 +1196,10 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             protected Settings nodeSettings() {
                 return Settings.builder()
                     .put(super.nodeSettings())
-                    .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), orderByBlobOffset)
+                    .put(
+                        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(),
+                        earlyRegionsFirst
+                    )
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(8))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
@@ -1275,11 +1281,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             assertThat("the warming is not done while the reads are blocked", warmFuture.isDone(), is(false));
             assertThat(
-                orderByBlobOffset
+                earlyRegionsFirst
                     ? "the slot must be released once the fetches are submitted"
                     : "the slot must be held until the whole range is warmed",
                 slotReleased.getCount() == 0,
-                equalTo(orderByBlobOffset)
+                equalTo(earlyRegionsFirst)
             );
 
             readsMayProceed.countDown();
@@ -1290,11 +1296,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * An allocated cache region cannot be evicted until it is fetched. When the fetches are ordered by blob offset, the work of the
+     * An allocated cache region cannot be evicted until it is fetched. When the early regions are warmed first, the work of the
      * regions waits in the ordered runner before the regions are allocated, so a blob with more regions than the cache has is warmed
      * without failing with "no free region found": the regions that are done are evicted to make room for the next ones.
      */
-    public void testOrderedWarmingOfBlobWithMoreRegionsThanTheCacheHas() throws Exception {
+    public void testWarmingEarlyRegionsFirstOfBlobWithMoreRegionsThanTheCacheHas() throws Exception {
         final long primaryTerm = randomLongBetween(10, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
         final int cacheRegions = 4;
@@ -1306,7 +1312,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             protected Settings nodeSettings() {
                 return Settings.builder()
                     .put(super.nodeSettings())
-                    .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), true)
+                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), true)
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(cacheRegions * regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))

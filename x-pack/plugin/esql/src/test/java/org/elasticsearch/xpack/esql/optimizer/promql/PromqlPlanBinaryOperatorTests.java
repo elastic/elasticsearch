@@ -588,7 +588,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
      * A filter comparison with {@code group_left} or {@code group_right} compares its operands' values above the check that
      * fails a match leaving two series with one label set, as Prometheus matches before it compares. The result's value is
      * named like an operand's, so it is defined above the check too: below it, it would hide that operand's value from
-     * the comparison.
+     * the comparison. Without the label container functions the match plans without the check, as before them.
      */
     public void testVectorMatchComparisonFilterWithGroupModifierComparesAboveTheUniqueSeriesCheck() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
@@ -605,7 +605,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 .filter(f -> f.condition().anyMatch(GreaterThan.class::isInstance))
                 .findFirst()
                 .orElseThrow();
-            assertThat(query, comparison.collect(DistinctBy.class), hasSize(1));
+            assertThat(query, comparison.collect(DistinctBy.class), hasSize(containerFunctions() ? 1 : 0));
         }
     }
 

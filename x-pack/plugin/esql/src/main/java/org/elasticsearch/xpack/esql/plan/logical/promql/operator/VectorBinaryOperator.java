@@ -745,10 +745,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         List<Alias> definitions = new ArrayList<>(List.of(valueAlias, stepAlias));
         List<Alias> nullFills = defined(output);
         LogicalPlan plan = join;
-        if (match.grouping() != Joining.NONE) {
+        if (match.grouping() != Joining.NONE && context.enableTsMetaFunctions()) {
             // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels over
             // the many side's can leave two many side series with the same labels. The check reads the labels below the
             // result's value: that value is named like an operand's, which a filter comparison above the check still reads.
+            // Without the label container functions the match plans as before them and keeps both series.
             if (nullFills.isEmpty() == false) {
                 plan = new Eval(cmd.source(), plan, nullFills);
             }

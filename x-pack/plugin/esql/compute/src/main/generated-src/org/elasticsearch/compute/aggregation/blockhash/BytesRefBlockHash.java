@@ -204,8 +204,7 @@ final class BytesRefBlockHash extends PartitionedBlockHash {
         }
         for (int i = 1; i < positions; i++) {
             BytesRef v = vector.getBytesRef(i, scratch);
-            if (v.length != prev.length
-                || Arrays.equals(v.bytes, v.offset, v.offset + v.length, prev.bytes, prev.offset, prev.offset + prev.length) == false) {
+            if (sameBytes(v, prev) == false) {
                 runs.appendRunEnd(i);
                 final int completedRuns = runs.runCount();
                 // The run that starts at i is open, so even if every remaining row extends it the page ends with at least one
@@ -238,6 +237,10 @@ final class BytesRefBlockHash extends PartitionedBlockHash {
         } finally {
             runs.release();
         }
+    }
+
+    private static boolean sameBytes(BytesRef a, BytesRef b) {
+        return a.length == b.length && Arrays.equals(a.bytes, a.offset, a.offset + a.length, b.bytes, b.offset, b.offset + b.length);
     }
 
     /**

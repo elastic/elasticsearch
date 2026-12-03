@@ -264,7 +264,7 @@ $endif$
         for (int i = 1; i < positions; i++) {
 $if(BytesRef)$
             BytesRef v = vector.getBytesRef(i, scratch);
-            if (v.length != prev.length || Arrays.equals(v.bytes, v.offset, v.offset + v.length, prev.bytes, prev.offset, prev.offset + prev.length) == false) {
+            if (sameBytes(v, prev) == false) {
 $else$
             $type$ v = vector.get$Type$(i);
             if (v != prev) {
@@ -311,6 +311,12 @@ $endif$
         }
     }
 
+$if(BytesRef)$
+    private static boolean sameBytes(BytesRef a, BytesRef b) {
+        return a.length == b.length && Arrays.equals(a.bytes, a.offset, a.offset + a.length, b.bytes, b.offset, b.offset + b.length);
+    }
+
+$endif$
     /**
      * How many rows the search for runs looked at, over all pages. Only for tests.
      */

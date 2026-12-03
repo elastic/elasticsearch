@@ -362,6 +362,7 @@ public final class QuerySettings {
     @Param(
         name = "param_any_value",
         type = { "keyword" },
+        since = "9.7+",
         description = "The value of a query parameter that stands for \"Any\", meaning that the parameter matches everything. "
             + "It is only interpreted in the query: a parameter used as the value of a setting is always used as a plain value. "
             + "A condition of a `WHERE` with such a parameter, like `emp_no == ?x`, "

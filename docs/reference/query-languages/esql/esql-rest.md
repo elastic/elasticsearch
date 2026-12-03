@@ -658,6 +658,58 @@ POST /_query?format=txt
 1. `??field` is an identifier parameter (field name), `?value` is a value parameter (filter value)
 2. Both parameter types can be named and provided together
 
+### Parameters that match everything [esql-rest-any-params]
+
+```{applies_to}
+stack: ga 9.7+
+serverless: ga
+```
+
+A client that builds a query from a form can send one query for every state of the form, without adding or removing conditions. A parameter that holds the reserved value `"__ANY__"` stands for "no filter on this", so the conditions that use it match everything. A different reserved value can be set with the [`param_any_value`](directives/set.md#esql-param_any_value) setting, in the request body (`settings.param_any_value`) or with `SET`.
+
+A parameter is "Any" if it is a string with the reserved value, or a list with only that string. A list with more values is a normal value. A parameter declared as a pattern is a normal value too, and so is a literal of the reserved value written in the query.
+
+#### Supported conditions
+
+In the condition of a `WHERE`, alone or combined with `AND` and `OR`, these conditions are evaluated as `true` when the parameter is "Any", including for documents where the field is missing:
+
+| Condition | Example |
+| --- | --- |
+| Equality | `emp_no == ?id` |
+| `IN` | `languages IN (?lang, 5)` |
+| `MV_CONTAINS` and `MV_INTERSECTS` | `MV_CONTAINS(job_positions, ?job)` |
+| `IS NULL` of the parameter | `?id IS NULL` |
+
+The unnamed grouping key of a `STATS` or `INLINE STATS` that is an "Any" parameter is dropped, as long as the command keeps an aggregate or another key.
+
+##### Example
+
+```console
+POST /_query?format=txt
+{
+  "query": """
+    FROM employees
+    | WHERE emp_no == ?id AND languages == ?lang <1>
+    | STATS count = COUNT(*) BY ??group <2>
+  """,
+  "params": [{"id": "__ANY__"}, {"lang": 3}, {"group": "__ANY__"}]
+}
+```
+% TEST[skip:no employees index]
+
+1. `emp_no == ?id` is `true`, so the query only filters by `languages`
+2. The `BY` key is dropped, so `count` is the number of rows that pass the filter
+
+#### Where it is an error
+
+Everywhere else, an "Any" parameter is an error that says where it can't be used. For example:
+
+- Any other place than the filter of a `WHERE`, like an `EVAL`, the filter of an aggregate, a function argument, or other comparisons like `>`.
+- Under a `NOT` or a `!=`, as the condition would match nothing instead of everything.
+- A named grouping key, the condition of a `LOOKUP JOIN` or of a `JOIN` with a subquery, the patterns of a `LIKE`, `PROMQL` queries, and other places that need a plain name or constant.
+
+A parameter used as the value of a `SET` is never "Any": it is used as a plain value.
+
 ## Run an async {{esql}} query [esql-rest-async-query]
 
 The [{{esql}} async query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-async-query) lets you asynchronously execute a query request, monitor its progress, and retrieve results when they become available.

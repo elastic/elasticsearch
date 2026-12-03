@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.View;
@@ -338,6 +339,13 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 var event = appender.getLastEventAndReset();
                 assertNull(getMessageField(event, EsqlLogProducer.VIEW_SETTINGS_FIELD));
                 assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), emptyArray());
+            }
+
+            // a query rejected after its views resolved still logs them: exemplars do not support views
+            if (Build.current().isSnapshot()) {
+                expectThrows(VerificationException.class, () -> run("SET exemplars={\"limit\": 10}; FROM plain_view | LIMIT 100"));
+                var event = appender.getLastEventAndReset();
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), arrayContaining("plain_view"));
             }
         } finally {
             client().execute(

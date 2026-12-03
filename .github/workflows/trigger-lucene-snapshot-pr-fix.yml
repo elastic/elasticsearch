@@ -1,0 +1,235 @@
+# One agentic pass after umbrella PR CI is red on a lucene_snapshot_* bot PR.
+# Does not fire per failing part. Must live on the default branch (`main`) so
+# GitHub delivers `status` events. Starts lucene-snapshot-pr-ci-fix (same-branch Lucene
+# repair), not generic fix-pr.
+name: Trigger lucene snapshot PR CI fix
+
+on:
+  status:
+
+# contents: read is the workflow default. pull-requests: write is only on the
+# trigger job, which is the one that comments. The match job lists pull
+# requests, so it needs pull-requests: read. A job permissions block replaces
+# the workflow permissions for that job.
+permissions:
+  contents: read
+
+jobs:
+  match:
+    name: Find lucene snapshot bot PR
+    permissions:
+      contents: read
+      pull-requests: read
+    # elasticsearch-ci is only a context name. The Buildkite GitHub app publishes
+    # the real umbrella status. The branch check is a prefilter: it skips a red
+    # build whose tip is not on a lucene_snapshot* branch. A failure on
+    # lucene_snapshot_11 itself, or on a manual PR from such a branch, still
+    # starts a runner. This step looks up the PR and keeps only an
+    # elasticsearchmachine work-branch PR.
+    if: |
+      github.repository == 'elastic/elasticsearch' &&
+      github.event.context == 'elasticsearch-ci' &&
+      github.event.state == 'failure' &&
+      github.event.sender.login == 'infra-vault-gh-plugin-prod[bot]' &&
+      github.event.branches != null &&
+      contains(join(github.event.branches.*.name, ','), 'lucene_snapshot')
+    concurrency:
+      group: lucene-snapshot-pr-fix-${{ github.event.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    outputs:
+      matched: ${{ steps.match.outputs.matched }}
+      number: ${{ steps.match.outputs.number }}
+      url: ${{ steps.match.outputs.url }}
+      title: ${{ steps.match.outputs.title }}
+      base: ${{ steps.match.outputs.base }}
+    steps:
+      - name: Find matching lucene_snapshot bot PR
+        id: match
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sha = context.payload.sha;
+            const pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: sha,
+            });
+
+            const headOk = (ref) =>
+              typeof ref === 'string' &&
+              (/^lucene_snapshot[\w.-]*-merge-/.test(ref) || /^lucene_snapshot[\w.-]*-snapshot-/.test(ref));
+
+            const pr = pulls.find((item) =>
+              item.state === 'open' &&
+              item.head?.sha === sha &&
+              item.user?.login === 'elasticsearchmachine' &&
+              item.base?.ref?.startsWith('lucene_snapshot') &&
+              item.head?.ref &&
+              headOk(item.head.ref) &&
+              item.head?.repo?.full_name === 'elastic/elasticsearch'
+            );
+
+            if (!pr) {
+              core.info(`No open elasticsearchmachine lucene_snapshot work-branch PR whose head is ${sha}; skipping`);
+              core.setOutput('matched', 'false');
+              return;
+            }
+
+            core.info(`Matched PR #${pr.number} (${pr.head.ref} → ${pr.base.ref})`);
+            core.setOutput('matched', 'true');
+            core.setOutput('number', String(pr.number));
+            core.setOutput('url', pr.html_url);
+            core.setOutput('title', pr.title);
+            core.setOutput('base', pr.base.ref);
+
+  trigger:
+    name: Trigger Buildkite lucene snapshot PR fix
+    needs: match
+    if: needs.match.outputs.matched == 'true'
+    # The PR number is only known after the lookup above. Queue the check, the
+    # Buildkite dispatch, and the marker comment on that number so a second
+    # revision cannot pass the check before the first revision has marked the PR.
+    # queue: max is a documented concurrency value and keeps up to 100 waiting
+    # revisions. It is valid only with cancel-in-progress false or omitted.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency
+    # The default queue keeps one pending job, so a stale revision can replace
+    # the pending repair for the current head and then skip. Once 100 are
+    # waiting, GitHub cancels a new arrival before the recheck, so that failure
+    # can still be dropped.
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: lucene-snapshot-pr-fix-pr-${{ needs.match.outputs.number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check if a fix was already triggered
+        id: check-processed
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            const marker = '<!-- lucene-snapshot-pr-ci-fix-triggered -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: number,
+            });
+            const alreadyTriggered = comments.some(
+              (comment) =>
+                comment.user?.login === 'github-actions[bot]' &&
+                typeof comment.body === 'string' &&
+                comment.body.includes(marker)
+            );
+            if (alreadyTriggered) {
+              core.info(`PR #${number} already has the lucene-snapshot-pr-ci-fix marker; skipping`);
+            }
+            core.setOutput('alreadyProcessed', alreadyTriggered);
+        env:
+          PR_NUMBER: ${{ needs.match.outputs.number }}
+
+      # A rerun of this failed job reuses the match outputs. Load the PR again
+      # and keep going only when it is still open at the failed SHA, so a newer
+      # revision is not repaired and does not get the marker comment.
+      - name: Recheck the PR head before dispatch
+        id: recheck
+        if: steps.check-processed.outputs.alreadyProcessed != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            const sha = process.env.FAILED_SHA;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: number,
+            });
+            const current = pr.state === 'open' && pr.head?.sha === sha;
+            if (!current) {
+              core.info(`PR #${number} is ${pr.state} at ${pr.head?.sha}, not open at ${sha}; skipping`);
+            }
+            core.setOutput('current', current ? 'true' : 'false');
+        env:
+          PR_NUMBER: ${{ needs.match.outputs.number }}
+          FAILED_SHA: ${{ github.event.sha }}
+
+      # Create is idempotent on the failed SHA. The marker comment is a later
+      # step, so a rerun after a failed comment finds the build and does not
+      # start a second one. Listing builds needs read_builds on this token.
+      - name: Trigger Buildkite pipeline
+        if: steps.check-processed.outputs.alreadyProcessed != 'true' && steps.recheck.outputs.current == 'true'
+        env:
+          BUILDKITE_API_TOKEN: ${{ secrets.BUILDKITE_API_TOKEN }}
+          FAILED_SHA: ${{ github.event.sha }}
+          PR_URL: ${{ needs.match.outputs.url }}
+          PR_TITLE: ${{ needs.match.outputs.title }}
+          PR_NUMBER: ${{ needs.match.outputs.number }}
+          PR_BASE: ${{ needs.match.outputs.base }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$FAILED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing to dispatch without a full commit SHA" >&2
+            exit 1
+          fi
+
+          EXISTING=$(curl --fail --silent --show-error \
+            --get \
+            --url "https://api.buildkite.com/v2/organizations/elastic/pipelines/elasticsearch-agentic-workflow/builds" \
+            --header "Authorization: Bearer ${BUILDKITE_API_TOKEN}" \
+            --data-urlencode "meta_data[lucene-snapshot-pr-fix]=${FAILED_SHA}" \
+            --data-urlencode "per_page=1")
+
+          if [ "$(jq 'length' <<<"$EXISTING")" -gt 0 ]; then
+            echo "Buildkite already has a lucene-snapshot-pr-ci-fix build for ${FAILED_SHA}"
+            exit 0
+          fi
+
+          BODY=$(jq -n \
+            --arg url "$PR_URL" \
+            --arg title "$PR_TITLE" \
+            --arg num "$PR_NUMBER" \
+            --arg base "$PR_BASE" \
+            --arg sha "$FAILED_SHA" \
+            '{
+              branch:  "main",
+              commit:  "HEAD",
+              message: ("lucene snapshot PR CI fix for #" + $num + ": " + $title),
+              env: {
+                PR_URL: $url,
+                WORKFLOW: "lucene-snapshot-pr-ci-fix",
+                TARGET_BRANCH: $base
+              },
+              meta_data: {
+                "lucene-snapshot-pr-fix": $sha
+              }
+            }')
+
+          curl --fail --silent --show-error \
+            --request POST \
+            --url "https://api.buildkite.com/v2/organizations/elastic/pipelines/elasticsearch-agentic-workflow/builds" \
+            --header "Authorization: Bearer ${BUILDKITE_API_TOKEN}" \
+            --header "Content-Type: application/json" \
+            --data "$BODY"
+
+      # The marker is one per pull request, not per SHA. A Buildkite build that
+      # was accepted and then failed or aborted is not dispatched again, including
+      # after a later push to this pull request.
+      - name: Mark PR as processed
+        if: steps.check-processed.outputs.alreadyProcessed != 'true' && steps.recheck.outputs.current == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: number,
+              body: 'Lucene snapshot PR CI fix has been queued.\n<!-- lucene-snapshot-pr-ci-fix-triggered -->',
+            });
+            core.info(`Marked PR #${number} with the lucene-snapshot-pr-ci-fix marker`);
+        env:
+          PR_NUMBER: ${{ needs.match.outputs.number }}

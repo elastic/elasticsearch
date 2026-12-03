@@ -79,7 +79,7 @@ final class BatchModeRouter implements Releasable {
     /**
      * Global partition id for each row. Initialized to {@code -1} (unclaimed / discard).
      * {@link #buildGrouping} overwrites entries for successfully routed rows with their real partition
-     * ids; any remaining {@code -1} entries identify orphan rows that go to the discard partition.
+     * ids; any remaining {@code -1} entries identify rows without an item, which go to the discard partition.
      */
     private final int[] partitionIds;
 
@@ -451,9 +451,10 @@ final class BatchModeRouter implements Releasable {
      * {@code requestsByShard}. Must be called exactly once; {@link #shardBatches()} scatters the
      * source data to match the grouping produced here.
      *
-     * <p>Rows with no corresponding item (orphans from
-     * {@link org.elasticsearch.escf.EscfBatchBuilder#abortRow} or items dropped during routing) are
-     * left with {@code partitionIds == -1}; the scatter step remaps them to the discard partition.
+     * <p>Rows with no corresponding item, because the row was aborted by
+     * {@link org.elasticsearch.escf.EscfBatchBuilder#abortRow} or because the item was dropped before it was routed (a closed
+     * index, a validation failure), are left with {@code partitionIds == -1}; the scatter step remaps them to a discard
+     * partition that is released and never mapped to a shard.
      */
     Map<ShardId, List<BulkItemRequest>> buildGrouping(
         Map<ShardId, List<BulkItemRequest>> requestsByShard,
@@ -491,13 +492,18 @@ final class BatchModeRouter implements Releasable {
         IndexTarget target = targets[0];
         int n = source.docCount();
 
-        // Collect claimed rows to handle orphans (aborted rows or items dropped before route()).
-        int[] claimedRows = new int[routedCount];
+        // When no item was dropped, every row is claimed and the claimed row i is row i, so no row mapping is needed: passing null
+        // keeps the dense routing path, which avoids building the mapping here and its inverse in the tsid calculation.
+        // Otherwise collect the claimed rows: those of items that were dropped before route() have no item.
+        boolean dense = routedCount == n;
+        int[] claimedRows = dense ? null : new int[routedCount];
         IndexRequest[] requests = new IndexRequest[routedCount];
         int k = 0;
         for (int row = 0; row < n; row++) {
             if (items[row] != null) {
-                claimedRows[k] = row;
+                if (dense == false) {
+                    claimedRows[k] = row;
+                }
                 requests[k] = (IndexRequest) items[row].request();
                 k++;
             }
@@ -507,7 +513,7 @@ final class BatchModeRouter implements Releasable {
         int[] shards = target.routing().indexShard(requests, source, claimedRows);
         target.routing().postProcess(requests);
         for (int i = 0; i < k; i++) {
-            int row = claimedRows[i];
+            int row = dense ? i : claimedRows[i];
             int shardId = shards[i];
             partitionIds[row] = shardId; // partitionBase is 0 for target 0
             requestsByShard.computeIfAbsent(new ShardId(target.index(), shardId), ignored -> new ArrayList<>()).add(items[row]);
@@ -635,7 +641,8 @@ final class BatchModeRouter implements Releasable {
                 int globalPartition = partitionIds[row];
                 EscfBatch part = parts[globalPartition];
                 if (part == null) {
-                    // Discard partition (released above) or a zero-row real partition — skip.
+                    // Only the discard partition, released above, has no batch: it holds the rows without an item.
+                    assert globalPartition == discardPartition : "null partition " + globalPartition + " for row " + row;
                     continue;
                 }
 

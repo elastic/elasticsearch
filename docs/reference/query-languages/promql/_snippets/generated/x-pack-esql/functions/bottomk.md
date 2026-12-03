@@ -28,5 +28,7 @@ bottomk(3, http_requests_total)
 :::{note}
 **Differences from {{prom}}**
 
-`without(...)`, such as `bottomk without (instance) (1, x)`, isn't supported yet. A `k` above the result set size limit of time series queries (`esql.query.timeseries_result_truncation_max_size`, 10,000,000 by default) keeps every series and emits a warning, even where more than `k` series match. A large `k` within that limit can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k` for every step and group, not to the number of matching series), whereas {{prom}} has no equivalent limit.
+`without(...)`, such as `bottomk without (instance) (1, x)`, isn't supported yet. A large `k` can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k` for every step and group, not to the number of matching series), whereas {{prom}} has no equivalent limit.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A `k` above the result set size limit of time series queries (`esql.query.timeseries_result_truncation_max_size`, 10,000,000 by default) keeps every series and emits a warning, even where more than `k` series match.
 :::

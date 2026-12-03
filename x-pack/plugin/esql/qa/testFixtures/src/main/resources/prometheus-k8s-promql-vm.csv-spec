@@ -1953,6 +1953,30 @@ result:double | cluster:keyword | pod:keyword
 13.282753     | staging         | two
 ;
 
+// A one-to-one on(...) over raw operands pairs with a by aggregate under default matching on its label columns. Without
+// prod, whose series hold region as two values here and are two series each in Prometheus, the rows are Prometheus' own.
+one_to_one_on_match_of_raw_operands_plus_aggregate
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((last_over_time(network.eth0.tx{cluster!="prod"}[5m]) / on (cluster, pod, region) last_over_time(network.eth0.rx{cluster!="prod"}[5m])) + sum by (cluster, pod, region) (last_over_time(network.cost{cluster!="prod"}[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster, pod, region
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword | region:keyword
+6.493582      | qa              | one         | null
+7.44518       | qa              | three       | null
+13.339516     | qa              | two         | null
+10.075549     | staging         | one         | us
+9.779639      | staging         | three       | us
+13.282753     | staging         | two         | us
+;
+
 // A filter comparison with group_left between aggregates keeps the many side's series that pass, with their values. The
 // rows are Prometheus' own: every aggregate is a max, which the two values of region in prod do not change.
 filter_comparison_group_left_between_aggregates

@@ -62,13 +62,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
 
 /**
  * Abstract base for compatibility tests that verify the columnar batch-mapping path produces the
@@ -403,7 +403,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     for (int i = 0; i < leafIndexes.length; i++) {
                         groupColumns[i] = escfBatch.column(leafIndexes[i]);
                     }
-                    group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativeKeys());
+                    group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativePaths());
                 }
 
                 for (MetadataFieldMapper m : metadataMappers) {
@@ -512,7 +512,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         Set<String> floatElementPaths
     ) throws IOException {
-        try (EscfEncoder escfEncoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE, encoder.allowSimd, floatElementPaths)) {
+        // The coordinating node keeps the elements at float element paths in 4-byte children once every node supports them,
+        // and in 8-byte children before; the shard must index the same either way.
+        try (
+            EscfEncoder escfEncoder = new EscfEncoder(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                encoder.allowSimd,
+                floatElementPaths,
+                randomBoolean()
+            )
+        ) {
             // a leaf that the other shard adds first is filled with absent rows per document, one it adds last is backfilled
             final boolean otherShardFirst = randomBoolean();
             if (otherShardFirst) {
@@ -671,7 +680,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 causes.add("metadata mapper [" + m.typeName() + "] does not support columnar parse");
             }
         }
-        final Map<FieldMapper, Set<String>> groupKeys = new LinkedHashMap<>();
+        final Map<FieldMapper, Set<SubFieldPath>> groupPaths = new LinkedHashMap<>();
         for (int c = 0; c < schema.leafCount(); c++) {
             // resolveMappers does not look at a column without values, so it is not a cause.
             if (batch.column(c).hasPresentDoc() == false) {
@@ -685,12 +694,10 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 }
             } else if (mapper == null) {
                 if (ColumnGroupResolver.findColumnGroup(path, mappingLookup) instanceof ColumnGroupResolver.ColumnGroupLookup.Owned owned) {
-                    groupKeys.computeIfAbsent(owned.mapper(), m -> new TreeSet<>()).add(owned.relativeKey());
-                    if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT
-                        && ColumnGroupResolver.isDirectlyInOwnerObject(schema, c, path, owned.ownerPath()) == false) {
-                        causes.add(
-                            "leaf [" + path + "] is not directly in an object at the group mapper's path [" + owned.ownerPath() + "]"
-                        );
+                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, c, path.length(), owned.ownerPath());
+                    groupPaths.computeIfAbsent(owned.mapper(), m -> new HashSet<>()).add(groupLeaf.relativePath());
+                    if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT && groupLeaf.ownerObject() < 0) {
+                        causes.add("leaf [" + path + "] is not in an object at the group mapper's path [" + owned.ownerPath() + "]");
                     }
                 } else {
                     causes.add("leaf [" + path + "] has no mapper");
@@ -699,15 +706,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 causes.add("leaf [" + path + "] resolves to a non-field mapper");
             }
         }
-        groupKeys.forEach((mapper, keys) -> {
-            if (mapper.supportsColumnarParse(indexSettings, keys) == false) {
+        groupPaths.forEach((mapper, paths) -> {
+            if (mapper.supportsColumnarParse(indexSettings, paths) == false) {
                 causes.add(
                     "field ["
                         + mapper.fullPath()
                         + "] has mapper ["
                         + mapper.typeName()
-                        + "] that does not support columnar parse of keys "
-                        + keys
+                        + "] that does not support columnar parse of paths "
+                // sorted only so that the message is stable
+                        + paths.stream().map(SubFieldPath::toString).sorted().toList()
                 );
             }
         });

@@ -895,7 +895,6 @@ public class DatafeedJobTests extends ESTestCase {
             + "reached its row limit of "
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
             + " rows. The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
-            + "The rows beyond the limit are not retried. "
             + "To avoid this in later windows, recreate the datafeed with a different query. "
             + "Add a WHERE filter to reduce the rows per chunk. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "

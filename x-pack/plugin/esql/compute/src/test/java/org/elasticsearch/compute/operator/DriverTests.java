@@ -1549,10 +1549,17 @@ public class DriverTests extends ESTestCase {
             new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
         );
         ThreadPool threadPool = threadPool();
+        CountDownLatch firstRunReturned = new CountDownLatch(1);
         DriverExecutor rejectingWakeups = new DriverExecutor() {
             @Override
             public void execute(Runnable task) {
-                threadPool.executor("esql").execute(task);
+                threadPool.executor("esql").execute(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        firstRunReturned.countDown();
+                    }
+                });
             }
 
             @Override
@@ -1563,7 +1570,8 @@ public class DriverTests extends ESTestCase {
         try {
             PlainActionFuture<Void> future = new PlainActionFuture<>();
             Driver.start(threadPool.getThreadContext(), rejectingWakeups, driver, between(1, 1000), future);
-            assertBusy(() -> assertThat(driver.status().status(), equalTo(DriverStatus.Status.ASYNC)));
+            safeAwait(firstRunReturned);
+            assertThat(driver.status().status(), equalTo(DriverStatus.Status.ASYNC));
             blocked.onResponse(null);
             EsRejectedExecutionException failure = expectThrows(
                 EsRejectedExecutionException.class,

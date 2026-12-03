@@ -4580,7 +4580,7 @@ public class EsqlCapabilities {
         /**
          * Support for the FILLNULL command that replaces null values with defaults or with user-specified value.
          */
-        FILLNULL(Build.current().isSnapshot()),
+        FILLNULL,
 
         /**
          * {@code FILLNULL} under {@code unmapped_fields="LOAD_ALL"}, where {@code ON *} leaves {@code _unmapped_fields} alone, and filled
@@ -4599,6 +4599,13 @@ public class EsqlCapabilities {
          * See <a href="https://github.com/elastic/elasticsearch/issues/163730">#163730</a>.
          */
         FILLNULL_INLINE_STATS_PASS_THROUGH(FILLNULL.isEnabled()),
+
+        /**
+         * {@code FILLNULL} fills an {@code unsigned_long} column with a whole-number value such as {@code 7}, where it used to leave
+         * the column unchanged and warn that the value could not be applied; a negative value is still refused.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/162987">#162987</a>.
+         */
+        FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG(FILLNULL.isEnabled()),
 
         /**
          * {@code FILLNULL ... ON *} leaves alone every column whose name starts with an underscore, such as {@code _index} or

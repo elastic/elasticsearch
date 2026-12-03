@@ -125,7 +125,10 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                 document.add(
                     new Field("long_dense", BytesRef.deepCopyOf(NumericBinaryPayload.encode(new long[] { randomLong() }, 1, builder)), type)
                 );
-                if (rarely() == false) {
+                // A fixed population, not a random one: a column whose last block holds two values can compress that block differently
+                // from the full ones, and then the block offsets are not a fixed stride and a navigation table is written. The columns
+                // here hold 4000 and 7200 values, whose last blocks hold 32, and so write none.
+                if (doc % 10 != 0) {
                     final long[] values = { randomLong(), randomLong() };
                     document.add(new Field("long_sparse", BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, 2, builder)), type));
                 }

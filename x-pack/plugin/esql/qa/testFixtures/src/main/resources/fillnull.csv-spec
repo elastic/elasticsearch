@@ -557,16 +557,20 @@ emp_no:integer | _index:keyword | gender:keyword
 fillNullOnMVField
 required_capability: fillnull
 
+// tag::onColumnForDocs[]
 FROM employees
 | WHERE emp_no IN (10001, 10003)
 | FILLNULL "None" ON job_positions
 | KEEP emp_no, job_positions
 | SORT emp_no
+// end::onColumnForDocs[]
 ;
 
+// tag::onColumnForDocs-result[]
 emp_no:integer | job_positions:keyword
 10001          | [Accountant, Senior Python Developer]
 10003          | None
+// end::onColumnForDocs-result[]
 ;
 
 fillNullAllFieldsModePreservesMV
@@ -772,13 +776,17 @@ first
 fillNullAllFieldsMixedTypeDefaults
 required_capability: fillnull
 
+// tag::defaultAllForDocs[]
 ROW i = null, l = null, d = null, k = null, b = null
 | EVAL i = i::integer, l = l::long, d = d::double, k = k::keyword, b = b::boolean
 | FILLNULL DEFAULT ON *
+// end::defaultAllForDocs[]
 ;
 
+// tag::defaultAllForDocs-result[]
 i:integer | l:long | d:double | k:keyword | b:boolean
 0         | 0      | 0.0      |           | false
+// end::defaultAllForDocs-result[]
 ;
 
 fillNullDottedFieldNameAfterColumnNarrowing
@@ -1635,6 +1643,7 @@ FROM employees
 | EVAL _foo = gender, _fox = gender
 | FILLNULL "x" ON _fo*
 ;
+warningRegex:Column name \[_foo\] starts with \[_\], which is reserved for internal columns
 
 gender:keyword | _foo:keyword | _fox:keyword
 null           | x            | x
@@ -1673,7 +1682,8 @@ FROM employees
 | EVAL _score = gender
 | FILLNULL "x" ON *
 ;
-warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [emp_no]
+warningRegex:Line 5:3: \[FILLNULL\] the fill value could not be applied to the following fields, which were left unchanged: \[emp_no\]
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 emp_no:integer | gender:keyword | _score:keyword
 10010          | x              | null
@@ -1691,6 +1701,7 @@ FROM employees
 | EVAL _score = gender
 | FILLNULL "x" ON gender, _score
 ;
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 gender:keyword | _score:keyword
 x              | x
@@ -2455,6 +2466,7 @@ FROM employees
 | FILLNULL "x" ON *
 | DROP _fork
 ;
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 gender:keyword | _score:keyword
 x              | null
@@ -2473,6 +2485,7 @@ FROM (FROM employees | WHERE emp_no == 10010 | KEEP gender | EVAL _index = gende
 | FILLNULL "x" ON *
 | SORT gender
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 gender:keyword | _index:keyword
 M              | null

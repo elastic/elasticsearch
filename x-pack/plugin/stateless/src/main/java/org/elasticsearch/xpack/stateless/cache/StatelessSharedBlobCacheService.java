@@ -382,35 +382,6 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         );
     }
 
-    void fetchRange(
-        FileCacheKey cacheKey,
-        ByteRange byteRange,
-        CacheBlobReader cacheBlobReader,
-        Object initiator,
-        Supplier<ByteBuffer> writeBufferSupplier,
-        IntConsumer bytesCopiedConsumer,
-        Executor fetchExecutor,
-        boolean force,
-        long timestampMillis,
-        boolean awaitPendingFill,
-        ActionListener<Void> listener
-    ) {
-        fetchRange(
-            cacheKey,
-            byteRange,
-            cacheBlobReader,
-            initiator,
-            writeBufferSupplier,
-            bytesCopiedConsumer,
-            fetchExecutor,
-            RegionFetchScheduler.IMMEDIATE,
-            force,
-            timestampMillis,
-            awaitPendingFill,
-            listener
-        );
-    }
-
     public boolean hasSearchRole() {
         return hasSearchRole;
     }

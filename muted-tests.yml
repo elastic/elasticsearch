@@ -730,11 +730,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testThatPluginIsLoaded
   issue: https://github.com/elastic/elasticsearch/issues/167800
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile
-  issue: https://github.com/elastic/elasticsearch/issues/167807
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test

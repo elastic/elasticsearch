@@ -18,6 +18,9 @@ import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.TransportBulkAction;
+import org.elasticsearch.action.delete.DeleteRequest;
+import org.elasticsearch.action.delete.DeleteResponse;
+import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
@@ -90,30 +93,38 @@ public abstract class AbstractStreamDeleteIntegTestCase extends AbstractEsqlInte
     }
 
     /**
-     * The client the services under test use: the client of the node, which a test may wrap to see, fail or delay the bulk requests a
-     * delete sends to the stream index. It holds no documents, every request it lets through is answered by the real index.
+     * The client the services under test use: the client of the node, which a test may wrap to see, fail or delay the delete and bulk
+     * requests a delete sends to the stream index. It holds no documents, every request it lets through is answered by the real index.
      */
     protected class StreamIndexClient extends FilterClient {
 
-        private final List<BulkRequest> bulks = Collections.synchronizedList(new ArrayList<>());
+        private final List<ActionRequest> requests = Collections.synchronizedList(new ArrayList<>());
 
         public StreamIndexClient() {
             super(client(nodeName));
         }
 
         @Override
-        @SuppressWarnings("unchecked") // the response type of the bulk action is BulkResponse
+        @SuppressWarnings("unchecked") // the response type of the delete action is DeleteResponse, of the bulk action BulkResponse
         protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
             ActionType<Response> action,
             Request request,
             ActionListener<Response> listener
         ) {
-            if (action == TransportBulkAction.TYPE) {
-                bulks.add((BulkRequest) request);
+            if (action == TransportDeleteAction.TYPE) {
+                requests.add(request);
+                onDelete((DeleteRequest) request, (ActionListener<DeleteResponse>) listener);
+            } else if (action == TransportBulkAction.TYPE) {
+                requests.add(request);
                 onBulk((BulkRequest) request, (ActionListener<BulkResponse>) listener);
             } else {
                 super.doExecute(action, request, listener);
             }
+        }
+
+        /** Sends the delete of one document to the index. A test overrides this to fail it. */
+        protected void onDelete(DeleteRequest request, ActionListener<DeleteResponse> listener) {
+            super.doExecute(TransportDeleteAction.TYPE, request, listener);
         }
 
         /** Sends a bulk to the index. A test overrides this to fail it, or to do something before or after it. */
@@ -121,9 +132,19 @@ public abstract class AbstractStreamDeleteIntegTestCase extends AbstractEsqlInte
             super.doExecute(TransportBulkAction.TYPE, request, listener);
         }
 
+        /** The delete and bulk requests the services sent through this client, in the order they were sent. */
+        public List<ActionRequest> requests() {
+            return List.copyOf(requests);
+        }
+
+        /** The deletes of one document the services sent through this client. */
+        public List<DeleteRequest> deletes() {
+            return requests().stream().filter(DeleteRequest.class::isInstance).map(DeleteRequest.class::cast).toList();
+        }
+
         /** The bulk requests the services sent through this client. */
         public List<BulkRequest> bulks() {
-            return List.copyOf(bulks);
+            return requests().stream().filter(BulkRequest.class::isInstance).map(BulkRequest.class::cast).toList();
         }
     }
 

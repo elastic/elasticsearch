@@ -38,13 +38,13 @@ public class SystemIndexStreamDeleter {
 
     private static final Logger logger = LogManager.getLogger(SystemIndexStreamDeleter.class);
 
-    /** The most documents one bulk deletes. A stream with more pages is deleted with several bulks, one after the other. */
+    /** The most pages one bulk deletes. A stream with more pages is deleted with several bulks, one after the other. */
     static final int DELETE_BATCH_SIZE = 1000;
     private final Client storeClient;
     private final int deleteBatchSize;
 
     /**
-     * @param storeClient the client that sends the bulks. As for {@link SystemIndexStreamWriter} and {@link SystemIndexMetadataReader},
+     * @param storeClient the client that sends the deletes. As for {@link SystemIndexStreamWriter} and {@link SystemIndexMetadataReader},
      *                    it must be scoped to the project that owns the stream and set the ESQL origin, see
      *                    {@link EsqlStreamResultsIndexDescriptor#createSystemIndexClient}.
      */
@@ -58,21 +58,14 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Deletes the documents of a stream: its metadata document and its pages.
+     * Deletes the documents of a stream: its metadata document first, with a request of its own, and then its pages. No page is deleted
+     * unless the metadata went, so a stream is never left readable with pages missing.
      * <p>
-     * The metadata document is what makes the stream exist, and it is deleted first. The listener gets {@code true} when this call deleted
-     * it and {@code false} when it was already gone, which is how a second delete of the same stream is told apart.
+     * The listener gets {@code true} when this call deleted the metadata document and {@code false} when it was already gone, as for the
+     * second of two concurrent deletes. A page that cannot be deleted is logged and does not fail the delete.
      * <p>
-     * Nothing may be writing the stream anymore. The writer of a running stream stores its final status with an index operation, which
-     * would create the metadata document again, so the caller stops the stream and waits for that status before it deletes. This is the
-     * caller's to make sure of, because the stored status does not tell: a stream whose writer failed, or whose node is gone, stays
-     * running forever, and it is deleted like any other.
-     * <p>
-     * The pages are deleted by id, so their number must be known. It is stored with a stream that completed. The pages of a failed or
-     * cancelled stream are not deleted here.
-     * <p>
-     * A page that cannot be deleted does not fail the delete: without its metadata the stream is gone for every reader, and the failure is
-     * logged, once for each bulk. When a bulk of pages fails as a whole, the pages after it are not tried.
+     * The caller makes sure that nothing writes the stream anymore: the final status of a running stream would create the metadata
+     * document again. The stored status does not tell, so a stream that is still marked as running is deleted like any other.
      * <p>
      * TODO: pages can be left in the index, and nothing finds them afterwards: a page holds no expiration time, and the metadata document
      *  that names its stream is gone. Two things are left to do:
@@ -89,24 +82,11 @@ public class SystemIndexStreamDeleter {
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         long pages = completion != null && completion.pages() != null ? completion.pages() : 0;
 
-        BulkRequest first = new BulkRequest();
-        first.add(new DeleteRequest(INDEX).id(streamId).routing(streamId));
-        long firstEnd = Math.min(pages, deleteBatchSize - 1);
-        addPages(first, streamId, 0, firstEnd);
-        storeClient.bulk(first, ActionListener.wrap(response -> {
-            BulkItemResponse metadataItem = response.getItems()[0];
-            if (metadataItem.isFailed()) {
-                if (ExceptionsHelper.unwrapCause(metadataItem.getFailure().getCause()) instanceof IndexNotFoundException) {
-                    listener.onResponse(false);
-                } else {
-                    listener.onFailure(metadataItem.getFailure().getCause());
-                }
-                return;
-            }
-            logPageFailures(streamId, response.getItems(), 1);
-            boolean deleted = metadataItem.getResponse().getResult() == DocWriteResponse.Result.DELETED;
-            deleteRemainingPages(streamId, firstEnd, pages, () -> listener.onResponse(deleted));
+        storeClient.delete(new DeleteRequest(INDEX).id(streamId).routing(streamId), ActionListener.wrap(response -> {
+            boolean deleted = response.getResult() == DocWriteResponse.Result.DELETED;
+            deletePages(streamId, 0, pages, () -> listener.onResponse(deleted));
         }, e -> {
+            // nothing is stored where the index does not exist
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onResponse(false);
             } else {
@@ -115,29 +95,25 @@ public class SystemIndexStreamDeleter {
         }));
     }
 
-    private static void addPages(BulkRequest bulk, String streamId, long from, long to) {
-        for (long seq = from; seq < to; seq++) {
-            bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
-        }
-    }
-
     /**
      * Deletes the pages from {@code from} on, one bulk after the other, and then runs {@code onDone}. The metadata is gone by now,
      * so a failure is logged and does not stop the delete from being answered.
      */
-    private void deleteRemainingPages(String streamId, long from, long pages, Runnable onDone) {
+    private void deletePages(String streamId, long from, long pages, Runnable onDone) {
         if (from >= pages) {
             onDone.run();
             return;
         }
         long to = Math.min(pages, from + deleteBatchSize);
         BulkRequest bulk = new BulkRequest();
-        addPages(bulk, streamId, from, to);
+        for (long seq = from; seq < to; seq++) {
+            bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
+        }
         storeClient.bulk(bulk, new ActionListener<>() {
             @Override
             public void onResponse(BulkResponse response) {
-                logPageFailures(streamId, response.getItems(), 0);
-                deleteRemainingPages(streamId, to, pages, onDone);
+                logPageFailures(streamId, response.getItems());
+                deletePages(streamId, to, pages, onDone);
             }
 
             @Override
@@ -149,17 +125,16 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Logs the pages of one bulk that were not deleted, from the item {@code from} on. One line for the bulk, with the first failure:
-     * the pages of a stream are on one shard, so they usually fail together and for the same reason, and a line for each would flood the
-     * log.
+     * Logs the pages of one bulk that were not deleted. One line for the bulk, with the first failure: the pages of a stream are on one
+     * shard, so they usually fail together and for the same reason, and a line for each would flood the log.
      */
-    private static void logPageFailures(String streamId, BulkItemResponse[] items, int from) {
+    private static void logPageFailures(String streamId, BulkItemResponse[] items) {
         int failed = 0;
         BulkItemResponse.Failure first = null;
-        for (int i = from; i < items.length; i++) {
-            if (items[i].isFailed()) {
+        for (BulkItemResponse item : items) {
+            if (item.isFailed()) {
                 if (first == null) {
-                    first = items[i].getFailure();
+                    first = item.getFailure();
                 }
                 failed++;
             }

@@ -910,7 +910,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression condition = scalarLeft
             ? comparison.op().asFunction().create(source(), threshold, value, context.configuration())
             : comparison.op().asFunction().create(source(), value, threshold, context.configuration());
-        return table.with(new Filter(source(), table.plan(), condition), table.schema(), value);
+        return table.with(new Filter(source(), table.plan(), condition), table.schema(), table.value());
     }
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */

@@ -1295,6 +1295,25 @@ result:double | step:datetime            | cluster:keyword
 1.0           | 2024-05-10T00:20:00.000Z | prod
 ;
 
+// count_values counts the values the filter keeps: of the qa series 506, 500 and 908 at 00:10, only 908 is above 600.
+// Rows from Prometheus; the qa series have no region, so both hold the same series.
+comparison_filtering_under_count_values
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_count_values
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(count_values("v", network.eth0.tx{cluster="qa"} > 600))
+| SORT step, v;
+
+result:double | step:datetime            | v:keyword
+1.0           | 2024-05-10T00:10:00.000Z | 908
+1.0           | 2024-05-10T00:20:00.000Z | 1200
+1.0           | 2024-05-10T00:20:00.000Z | 1248
+1.0           | 2024-05-10T00:20:00.000Z | 1709
+;
+
 unmapped_metric_instant_vector
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2

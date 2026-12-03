@@ -24,6 +24,11 @@ import java.util.stream.IntStream;
  * Values are stored as they are: signed and with no offset. Nothing is checked on construction, so callers must
  * only build this vector from values that were narrowed to {@code int} without loss.
  * </p>
+ * <p>
+ * {@link #filter} and a partial {@link #slice} keep the narrow storage. Narrowness is lost by {@link #keepMask}
+ * with a non-constant mask, by {@link #deepCopy} and when the vector is serialized, which all produce plain
+ * {@link LongArrayVector}s or blocks, as narrow blocks and a wire format for them are not implemented.
+ * </p>
  * This class is generated. Edit {@code X-NarrowArrayVector.java.st} instead.
  */
 public final class LongIntArrayVector extends AbstractVector implements LongVector {
@@ -77,13 +82,28 @@ public final class LongIntArrayVector extends AbstractVector implements LongVect
         return false;
     }
 
+    /**
+     * Keeps the narrow storage: the values are copied into a new {@code int[]} of the output length and not
+     * through the builders, which would widen them to {@code long[]}.
+     */
     @Override
     public LongVector filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
-        try (LongVector.Builder builder = blockFactory().newLongVectorBuilder(length)) {
-            for (int i = offset, end = offset + length; i < end; i++) {
-                builder.appendLong(values[positions[i]]);
+        final BlockFactory blockFactory = blockFactory();
+        final long preAdjustedBytes = (long) length * Integer.BYTES;
+        blockFactory.adjustBreaker(preAdjustedBytes);
+        boolean success = false;
+        try {
+            int[] filtered = new int[length];
+            for (int i = 0; i < length; i++) {
+                filtered[i] = values[positions[offset + i]];
             }
-            return builder.build();
+            LongVector result = blockFactory.newLongArrayVector(filtered, length, preAdjustedBytes);
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                blockFactory.adjustBreaker(-preAdjustedBytes);
+            }
         }
     }
 
@@ -127,11 +147,22 @@ public final class LongIntArrayVector extends AbstractVector implements LongVect
             incRef();
             return this;
         }
-        try (LongVector.FixedBuilder builder = blockFactory().newLongVectorFixedBuilder(endExclusive - beginInclusive)) {
-            for (int i = beginInclusive; i < endExclusive; i++) {
-                builder.appendLong(values[i]);
+        // Keep the narrow storage, as in filter.
+        final BlockFactory blockFactory = blockFactory();
+        final int length = endExclusive - beginInclusive;
+        final long preAdjustedBytes = (long) length * Integer.BYTES;
+        blockFactory.adjustBreaker(preAdjustedBytes);
+        boolean success = false;
+        try {
+            int[] sliced = new int[length];
+            System.arraycopy(values, beginInclusive, sliced, 0, length);
+            LongVector result = blockFactory.newLongArrayVector(sliced, length, preAdjustedBytes);
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                blockFactory.adjustBreaker(-preAdjustedBytes);
             }
-            return builder.build();
         }
     }
 

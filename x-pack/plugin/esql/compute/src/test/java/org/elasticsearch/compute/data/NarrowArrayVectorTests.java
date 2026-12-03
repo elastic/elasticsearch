@@ -175,6 +175,103 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
         assertLongVector(new long[] { 70_000 }, blockFactory.newLongArrayVector(new int[] { 70_000 }, 1), LongIntArrayVector.class);
     }
 
+    /**
+     * {@code filter} and a partial {@code slice} copy into an array of the same width, so the result is the same narrow
+     * class and not a plain full-width vector. They also keep the breaker balanced, which {@link SerializationTestCase}
+     * asserts once the test is over.
+     */
+    public void testFilterAndSliceKeepNarrowWidth() {
+        assertKeepsWidth(blockFactory.newIntArrayVector(new byte[] { -128, -1, 0, 1, 127 }, 5), IntByteArrayVector.class);
+        assertKeepsWidth(blockFactory.newIntArrayVector(new short[] { -32768, -129, 0, 128, 32767 }, 5), IntShortArrayVector.class);
+        assertKeepsWidth(blockFactory.newLongArrayVector(new byte[] { -128, -1, 0, 1, 127 }, 5), LongByteArrayVector.class);
+        assertKeepsWidth(blockFactory.newLongArrayVector(new short[] { -32768, -129, 0, 128, 32767 }, 5), LongShortArrayVector.class);
+        assertKeepsWidth(
+            blockFactory.newLongArrayVector(new int[] { Integer.MIN_VALUE, -70_000, 0, 70_000, Integer.MAX_VALUE }, 5),
+            LongIntArrayVector.class
+        );
+    }
+
+    /**
+     * The filtered or sliced vector must account for the narrow array and not for a wide one.
+     */
+    public void testFilterAndSliceBreakerAccounting() {
+        int positions = 1024;
+        try (IntVector vector = blockFactory.newIntArrayVector(new byte[positions], positions)) {
+            long before = blockFactory.breaker().getUsed();
+            try (IntVector filtered = vector.filter(false, new int[] { 3, 5, 7 })) {
+                assertThat(filtered, instanceOf(IntByteArrayVector.class));
+                assertThat(blockFactory.breaker().getUsed() - before, equalTo(filtered.ramBytesUsed()));
+                assertThat(filtered.ramBytesUsed(), equalTo(IntByteArrayVector.ramBytesEstimated(new byte[3])));
+            }
+            try (IntVector sliced = vector.slice(10, 20)) {
+                assertThat(sliced, instanceOf(IntByteArrayVector.class));
+                assertThat(blockFactory.breaker().getUsed() - before, equalTo(sliced.ramBytesUsed()));
+                assertThat(sliced.ramBytesUsed(), equalTo(IntByteArrayVector.ramBytesEstimated(new byte[10])));
+            }
+            assertThat(blockFactory.breaker().getUsed(), equalTo(before));
+        }
+    }
+
+    private void assertKeepsWidth(IntVector vector, Class<? extends IntVector> expectedClass) {
+        try (vector) {
+            int[] expected = valuesOf(vector);
+            try (IntVector filtered = vector.filter(true, new int[] { 4, 4, 1, 0 })) {
+                assertThat(filtered, instanceOf(expectedClass));
+                assertThat(valuesOf(filtered), equalTo(new int[] { expected[4], expected[4], expected[1], expected[0] }));
+            }
+            try (IntVector filtered = vector.filter(false, new int[] { 2 })) {
+                assertThat(filtered, instanceOf(expectedClass));
+                assertThat(valuesOf(filtered), equalTo(new int[] { expected[2] }));
+            }
+            try (IntVector filtered = vector.filter(false, new int[0])) {
+                assertThat(filtered, instanceOf(expectedClass));
+                assertThat(filtered.getPositionCount(), equalTo(0));
+            }
+            try (IntVector sliced = vector.slice(1, 4)) {
+                assertThat(sliced, instanceOf(expectedClass));
+                assertThat(valuesOf(sliced), equalTo(Arrays.copyOfRange(expected, 1, 4)));
+            }
+            try (IntVector sliced = vector.slice(2, 3)) {
+                assertThat(sliced, instanceOf(expectedClass));
+                assertThat(valuesOf(sliced), equalTo(new int[] { expected[2] }));
+            }
+            // A slice of the whole vector is the vector itself.
+            try (IntVector sliced = vector.slice(0, vector.getPositionCount())) {
+                assertThat(sliced, instanceOf(expectedClass));
+            }
+        }
+    }
+
+    private void assertKeepsWidth(LongVector vector, Class<? extends LongVector> expectedClass) {
+        try (vector) {
+            long[] expected = valuesOf(vector);
+            try (LongVector filtered = vector.filter(true, new int[] { 4, 4, 1, 0 })) {
+                assertThat(filtered, instanceOf(expectedClass));
+                assertThat(valuesOf(filtered), equalTo(new long[] { expected[4], expected[4], expected[1], expected[0] }));
+            }
+            try (LongVector filtered = vector.filter(false, new int[] { 2 })) {
+                assertThat(filtered, instanceOf(expectedClass));
+                assertThat(valuesOf(filtered), equalTo(new long[] { expected[2] }));
+            }
+            try (LongVector filtered = vector.filter(false, new int[0])) {
+                assertThat(filtered, instanceOf(expectedClass));
+                assertThat(filtered.getPositionCount(), equalTo(0));
+            }
+            try (LongVector sliced = vector.slice(1, 4)) {
+                assertThat(sliced, instanceOf(expectedClass));
+                assertThat(valuesOf(sliced), equalTo(Arrays.copyOfRange(expected, 1, 4)));
+            }
+            try (LongVector sliced = vector.slice(2, 3)) {
+                assertThat(sliced, instanceOf(expectedClass));
+                assertThat(valuesOf(sliced), equalTo(new long[] { expected[2] }));
+            }
+            // A slice of the whole vector is the vector itself.
+            try (LongVector sliced = vector.slice(0, vector.getPositionCount())) {
+                assertThat(sliced, instanceOf(expectedClass));
+            }
+        }
+    }
+
     public void testEmpty() {
         try (IntVector vector = blockFactory.newIntArrayVector(new byte[0], 0)) {
             assertThat(vector.getPositionCount(), equalTo(0));
@@ -376,6 +473,22 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
         int[] values = new int[randomIntBetween(1, 1000)];
         for (int i = 0; i < values.length; i++) {
             values[i] = randomInt();
+        }
+        return values;
+    }
+
+    private static int[] valuesOf(IntVector vector) {
+        int[] values = new int[vector.getPositionCount()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = vector.getInt(i);
+        }
+        return values;
+    }
+
+    private static long[] valuesOf(LongVector vector) {
+        long[] values = new long[vector.getPositionCount()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = vector.getLong(i);
         }
         return values;
     }

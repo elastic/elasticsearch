@@ -24,6 +24,11 @@ import java.util.stream.IntStream;
  * Values are stored as they are: signed and with no offset. Nothing is checked on construction, so callers must
  * only build this vector from values that were narrowed to {@code byte} without loss.
  * </p>
+ * <p>
+ * {@link #filter} and a partial {@link #slice} keep the narrow storage. Narrowness is lost by {@link #keepMask}
+ * with a non-constant mask, by {@link #deepCopy} and when the vector is serialized, which all produce plain
+ * {@link IntArrayVector}s or blocks, as narrow blocks and a wire format for them are not implemented.
+ * </p>
  * This class is generated. Edit {@code X-NarrowArrayVector.java.st} instead.
  */
 public final class IntByteArrayVector extends AbstractVector implements IntVector {
@@ -87,13 +92,28 @@ public final class IntByteArrayVector extends AbstractVector implements IntVecto
         return false;
     }
 
+    /**
+     * Keeps the narrow storage: the values are copied into a new {@code byte[]} of the output length and not
+     * through the builders, which would widen them to {@code int[]}.
+     */
     @Override
     public IntVector filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
-        try (IntVector.Builder builder = blockFactory().newIntVectorBuilder(length)) {
-            for (int i = offset, end = offset + length; i < end; i++) {
-                builder.appendInt(values[positions[i]]);
+        final BlockFactory blockFactory = blockFactory();
+        final long preAdjustedBytes = (long) length * Byte.BYTES;
+        blockFactory.adjustBreaker(preAdjustedBytes);
+        boolean success = false;
+        try {
+            byte[] filtered = new byte[length];
+            for (int i = 0; i < length; i++) {
+                filtered[i] = values[positions[offset + i]];
             }
-            return builder.build();
+            IntVector result = blockFactory.newIntArrayVector(filtered, length, preAdjustedBytes);
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                blockFactory.adjustBreaker(-preAdjustedBytes);
+            }
         }
     }
 
@@ -137,11 +157,22 @@ public final class IntByteArrayVector extends AbstractVector implements IntVecto
             incRef();
             return this;
         }
-        try (IntVector.FixedBuilder builder = blockFactory().newIntVectorFixedBuilder(endExclusive - beginInclusive)) {
-            for (int i = beginInclusive; i < endExclusive; i++) {
-                builder.appendInt(values[i]);
+        // Keep the narrow storage, as in filter.
+        final BlockFactory blockFactory = blockFactory();
+        final int length = endExclusive - beginInclusive;
+        final long preAdjustedBytes = (long) length * Byte.BYTES;
+        blockFactory.adjustBreaker(preAdjustedBytes);
+        boolean success = false;
+        try {
+            byte[] sliced = new byte[length];
+            System.arraycopy(values, beginInclusive, sliced, 0, length);
+            IntVector result = blockFactory.newIntArrayVector(sliced, length, preAdjustedBytes);
+            success = true;
+            return result;
+        } finally {
+            if (success == false) {
+                blockFactory.adjustBreaker(-preAdjustedBytes);
             }
-            return builder.build();
         }
     }
 

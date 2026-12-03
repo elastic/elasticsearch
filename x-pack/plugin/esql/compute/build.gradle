@@ -221,18 +221,23 @@ tasks.named('stringTemplates').configure {
   var intByteProperties = prop("IntByte", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
   intByteProperties["int"] = "true"
   intByteProperties["backing"] = "byte"
+  intByteProperties["backingBytes"] = "Byte.BYTES"
   var intShortProperties = prop("IntShort", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
   intShortProperties["int"] = "true"
   intShortProperties["backing"] = "short"
+  intShortProperties["backingBytes"] = "Short.BYTES"
   var longByteProperties = prop("LongByte", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
   longByteProperties["long"] = "true"
   longByteProperties["backing"] = "byte"
+  longByteProperties["backingBytes"] = "Byte.BYTES"
   var longShortProperties = prop("LongShort", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
   longShortProperties["long"] = "true"
   longShortProperties["backing"] = "short"
+  longShortProperties["backingBytes"] = "Short.BYTES"
   var longIntProperties = prop("LongInt", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
   longIntProperties["long"] = "true"
   longIntProperties["backing"] = "int"
+  longIntProperties["backingBytes"] = "Integer.BYTES"
 
   // Arrow buffer types with narrower/transformed values
   var uint8Properties = prop("UInt8", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")

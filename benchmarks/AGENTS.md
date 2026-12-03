@@ -148,9 +148,16 @@ columns are not 8-byte aligned, so `EscfBatch.parse` over a paged `BytesReferenc
   (largest chunk held in memory before being written), `chunks` and `outputBytes`.
 - With the default `recycler=pooled`, `gc.alloc.rate.norm` is what the formatter allocates beyond the output pages.
   `-p recycler=nonRecycling` adds the output size to it.
-- Schemas (`-p schema=`): `numeric`, `strings`, `mixed`, `nullable`, `multivalued`, `ip`, `ordinals`, `booleans`, `wide`.
+- Schemas (`-p schema=`): `numeric`, `strings`, `mixed`, `nullable`, `multivalued`, `ip`, `ordinals`, `booleans`, `wide`
+  (plus the very wide ones below).
   `-p pageRows=` sets rows per page; ES|QL targets about 256 KiB of block data per page, so narrow schemas have far more
   rows per page than `wide` ones.
+  `-p pageRows=target` picks, per schema, the rows that make a page about 256 KiB, like a real query; use it to judge
+  `maxChunkBytes`, since fixed page sizes overstate it for wide schemas.
+- Fixed cost of a column in a page: schemas `veryWide`, `wideLongs`, `wideStrings` (500 columns) with a small `pageRows`
+  (16 or 64). Bytes per column and page = `gc.alloc.rate.norm * pageRows / 500`. Pages beyond 25 are shared, to bound memory.
+- `SmallResponseFormatBenchmark` times a whole response of one page of 1 or 100 rows (`us/op` and `B/op` per response):
+  the cost of starting a response (formatters, schema), which per-row results hide.
 - `ip` is the only transformed-column schema: `version` needs the `mapper-version` module, which is not on the benchmark
   classpath.
 

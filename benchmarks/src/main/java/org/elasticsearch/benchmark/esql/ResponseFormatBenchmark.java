@@ -117,6 +117,18 @@ public class ResponseFormatBenchmark {
 
     private static final int ROWS = 100_000;
 
+    /** Size of the pages the compute engine produces ({@code Operator.TARGET_PAGE_SIZE}). */
+    private static final long TARGET_PAGE_BYTES = 256 * 1024;
+
+    /** Number of columns of the schemas that measure the fixed cost of a column. */
+    static final int VERY_WIDE_COLUMNS = 500;
+
+    /**
+     * Pages are generated up to this number, then shared: a schema with hundreds of columns would otherwise need gigabytes to
+     * hold {@link #ROWS} rows, and what is measured doesn't depend on the values being different from one page to the next.
+     */
+    private static final int MAX_DISTINCT_PAGES = 25;
+
     /** Same chunk size hint that netty passes to {@code encodeChunk} ({@code Netty4WriteThrottlingHandler.MAX_BYTES_PER_WRITE}). */
     private static final int SIZE_HINT = 1 << 18;
 
@@ -168,6 +180,10 @@ public class ResponseFormatBenchmark {
      * <li>{@code ordinals}: keyword columns backed by an ordinal dictionary, as produced by reading a keyword field.</li>
      * <li>{@code booleans}: eight boolean columns, where Arrow packs values into bitmaps.</li>
      * <li>{@code wide}: 24 columns of mixed types, to see how per-column fixed costs add up.</li>
+     * <li>{@code veryWide}, {@code wideLongs}, {@code wideStrings}: {@value #VERY_WIDE_COLUMNS} columns, mixed, all long or
+     * all keyword. These measure the fixed cost of a column in a page, that doesn't depend on the number of rows. Run them
+     * with a small {@code pageRows} (16 for example) so that this cost dominates, and compute it as
+     * {@code gc.alloc.rate.norm * pageRows / columns} bytes per column and page.</li>
      * </ul>
      */
     @Param({ "numeric", "strings", "mixed", "nullable", "multivalued", "ip", "ordinals", "booleans", "wide" })
@@ -177,7 +193,7 @@ public class ResponseFormatBenchmark {
     public String recycler;
 
     @Param({ "4096" })
-    public int pageRows;
+    public String pageRows;
 
     private List<ColumnInfoImpl> columns;
     private List<Page> pages;
@@ -186,13 +202,31 @@ public class ResponseFormatBenchmark {
     @Setup
     public void setup() {
         columns = columns(schema).stream().map(Col::info).toList();
-        pages = pages(schema, ROWS, pageRows);
+        pages = pages(schema, ROWS, pageRows(schema, pageRows));
         outputRecycler = recycler(recycler);
     }
 
     @TearDown
     public void tearDown() {
         pages.forEach(Page::releaseBlocks);
+    }
+
+    /**
+     * Resolves the {@code pageRows} parameter: a number of rows, or {@code target} for the number of rows that makes a page of
+     * this schema about {@link #TARGET_PAGE_BYTES}, which is what a real query produces.
+     */
+    static int pageRows(String schema, String spec) {
+        if (spec.equals("target") == false) {
+            return Integer.parseInt(spec);
+        }
+        int sample = 1_024;
+        long bytes = 0;
+        for (Col col : columns(schema)) {
+            try (Block block = col.generator().generate(0, sample, 0)) {
+                bytes += block.ramBytesUsed();
+            }
+        }
+        return (int) Math.max(1, Math.min(ROWS, TARGET_PAGE_BYTES * sample / Math.max(1, bytes)));
     }
 
     /**
@@ -257,7 +291,7 @@ public class ResponseFormatBenchmark {
         bh.consume(stats.totalBytes());
     }
 
-    private static Recycler<BytesRef> recycler(String name) {
+    static Recycler<BytesRef> recycler(String name) {
         return switch (name) {
             case "pooled" -> new BytesRefRecycler(new PageCacheRecycler(Settings.EMPTY));
             case "nonRecycling" -> BytesRefRecycler.NON_RECYCLING_INSTANCE;
@@ -352,11 +386,11 @@ public class ResponseFormatBenchmark {
         MULTI
     }
 
-    private interface ColumnGenerator {
+    interface ColumnGenerator {
         Block generate(int start, int rows, int column);
     }
 
-    private record Col(String name, DataType type, ColumnGenerator generator) {
+    record Col(String name, DataType type, ColumnGenerator generator) {
         ColumnInfoImpl info() {
             return new ColumnInfoImpl(name, type, null);
         }
@@ -561,7 +595,7 @@ public class ResponseFormatBenchmark {
         return new BytesRef(bytes);
     }
 
-    private static List<Col> columns(String schema) {
+    static List<Col> columns(String schema) {
         return switch (schema) {
             case "numeric" -> List.of(longs("l", Kind.DENSE), ints("i", Kind.DENSE), doubles("d", Kind.DENSE), booleans("b", Kind.DENSE));
             case "strings" -> List.of(keywords("short", 8, Kind.DENSE), keywords("long", 64, Kind.DENSE));
@@ -597,6 +631,30 @@ public class ResponseFormatBenchmark {
                 }
                 yield cols;
             }
+            case "veryWide" -> {
+                List<Col> cols = new ArrayList<>();
+                for (int i = 0; i < VERY_WIDE_COLUMNS / 4; i++) {
+                    cols.add(longs("l" + i, Kind.DENSE));
+                    cols.add(doubles("d" + i, Kind.DENSE));
+                    cols.add(ints("i" + i, Kind.DENSE));
+                    cols.add(keywords("k" + i, 24, Kind.DENSE));
+                }
+                yield cols;
+            }
+            case "wideLongs" -> {
+                List<Col> cols = new ArrayList<>();
+                for (int i = 0; i < VERY_WIDE_COLUMNS; i++) {
+                    cols.add(longs("l" + i, Kind.DENSE));
+                }
+                yield cols;
+            }
+            case "wideStrings" -> {
+                List<Col> cols = new ArrayList<>();
+                for (int i = 0; i < VERY_WIDE_COLUMNS; i++) {
+                    cols.add(keywords("k" + i, 24, Kind.DENSE));
+                }
+                yield cols;
+            }
             case "wide" -> {
                 List<Col> cols = new ArrayList<>();
                 for (int i = 0; i < 6; i++) {
@@ -611,11 +669,16 @@ public class ResponseFormatBenchmark {
         };
     }
 
-    private static List<Page> pages(String schema, int rows, int pageRows) {
+    static List<Page> pages(String schema, int rows, int pageRows) {
         List<Col> cols = columns(schema);
         List<Page> pages = new ArrayList<>();
         for (int start = 0; start < rows; start += pageRows) {
             int n = Math.min(pageRows, rows - start);
+            if (pages.size() >= MAX_DISTINCT_PAGES && n == pageRows) {
+                // Same page again, see MAX_DISTINCT_PAGES. Releasing a page twice is harmless.
+                pages.add(pages.get(pages.size() % MAX_DISTINCT_PAGES));
+                continue;
+            }
             Block[] blocks = new Block[cols.size()];
             for (int c = 0; c < blocks.length; c++) {
                 blocks[c] = cols.get(c).generator().generate(start, n, c);
@@ -636,6 +699,10 @@ public class ResponseFormatBenchmark {
     static void selfTest() {
         int rows = 2_500;
         int pageRows = 1_000;
+        // The target page size gives fewer rows for wider rows.
+        if (pageRows("wideStrings", "target") >= pageRows("strings", "target")) {
+            throw new AssertionError("wide rows should give smaller pages than narrow rows");
+        }
         for (String schema : new String[] {
             "numeric",
             "strings",
@@ -645,9 +712,13 @@ public class ResponseFormatBenchmark {
             "ip",
             "ordinals",
             "booleans",
-            "wide" }) {
+            "wide",
+            "veryWide",
+            "wideLongs",
+            "wideStrings" }) {
             List<ColumnInfoImpl> columns = columns(schema).stream().map(Col::info).toList();
-            List<Page> pages = pages(schema, rows, pageRows);
+            // Wide schemas get small pages, which also exercises sharing pages, see MAX_DISTINCT_PAGES.
+            List<Page> pages = pages(schema, rows, columns.size() >= VERY_WIDE_COLUMNS ? 50 : pageRows);
             try {
                 for (String format : new String[] { "json", "csv", "arrow" }) {
                     long bytes = -1;

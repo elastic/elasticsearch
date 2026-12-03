@@ -19,6 +19,8 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
+import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
@@ -27,11 +29,13 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.GroupedActionListener;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.tasks.CancellableTask;
@@ -48,6 +52,7 @@ import java.util.Map;
  * Collects the {@link TsidPrefixHistogram} of the indices on given clusters.
  */
 public final class TsidPrefixHistogramCollector {
+    static final int MAX_FILTER_CHECKS_PER_PARTITION = 16;
 
     private TsidPrefixHistogramCollector() {}
 
@@ -57,6 +62,7 @@ public final class TsidPrefixHistogramCollector {
      * @param concreteIndices resolved concrete index names grouped by cluster
      * @param originalIndices original index expressions grouped by cluster, used for authorization
      * @param metricFields    metrics to match when selecting prefix cells; at least one metric must be specified
+     * @param filter          the other filter used in the query - checked only at the sampled docs
      */
     public static void collect(
         TransportService transportService,
@@ -64,6 +70,7 @@ public final class TsidPrefixHistogramCollector {
         Map<String, String[]> concreteIndices,
         Map<String, OriginalIndices> originalIndices,
         List<String> metricFields,
+        @Nullable QueryBuilder filter,
         long minTimestamp,
         long maxTimestamp,
         long bucketMillis,
@@ -97,7 +104,15 @@ public final class TsidPrefixHistogramCollector {
                 clusterListener.onFailure(new IllegalStateException("missing original index expressions for cluster [" + cluster + "]"));
                 continue;
             }
-            var request = new TsidPrefixHistogramRequest(indices, entry.getValue(), metricFields, minTimestamp, maxTimestamp, bucketMillis);
+            var request = new TsidPrefixHistogramRequest(
+                indices,
+                entry.getValue(),
+                metricFields,
+                filter,
+                minTimestamp,
+                maxTimestamp,
+                bucketMillis
+            );
             collectOneCluster(transportService, queryTask, clusterAlias, request, clusterListener);
         }
     }
@@ -141,6 +156,8 @@ public final class TsidPrefixHistogramCollector {
         var timestampType = (DateFieldMapper.DateFieldType) indexService.mapperService().fieldType(DataStream.TIMESTAMP_FIELD_NAME);
         TsidPrefixHistogram mergedHistogram = TsidPrefixHistogram.EMPTY;
         try (Engine.Searcher searcher = indexService.getShard(shardId.id()).acquireSearcher("tsid_prefix_histogram")) {
+            // the filters are checked at a few docs; caching them would build a bitset over every doc
+            searcher.setQueryCache(null);
             SearchExecutionContext context = indexService.newSearchExecutionContext(
                 shardId.id(),
                 0,
@@ -151,8 +168,11 @@ public final class TsidPrefixHistogramCollector {
                 null,
                 null
             );
-            Query filter = metricFilter(request.metricFields, context);
-            Weight weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
+            Query metricQuery = metricFilter(request.metricFields, context);
+            Weight metricWeight = searcher.createWeight(searcher.rewrite(metricQuery), ScoreMode.COMPLETE_NO_SCORES, 1f);
+            Weight filterWeight = request.filter == null
+                ? null
+                : searcher.createWeight(searcher.rewrite(context.toQuery(request.filter).query()), ScoreMode.COMPLETE_NO_SCORES, 1f);
             PartitionedDocValues.PrefixPartitions partitions = null;
             for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
                 task.ensureNotCancelled();
@@ -169,8 +189,8 @@ public final class TsidPrefixHistogramCollector {
                 if (tsid instanceof PartitionedDocValues == false) {
                     throw new IllegalStateException("shard " + shardId + " has a segment without tsid prefix");
                 }
-                Scorer scorer = weight.scorer(leaf);
-                if (scorer == null) {
+                Scorer metricScorer = metricWeight.scorer(leaf);
+                if (metricScorer == null) {
                     continue;
                 }
                 PartitionedDocValues partitioned = (PartitionedDocValues) tsid;
@@ -178,12 +198,21 @@ public final class TsidPrefixHistogramCollector {
                 if (partitions == null) {
                     throw new IllegalStateException("shard " + shardId + " has a segment without tsid prefix");
                 }
+                DocFilter filter = null;
+                if (filterWeight != null) {
+                    ScorerSupplier supplier = filterWeight.scorerSupplier(leaf);
+                    if (supplier == null) {
+                        continue;
+                    }
+                    filter = DocFilter.of(supplier.get((long) partitions.numPartitions() * MAX_FILTER_CHECKS_PER_PARTITION));
+                }
                 TsidPrefixHistogram histogram = collectOneLeaf(
                     task,
                     partitions,
                     partitioned.prefixPartitionBits(),
                     leaf.reader().maxDoc(),
-                    scorer.iterator(),
+                    metricScorer.iterator(),
+                    filter,
                     tsid,
                     minTimestamp,
                     maxTimestamp,
@@ -200,7 +229,8 @@ public final class TsidPrefixHistogramCollector {
         PartitionedDocValues.PrefixPartitions partitions,
         int prefixBits,
         int maxDoc,
-        DocIdSetIterator matching,
+        DocIdSetIterator metricDocs,
+        @Nullable DocFilter filter,
         SortedDocValues tsid,
         long minTimestamp,
         long maxTimestamp,
@@ -208,7 +238,7 @@ public final class TsidPrefixHistogramCollector {
     ) throws IOException {
         assert minTimestamp <= maxTimestamp;
         final double spanMillis = TsidPrefixHistogram.timeSpanMillis(minTimestamp, maxTimestamp);
-        final long docs = matching.cost();
+        final long docs = metricDocs.cost();
         final int numPartitions = partitions.numPartitions();
         final int[] startDocs = partitions.startDocs();
         final int[] prefixes = new int[numPartitions];
@@ -216,15 +246,15 @@ public final class TsidPrefixHistogramCollector {
         int size = 0;
         int lastDoc = -1;
         int lastOrd = -1;
-        int doc = -1;
         for (int partition = 0; partition < numPartitions; partition++) {
             if ((partition & 0xFF) == 0) {
                 task.ensureNotCancelled();
             }
             final int startDoc = startDocs[partition];
             final int endDoc = startDoc(partitions, partition + 1, maxDoc);
+            int doc = metricDocs.docID();
             if (doc < startDoc) {
-                doc = matching.advance(startDoc);
+                doc = metricDocs.advance(startDoc);
             }
             if (doc == DocIdSetIterator.NO_MORE_DOCS) {
                 break;
@@ -232,12 +262,31 @@ public final class TsidPrefixHistogramCollector {
             if (doc >= endDoc) {
                 continue;
             }
+            if (filter != null) {
+                int next = filter.advanceApproximation(doc);
+                if (next == DocIdSetIterator.NO_MORE_DOCS) {
+                    break;
+                }
+                if (next >= endDoc) {
+                    continue;
+                }
+            }
             final int startOrd = startDoc == lastDoc ? lastOrd : tsidOrd(tsid, startDoc, maxDoc);
             final int endOrd = tsidOrd(tsid, endDoc, maxDoc);
             lastDoc = endDoc;
             lastOrd = endOrd;
+            final int series = endOrd - startOrd;
+            final double ratio;
+            if (filter != null) {
+                ratio = matchRatio(metricDocs, filter, startDoc, endDoc, Math.min(series, MAX_FILTER_CHECKS_PER_PARTITION));
+                if (ratio == 0) {
+                    continue;
+                }
+            } else {
+                ratio = 1.0;
+            }
             prefixes[size] = partitions.prefixes()[partition];
-            seriesMillis[size++] = (endOrd - startOrd) * spanMillis;
+            seriesMillis[size++] = series * spanMillis * ratio;
         }
         if (bucketMillis > 0) {
             double totalSeriesMillis = 0;
@@ -252,6 +301,55 @@ public final class TsidPrefixHistogramCollector {
             }
         }
         return new TsidPrefixHistogram(prefixBits, prefixes, seriesMillis, size, minTimestamp, maxTimestamp, docs);
+    }
+
+    /**
+     * Estimates the matching ratio from metric docs spread across a partition, one per prefix up to
+     * {@link #MAX_FILTER_CHECKS_PER_PARTITION}. This is a better estimate than checking a single doc,
+     * and still cheap, but it can be off, mostly over/under-counting the matching series.
+     */
+    private static double matchRatio(DocIdSetIterator metricDocs, DocFilter filter, int startDoc, int endDoc, int checks)
+        throws IOException {
+        int sampled = 1;
+        int matched = filter.matches(metricDocs.docID()) ? 1 : 0;
+        for (int i = 1; i < checks; i++) {
+            int target = startDoc + (int) ((long) i * (endDoc - startDoc) / checks);
+            if (target <= metricDocs.docID()) {
+                continue;
+            }
+            int doc = metricDocs.advance(target);
+            if (doc >= endDoc) {
+                break;
+            }
+            sampled++;
+            if (filter.matches(doc)) {
+                matched++;
+            }
+        }
+        return (double) matched / sampled;
+    }
+
+    /**
+     * Checks whether sampled metric documents match the user filter.
+     */
+    record DocFilter(DocIdSetIterator approximation, @Nullable TwoPhaseIterator twoPhase) {
+        static DocFilter of(Scorer scorer) {
+            TwoPhaseIterator twoPhase = scorer.twoPhaseIterator();
+            return new DocFilter(twoPhase == null ? scorer.iterator() : twoPhase.approximation(), twoPhase);
+        }
+
+        int advanceApproximation(int target) throws IOException {
+            int current = approximation.docID();
+            return current < target ? approximation.advance(target) : current;
+        }
+
+        boolean matches(int doc) throws IOException {
+            int current = approximation.docID();
+            if (current < doc) {
+                current = approximation.advance(doc);
+            }
+            return current == doc && (twoPhase == null || twoPhase.matches());
+        }
     }
 
     private static int startDoc(PartitionedDocValues.PrefixPartitions partitions, int partition, int maxDoc) {

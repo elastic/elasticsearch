@@ -29,6 +29,7 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.transport.RemoteClusterService;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
@@ -383,13 +384,17 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
             }
+            assertPlanningAndSplitDiscoveryLogged(message);
             if (hits > 0) {
                 // the drivers that read the shards charged them
                 assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));
             }
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo(Long.toString(hits)));
             if (filter != null) {
-                assertThat(message.get(QUERY_FIELD_FILTER), equalTo(QueryCaptureContext.filterToLogString(filter).get()));
+                assertThat(
+                    message.get(QUERY_FIELD_FILTER),
+                    equalTo(QueryCaptureContext.filterToLogString(filter, ToXContent.EMPTY_PARAMS).get())
+                );
             } else {
                 assertNull(message.get(QUERY_FIELD_FILTER));
             }
@@ -565,7 +570,10 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             assertNotNull(message.get(QUERY_FIELD_INDICES));
         }
         if (filter != null) {
-            assertThat(message.get(QUERY_FIELD_FILTER), equalTo(QueryCaptureContext.filterToLogString(filter).get()));
+            assertThat(
+                message.get(QUERY_FIELD_FILTER),
+                equalTo(QueryCaptureContext.filterToLogString(filter, ToXContent.EMPTY_PARAMS).get())
+            );
         } else {
             assertNull(message.get(QUERY_FIELD_FILTER));
         }
@@ -584,5 +592,13 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
             assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
         }
+        assertPlanningAndSplitDiscoveryLogged(message);
+    }
+
+    /** Planning CPU is always logged; an index-only query discovers no splits, so it logs no split discovery. */
+    private static void assertPlanningAndSplitDiscoveryLogged(Map<String, String> message) {
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
+        assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY));
+        assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU));
     }
 }

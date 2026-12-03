@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168534
+summary: Fix PromQL `topk`, `bottomk` and `limitk` failing for a `k` outside the integer range or close to its limit
+type: bug

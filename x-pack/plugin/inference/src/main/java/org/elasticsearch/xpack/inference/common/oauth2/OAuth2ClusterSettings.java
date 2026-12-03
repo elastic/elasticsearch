@@ -72,7 +72,7 @@ public class OAuth2ClusterSettings {
      * subject to the same egress restrictions as the inference provider, so it uses the same proxy.
      */
     @Nullable
-    public HttpSettings.ProxySettings proxy() {
+    HttpSettings.ProxySettings proxy() {
         return proxySettings;
     }
 

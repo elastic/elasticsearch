@@ -107,7 +107,6 @@ public class HttpSettings {
         public static final String INFERENCE_PROXY_HOST_KEY = "xpack.inference.http.proxy.host";
         public static final String INFERENCE_PROXY_PORT_KEY = "xpack.inference.http.proxy.port";
 
-        // These settings are default scope for testing
         static final Setting<String> INFERENCE_PROXY_HOST = Setting.simpleString(INFERENCE_PROXY_HOST_KEY, Setting.Property.NodeScope);
 
         static final Setting<Integer> INFERENCE_PROXY_PORT = Setting.intSetting(

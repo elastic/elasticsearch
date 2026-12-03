@@ -257,6 +257,22 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         assertThat(clusters.size(), greaterThan(1));
     }
 
+    /**
+     * A build that does not match set operators on label containers, as a release build, rejects {@code or} with a
+     * matching modifier.
+     */
+    public void testOrWithOnIsRejected() throws IOException {
+        requirePromqlUnion();
+        assumeFalse(
+            "PromQL matches set operators",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_SET_OPERATOR_MATCHING.capabilityName()))
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m " + "sum by (cluster) (network.eth0.tx) or on (cluster) sum by (cluster) (network.eth0.rx)",
+            "set operator [or] with on/ignoring is not supported at this time"
+        );
+    }
+
     private void requirePromqlUnion() {
         assumeTrue(
             "PromQL union set operator capability is required",

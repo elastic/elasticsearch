@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
@@ -103,6 +104,11 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
             return null;
         }
         TimeSeriesAggregate aggregate = aggregates.getFirst();
+        // A sampled aggregate from query approximation isn't split: sampling already reduces the number of groups, and the count
+        // plan of query approximation doesn't handle the fork of the split.
+        if (aggregate instanceof SampledTimeSeriesAggregate) {
+            return null;
+        }
         if (aggregate.singlePass() || aggregate.aggregates().stream().noneMatch(SplitTimeSeriesByTsid::requiresTimeSeriesSource)) {
             return null;
         }

@@ -252,6 +252,14 @@ public class BlockPredicateCacheNumericTests extends ESTestCase {
     /** Ranges that differ in either bound get separate entries, and equal ones share an entry. */
     public void testBoundsAreTheKey() throws IOException {
         final Docs docs = docs(Shape.RUNS, between(9000, 20000), false, false, new Random(randomLong()));
+        // Two stretches laid down whatever the runs came out as: one inside the band the first range asks for and one far
+        // outside it, so that there are blocks that hold all of a range and blocks that hold none of it.
+        for (int d = 2000; d < 4000; d++) {
+            docs.values()[d] = new long[] { 1000 + d % 100 };
+        }
+        for (int d = 6000; d < 8000; d++) {
+            docs.values()[d] = new long[] { 5 };
+        }
         try (Directory dir = newDirectory()) {
             index(dir, docs);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {

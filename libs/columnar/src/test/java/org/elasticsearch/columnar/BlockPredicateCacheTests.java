@@ -87,6 +87,10 @@ public class BlockPredicateCacheTests extends ESTestCase {
                 });
             }
         }
+        // A segment in which no document has the field has no column to read, and nothing here to test.
+        if (values.stream().allMatch(v -> v == null)) {
+            values.set(between(0, maxDoc - 1), HOT);
+        }
         return values;
     }
 

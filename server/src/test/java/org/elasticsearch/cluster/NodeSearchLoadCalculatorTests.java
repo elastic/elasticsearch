@@ -35,6 +35,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * The {@link NodeSearchLoadCalculator} returns the search load for each node in the cluster, and then an averaged load for each
@@ -261,6 +262,40 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
 
         // The destination has not started the copy
         assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(targetNodeName)));
+    }
+
+    /**
+     * A simulated relocation recomputes the source and target totals and keeps the per-replica map already published.
+     */
+    public void testRelocationReusesPerReplicaDemands() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String sourceNodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final ShardRouting sourceCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED);
+        final Metadata metadata = Metadata.builder().put(indexMetadata, false).build();
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
+            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, randomIdentifier()), sourceCopy),
+                Map.of(new ClusterInfo.NodeAndShard(sourceNodeName, shardId), measured),
+                Map.of(sourceNodeName, randomNodeSearchCapacity()),
+                metadata
+            );
+        final Map<ShardId, NodeSearchLoadCalculator.PerReplicaDemand> before = calculation.calculation().perReplicaDemands();
+
+        calculation.onShardStarted(
+            sourceCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
+                .getTargetRelocatingShard()
+        );
+
+        final NodeSearchLoadCalculator.NodeSearchLoads after = calculation.calculation();
+        assertThat(after.perReplicaDemands(), sameInstance(before));
+        assertThat(after.perReplicaDemands().keySet(), equalTo(Set.of(shardId)));
+        assertThat(after.nodeLoads().get(targetNodeName).cpuCharge(), equalTo(measured.cpuDemand() / numberOfReplicas));
+        assertThat(after.nodeLoads().get(targetNodeName).threadCharge(), equalTo(measured.threadDemand() / numberOfReplicas));
+        assertThat(after.nodeLoads(), not(hasKey(sourceNodeName)));
     }
 
     /**

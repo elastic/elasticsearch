@@ -76,7 +76,8 @@ public final class NodeSearchLoadCalculator {
         private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
         private final Metadata metadata;
         private final Map<ShardId, SearchCopyDemand> shardDemands;
-        private Map<ShardId, PerReplicaDemand> perReplicaDemands;
+        /** Immutable per-shard demands. Replaced only when a shard id is first recorded. */
+        private Map<ShardId, PerReplicaDemand> perReplicaDemands = Map.of();
         private final Map<String, NodeState> nodes;
         private NodeSearchLoads calculation;
 
@@ -101,6 +102,7 @@ public final class NodeSearchLoadCalculator {
                         }
                         assert nodeState.add(shardRouting.shardId())
                             : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
+                        recordShard(shardRouting.shardId());
                     }
                 }
                 if (nodeState != null) {
@@ -128,6 +130,7 @@ public final class NodeSearchLoadCalculator {
             final NodeState target = nodes.computeIfAbsent(targetNodeId, ignored -> new NodeState());
             assert target.add(initializingShard.shardId())
                 : "search copy of " + initializingShard.shardId() + " is already placed on [" + targetNodeId + "]";
+            recordShard(initializingShard.shardId());
             recompute(targetNodeId);
         }
 
@@ -139,12 +142,9 @@ public final class NodeSearchLoadCalculator {
                     if (nodeState.isEmpty()) {
                         continue;
                     }
-                    for (ShardId shardId : nodeState.shardIds()) {
-                        ensurePerReplicaDemand(shardId);
-                    }
                     nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge(), nodeState.threadCharge()));
                 }
-                calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands == null ? Map.of() : perReplicaDemands);
+                calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands);
             }
             return calculation;
         }
@@ -174,16 +174,20 @@ public final class NodeSearchLoadCalculator {
         }
 
         private SearchCopyDemand perReplicaShare(ShardId shardId) {
-            final PerReplicaDemand perReplicaDemand = ensurePerReplicaDemand(shardId);
+            final PerReplicaDemand perReplicaDemand = perReplicaDemands.get(shardId);
+            assert perReplicaDemand != null : "per-replica demand was not recorded for [" + shardId + "]";
             return new SearchCopyDemand(perReplicaDemand.cpu(), perReplicaDemand.threads());
         }
 
-        /** The per-replica share is recorded when a charged search copy needs it */
-        private PerReplicaDemand ensurePerReplicaDemand(ShardId shardId) {
-            if (perReplicaDemands == null) {
-                perReplicaDemands = new HashMap<>();
+        /** Records the per-replica share the first time {@code shardId} is placed. Later placements reuse the map. */
+        private void recordShard(ShardId shardId) {
+            if (perReplicaDemands.containsKey(shardId)) {
+                return;
             }
-            return perReplicaDemands.computeIfAbsent(shardId, this::perReplicaDemand);
+            final Map<ShardId, PerReplicaDemand> extended = Maps.newHashMapWithExpectedSize(perReplicaDemands.size() + 1);
+            extended.putAll(perReplicaDemands);
+            extended.put(shardId, perReplicaDemand(shardId));
+            perReplicaDemands = Map.copyOf(extended);
         }
 
         private static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {

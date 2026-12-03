@@ -235,14 +235,50 @@ abstract class BlockArrowFormatter {
 
     protected static long writeValidities(RecyclerBytesStreamOutput out, Block block) {
         int positionCount = block.getPositionCount();
-        BitSet bits = new BitSet(positionCount);
+        BitPacker bits = new BitPacker(out);
         for (int i = 0; i < positionCount; i++) {
             // isNull uses position indices, not value indices.
-            if (block.isNull(i) == false) {
-                bits.set(i);
+            bits.add(block.isNull(i) == false);
+        }
+        return bits.finish();
+    }
+
+    /**
+     * Writes bits to an Arrow bitmap (least significant bit first) as they are produced, a byte at a time, instead of
+     * collecting them in a {@link BitSet} that has to be copied to a {@code byte[]} before it can be written.
+     */
+    protected static final class BitPacker {
+        private final RecyclerBytesStreamOutput out;
+        private int current;
+        private int bitsInCurrent;
+        private long bytesWritten;
+
+        protected BitPacker(RecyclerBytesStreamOutput out) {
+            this.out = out;
+        }
+
+        protected void add(boolean bit) {
+            if (bit) {
+                current |= 1 << bitsInCurrent;
+            }
+            if (++bitsInCurrent == Byte.SIZE) {
+                out.writeByte((byte) current);
+                bytesWritten++;
+                current = 0;
+                bitsInCurrent = 0;
             }
         }
-        return writeBitSet(out, bits, positionCount);
+
+        /** Writes the last partial byte, if any, and returns the total number of bytes written. */
+        protected long finish() {
+            if (bitsInCurrent > 0) {
+                out.writeByte((byte) current);
+                bytesWritten++;
+                current = 0;
+                bitsInCurrent = 0;
+            }
+            return bytesWritten;
+        }
     }
 
     protected static long writeBitSet(RecyclerBytesStreamOutput out, BitSet bits, int bitCount) {

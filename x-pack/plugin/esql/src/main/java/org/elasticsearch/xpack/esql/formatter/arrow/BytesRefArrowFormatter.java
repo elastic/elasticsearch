@@ -12,6 +12,7 @@ import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.ArrowType.ExtensionType;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -70,8 +71,10 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
     }
 
     private static long writeOffsets(RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
-        // TODO could we "just" get the memory of the array and dump it?
-        BytesRef scratch = new BytesRef();
+        // The cursor gives a value's length without copying it, which getBytesRef does for values that span storage pages.
+        PagedBytesCursor cursor = new PagedBytesCursor();
+        // Without multivalued positions, the value index of a position is the position itself.
+        boolean singleValued = block.mayHaveMultivaluedFields() == false;
         int offset = 0;
         out.writeIntLE(offset);
         for (int position = 0; position < block.getPositionCount(); position++) {
@@ -81,12 +84,10 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                 }
                 continue;
             }
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
+            int start = singleValued ? position : block.getFirstValueIndex(position);
+            int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                // FIXME: add a ByteRefsVector.getLength(position): there are some cases
-                // where getBytesRef will allocate, which isn't needed here.
-                offset = Math.addExact(offset, block.getBytesRef(valueIndex, scratch).length);
+                offset = Math.addExact(offset, block.get(valueIndex, cursor).remaining());
                 out.writeIntLE(offset);
             }
         }
@@ -94,18 +95,23 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
     }
 
     private static long writeData(RecyclerBytesStreamOutput out, BytesRefBlock block) throws IOException {
-        // TODO could we "just" get the memory of the array and dump it?
-        BytesRef scratch = new BytesRef();
+        PagedBytesCursor cursor = new PagedBytesCursor();
+        BytesRef chunk = new BytesRef();
+        boolean singleValued = block.mayHaveMultivaluedFields() == false;
         long startPosition = out.position();
         for (int position = 0; position < block.getPositionCount(); position++) {
             if (block.isNull(position)) {
                 continue;
             }
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
+            int start = singleValued ? position : block.getFirstValueIndex(position);
+            int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                BytesRef value = block.getBytesRef(valueIndex, scratch);
-                out.write(value.bytes, value.offset, value.length);
+                block.get(valueIndex, cursor);
+                // Copy straight from the storage pages, a value can span several.
+                while (cursor.remaining() > 0) {
+                    cursor.readPageChunk(chunk);
+                    out.writeBytes(chunk.bytes, chunk.offset, chunk.length);
+                }
             }
         }
         return out.position() - startPosition;
@@ -114,16 +120,17 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
     private static long dataVectorByteSize(BytesRefBlock block) {
         // TODO we can probably get the length from the vector without all this sum
         int length = 0;
-        BytesRef scratch = new BytesRef();
+        PagedBytesCursor cursor = new PagedBytesCursor();
+        boolean singleValued = block.mayHaveMultivaluedFields() == false;
         for (int position = 0; position < block.getPositionCount(); position++) {
             if (block.isNull(position)) {
                 continue;
             }
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
+            int start = singleValued ? position : block.getFirstValueIndex(position);
+            int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
                 // Arrow's 32-bit offsets cap the data buffer at Integer.MAX_VALUE bytes.
-                length = Math.addExact(length, block.getBytesRef(valueIndex, scratch).length);
+                length = Math.addExact(length, block.get(valueIndex, cursor).remaining());
             }
         }
         return length;

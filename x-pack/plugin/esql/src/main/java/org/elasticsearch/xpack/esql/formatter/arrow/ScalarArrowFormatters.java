@@ -12,21 +12,35 @@ import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 
-import java.util.BitSet;
 import java.util.List;
 
 /**
  * Arrow formatters for scalar, dense vector, and null ES|QL block types.
+ * <p>
+ * The numeric and boolean formatters have a fast path for blocks without multivalued positions: the value index of a position
+ * is then the position itself, and, when there are no nulls either, the values are copied from the block's vector in
+ * bulk.
  */
 final class ScalarArrowFormatters {
+
+    /**
+     * Number of values copied from a vector at once. The copy goes through an array allocated for every buffer, as formatters
+     * have nowhere to keep one. 128 values keeps that allocation small, 1 KiB for longs, while keeping most of the speedup
+     * of writing values in bulk: 64 is no cheaper in practice, and 512 allocates several times more for no extra speed.
+     */
+    private static final int BULK_VALUES = 128;
 
     private ScalarArrowFormatters() {}
 
@@ -120,8 +134,32 @@ final class ScalarArrowFormatters {
             long byteSize = (long) Double.BYTES * arrowValueCount(block, flattened);
             bufs.add(dummyArrowBuf(byteSize));
             bufWriters.add(out -> {
-                // TODO could we "just" get the memory of the array and dump it?
-                for (int position = 0; position < block.getPositionCount(); position++) {
+                int positions = block.getPositionCount();
+                if (block.mayHaveMultivaluedFields() == false) {
+                    DoubleVector vector = block.asVector();
+                    if (vector != null) {
+                        double[] values = new double[Math.min(positions, BULK_VALUES)];
+                        for (int start = 0; start < positions; start += values.length) {
+                            int length = Math.min(values.length, positions - start);
+                            vector.copyTo(start, values, 0, length);
+                            for (int i = 0; i < length; i++) {
+                                out.writeDoubleLE(values[i]);
+                            }
+                        }
+                    } else {
+                        for (int position = 0; position < positions; position++) {
+                            if (block.isNull(position)) {
+                                if (flattened == false) {
+                                    out.writeDoubleLE(0);
+                                }
+                            } else {
+                                out.writeDoubleLE(block.getDouble(position));
+                            }
+                        }
+                    }
+                    return byteSize;
+                }
+                for (int position = 0; position < positions; position++) {
                     if (block.isNull(position)) {
                         if (flattened == false) {
                             out.writeDoubleLE(0);
@@ -168,8 +206,30 @@ final class ScalarArrowFormatters {
             long byteSize = (long) Integer.BYTES * arrowValueCount(block, asList);
             bufs.add(dummyArrowBuf(byteSize));
             bufWriters.add(out -> {
-                // TODO could we "just" get the memory of the array and dump it?
-                for (int position = 0; position < block.getPositionCount(); position++) {
+                int positions = block.getPositionCount();
+                if (block.mayHaveMultivaluedFields() == false) {
+                    IntVector vector = block.asVector();
+                    if (vector != null) {
+                        int[] values = new int[Math.min(positions, BULK_VALUES)];
+                        for (int start = 0; start < positions; start += values.length) {
+                            int length = Math.min(values.length, positions - start);
+                            vector.copyTo(start, values, 0, length);
+                            out.writeIntsLE(values, 0, length);
+                        }
+                    } else {
+                        for (int position = 0; position < positions; position++) {
+                            if (block.isNull(position)) {
+                                if (asList == false) {
+                                    out.writeIntLE(0);
+                                }
+                            } else {
+                                out.writeIntLE(block.getInt(position));
+                            }
+                        }
+                    }
+                    return byteSize;
+                }
+                for (int position = 0; position < positions; position++) {
                     if (block.isNull(position)) {
                         if (asList == false) {
                             out.writeIntLE(0);
@@ -232,8 +292,35 @@ final class ScalarArrowFormatters {
             long byteSize = (long) Long.BYTES * arrowValueCount(block, flattened);
             bufs.add(dummyArrowBuf(byteSize));
             bufWriters.add(out -> {
-                // TODO could we "just" get the memory of the array and dump it?
-                for (int position = 0; position < block.getPositionCount(); position++) {
+                int positions = block.getPositionCount();
+                if (block.mayHaveMultivaluedFields() == false) {
+                    LongVector vector = block.asVector();
+                    if (vector != null) {
+                        long[] values = new long[Math.min(positions, BULK_VALUES)];
+                        for (int start = 0; start < positions; start += values.length) {
+                            int length = Math.min(values.length, positions - start);
+                            vector.copyTo(start, values, 0, length);
+                            if (convertsValues()) {
+                                for (int i = 0; i < length; i++) {
+                                    values[i] = arrowValue(values[i]);
+                                }
+                            }
+                            out.writeLongsLE(values, 0, length);
+                        }
+                    } else {
+                        for (int position = 0; position < positions; position++) {
+                            if (block.isNull(position)) {
+                                if (flattened == false) {
+                                    out.writeLongLE(0);
+                                }
+                            } else {
+                                out.writeLongLE(arrowValue(block.getLong(position)));
+                            }
+                        }
+                    }
+                    return byteSize;
+                }
+                for (int position = 0; position < positions; position++) {
                     if (block.isNull(position)) {
                         if (flattened == false) {
                             out.writeLongLE(0);
@@ -250,6 +337,11 @@ final class ScalarArrowFormatters {
             });
         }
 
+        /** Whether {@link #arrowValue} changes values, in which case the bulk copy has to convert them before writing. */
+        protected boolean convertsValues() {
+            return false;
+        }
+
         protected long arrowValue(long blockValue) {
             return blockValue;
         }
@@ -262,6 +354,11 @@ final class ScalarArrowFormatters {
     static class AsFlippedSignInt64 extends AsInt64 {
         AsFlippedSignInt64(DataType esqlType) {
             super(esqlType, Types.MinorType.UINT8);
+        }
+
+        @Override
+        protected boolean convertsValues() {
+            return true;
         }
 
         @Override
@@ -297,30 +394,43 @@ final class ScalarArrowFormatters {
 
             bufs.add(dummyArrowBuf(bitSetLength(arrowValueCount(block, asList))));
             bufWriters.add(out -> {
-                int count = arrowValueCount(block, asList);
-                BitSet bits = new BitSet();
-
-                // Only set the bits that are true, writeBitSet will take
-                // care of adding zero bytes if needed.
-                int outputIndex = 0;
-                for (int position = 0; position < block.getPositionCount(); position++) {
-                    if (block.isNull(position)) {
-                        if (asList == false) {
-                            outputIndex++;
+                int positions = block.getPositionCount();
+                BitPacker bits = new BitPacker(out);
+                if (block.mayHaveMultivaluedFields() == false) {
+                    BooleanVector vector = block.asVector();
+                    if (vector != null) {
+                        for (int position = 0; position < positions; position++) {
+                            bits.add(vector.getBoolean(position));
                         }
-                        continue;
+                    } else {
+                        for (int position = 0; position < positions; position++) {
+                            if (block.isNull(position)) {
+                                if (asList == false) {
+                                    bits.add(false);
+                                }
+                            } else {
+                                bits.add(block.getBoolean(position));
+                            }
+                        }
                     }
-                    int start = block.getFirstValueIndex(position);
-                    int end = start + block.getValueCount(position);
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        if (block.getBoolean(valueIndex)) {
-                            bits.set(outputIndex);
+                } else {
+                    for (int position = 0; position < positions; position++) {
+                        if (block.isNull(position)) {
+                            if (asList == false) {
+                                bits.add(false);
+                            }
+                            continue;
                         }
-                        outputIndex++;
+                        int start = block.getFirstValueIndex(position);
+                        int end = start + block.getValueCount(position);
+                        for (int valueIndex = start; valueIndex < end; valueIndex++) {
+                            bits.add(block.getBoolean(valueIndex));
+                        }
                     }
                 }
-
-                return writeBitSet(out, bits, count);
+                long written = bits.finish();
+                assert written == bitSetLength(arrowValueCount(block, asList));
+                return written;
             });
         }
     }

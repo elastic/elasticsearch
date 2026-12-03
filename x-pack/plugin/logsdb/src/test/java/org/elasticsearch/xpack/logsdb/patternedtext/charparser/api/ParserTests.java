@@ -215,7 +215,7 @@ public class ParserTests extends ESTestCase {
         message = "03-17 16:13:38.811  1702  2395 D WindowManager: deadbeef";
         parsedArguments = parser.parse(message);
         Parser.constructPattern(message, parsedArguments, patternedMessage, true);
-        assertEquals("%I-%I %I:%I:%I.%I  %I  %I D WindowManager: deadbeef", patternedMessage.toString());
+        assertEquals("%I-%I %L  %I  %I D WindowManager: deadbeef", patternedMessage.toString());
     }
 
     public void testHexNeedsADigit() throws ParseException {
@@ -375,8 +375,8 @@ public class ParserTests extends ESTestCase {
         String message = "Oct 05 2023 02:48:07 PM INFO Response from 146.10.10.133 took 2000 ms";
         List<Argument<?>> parsedArguments = parser.parse(message);
         Parser.constructPattern(message, parsedArguments, patternedMessage, true);
-        // todo - add support for local time - based on java.time.LocalTime
-        assertEquals("Oct %I %I %I:%I:%I PM INFO Response from %4 took %I ms", patternedMessage.toString());
+        // not a timestamp, but the bare time of day is still one %L argument
+        assertEquals("Oct %I %I %L PM INFO Response from %4 took %I ms", patternedMessage.toString());
     }
 
     // ---- BSD / RFC-3164 syslog timestamps: "MMM dd HH:mm:ss" with NO year (e.g. Linux, OpenSSH) ----
@@ -457,7 +457,7 @@ public class ParserTests extends ESTestCase {
         Parser.constructPattern(message, parsedArguments, patternedMessage, true);
         // Not a timestamp (day 32). "Jun" has no digits so it stays literal (consistent with testSyslogBsdNoTimeIsNotTimestamp);
         // previously it rendered %A due to the shared isCurSubTokenContainsDigits flag bleeding a sibling sub-token's digits onto it.
-        assertEquals("Jun %I %I:%I:%I x", patternedMessage.toString());
+        assertEquals("Jun %I %L x", patternedMessage.toString());
     }
 
     public void testSyslogBsdInvalidHourIsNotTimestamp() throws ParseException {
@@ -511,7 +511,7 @@ public class ParserTests extends ESTestCase {
         String message = "[13.30 16:49:06] x";
         List<Argument<?>> parsedArguments = parser.parse(message);
         Parser.constructPattern(message, parsedArguments, patternedMessage, true);
-        assertEquals("[%F %I:%I:%I] x", patternedMessage.toString());
+        assertEquals("[%F %L] x", patternedMessage.toString());
     }
 
     public void testProxifierInvalidHourIsNotTimestamp() throws ParseException {

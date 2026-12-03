@@ -185,7 +185,7 @@ public class SchemaCompiler {
             }
 
             TimestampFormat timestampFormat = null;
-            if (tokenType.encodingType() == EncodingType.TIMESTAMP) {
+            if (tokenType.encodingType() == EncodingType.TIMESTAMP || tokenType.encodingType() == EncodingType.LOCAL_TIME) {
                 timestampFormat = createTimestampFormat(tokenType);
             }
 
@@ -981,7 +981,8 @@ public class SchemaCompiler {
         Arrays.fill(timestampComponentsOrder, -1);
         boolean isUsingAmPm = Arrays.stream(timestampToken.format().getSubTokenTypes()).anyMatch(subToken -> subToken.name().equals("AP"));
         appendTimestampComponents(timestampToken, javaTimeFormat, timestampComponentsOrder, 0, isUsingAmPm);
-        return new TimestampFormat(javaTimeFormat.toString(), timestampComponentsOrder);
+        boolean timeOnly = timestampToken.encodingType() == EncodingType.LOCAL_TIME;
+        return new TimestampFormat(javaTimeFormat.toString(), timestampComponentsOrder, timeOnly);
     }
 
     /**

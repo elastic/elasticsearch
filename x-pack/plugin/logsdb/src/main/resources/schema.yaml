@@ -32,6 +32,7 @@ predefined_constructs:
     V: "IPv4 Address"                              # IPv4 and port, recognized as one token but emitted as "%4:%I"
     U: "UUID"                                      # UUID value
     T: "timestamp"                                 # Timestamp value
+    L: "local time"                                # Time of day without a date (e.g. HH:mm:ss), valued as millis of the day
   # The timestamp component types are used to define the components of a timestamp in the schema section.
   # These are used in subtokens that represent components of a timestamp and must be specified in the timestamp_component_type field
   # for any subtoken that will be used in a timestamp format.
@@ -352,20 +353,20 @@ schema:
       format: "$yyyymmdd-$hh:$mm:$ss:$ms"
       description: "Compact-date date-time with millisecond resolution (yyyyMMdd-HH:mm:ss:SSS)"
     - name: "timeS"
-      encoding_type: "%A"
+      encoding_type: "%L"
       format: "$hh:$mm:$ss"
       description: "Time with second resolution"
     - name: "timeMS"
-      encoding_type: "%A"
+      encoding_type: "%L"
       format: "$hh:$mm:$ss.$ms"
       description: "Time with millisecond resolution"
     - name: "timeMSc"
-      encoding_type: "%A"
+      encoding_type: "%L"
       special_sub_token_delimiters: ","
       format: "$hh:$mm:$ss,$ms"
       description: "Time with comma-separated millisecond resolution (e.g. Zookeeper logs)"
     - name: "timeUS"
-      encoding_type: "%A"
+      encoding_type: "%L"
       format: "$hh:$mm:$ss.$us"
       description: "Time with microsecond resolution"
     - name: "logging-libraries-datetime"

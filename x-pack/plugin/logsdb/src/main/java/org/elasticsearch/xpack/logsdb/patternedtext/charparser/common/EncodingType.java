@@ -16,7 +16,8 @@ public enum EncodingType {
     // recognition only: a token of this type is emitted as two arguments, IPV4 and INTEGER ("%4:%I"), never as 'V'
     IPV4_ADDRESS('V', "IPv4 and port"),
     UUID('U', "UUID"),
-    TIMESTAMP('T', "timestamp");
+    TIMESTAMP('T', "timestamp"),
+    LOCAL_TIME('L', "local time");
 
     private final char symbol;
     private final String description;

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser;
 
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.TimestampComponentType;
 
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -55,6 +56,14 @@ public final class TimestampFormat {
     private final int timezoneOffsetHoursAndMinutesIndex;
 
     public TimestampFormat(String javaTimeFormat, int[] timestampComponentsOrder) {
+        this(javaTimeFormat, timestampComponentsOrder, false);
+    }
+
+    /**
+     * @param timeOnly whether this is the format of a time of day without a date (see {@link #toMillisOfDay}); such a format needs
+     *                 no month or day component
+     */
+    public TimestampFormat(String javaTimeFormat, int[] timestampComponentsOrder, boolean timeOnly) {
         this.javaTimeFormat = javaTimeFormat;
         boolean amPm = false;
 
@@ -66,11 +75,11 @@ public final class TimestampFormat {
         this.compactDateYyyymmddIndex = timestampComponentsOrder[TimestampComponentType.COMPACT_DATE_YYYYMMDD_CODE];
         this.epochSecondsIndex = timestampComponentsOrder[TimestampComponentType.EPOCH_SECONDS_CODE];
         this.monthIndex = timestampComponentsOrder[TimestampComponentType.MONTH_CODE];
-        if (monthIndex < 0 && compactDateIndex < 0 && compactDateYyyymmddIndex < 0 && epochSecondsIndex < 0) {
+        if (timeOnly == false && monthIndex < 0 && compactDateIndex < 0 && compactDateYyyymmddIndex < 0 && epochSecondsIndex < 0) {
             throw new IllegalArgumentException("Timestamp format must include a month component");
         }
         this.dayIndex = timestampComponentsOrder[TimestampComponentType.DAY_CODE];
-        if (dayIndex < 0 && compactDateIndex < 0 && compactDateYyyymmddIndex < 0 && epochSecondsIndex < 0) {
+        if (timeOnly == false && dayIndex < 0 && compactDateIndex < 0 && compactDateYyyymmddIndex < 0 && epochSecondsIndex < 0) {
             throw new IllegalArgumentException("Timestamp format must include a day component");
         }
         this.hourIndex = timestampComponentsOrder[TimestampComponentType.HOUR_CODE];
@@ -107,6 +116,33 @@ public final class TimestampFormat {
 
     public int[] getTimestampComponentsOrder() {
         return timestampComponentsOrder;
+    }
+
+    /**
+     * Computes the millisecond of the day of a time-only format (hour, minute, second and an optional fraction), reading the
+     * components from {@code parsedComponents} starting at {@code firstComponentIndex}: a time token can follow other buffered
+     * tokens, so unlike a timestamp token its components do not necessarily start at index 0. Sub-millisecond digits are truncated.
+     *
+     * @throws DateTimeException if a component is out of range
+     */
+    public int toMillisOfDay(long[] parsedComponents, int firstComponentIndex) {
+        long hour = parsedComponents[firstComponentIndex + hourIndex];
+        long minute = parsedComponents[firstComponentIndex + minuteIndex];
+        long second = parsedComponents[firstComponentIndex + secondIndex];
+        long millis;
+        if (millisecondIndex >= 0) {
+            millis = parsedComponents[firstComponentIndex + millisecondIndex];
+        } else if (microsecondIndex >= 0) {
+            millis = parsedComponents[firstComponentIndex + microsecondIndex] / 1000;
+        } else if (nanosecondIndex >= 0) {
+            millis = parsedComponents[firstComponentIndex + nanosecondIndex] / 1_000_000;
+        } else {
+            millis = 0;
+        }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || millis < 0 || millis > 999) {
+            throw new DateTimeException("Invalid time of day: " + hour + ":" + minute + ":" + second + "." + millis);
+        }
+        return (int) (((hour * 60 + minute) * 60 + second) * 1000 + millis);
     }
 
     public long toTimestamp(long[] parsedTimestampComponents) {

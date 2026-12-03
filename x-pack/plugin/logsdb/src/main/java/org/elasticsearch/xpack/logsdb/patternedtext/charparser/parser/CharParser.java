@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.HexadecimalAr
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.IPv4Argument;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.IntegerArgument;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.KeywordArgument;
+import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.LocalTimeArgument;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.ParseException;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.Parser;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.api.Sign;
@@ -372,7 +373,7 @@ public final class CharParser implements Parser {
                 case HEX -> kinds |= HEX_KIND;
                 case TEXT -> kinds |= KEYWORD_KIND;
                 // a structured value is never absorbed into a keyword
-                case IPV4, IPV4_ADDRESS, UUID, TIMESTAMP -> {
+                case IPV4, IPV4_ADDRESS, UUID, TIMESTAMP, LOCAL_TIME -> {
                     return false;
                 }
             }
@@ -1085,7 +1086,21 @@ public final class CharParser implements Parser {
                                         );
                                     }
                                     case UUID -> new UUIDArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
-                                    // todo - add support for local time arguments, relying on java.time.LocalTime
+                                    case LOCAL_TIME -> {
+                                        // a time of day that did not become part of a full timestamp; its components follow any
+                                        // tokens buffered before it, hence the offset (unlike a timestamp token, it need not be first)
+                                        try {
+                                            yield new LocalTimeArgument(
+                                                bufferedTokenStartIndexes[i],
+                                                bufferedTokenLengths[i],
+                                                tokenType.getTimestampFormat()
+                                                    .toMillisOfDay(bufferedSubTokenIntValues, bufferedTokenSubTokenFirstIndexes[i]),
+                                                tokenType.getTimestampFormat().getJavaTimeFormat()
+                                            );
+                                        } catch (DateTimeException e) {
+                                            yield null;
+                                        }
+                                    }
                                     default -> null;
                                 };
                             } catch (IllegalArgumentException e) {

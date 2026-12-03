@@ -435,11 +435,11 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         long beforeRelocation,
         RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
         ActionListener<Void> threadDumpListener,
-        ActionListener<StartRelocationResponse> listener0
+        ActionListener<StartRelocationResponse> listener
     ) {
         final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
         if (indexShard.getEngineOrNull() == null) {
-            listener0.onFailure(new AlreadyClosedException("shard " + indexShard.shardId() + " closed during relocation"));
+            listener.onFailure(new AlreadyClosedException("shard " + indexShard.shardId() + " closed during relocation"));
             return;
         }
         // Completed with the pinned upload bound by markRelocating, failed below if the handoff never gets that far.
@@ -466,7 +466,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 uploadBoundListener.onFailure(e);
                 throw e;
             }
-        }, listener0.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
+        }, listener.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
     }
 
     private void handoffPrimaryContext(

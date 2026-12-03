@@ -1748,3 +1748,51 @@ result:double | cluster:keyword | pod:keyword
 9.779639      | staging         | three
 13.282753     | staging         | two
 ;
+
+// A filter comparison with group_left between aggregates keeps the many side's series that pass, with their values. The
+// rows are Prometheus' own: every aggregate is a max, which the two values of region in prod do not change.
+filter_comparison_group_left_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) < on (cluster) group_left () max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword
+409.0         | prod            | one
+361.0         | prod            | three
+298.0         | prod            | two
+506.0         | qa              | one
+500.0         | qa              | three
+346.0         | staging         | one
+448.0         | staging         | three
+472.0         | staging         | two
+;
+
+// With group_right the series are the right operand's and the values the left operand's. The rows are Prometheus' own, as
+// above.
+filter_comparison_group_right_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.rx[5m])) > on (cluster) group_right () max by (cluster, pod) (last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword
+440.0         | prod            | one
+440.0         | prod            | three
+440.0         | prod            | two
+818.0         | qa              | one
+818.0         | qa              | three
+603.0         | staging         | one
+603.0         | staging         | three
+603.0         | staging         | two
+;

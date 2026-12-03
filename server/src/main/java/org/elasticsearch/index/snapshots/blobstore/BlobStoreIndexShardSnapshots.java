@@ -167,20 +167,14 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         }
 
         final List<FileInfo> reusableFiles = new ArrayList<>();
-        for (SnapshotFiles snapshot : shardSnapshots) {
-            for (FileInfo fileInfo : snapshot.indexFiles()) {
-                final String name = fileInfo.physicalName();
-                final StoreFileMetadata currentFile = remainingFilesByName.get(name);
-                if (currentFile != null) {
-                    final FileInfo candidate = files.get(fileInfo.name());
-                    if (candidate.isSame(currentFile)) {
-                        reusableFiles.add(candidate);
-                        remainingFilesByName.remove(name);
-                        if (remainingFilesByName.isEmpty()) {
-                            return new FilesForSnapshot(reusableFiles, List.of());
-                        }
-                    }
-                }
+
+        for (FileInfo fileInfo: files.values()) {
+            final String name = fileInfo.physicalName();
+            final StoreFileMetadata currentFile = remainingFilesByName.get(name);
+            final FileInfo candidate = files.get(fileInfo.name());
+            if (currentFile != null && candidate.isSame(currentFile)) {
+                reusableFiles.add(candidate);
+                remainingFilesByName.remove(name);
             }
         }
 

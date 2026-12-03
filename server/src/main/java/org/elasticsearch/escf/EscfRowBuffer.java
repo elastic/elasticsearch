@@ -38,6 +38,15 @@ public final class EscfRowBuffer {
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARENT_STACK_DEPTH = 8;
 
+    /** The {@code scratchNumeric} of an array staged with {@link #floatArrayField}; arrays use no numeric value otherwise. */
+    private static final long FLOAT_ARRAY = 1;
+
+    /**
+     * The {@link #scratchType} of a string array staged as its elements, a {@code Utf8Value[]}; see {@link #utf8StringArrayField}.
+     * Only staged, never encoded, so it is outside the {@link SourceValueType} values.
+     */
+    static final byte UTF8_STRING_ARRAY = 0x40;
+
     private final SourceSchema schema;
 
     private byte[] scratchType;
@@ -158,6 +167,18 @@ public final class EscfRowBuffer {
         return colIdx;
     }
 
+    /**
+     * Stages a non-empty string array as its elements, each copied into the column on {@link EscfBatchBuilder#commit}, so their
+     * bytes must not change before then. Returns the leaf column index.
+     */
+    int utf8StringArrayField(String name, Utf8Value[] elements) {
+        assert elements.length > 0 : "an empty array has no string elements to stage";
+        int colIdx = addLeaf(name);
+        scratchType[colIdx] = UTF8_STRING_ARRAY;
+        scratchVar[colIdx] = elements;
+        return colIdx;
+    }
+
     /** Stages a UTF-8 string value. Returns the leaf column index. */
     public int stringField(String name, XContentString.UTF8Bytes value) {
         return stringField(name, value.bytes(), value.offset(), value.length());
@@ -221,8 +242,24 @@ public final class EscfRowBuffer {
     public int arrayField(String name, byte arrayType, byte[] packed) {
         int colIdx = addLeaf(name);
         scratchType[colIdx] = arrayType;
+        scratchNumeric[colIdx] = 0;
         scratchVar[colIdx] = packed;
         return colIdx;
+    }
+
+    /**
+     * Stages a packed inline array whose number elements were parsed straight to float, which the column builder may keep in
+     * a 4-byte {@link EscfColumnKind#FLOAT} child (see {@link EscfColumnBuilder#addFloatArray}). Returns the leaf column index.
+     */
+    public int floatArrayField(String name, byte arrayType, byte[] packed) {
+        int colIdx = arrayField(name, arrayType, packed);
+        scratchNumeric[colIdx] = FLOAT_ARRAY;
+        return colIdx;
+    }
+
+    /** Whether the array staged for {@code col} was staged with {@link #floatArrayField}. */
+    boolean isFloatArray(int col) {
+        return scratchNumeric[col] == FLOAT_ARRAY;
     }
 
     byte scratchType(int col) {

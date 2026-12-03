@@ -18,7 +18,7 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
-import org.elasticsearch.xpack.stateless.engine.SegmentsExtraInfos;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 
@@ -85,10 +85,10 @@ public class StatelessCommitServiceTestUtils {
         }
 
         @Override
-        protected SegmentsExtraInfos readSegmentsExtraInfos(ShardCommitState commitState, StatelessCommitRef reference) {
-            var infos = super.readSegmentsExtraInfos(commitState, reference);
+        protected LuceneSegmentsMetadata readLuceneSegmentsMetadata(ShardCommitState commitState, StatelessCommitRef reference) {
+            var infos = super.readLuceneSegmentsMetadata(commitState, reference);
             // simulate legacy compound commits that lack a timestamp range by dropping it while keeping the merged segments infos
-            return hasTimestamps.get() ? infos : new SegmentsExtraInfos(null, infos.mergedSegmentSizesInBytes());
+            return hasTimestamps.get() ? infos : new LuceneSegmentsMetadata(null, infos.mergedSegmentSizesInBytes());
         }
 
         public void disableTimestamps() {

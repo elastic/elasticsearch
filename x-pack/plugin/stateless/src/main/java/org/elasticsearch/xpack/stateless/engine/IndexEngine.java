@@ -108,6 +108,7 @@ import java.util.stream.StreamSupport;
 
 import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
+import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.isGenerationalFile;
 
 /**
  * {@link Engine} implementation for index shards
@@ -297,27 +298,28 @@ public class IndexEngine extends InternalEngine {
      * reported. When there is neither a timestamp field to read nor merged segments to collect (i.e. no timestamp field and the feature
      * flag disabled), no file IO is performed.
      */
-    public static SegmentsExtraInfos readSegmentsExtraInfos(
+    public static LuceneSegmentsMetadata readLuceneSegmentsMetadata(
         IndexCommit indexCommit,
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType
     ) throws IOException {
-        return readSegmentsExtraInfos(indexCommit, subsetSegmentNames, timestampFieldMappedType, MERGE_BLOBS_ENABLED);
+        return readLuceneSegmentsMetadata(indexCommit, subsetSegmentNames, timestampFieldMappedType, MERGE_BLOBS_ENABLED);
     }
 
     /**
-     * Variant of {@link #readSegmentsExtraInfos(IndexCommit, Set, DateFieldMapper.DateFieldType)} that takes whether to collect the merged
-     * segments as an explicit {@param collectMergedSegments} parameter instead of reading the {@code merge_blobs} feature flag. Visible for
-     * testing so that both the enabled and disabled collection paths can be exercised regardless of the ambient feature flag value.
+     * Variant of {@link #readLuceneSegmentsMetadata(IndexCommit, Set, DateFieldMapper.DateFieldType)} that takes whether to collect the
+     * merged segments as an explicit {@param collectMergedSegments} parameter instead of reading the {@code merge_blobs} feature flag.
+     * Visible for testing so that both the enabled and disabled collection paths can be exercised regardless of the ambient feature flag
+     * value.
      */
-    public static SegmentsExtraInfos readSegmentsExtraInfos(
+    public static LuceneSegmentsMetadata readLuceneSegmentsMetadata(
         IndexCommit indexCommit,
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType,
         boolean collectMergedSegments
     ) throws IOException {
         if (subsetSegmentNames.isEmpty() || (timestampFieldMappedType == null && collectMergedSegments == false)) {
-            return SegmentsExtraInfos.EMPTY;
+            return LuceneSegmentsMetadata.EMPTY;
         }
 
         long minTimestampValue = Long.MAX_VALUE;
@@ -353,7 +355,14 @@ public class IndexEngine extends InternalEngine {
             if (collectMergedSegments) {
                 var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
                 if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
-                    mergedSegmentSizesInBytes.put(segmentCommitInfo.info.name, segmentCommitInfo.sizeInBytes());
+                    // only the files of the segment itself, not the generational files (e.g. doc values updates, deletes)
+                    long segmentSizeInBytes = 0L;
+                    for (var file : segmentCommitInfo.info.files()) {
+                        if (isGenerationalFile(file) == false) {
+                            segmentSizeInBytes += segmentCommitInfo.info.dir.fileLength(file);
+                        }
+                    }
+                    mergedSegmentSizesInBytes.put(segmentCommitInfo.info.name, segmentSizeInBytes);
                 }
             }
             if (timestampFieldMappedType == null) {
@@ -374,7 +383,7 @@ public class IndexEngine extends InternalEngine {
         final TimestampFieldValueRange timestampFieldValueRange = timestampExists && minTimestampValue <= maxTimestampValue
             ? toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType)
             : null;
-        return new SegmentsExtraInfos(timestampFieldValueRange, mergedSegmentSizesInBytes);
+        return new LuceneSegmentsMetadata(timestampFieldValueRange, mergedSegmentSizesInBytes);
     }
 
     /**

@@ -9,7 +9,14 @@
 
 package org.elasticsearch.index.query.bitmapterms;
 
+import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.PointValues;
+import org.apache.lucene.index.Terms;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -167,9 +174,13 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
         }
         BitmapValues values = switch (numberFieldType.numberType()) {
             case INTEGER -> integerValues(bitmapBytes);
-            case LONG -> longValues(bitmapBytes);
+            case LONG -> longValues(bitmapBytes, shardHighRange(context.getIndexReader(), numberFieldType));
             default -> throw new AssertionError("unexpected number type [" + numberFieldType.numberType() + "]");
         };
+        if (values.isEmpty()) {
+            // For a long field, this includes a bitmap whose values all lie outside the shard's range.
+            return new MatchNoDocsQuery("no [bitmap_terms] value can match field [" + fieldName + "] on this shard");
+        }
         // The two queries differ only in which index structure they merge against; the field's width
         // is carried by the BitmapValues.
         if (numberFieldType.isIndexedWithTerms()) {
@@ -193,10 +204,74 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
         return bitmap;
     }
 
-    private static LongBitmap longValues(byte[] bitmapBytes) {
+    /**
+     * The unsigned range of high 32 bits a long value needs to be able to match anything in a shard.
+     * A {@code min} above {@code max} in unsigned order makes the range empty.
+     */
+    record HighRange(int min, int max) {
+        static final HighRange ALL = new HighRange(0, -1);
+        /** Holds no high half, yet the bitmap is still walked end to end, so malformed input fails as on any other shard. */
+        static final HighRange NONE = new HighRange(1, 0);
+
+        /** The high halves of the non-negative values in {@code [min, max]}; {@link #NONE} if there are none. */
+        static HighRange of(long min, long max) {
+            if (max < 0) {
+                return NONE;
+            }
+            return new HighRange((int) (Math.max(min, 0) >>> 32), (int) (max >>> 32));
+        }
+
+        /** The high halves the values of a field indexed with terms span, from each segment's min and max term. */
+        static HighRange ofTerms(IndexReader reader, String field) throws IOException {
+            long min = Long.MAX_VALUE;
+            long max = Long.MIN_VALUE;
+            for (LeafReaderContext leaf : reader.leaves()) {
+                Terms terms = leaf.reader().terms(field);
+                BytesRef first = terms == null ? null : terms.getMin();
+                if (first == null) {
+                    continue;
+                }
+                BytesRef last = terms.getMax();
+                min = Math.min(min, NumericUtils.sortableBytesToLong(first.bytes, first.offset));
+                max = Math.max(max, NumericUtils.sortableBytesToLong(last.bytes, last.offset));
+            }
+            return of(min, max);
+        }
+
+        /** The high halves the values of a field indexed with points span, from each segment's min and max point. */
+        static HighRange ofPoints(IndexReader reader, String field) throws IOException {
+            long min = Long.MAX_VALUE;
+            long max = Long.MIN_VALUE;
+            for (LeafReaderContext leaf : reader.leaves()) {
+                PointValues points = leaf.reader().getPointValues(field);
+                if (points == null) {
+                    continue;
+                }
+                min = Math.min(min, NumericUtils.sortableBytesToLong(points.getMinPackedValue(), 0));
+                max = Math.max(max, NumericUtils.sortableBytesToLong(points.getMaxPackedValue(), 0));
+            }
+            return of(min, max);
+        }
+    }
+
+    /**
+     * The high halves the shard's non-negative values span, read from per-segment min/max terms or
+     * points, which the index keeps without visiting any document. A bitmap value outside this range
+     * cannot match a document of this shard, so its bucket need not be decoded. {@link HighRange#NONE}
+     * when the shard holds no non-negative value; {@link HighRange#ALL} when there is no reader to ask,
+     * as for percolator queries and document-level security filters.
+     */
+    static HighRange shardHighRange(IndexReader reader, NumberFieldMapper.NumberFieldType fieldType) throws IOException {
+        if (reader == null) {
+            return HighRange.ALL;
+        }
+        return fieldType.isIndexedWithTerms() ? HighRange.ofTerms(reader, fieldType.name()) : HighRange.ofPoints(reader, fieldType.name());
+    }
+
+    private static LongBitmap longValues(byte[] bitmapBytes, HighRange highs) {
         LongBitmap bitmap;
         try {
-            bitmap = LongBitmap.deserializePortable(bitmapBytes);
+            bitmap = LongBitmap.deserializePortable(bitmapBytes, highs.min(), highs.max());
         } catch (Exception e) {
             throw new IllegalArgumentException(
                 "[bitmap_terms] query value is not a valid serialized 64-bit RoaringBitmap in the portable format",

@@ -1,0 +1,166 @@
+setup:
+  # Two daily indices whose long ids carry the day in their high 32 bits (10 and 20), one indexed with
+  # terms and one with points, plus an index without documents. Each shard decodes only the bitmap
+  # buckets its own values can fall in.
+  - do:
+      indices.create:
+        index: day_10
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              num:
+                type: long
+                index_terms: true
+
+  - do:
+      indices.create:
+        index: day_20
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              num:
+                type: long
+
+  - do:
+      indices.create:
+        index: day_empty
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              num:
+                type: long
+
+  # 42949672961 = (10 << 32) + 1, 85899345921 = (20 << 32) + 1
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "day_10"}}'
+          - '{"num": 42949672961}'
+          - '{"index": {"_index": "day_10"}}'
+          - '{"num": 42949672962}'
+          - '{"index": {"_index": "day_20"}}'
+          - '{"num": 85899345921}'
+          - '{"index": {"_index": "day_20"}}'
+          - '{"num": 85899345923}'
+
+---
+"bitmap_terms on long finds hits in each index's own bucket":
+
+  # 7, (10 << 32) + 1, (20 << 32) + 3 and (30 << 32) + 5: one hit in each day, none elsewhere
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        index: day_10,day_20,day_empty
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "BAAAAAAAAAAAAAAAOjAAAAEAAAAAAAAAEAAAAAcACgAAADowAAABAAAAAAAAABAAAAABABQAAAA6MAAAAQAAAAAAAAAQAAAAAwAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
+          sort: [ { num: asc } ]
+  - match: { hits.total: 2 }
+  - match: { hits.hits.0._index: day_10 }
+  - match: { hits.hits.0._source.num: 42949672961 }
+  - match: { hits.hits.1._index: day_20 }
+  - match: { hits.hits.1._source.num: 85899345923 }
+
+---
+"bitmap_terms on long rejects a malformed bucket outside the shard's range":
+
+  # Bucket 10 is valid; bucket 30 has a bad cookie. No shard holds bucket 30, yet every one rejects it.
+  - do:
+      catch: bad_request
+      search:
+        index: day_10
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEAHgAAADkwAAABAAAAAAAAABAAAAAFAA=="
+  - match: { error.root_cause.0.reason: "/.*not.a.valid.serialized.64-bit.RoaringBitmap.*/" }
+
+  - do:
+      catch: bad_request
+      search:
+        index: day_20
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEAHgAAADkwAAABAAAAAAAAABAAAAAFAA=="
+
+  - do:
+      catch: bad_request
+      search:
+        index: day_empty
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEAHgAAADkwAAABAAAAAAAAABAAAAAFAA=="
+
+---
+"bitmap_terms on long rejects a run container without runs, kept or skipped":
+
+  # Bucket 10 declares a run container with zero runs: day_10 keeps it, day_20 and day_empty skip it.
+  - do:
+      catch: bad_request
+      search:
+        index: day_10
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOzAAAAEAAAAAAAAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
+  - match: { error.root_cause.0.reason: "/.*not.a.valid.serialized.64-bit.RoaringBitmap.*/" }
+
+  - do:
+      catch: bad_request
+      search:
+        index: day_20
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOzAAAAEAAAAAAAAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
+
+  - do:
+      catch: bad_request
+      search:
+        index: day_empty
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOzAAAAEAAAAAAAAeAAAAOjAAAAEAAAAAAAAAEAAAAAUA"
+
+---
+"bitmap_terms on long rejects negative values outside the shard's range":
+
+  # (10 << 32) + 1 and -1: no shard can hold -1, yet every one rejects it.
+  - do:
+      catch: bad_request
+      search:
+        index: day_20
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEA/////zowAAABAAAA//8AABAAAAD//w=="
+  - match: { error.root_cause.0.reason: "/.*only.supports.non-negative.values.*/" }
+
+  - do:
+      catch: bad_request
+      search:
+        index: day_empty
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEA/////zowAAABAAAA//8AABAAAAD//w=="

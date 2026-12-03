@@ -264,6 +264,44 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(path.toString(), path.evaluate("hits.total.value"), equalTo(2));
     }
 
+    /**
+     * A default or final pipeline on the target must run, whether or not the export would otherwise be batch indexed. The data
+     * stream is created upfront because batch indexing only applies to exports into an existing data stream.
+     */
+    public void testIngestPipeline() throws Exception {
+        String pipelineSetting = randomFrom("index.default_pipeline", "index.final_pipeline");
+        Request pipeline = new Request("PUT", "_ingest/pipeline/otlp-test-pipeline");
+        pipeline.setJsonEntity("""
+            {
+              "processors": [{ "set": { "field": "pipeline_marker", "value": "$SETTING" } }]
+            }""".replace("$SETTING", pipelineSetting));
+        assertOK(client().performRequest(pipeline));
+        assertOK(client().performRequest(new Request("PUT", "_data_stream/metrics-generic.otel-default")));
+        Request settings = new Request("PUT", "metrics-generic.otel-default/_settings");
+        settings.setJsonEntity("{\"" + pipelineSetting + "\": \"otlp-test-pipeline\"}");
+        assertOK(client().performRequest(settings));
+
+        Request request = new Request("POST", otlpEndpointPath());
+        request.setEntity(
+            new ByteArrayEntity(
+                marshalMetrics(
+                    List.of(createDoubleGauge(TEST_RESOURCE, Attributes.empty(), "gauge", 42.0, "By", Clock.getDefault().now()))
+                ),
+                ContentType.create("application/x-protobuf")
+            )
+        );
+        var response = client().performRequest(request);
+        assertOK(response);
+        assertThat(ExportMetricsServiceResponse.parseFrom(responseAsBytes(response).array()).hasPartialSuccess(), equalTo(false));
+
+        refreshMetricsIndices();
+        ObjectPath search = search("metrics-generic.otel-default");
+        assertThat(search.toString(), search.evaluate("hits.total.value"), equalTo(1));
+        var source = search.evaluate("hits.hits.0._source");
+        assertThat(evaluate(source, "pipeline_marker"), equalTo(pipelineSetting));
+        assertThat(ObjectPath.<Number>evaluate(source, "metrics.gauge").doubleValue(), equalTo(42.0));
+    }
+
     public void testGauge() throws Exception {
         long now = Clock.getDefault().now();
         export(
@@ -456,11 +494,13 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "delta_counter.type"), equalTo("long"));
         assertThat(evaluate(metrics, "delta_counter.time_series_metric"), equalTo("counter"));
 
-        // Verify temporality is stored as a TSID dimension
+        // Verify temporality is stored as a TSID dimension. TS_INFO warns if the request has no time range, as it then only reads
+        // the most recent day.
         Request tsInfoRequest = new Request("POST", "/_query");
         tsInfoRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath tsInfoResponse = ObjectPath.createFromResponse(client().performRequest(tsInfoRequest));
@@ -503,10 +543,12 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "up_down_counter_delta.type"), equalTo("long"));
         assertThat(evaluate(metrics, "up_down_counter_delta.time_series_metric"), equalTo("gauge"));
 
+        // TS_INFO warns if the request has no time range, as it then only reads the most recent day
         Request esqlRequest = new Request("POST", "/_query");
         esqlRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath esqlResponse = ObjectPath.createFromResponse(client().performRequest(esqlRequest));

@@ -1004,6 +1004,27 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
         assertSameOutputAllSourceShapes(sb.toString());
     }
 
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker falls back")
+    public void testArraysPastMaxDepthFallBackToJackson() {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        String json = "{\"a\":" + "[".repeat(70) + "1" + "]".repeat(70) + "}";
+        MockLog.assertThatLogger(() -> {
+            try {
+                assertSameOutputAllSourceShapes(json);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        },
+            EscfEncoder.class,
+            new MockLog.SeenEventExpectation(
+                "direct walk fallback",
+                EscfEncoder.class.getCanonicalName(),
+                Level.DEBUG,
+                "Direct walk failed*"
+            )
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Whitespace handling
     // -----------------------------------------------------------------------

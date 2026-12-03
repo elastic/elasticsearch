@@ -40,8 +40,8 @@ import java.util.function.ToDoubleFunction;
 class TDigestArrowFormatter extends BlockArrowFormatter {
     private final DataType esqlType;
 
-    TDigestArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    TDigestArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
         this.esqlType = esqlType;
     }
 

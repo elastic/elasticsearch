@@ -28,8 +28,8 @@ import java.util.List;
  * lists, distinct from a null histogram.
  */
 class HistogramArrowFormatter extends BlockArrowFormatter {
-    HistogramArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    HistogramArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
     }
 
     @Override

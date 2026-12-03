@@ -35,13 +35,6 @@ import java.util.List;
  */
 final class ScalarArrowFormatters {
 
-    /**
-     * Number of values copied from a vector at once. The copy goes through an array allocated for every buffer, as formatters
-     * have nowhere to keep one. 128 values keeps that allocation small, 1 KiB for longs, while keeping most of the speedup
-     * of writing values in bulk: 64 is no cheaper in practice, and 512 allocates several times more for no extra speed.
-     */
-    private static final int BULK_VALUES = 128;
-
     private ScalarArrowFormatters() {}
 
     /**
@@ -50,8 +43,8 @@ final class ScalarArrowFormatters {
      */
     static class AsDenseVector extends BlockArrowFormatter {
 
-        AsDenseVector(DataType esqlType) {
-            super(esqlType, Types.MinorType.FLOAT4);
+        AsDenseVector(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.FLOAT4);
         }
 
         @Override
@@ -97,8 +90,8 @@ final class ScalarArrowFormatters {
      */
     static class AsFloat64 extends BlockArrowFormatter {
 
-        AsFloat64(DataType esqlType) {
-            super(esqlType, Types.MinorType.FLOAT8);
+        AsFloat64(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.FLOAT8);
         }
 
         @Override
@@ -138,7 +131,7 @@ final class ScalarArrowFormatters {
                 if (block.mayHaveMultivaluedFields() == false) {
                     DoubleVector vector = block.asVector();
                     if (vector != null) {
-                        double[] values = new double[Math.min(positions, BULK_VALUES)];
+                        double[] values = state.doubles(positions);
                         for (int start = 0; start < positions; start += values.length) {
                             int length = Math.min(values.length, positions - start);
                             vector.copyTo(start, values, 0, length);
@@ -182,8 +175,8 @@ final class ScalarArrowFormatters {
      */
     static class AsInt32 extends BlockArrowFormatter {
 
-        AsInt32(DataType esqlType) {
-            super(esqlType, Types.MinorType.INT);
+        AsInt32(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.INT);
         }
 
         @Override
@@ -210,7 +203,7 @@ final class ScalarArrowFormatters {
                 if (block.mayHaveMultivaluedFields() == false) {
                     IntVector vector = block.asVector();
                     if (vector != null) {
-                        int[] values = new int[Math.min(positions, BULK_VALUES)];
+                        int[] values = state.ints(positions);
                         for (int start = 0; start < positions; start += values.length) {
                             int length = Math.min(values.length, positions - start);
                             vector.copyTo(start, values, 0, length);
@@ -251,12 +244,12 @@ final class ScalarArrowFormatters {
      * Conversion of Long blocks
      */
     static class AsInt64 extends BlockArrowFormatter {
-        AsInt64(DataType esqlType) {
-            this(esqlType, Types.MinorType.BIGINT);
+        AsInt64(ArrowResponseState state, DataType esqlType) {
+            this(state, esqlType, Types.MinorType.BIGINT);
         }
 
-        AsInt64(DataType esqlType, Types.MinorType minorType) {
-            super(esqlType, minorType);
+        AsInt64(ArrowResponseState state, DataType esqlType, Types.MinorType minorType) {
+            super(state, esqlType, minorType);
         }
 
         @Override
@@ -296,7 +289,7 @@ final class ScalarArrowFormatters {
                 if (block.mayHaveMultivaluedFields() == false) {
                     LongVector vector = block.asVector();
                     if (vector != null) {
-                        long[] values = new long[Math.min(positions, BULK_VALUES)];
+                        long[] values = state.longs(positions);
                         for (int start = 0; start < positions; start += values.length) {
                             int length = Math.min(values.length, positions - start);
                             vector.copyTo(start, values, 0, length);
@@ -352,8 +345,8 @@ final class ScalarArrowFormatters {
      * longs. Arrow's {@code UInt64} expects the plain unsigned bits.
      */
     static class AsFlippedSignInt64 extends AsInt64 {
-        AsFlippedSignInt64(DataType esqlType) {
-            super(esqlType, Types.MinorType.UINT8);
+        AsFlippedSignInt64(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.UINT8);
         }
 
         @Override
@@ -371,8 +364,8 @@ final class ScalarArrowFormatters {
      * Conversion of Boolean blocks
      */
     static class AsBoolean extends BlockArrowFormatter {
-        AsBoolean(DataType esqlType) {
-            super(esqlType, Types.MinorType.BIT);
+        AsBoolean(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.BIT);
         }
 
         @Override
@@ -439,8 +432,8 @@ final class ScalarArrowFormatters {
      * Conversion of {@code null} and {@code unsupported} columns to Arrow {@code Null} vectors (no data buffers).
      */
     static class AsNull extends BlockArrowFormatter {
-        AsNull(DataType esqlType) {
-            super(esqlType, Types.MinorType.NULL);
+        AsNull(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.NULL);
         }
 
         @Override

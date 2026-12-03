@@ -39,8 +39,8 @@ import java.util.List;
  * sum(negative.counts)}. Multivalued columns are encoded as a list of structs.
  */
 class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
-    ExponentialHistogramArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    ExponentialHistogramArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
     }
 
     @Override

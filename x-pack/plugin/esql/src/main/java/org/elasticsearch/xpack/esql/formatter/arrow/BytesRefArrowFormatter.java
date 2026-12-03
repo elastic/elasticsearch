@@ -30,12 +30,17 @@ import java.util.function.BiFunction;
  */
 class BytesRefArrowFormatter extends BlockArrowFormatter {
 
-    BytesRefArrowFormatter(DataType esqlType, Types.MinorType minorType) {
-        super(esqlType, minorType);
+    BytesRefArrowFormatter(ArrowResponseState state, DataType esqlType, Types.MinorType minorType) {
+        super(state, esqlType, minorType);
     }
 
-    protected BytesRefArrowFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
-        super(esqlType, minorType, extraMetadata);
+    protected BytesRefArrowFormatter(
+        ArrowResponseState state,
+        DataType esqlType,
+        Types.MinorType minorType,
+        Map<String, String> extraMetadata
+    ) {
+        super(state, esqlType, minorType, extraMetadata);
     }
 
     @Override
@@ -148,18 +153,24 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
          * @param minorType Arrow type
          * @param valueConverter a function that takes (value, scratch) input parameters and returns the transformed value
          */
-        TransformedBytesRef(DataType esqlType, Types.MinorType minorType, BiFunction<BytesRef, BytesRef, BytesRef> valueConverter) {
-            super(esqlType, minorType);
+        TransformedBytesRef(
+            ArrowResponseState state,
+            DataType esqlType,
+            Types.MinorType minorType,
+            BiFunction<BytesRef, BytesRef, BytesRef> valueConverter
+        ) {
+            super(state, esqlType, minorType);
             this.valueConverter = valueConverter;
         }
 
         protected TransformedBytesRef(
+            ArrowResponseState state,
             DataType esqlType,
             Types.MinorType minorType,
             Map<String, String> extraMetadata,
             BiFunction<BytesRef, BytesRef, BytesRef> valueConverter
         ) {
-            super(esqlType, minorType, extraMetadata);
+            super(state, esqlType, minorType, extraMetadata);
             this.valueConverter = valueConverter;
         }
 
@@ -268,8 +279,9 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
     static class AsJson extends TransformedBytesRef {
         static final String ARROW_JSON = "arrow.json";
 
-        AsJson(DataType esqlType) {
+        AsJson(ArrowResponseState state, DataType esqlType) {
             super(
+                state,
                 esqlType,
                 Types.MinorType.VARCHAR,
                 Map.of(
@@ -305,8 +317,8 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
          */
         private static final String GEO_CRS_METADATA = "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}";
 
-        AsGeoArrowWkb(DataType esqlType) {
-            super(esqlType, Types.MinorType.VARBINARY, extensionMetadata(esqlType));
+        AsGeoArrowWkb(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.VARBINARY, extensionMetadata(esqlType));
         }
 
         /**

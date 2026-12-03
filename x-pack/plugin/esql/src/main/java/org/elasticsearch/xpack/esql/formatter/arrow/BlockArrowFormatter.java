@@ -22,9 +22,12 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
- * Base class for stateless formatters that serialize ES|QL {@link Block}s into Arrow IPC record-batch buffers.
+ * Base class for formatters that serialize ES|QL {@link Block}s into Arrow IPC record-batch buffers. A response has one
+ * formatter per column, which share an {@link ArrowResponseState}.
  * <p>
  * Formatters avoid Arrow off-heap allocation by pairing size-only dummy {@link ArrowBuf}s (used by Arrow's
  * {@code MessageSerializer} to compute IPC metadata offsets) with deferred {@link BufWriter} closures that stream
@@ -37,17 +40,35 @@ abstract class BlockArrowFormatter {
 
     private static final byte[] ZERO_BYTES = new byte[4096];
 
+    /**
+     * Arrow field types, which are immutable, by ES|QL type. A type is always formatted the same way, so formatters, which
+     * there is one of for every column of a response, share them instead of building one each.
+     */
+    private static final ConcurrentMap<DataType, FieldType> FIELD_TYPES = new ConcurrentHashMap<>();
+
+    /** Shared by the formatters of a response, see {@link ArrowResponseState}. */
+    protected final ArrowResponseState state;
     private final FieldType fieldType;
 
-    protected BlockArrowFormatter(DataType esqlType, Types.MinorType minorType) {
-        this(esqlType, minorType, Map.of());
+    protected BlockArrowFormatter(ArrowResponseState state, DataType esqlType, Types.MinorType minorType) {
+        this(state, esqlType, minorType, Map.of());
     }
 
-    protected BlockArrowFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
-        // Add the exact ESQL type as field metadata
-        var meta = new HashMap<>(extraMetadata);
-        meta.put(ESQL_TYPE_METADATA, esqlType.outputType());
-        this.fieldType = new FieldType(true, minorType.getType(), null, meta);
+    protected BlockArrowFormatter(
+        ArrowResponseState state,
+        DataType esqlType,
+        Types.MinorType minorType,
+        Map<String, String> extraMetadata
+    ) {
+        this.state = state;
+        this.fieldType = FIELD_TYPES.computeIfAbsent(esqlType, type -> {
+            // Add the exact ESQL type as field metadata
+            var meta = new HashMap<>(extraMetadata);
+            meta.put(ESQL_TYPE_METADATA, type.outputType());
+            return new FieldType(true, minorType.getType(), null, meta);
+        });
+        assert fieldType.getType().equals(minorType.getType()) && fieldType.getMetadata().entrySet().containsAll(extraMetadata.entrySet())
+            : "ES|QL type [" + esqlType + "] was formatted as Arrow type [" + fieldType.getType() + "] before, now as [" + minorType + "]";
     }
 
     public Field arrowField(String name) {
@@ -98,6 +119,12 @@ abstract class BlockArrowFormatter {
             );
         }
         return false;
+    }
+
+    /** Creates the formatter of a column of a response. */
+    @FunctionalInterface
+    interface Factory {
+        BlockArrowFormatter create(ArrowResponseState state);
     }
 
     public interface BufWriter {

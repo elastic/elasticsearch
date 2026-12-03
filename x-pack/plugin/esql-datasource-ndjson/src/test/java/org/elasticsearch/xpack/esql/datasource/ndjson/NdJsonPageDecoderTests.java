@@ -2592,6 +2592,17 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertEquals("chunk buffer charge must be released", 0L, breaker.used());
     }
 
+    /** The framing rules hold for every line terminator the splitter accepts, on both read paths. */
+    public void testFramingFaultsUnderEveryLineTerminator() throws IOException {
+        for (String terminator : List.of("\n", "\r", "\r\n")) {
+            for (boolean byteArray : new boolean[] { false, true }) {
+                assertFramingDrops(VALUE_SPANS_LINES.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TRAILING_CONTENT.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TWO_VALUES_ON_A_LINE.replace("\n", terminator), List.of(1L, 3L), byteArray);
+            }
+        }
+    }
+
     /** A value that runs onto the next line drops its own line, and the record on that next line is read. */
     public void testValueSpanningALineTerminatorDropsSelf() throws IOException {
         assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), false);

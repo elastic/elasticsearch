@@ -68,7 +68,7 @@ public final class AdaptiveEviction<K> {
      * drift: +0.009 at capacity 2000, +0.012 at 500) and costs at most 0.005 on stationary traffic. Abrupt changes of the popular keys
      * are handled separately, by aging the history early.
      */
-    public static final long DEFAULT_SKETCH_SAMPLE = 100_000;
+    public static final int DEFAULT_SKETCH_SAMPLE = 100_000;
 
     private final double eta;
     private final double alpha;
@@ -152,11 +152,11 @@ public final class AdaptiveEviction<K> {
         /**
          * How many counted accesses pass before the frequency sketch halves all its counters, that is how far back the LFU shadow cache
          * remembers; by default {@link #DEFAULT_SKETCH_SAMPLE}, or ten times the sketch width if that is less. A short memory favours
-         * recent popularity, a long one stable popularity.
+         * recent popularity, a long one stable popularity. At most {@link Integer#MAX_VALUE}, so that no counter of the sketch overflows.
          */
         public Builder<K> sketchSample(long sketchSample) {
-            if (sketchSample < 1) {
-                throw new IllegalArgumentException("sketchSample must be positive");
+            if (sketchSample < 1 || sketchSample > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("sketchSample must be in [1, " + Integer.MAX_VALUE + "]");
             }
             this.sketchSample = sketchSample;
             return this;

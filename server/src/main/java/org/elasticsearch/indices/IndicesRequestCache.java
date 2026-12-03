@@ -84,12 +84,13 @@ public final class IndicesRequestCache implements Closeable {
     /**
      * How many accesses the LFU shadow policy of the adaptive eviction remembers before halving its frequency counts (see
      * {@link org.elasticsearch.common.cache.AdaptiveEviction.Builder#sketchSample}). A long memory favours stable popularity, a short one
-     * recovers faster when the popular queries change. Only used when adaptive eviction is enabled.
+     * recovers faster when the popular queries change. Only used when adaptive eviction is enabled. At least 10,000, because each halving
+     * scans the whole sketch and re-levels every key the LFU shadow policy holds.
      */
-    public static final Setting<Long> INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE = Setting.longSetting(
+    public static final Setting<Integer> INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE = Setting.intSetting(
         "indices.requests.cache.adaptive_eviction.sketch_sample",
         AdaptiveEviction.DEFAULT_SKETCH_SAMPLE,
-        1L,
+        10_000,
         Property.NodeScope
     );
     public static final Setting<TimeValue> INDICES_CACHE_QUERY_EXPIRE = Setting.positiveTimeSetting(

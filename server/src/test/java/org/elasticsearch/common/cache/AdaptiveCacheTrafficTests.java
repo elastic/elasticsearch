@@ -10,10 +10,8 @@ package org.elasticsearch.common.cache;
 
 import org.elasticsearch.test.ESTestCase;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.CountDownLatch;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.greaterThan;
@@ -98,109 +96,5 @@ public class AdaptiveCacheTrafficTests extends ESTestCase {
             b.setAdaptiveEviction(AdaptiveEviction.<Integer>builder().seed(1).build());
         }
         return b.build();
-    }
-
-    private static double nsPerOp(Cache<Integer, Boolean> cache, int[] keys, int threads) throws Exception {
-        final CountDownLatch start = new CountDownLatch(1);
-        List<Thread> ts = new ArrayList<>();
-        for (int t = 0; t < threads; t++) {
-            final int offset = t * 7919;
-            Thread th = new Thread(() -> {
-                try {
-                    start.await();
-                    for (int i = 0; i < keys.length; i++) {
-                        cache.computeIfAbsent(keys[(i + offset) % keys.length], k -> Boolean.TRUE);
-                    }
-                } catch (Exception e) {
-                    throw new AssertionError(e);
-                }
-            });
-            ts.add(th);
-            th.start();
-        }
-        long t0 = System.nanoTime();
-        start.countDown();
-        for (Thread th : ts) {
-            th.join();
-        }
-        return (System.nanoTime() - t0) / (double) ((long) keys.length * threads);
-    }
-
-    /** Not an assertion: prints the cost of the adaptive mode relative to the stock cache (single thread, contended, memory). */
-    public void testOverheadReport() throws Exception {
-        CacheTraffic traffic = CacheTraffic.zipf(400_000, 5);
-        int[] keys = traffic.keys;
-        final int rounds = 7;                               // the first two rounds warm up the JIT, the median of the rest is reported
-        double[] lru1 = new double[rounds];
-        double[] ad1 = new double[rounds];
-        double[] lru8 = new double[rounds];
-        double[] ad8 = new double[rounds];
-        for (int round = 0; round < rounds; round++) {
-            lru1[round] = nsPerOp(newCache(CAPACITY, false), keys, 1);
-            ad1[round] = nsPerOp(newCache(CAPACITY, true), keys, 1);
-            lru8[round] = nsPerOp(newCache(CAPACITY, false), keys, 8);
-            ad8[round] = nsPerOp(newCache(CAPACITY, true), keys, 8);
-        }
-        final double mLru1 = median(lru1);
-        final double mAd1 = median(ad1);
-        final double mLru8 = median(lru8);
-        final double mAd8 = median(ad8);
-        logger.info(
-            String.format(
-                Locale.ROOT,
-                "%nOVERHEAD capacity=%d: 1 thread  stock %.0f ns/op  adaptive %.0f ns/op (x%.2f, +%.0f ns); "
-                    + "8 threads  stock %.0f ns/op  adaptive %.0f ns/op (x%.2f, +%.0f ns)%n",
-                CAPACITY,
-                mLru1,
-                mAd1,
-                mAd1 / mLru1,
-                mAd1 - mLru1,
-                mLru8,
-                mAd8,
-                mAd8 / mLru8,
-                mAd8 - mLru8
-            )
-        );
-        for (long cap : new long[] { 20_000, 200_000 }) {
-            long base = usedHeap();
-            Cache<Integer, Boolean> stock = newCache(cap, false);
-            for (int i = 0; i < 2 * (int) cap; i++) {
-                stock.computeIfAbsent(i, k -> Boolean.TRUE);
-            }
-            long afterStock = usedHeap();
-            Cache<Integer, Boolean> adaptive = newCache(cap, true);
-            for (int i = 0; i < 2 * (int) cap; i++) {
-                adaptive.computeIfAbsent(i, k -> Boolean.TRUE);
-            }
-            long afterAdaptive = usedHeap();
-            double stockPerEntry = (afterStock - base) / (double) stock.count();
-            double adaptivePerEntry = (afterAdaptive - afterStock) / (double) adaptive.count();
-            logger.info(
-                String.format(
-                    Locale.ROOT,
-                    "MEMORY entries=%d: stock %.0f bytes/entry  adaptive %.0f bytes/entry  (x%.2f, +%.0f bytes/entry)%n",
-                    stock.count(),
-                    stockPerEntry,
-                    adaptivePerEntry,
-                    adaptivePerEntry / stockPerEntry,
-                    adaptivePerEntry - stockPerEntry
-                )
-            );
-            assertThat(stock.count() > 0 && adaptive.count() > 0, org.hamcrest.Matchers.is(true));
-        }
-    }
-
-    private static double median(double[] values) {
-        double[] measured = java.util.Arrays.copyOfRange(values, 2, values.length);
-        java.util.Arrays.sort(measured);
-        return measured[measured.length / 2];
-    }
-
-    private static long usedHeap() {
-        for (int i = 0; i < 3; i++) {
-            java.lang.management.ManagementFactory.getMemoryMXBean().gc();
-        }
-        Runtime rt = Runtime.getRuntime();
-        return rt.totalMemory() - rt.freeMemory();
     }
 }

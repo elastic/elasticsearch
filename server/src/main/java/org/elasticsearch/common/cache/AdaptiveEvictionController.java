@@ -406,6 +406,8 @@ final class AdaptiveEvictionController<K, V> {
      * The LFU ghost's history goes stale when the popular keys change: it then keeps missing keys the LRU ghost hits until the next
      * periodic halving of its sketch. A one-sided CUSUM of (LFU miss - LRU miss - AGING_SLACK) per access detects that, and the sketch is
      * halved as soon as it exceeds AGING_THRESHOLD. The slack keeps chance streaks from triggering it when both ghosts are about as good.
+     * Two agings are at least a quarter as many accesses apart as the LFU ghost holds keys, so that re-levelling those keys costs at most
+     * four sketch estimates per access on average, whatever the traffic.
      */
     private static final int AGING_THRESHOLD = 10;
     private static final double AGING_SLACK = 0.03;
@@ -419,6 +421,7 @@ final class AdaptiveEvictionController<K, V> {
     private final int[] pendingLoss;
     private final double[] missPowers;
     private double staleness;   // the CUSUM above
+    private long lastAging;     // the access count at the last early aging
     private int pending;
     private final double blockAlpha;
     private final SplittableRandom rng;
@@ -520,8 +523,9 @@ final class AdaptiveEvictionController<K, V> {
             directory.releaseIfUnheld(id);
         }
         staleness = Math.max(0, staleness + lfuExtraMisses - AGING_SLACK);
-        if (staleness > AGING_THRESHOLD) {
+        if (staleness > AGING_THRESHOLD && accesses - lastAging >= lfu.held / 4) {
             staleness = 0;
+            lastAging = accesses;
             lfu.age();
         }
         if (++pending == UPDATE_BLOCK) {

@@ -138,15 +138,19 @@ public class IndicesRequestCacheTests extends ESTestCase {
     public void testAdaptiveEvictionSketchSampleSetting() throws Exception {
         assertEquals(
             AdaptiveEviction.DEFAULT_SKETCH_SAMPLE,
-            (long) IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE.get(Settings.EMPTY)
+            (int) IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE.get(Settings.EMPTY)
         );
-        expectThrows(
-            IllegalArgumentException.class,
-            () -> IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE.get(
-                Settings.builder().put(IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE.getKey(), 0).build()
-            )
-        );
-        for (long sample : new long[] { 1_000, AdaptiveEviction.DEFAULT_SKETCH_SAMPLE, 10L * AdaptiveEviction.DEFAULT_SKETCH_WIDTH }) {
+        for (long invalid : new long[] { 9_999, 1L << 31 }) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE.get(
+                    Settings.builder()
+                        .put(IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION_SKETCH_SAMPLE.getKey(), invalid)
+                        .build()
+                )
+            );
+        }
+        for (int sample : new int[] { 10_000, AdaptiveEviction.DEFAULT_SKETCH_SAMPLE, 10 * AdaptiveEviction.DEFAULT_SKETCH_WIDTH }) {
             IndicesRequestCache cache = new IndicesRequestCache(
                 Settings.builder()
                     .put(IndicesRequestCache.INDICES_CACHE_QUERY_ADAPTIVE_EVICTION.getKey(), true)

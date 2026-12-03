@@ -61,6 +61,7 @@ public class AdaptiveEvictionTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> AdaptiveEviction.<Integer>builder().eta(0));
         expectThrows(IllegalArgumentException.class, () -> AdaptiveEviction.<Integer>builder().alpha(1));
         expectThrows(IllegalArgumentException.class, () -> AdaptiveEviction.<Integer>builder().sketchWidth(100));
+        expectThrows(IllegalArgumentException.class, () -> AdaptiveEviction.<Integer>builder().sketchSample(1L << 31));
     }
 
     /** With weights the cache must never exceed its maximum weight, and removal notifications must account for every entry. */

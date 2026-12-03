@@ -959,6 +959,32 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
+    /**
+     * A reader whose constructor fails closes what it opened before the failure: here the cluster file can't be opened, after
+     * the flat vectors and the centroid file were. The test directory fails on close if any input is left open.
+     */
+    public void testFailedOpenClosesWhatItOpened() throws IOException {
+        try (Directory raw = newDirectory()) {
+            IndexWriterConfig iwc = segmentPerCommitConfig(ashTestFormat()).setUseCompoundFile(false);
+            try (IndexWriter w = new IndexWriter(raw, iwc)) {
+                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
+            }
+            Directory failing = new FilterDirectory(raw) {
+                @Override
+                public IndexInput openInput(String name, IOContext context) throws IOException {
+                    if (name.endsWith("." + ESNextDiskASHVectorsFormat.CLUSTER_EXTENSION)) {
+                        throw new IOException("cannot open the cluster file");
+                    }
+                    return super.openInput(name, context);
+                }
+
+                @Override
+                public void close() {}
+            };
+            expectThrows(IOException.class, () -> DirectoryReader.open(ShardCodecStateDirectory.wrap(failing)));
+        }
+    }
+
     /** A shard's directory over {@code raw}, wrapped as {@code Store} wraps it, which closing leaves open, to reopen it. */
     private static Directory shardDirectory(Directory raw) {
         return ShardCodecStateDirectory.wrap(new FilterDirectory(raw) {

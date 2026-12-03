@@ -134,9 +134,15 @@ public final class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDis
 
     @Override
     public void close() throws IOException {
-        // a writer that already took this reader's seeds may still read them, see AshProjectionRegistry#shared
-        projectionRegistry.withdrawSeeds(this);
-        super.close();
+        try {
+            // null if the superclass's constructor failed, and closes this reader before this class's constructor ran; a
+            // writer that already took this reader's seeds may still read them, see AshProjectionRegistry#shared
+            if (projectionRegistry != null) {
+                projectionRegistry.withdrawSeeds(this);
+            }
+        } finally {
+            super.close();
+        }
     }
 
     @Override

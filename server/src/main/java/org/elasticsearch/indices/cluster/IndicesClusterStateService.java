@@ -1765,7 +1765,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         //
         // IndicesService can close the shard without clearing the ticket, treat like ABORT
         final Shard shard = indicesService.getShardOrNull(shardRouting.shardId());
-        if (shard != null && shard.state() == IndexShardState.CLOSED) {
+        final IndexShardState shardState = shard == null ? null : shard.state();
+        if (shardState == IndexShardState.CLOSED) {
             pendingAllocationStates.replace(
                 key,
                 inFlightTicket,
@@ -1776,11 +1777,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
         assert shard == null || shard.routingEntry().isSameAllocation(shardRouting)
             : "found shard for different allocation despite live ticket: " + shard.routingEntry() + " vs " + shardRouting;
-        assert shard == null
-            || shard.state() == IndexShardState.CREATED
-            || shard.state() == IndexShardState.RECOVERING
-            || shard.state() == IndexShardState.POST_RECOVERY
-            : "found shard in unexpected state despite live ticket: " + shardRouting + " in state " + shard.state();
+        assert shardState == null
+            || shardState == IndexShardState.CREATED
+            || shardState == IndexShardState.RECOVERING
+            || shardState == IndexShardState.POST_RECOVERY
+            : "found shard in unexpected state despite live ticket: " + shardRouting + " in state " + shardState;
 
         final FailureStrategy finalStrategy;
         if (failureStrategy == FailureStrategy.RETRY) {

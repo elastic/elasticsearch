@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -47,6 +49,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
@@ -243,12 +246,25 @@ public class Mapper {
             );
         }
 
+        // A nested predicate reads child documents from the parent row, so its WHERE or EVAL has to stay inside the data-node fragment.
+        if ((unary instanceof Filter || unary instanceof Eval) && NestedPredicate.usedBy(unary)) {
+            throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
+        }
+
         // Into: two-phase WRITE (data nodes or coordinator) then MERGE_STATS (coordinator).
         if (unary instanceof Into into) {
             PhysicalPlan write = mappedChild instanceof FragmentExec
                 ? addExchangeForFragment(into, mappedChild)
                 : MapperUtils.mapIntoWrite(into, mappedChild);
-            return new IntoExec(into.source(), write, into.destination(), List.of(), into.output(), IntoExec.Mode.MERGE_STATS);
+            return new IntoExec(
+                into.source(),
+                write,
+                into.destination(),
+                into.options(),
+                List.of(),
+                into.output(),
+                IntoExec.Mode.MERGE_STATS
+            );
         }
 
         //
@@ -260,6 +276,10 @@ public class Mapper {
     private PhysicalPlan mapBinary(BinaryPlan bp) {
         if (bp instanceof HashJoin hashJoin) {
             PhysicalPlan left = mapInner(bp.left());
+            if (left instanceof FragmentExec) {
+                // The join runs on the coordinator: bring the left side's rows here, as for a coordinator LOOKUP JOIN.
+                left = new ExchangeExec(left.source(), left);
+            }
             PhysicalPlan right = mapInner(bp.right());
             if (right instanceof LocalSourceExec localData) {
                 var marker = newJoinMarker(hashJoin.source());
@@ -271,7 +291,8 @@ public class Mapper {
                     localData,
                     hashJoin.leftFields(),
                     hashJoin.rightFields(),
-                    addedFields
+                    addedFields,
+                    hashJoin.repeatedKeys()
                 );
                 // `INNER` tells operator to filter out non-matched outputs
                 if (hashJoin.config().type() == JoinTypes.INNER) {
@@ -284,6 +305,10 @@ public class Mapper {
                 return new ProjectExec(hashJoin.source(), join, hashJoin.output());
             }
             return MapperUtils.unsupported(bp);
+        }
+        if (bp instanceof SubqueryJoin) {
+            // The optimizer replaces it with a HashJoin. Mapped as a plain join, a subquery on a lookup index would run as a LOOKUP JOIN.
+            throw new IllegalStateException("JOIN on a subquery must be replaced with a hash join before mapping");
         }
         if (bp instanceof Join join) {
             JoinConfig config = join.config();
@@ -320,7 +345,8 @@ public class Mapper {
                     localData,
                     config.leftFields(),
                     config.rightFields(),
-                    join.rightOutputFields()
+                    join.rightOutputFields(),
+                    false
                 );
             }
             if (right instanceof FragmentExec fragment) {

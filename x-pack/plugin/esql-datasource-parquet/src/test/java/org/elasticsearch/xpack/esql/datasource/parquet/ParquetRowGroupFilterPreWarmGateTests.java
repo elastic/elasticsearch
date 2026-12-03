@@ -160,11 +160,11 @@ public class ParquetRowGroupFilterPreWarmGateTests extends ESTestCase {
     }
 
     /**
-     * Same range predicate on the unmodified file: min/max overlap the literal, so the dictionary
-     * is pre-warmed and probed. Every group still contains a value above the literal, so none is
-     * dropped, and the probe reads the pre-warmed page rather than a synchronous GET.
+     * Same range predicate on the unmodified file. The column is a double, so min/max are stored
+     * values, and the maximum is above the literal. That group cannot be dropped, so the dictionary
+     * is not pre-warmed or probed, and the open adds no synchronous GET.
      */
-    public void testModernFileRangePredicateProbesPrewarmedDictionaryWithoutSyncReads() throws Exception {
+    public void testModernFileRangePredicateSkipsDictionaryWhenExtremeMatches() throws Exception {
         byte[] file = parquetFile();
         long baselineSync = readAll(file, null).syncGets();
         ReadResult filtered = readAll(file, valueGreaterThan(codeToValue(5)));
@@ -174,7 +174,11 @@ public class ParquetRowGroupFilterPreWarmGateTests extends ESTestCase {
             filtered.status().rowGroupsTotal(),
             filtered.status().rowGroupsKept()
         );
-        assertEquals(0L, filtered.status().rowGroupsDictionaryFilterSkipped());
+        assertEquals(
+            "an exact maximum above the literal is not probed",
+            filtered.status().rowGroupsTotal(),
+            filtered.status().rowGroupsDictionaryFilterSkipped()
+        );
         assertThat(filtered.syncGets(), lessThanOrEqualTo(baselineSync));
     }
 

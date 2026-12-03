@@ -72,13 +72,14 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Row-group dictionary cost of a large numeric dictionary beside a range.
+ * Scan cost of a range whose exact min/max already decides the row group, beside a large dictionary.
  *
  * <p>{@code rangeOnLargeDict} is {@code bytes >= N AND action == "a"}. Each row group repeats
- * {@link #DISTINCT} int64s so the writer keeps a pure dictionary (unique values are larger than the
- * plain page and are not dictionary-encoded) that straddles {@code N}. Statistics cannot drop the
- * range, so the dictionary is probed even though it is most of the chunk. {@code keywordEquals} is
- * only {@code action == "a"} on the same file.
+ * {@link #DISTINCT} int64s so dictionary-plus-ids stays smaller than the plain page and the writer
+ * keeps a pure dictionary. The maximum is a stored value {@code >= N}, so row-group pruning does not
+ * fetch that dictionary. {@code bytes} is still projected, so the scan reads the page to decode
+ * surviving rows. {@code keywordEquals} is only {@code action == "a"} and does not project
+ * {@code bytes}; that run probes the {@code action} dictionary.
  */
 @Fork(2)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -92,8 +93,8 @@ public class DictionaryRowGroupFilterBenchmark {
     static final int GROUPS = 4;
     /**
      * Cardinality of {@code bytes}. Repeated across the row group so dictionary-plus-ids stays smaller
-     * than the plain page (the writer otherwise falls back and never stores the dictionary) while the
-     * dictionary itself stays large enough that probing it dominates the scan.
+     * than the plain page; unique values would fall back to plain encoding. Row-group pruning skips
+     * the page when the exact maximum is {@code >= N}. A scan that projects {@code bytes} still reads it.
      */
     static final int DISTINCT = 20_000;
     private static final int DICTIONARY_PAGE_BYTES = 4 * 1024 * 1024;
@@ -246,7 +247,7 @@ public class DictionaryRowGroupFilterBenchmark {
         return out.toByteArray();
     }
 
-    /** The measured fixture must keep a pure dictionary of {@link #DISTINCT} int64s, above the 64KiB gate. */
+    /** The measured fixture must keep a pure dictionary of {@link #DISTINCT} int64s, larger than 64KiB. */
     private void assertLargePureDictionary(byte[] file) throws IOException {
         ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
         try (ParquetFileReader reader = new ParquetFileReader(new ByteArrayInputFile(file), options)) {

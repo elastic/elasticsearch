@@ -13,6 +13,9 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -37,6 +40,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 final class ReplaceCaptureUntilDelimiter {
     private ReplaceCaptureUntilDelimiter() {}
 
+    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
     /**
      * Compiled fast-path plan produced by {@link #extract}. {@code originalPattern}/{@code
      * originalNewStr} are kept only for the rare per-row fallback to the real regex engine, documented
@@ -53,8 +58,53 @@ final class ReplaceCaptureUntilDelimiter {
         Pattern originalPattern,
         BytesRef originalNewStr
     ) {
-        /** One segment of the literal prefix walk: a run of literal UTF-8 bytes, required or optional. */
-        record PrefixPart(byte[] literal, boolean optional) {}
+        /**
+         * One segment of the literal prefix walk: a run of literal UTF-8 bytes, required or optional. A literal of
+         * at most eight bytes also carries {@code bits} (its bytes as a little-endian long) and {@code mask} (all
+         * ones over those bytes), so that {@link #matchesAt} can test it with one eight-byte load instead of a byte
+         * loop. A longer literal has a zero {@code mask} and is compared bytewise.
+         */
+        record PrefixPart(byte[] literal, boolean optional, long bits, long mask) {
+            PrefixPart(byte[] literal, boolean optional) {
+                this(literal, optional, bitsOf(literal), maskOf(literal));
+            }
+
+            private static long bitsOf(byte[] literal) {
+                if (literal.length > Long.BYTES) {
+                    return 0;
+                }
+                long bits = 0;
+                for (int i = 0; i < literal.length; i++) {
+                    bits |= (literal[i] & 0xFFL) << (8 * i);
+                }
+                return bits;
+            }
+
+            private static long maskOf(byte[] literal) {
+                if (literal.length == 0 || literal.length > Long.BYTES) {
+                    return 0;
+                }
+                return literal.length == Long.BYTES ? -1L : (1L << (8 * literal.length)) - 1;
+            }
+
+            /**
+             * Whether {@code b[off + pos, off + pos + literal.length)} equals the literal. The caller has checked
+             * that those bytes are within the row.
+             */
+            boolean matchesAt(byte[] b, int off, int pos) {
+                int start = off + pos;
+                if (mask != 0 && start + Long.BYTES <= b.length) {
+                    // Bytes past the literal are in the array but not in the row (or not in the literal): masked off.
+                    return (((long) LONG_LE.get(b, start) ^ bits) & mask) == 0;
+                }
+                for (int k = 0; k < literal.length; k++) {
+                    if (b[start + k] != literal[k]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
     }
 
     // Bounds the per-row backtrack search (2^n combinations) in process to a handful of attempts;
@@ -469,17 +519,8 @@ final class ReplaceCaptureUntilDelimiter {
         boolean anyOptionalTaken = false;
         for (int pi = 0; pi < parts.length; pi++) {
             Idiom.PrefixPart part = parts[pi];
-            byte[] lit = part.literal();
-            int litLen = lit.length;
-            boolean present = pos + litLen <= len;
-            if (present) {
-                for (int k = 0; k < litLen; k++) {
-                    if (b[off + pos + k] != lit[k]) {
-                        present = false;
-                        break;
-                    }
-                }
-            }
+            int litLen = part.literal().length;
+            boolean present = pos + litLen <= len && part.matchesAt(b, off, pos);
             if (present) {
                 pos += litLen;
                 if (part.optional()) {

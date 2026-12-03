@@ -347,6 +347,52 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
     }
 
     /**
+     * A prefix literal of up to eight bytes is compared with one wide load that may read past the literal, and past
+     * the row, within the backing array. It must still agree with a plain byte comparison for every literal length,
+     * for a literal that sits right at the end of the array (no room for a wide load), at a non-zero offset, and when
+     * the bytes around the match differ.
+     */
+    public void testPrefixPartMatchesAtAgreesWithByteComparison() {
+        for (int litLen = 1; litLen <= 10; litLen++) {
+            byte[] literal = randomByteArrayOfLength(litLen);
+            ReplaceCaptureUntilDelimiter.Idiom.PrefixPart part = new ReplaceCaptureUntilDelimiter.Idiom.PrefixPart(
+                literal,
+                randomBoolean()
+            );
+            for (int iter = 0; iter < 50; iter++) {
+                int before = randomIntBetween(0, 12);
+                int after = randomIntBetween(0, 12);
+                byte[] array = randomByteArrayOfLength(before + litLen + after);
+                System.arraycopy(literal, 0, array, before, litLen);
+                int off = randomIntBetween(0, before);
+                int pos = before - off;
+                assertTrue("exact match, litLen=" + litLen, part.matchesAt(array, off, pos));
+
+                int flip = randomIntBetween(0, litLen - 1);
+                array[before + flip] ^= (byte) randomIntBetween(1, 255);
+                assertFalse("mismatch at " + flip + ", litLen=" + litLen, part.matchesAt(array, off, pos));
+            }
+        }
+    }
+
+    /**
+     * A row is a view into a larger page, so the bytes just past its end can complete a prefix literal that the row
+     * itself only partly contains. They must not count.
+     */
+    public void testPrefixLiteralCannotBeCompletedByBytesPastTheRow() {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        BytesRef newStrRef = new BytesRef("$1");
+        ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+        assertNotNull(idiom);
+        BytesRef page = new BytesRef("http://www.host/x");
+        for (int rowLen = 0; rowLen < page.length; rowLen++) {
+            BytesRef row = new BytesRef(page.bytes, page.offset, rowLen);
+            BytesRef expected = Replace.safeReplace(new BytesRef(row.utf8ToString()), pattern, newStrRef);
+            assertThat("rowLen=" + rowLen, ReplaceCaptureUntilDelimiter.process(row, idiom), equalTo(expected));
+        }
+    }
+
+    /**
      * A row with no delimiter after the prefix, like {@code http://host}, has no match whatever combination of the
      * optional segments is tried, so it is returned unchanged without trying them. The delimiter byte {@code /} is
      * itself part of the required {@code ://} literal here, which must not be mistaken for the delimiter of the capture.

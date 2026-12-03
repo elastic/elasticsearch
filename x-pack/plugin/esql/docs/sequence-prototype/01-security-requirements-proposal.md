@@ -8,7 +8,7 @@ We built an exploratory prototype (code as of `279587c9c6e8`) to test these requ
 
 ## What detection rules need
 
-Of 365 prebuilt ES|QL rules surveyed, 18 already emulate ordered or timed correlation (14 derive or parse the join key first; one handles a missing event), using workarounds like multi-pass `INLINE STATS`. [Catalog evidence](05-prototype-capabilities-and-evidence.md#scope-and-retention).
+Of the 403 prebuilt ES|QL rules on `main` (2 December), 22 already emulate ordered or timed correlation, using workarounds like multi-pass `INLINE STATS`, and so do 15 of the 41 new ES|QL rules in open pull requests. Of these, 16 of the 22 and 13 of the 15 derive or parse the join key first; one of the 22 handles a missing event. [Catalog evidence](05-prototype-capabilities-and-evidence.md#scope-and-retention).
 
 | Capability | Example |
 |---|---|

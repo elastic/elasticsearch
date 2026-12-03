@@ -2237,6 +2237,25 @@ result:double | step:datetime             | __name__:keyword
 1248.0        | 2024-05-10T00:20:00.000Z | network.eth0.rx
 ;
 
+// A constant vector beside a match matches on label containers like any vector: `or` adds its one element without labels.
+binary_or_constant_vector_matches_on_label_containers
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_binary_independent_join
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} * on (cluster, pod, region) network.eth0.rx{cluster="qa"}) or vector(0))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT pod NULLS FIRST;
+
+result:double | cluster:keyword | pod:keyword
+0.0           | null            | null
+413908.0      | qa              | one
+264500.0      | qa              | three
+562960.0      | qa              | two
+;
+
 // on (...) over an opaque topk exposes the matched labels as columns.
 topk_plus_on_range_function_keeps_matched_labels
 required_capability: promql_command_v0

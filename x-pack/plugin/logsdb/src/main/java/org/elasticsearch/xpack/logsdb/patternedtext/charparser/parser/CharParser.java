@@ -46,6 +46,11 @@ import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler.S
 @SuppressWarnings("ExtractMethodRecommender")
 public final class CharParser implements Parser {
 
+    // bounds for accumulating a digit run into a long without wrapping: one more digit overflows when the value so far
+    // exceeds MAX_LONG_DIV_10, or equals it and the next digit exceeds MAX_LONG_LAST_DIGIT
+    private static final long MAX_LONG_DIV_10 = Long.MAX_VALUE / 10;
+    private static final int MAX_LONG_LAST_DIGIT = (int) (Long.MAX_VALUE % 10);
+
     // used for the simple-decimal fast path: a table lookup replaces a per-decimal Math.pow(10, n) (10^i is exact
     // as a double for i <= 22). Sized past MAX_FAST_DECIMAL_DIGITS so POW10[fractionalLength] is always in range.
     private static final int MAX_FAST_DECIMAL_DIGITS = 9; // max digits that fit an int (10^9 < Integer.MAX_VALUE)
@@ -95,7 +100,9 @@ public final class CharParser implements Parser {
 
     private int currentSubTokenStartIndex;
     private int currentSubTokenBitmask;
-    private int currentSubTokenIntValue;
+    private long currentSubTokenIntValue;
+    /** Set when the digit run cannot be represented as a long, so it must not be reported as a number. */
+    private boolean currentSubTokenIntOverflow;
     private boolean isCurSubTokenContainsDigits;
     private int currentSubTokenPrefixEndIndex;
     private int currentSubTokenSuffixStartIndex;
@@ -117,7 +124,7 @@ public final class CharParser implements Parser {
     // sub-token buffers
     private int bufferedSubTokensIndex;
     private final int[] bufferedSubTokenBitmasks;
-    private final int[] bufferedSubTokenIntValues;
+    private final long[] bufferedSubTokenIntValues;
     private final Sign[] bufferedSubTokenSigns;
     private final int[] bufferedSubTokenStartIndexes;
     private final int[] bufferedSubTokenLengths;
@@ -157,7 +164,7 @@ public final class CharParser implements Parser {
         this.charLengthGateMaxIndex = this.charLengthToAllowedSubTokenBitmask.length - 1;
 
         bufferedSubTokenBitmasks = new int[maxSubTokensPerMultiToken];
-        bufferedSubTokenIntValues = new int[maxSubTokensPerMultiToken];
+        bufferedSubTokenIntValues = new long[maxSubTokensPerMultiToken];
         bufferedSubTokenSigns = new Sign[maxSubTokensPerMultiToken];
         bufferedSubTokenStartIndexes = new int[maxSubTokensPerMultiToken];
         bufferedSubTokenLengths = new int[maxSubTokensPerMultiToken];
@@ -176,6 +183,7 @@ public final class CharParser implements Parser {
         currentSubTokenBitmask = allSubTokenBitmask;
         currentSubTokenStartIndex = -1;
         currentSubTokenIntValue = 0;
+        currentSubTokenIntOverflow = false;
         isCurSubTokenContainsDigits = false;
         currentSubTokenPrefixEndIndex = -1;
         currentSubTokenSuffixStartIndex = -1;
@@ -360,7 +368,14 @@ public final class CharParser implements Parser {
             switch (charType) {
                 case DIGIT_CHAR_CODE:
                     isCurSubTokenContainsDigits = true;
-                    currentSubTokenIntValue = currentSubTokenIntValue * 10 + currentChar - '0';
+                    if (currentSubTokenIntValue > MAX_LONG_DIV_10
+                        || (currentSubTokenIntValue == MAX_LONG_DIV_10 && (currentChar - '0') > MAX_LONG_LAST_DIGIT)) {
+                        // the digit run exceeds long range; remember it so the sub-token is not reported
+                        // as a number (it previously wrapped, silently producing a value not in the input)
+                        currentSubTokenIntOverflow = true;
+                    } else {
+                        currentSubTokenIntValue = currentSubTokenIntValue * 10 + currentChar - '0';
+                    }
                     break;
                 case SUBTOKEN_DELIMITER_CHAR_CODE:
                     if (currentChar == '-') {
@@ -455,13 +470,18 @@ public final class CharParser implements Parser {
                             generatedSubTokenBitmask = subTokenBitmaskGenerator.applyAsInt(substringView);
                         }
 
+                        if (currentSubTokenIntOverflow) {
+                            // cannot be any integer-based type; keep only the non-numeric candidates so the
+                            // token degrades to a keyword rather than reporting a wrapped value
+                            currentSubTokenBitmask &= ~compiledSchema.allIntegerSubTokenBitmask;
+                        }
                         if ((currentSubTokenBitmask & intSubTokenBitmask) != 0) {
                             // integer subToken: value-based subToken types, unioned with any hex/string subToken types the digits also
                             // match
                             int intSubTokenBitmaskValue;
                             if (currentSubTokenIntValue >= 0 && currentSubTokenIntValue < smallIntegerSubTokenUpperBound) {
                                 // faster bitmask lookup for small integers
-                                intSubTokenBitmaskValue = compiledSchema.smallIntegerSubTokenBitmasks[currentSubTokenIntValue];
+                                intSubTokenBitmaskValue = compiledSchema.smallIntegerSubTokenBitmasks[(int) currentSubTokenIntValue];
                             } else {
                                 intSubTokenBitmaskValue = findBitmaskForInteger(
                                     currentSubTokenIntValue,
@@ -750,7 +770,8 @@ public final class CharParser implements Parser {
                                         && bufferedSubTokenLengths[firstSubTokenIndex] <= MAX_FAST_DECIMAL_DIGITS
                                         && bufferedSubTokenLengths[firstSubTokenIndex + 1] <= MAX_FAST_DECIMAL_DIGITS) {
                                         int fractionalSubTokenLength = bufferedSubTokenLengths[firstSubTokenIndex + 1];
-                                        int fractionalSubTokenIntValue = bufferedSubTokenIntValues[firstSubTokenIndex + 1];
+                                        // guarded above by MAX_FAST_DECIMAL_DIGITS, so this fits an int
+                                        long fractionalSubTokenIntValue = bufferedSubTokenIntValues[firstSubTokenIndex + 1];
                                         if (bufferedSubTokenSigns[firstSubTokenIndex] == Sign.MINUS) {
                                             fractionalSubTokenIntValue = -fractionalSubTokenIntValue;
                                         }
@@ -861,7 +882,14 @@ public final class CharParser implements Parser {
                 }
                 if (isAsciiChar && charToCharType[currentChar] == DIGIT_CHAR_CODE) {
                     isCurSubTokenContainsDigits = true;
-                    currentSubTokenIntValue = currentSubTokenIntValue * 10 + currentChar - '0';
+                    if (currentSubTokenIntValue > MAX_LONG_DIV_10
+                        || (currentSubTokenIntValue == MAX_LONG_DIV_10 && (currentChar - '0') > MAX_LONG_LAST_DIGIT)) {
+                        // the digit run exceeds long range; remember it so the sub-token is not reported
+                        // as a number (it previously wrapped, silently producing a value not in the input)
+                        currentSubTokenIntOverflow = true;
+                    } else {
+                        currentSubTokenIntValue = currentSubTokenIntValue * 10 + currentChar - '0';
+                    }
                 }
             }
         }
@@ -877,7 +905,7 @@ public final class CharParser implements Parser {
      * @param value the integer value to find the bitmask for
      * @return the bitmask for the given integer value.
      */
-    static int findBitmaskForInteger(final int value, final int[] integerSubTokenBitmaskArrayRanges, final int[] integerSubTokenBitmasks) {
+    static int findBitmaskForInteger(final long value, final int[] integerSubTokenBitmaskArrayRanges, final int[] integerSubTokenBitmasks) {
         int low = 0;
         int high = integerSubTokenBitmaskArrayRanges.length - 1;
         while (low < high) {

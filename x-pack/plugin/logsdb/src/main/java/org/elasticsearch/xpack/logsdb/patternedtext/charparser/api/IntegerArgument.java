@@ -15,21 +15,21 @@ import java.util.Base64;
 /**
  * Represents an integer argument extracted from a text message.
  */
-public final class IntegerArgument implements Argument<Integer> {
+public final class IntegerArgument implements Argument<Long> {
     private final int startPosition;
     private final int length;
-    private final int value;
+    private final long value;
     private final Sign sign;
 
     // for encoding
-    private final byte[] integerBytes = new byte[4];
+    private final byte[] integerBytes = new byte[8];
     private final Base64.Encoder encoder = Base64.getEncoder().withoutPadding();
 
-    public IntegerArgument(int startPosition, int length, int value) {
+    public IntegerArgument(int startPosition, int length, long value) {
         this(startPosition, length, value, null);
     }
 
-    public IntegerArgument(int startPosition, int length, int value, Sign sign) {
+    public IntegerArgument(int startPosition, int length, long value, Sign sign) {
         this.startPosition = startPosition;
         this.length = length;
         this.value = value;
@@ -37,11 +37,11 @@ public final class IntegerArgument implements Argument<Integer> {
     }
 
     /**
-     * NOTE: this method is boxing the int value into a Integer object.
-     * @return the value as an Integer object
+     * NOTE: this method is boxing the long value into a Long object.
+     * @return the value as a Long object
      */
     @Override
-    public Integer value() {
+    public Long value() {
         return value;
     }
 
@@ -62,7 +62,7 @@ public final class IntegerArgument implements Argument<Integer> {
 
     @Override
     public String encode() {
-        ByteUtils.writeIntLE(value, integerBytes, 0);
+        ByteUtils.writeLongLE(value, integerBytes, 0);
         return encoder.encodeToString(integerBytes);
     }
 

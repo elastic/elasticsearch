@@ -109,16 +109,17 @@ public final class TimestampFormat {
         return timestampComponentsOrder;
     }
 
-    public long toTimestamp(int[] parsedTimestampComponents) {
+    public long toTimestamp(long[] parsedTimestampComponents) {
         if (epochSecondsIndex >= 0) {
             // seconds-since-epoch already IS the instant: milliseconds = seconds * 1000, no calendar arithmetic.
             // Any accompanying date (e.g. BGL/Thunderbird's trailing "YYYY.MM.DD") is deliberately ignored here.
-            return (long) parsedTimestampComponents[epochSecondsIndex] * 1000L;
+            return parsedTimestampComponents[epochSecondsIndex] * 1000L;
         }
+        // Calendar components are small by construction, so narrowing the (now long) values is safe.
         int year, month, day, hour, minute, second, nanos, timezoneOffset;
         if (compactDateIndex >= 0) {
             // compact date yymmdd in a single value: rightmost two digits = day, then month, then 2-digit year (20yy)
-            int compactDate = parsedTimestampComponents[compactDateIndex];
+            int compactDate = (int) parsedTimestampComponents[compactDateIndex];
             day = compactDate % 100;
             compactDate /= 100;
             month = compactDate % 100;
@@ -126,22 +127,22 @@ public final class TimestampFormat {
             year = 2000 + compactDate % 100;
         } else if (compactDateYyyymmddIndex >= 0) {
             // compact date yyyymmdd in a single value (e.g. HealthApp): day, then month, then the full 4-digit year
-            int compactDate = parsedTimestampComponents[compactDateYyyymmddIndex];
+            int compactDate = (int) parsedTimestampComponents[compactDateYyyymmddIndex];
             day = compactDate % 100;
             compactDate /= 100;
             month = compactDate % 100;
             compactDate /= 100;
             year = compactDate;
         } else {
-            year = yearIndex >= 0 ? parsedTimestampComponents[yearIndex]
-                : twoDigitYearIndex >= 0 ? 2000 + parsedTimestampComponents[twoDigitYearIndex]
+            year = yearIndex >= 0 ? (int) parsedTimestampComponents[yearIndex]
+                : twoDigitYearIndex >= 0 ? 2000 + (int) parsedTimestampComponents[twoDigitYearIndex]
                 : DEFAULT_YEAR_WHEN_ABSENT;
-            month = parsedTimestampComponents[monthIndex];
-            day = parsedTimestampComponents[dayIndex];
+            month = (int) parsedTimestampComponents[monthIndex];
+            day = (int) parsedTimestampComponents[dayIndex];
         }
         if (compactTimeIndex >= 0) {
             // compact time HHMMSS in a single value: rightmost two digits = second, then minute, then hour
-            int compactTime = parsedTimestampComponents[compactTimeIndex];
+            int compactTime = (int) parsedTimestampComponents[compactTimeIndex];
             second = compactTime % 100;
             compactTime /= 100;
             minute = compactTime % 100;
@@ -149,25 +150,25 @@ public final class TimestampFormat {
             hour = compactTime % 100;
         } else {
             // date-only timestamps have no time components: default hour/minute/second to 0 (midnight)
-            hour = hourIndex >= 0 ? parsedTimestampComponents[hourIndex] : 0;
+            hour = hourIndex >= 0 ? (int) parsedTimestampComponents[hourIndex] : 0;
             // Handle AM/PM if present
             if (amPmIndex >= 0) {
-                int amPmCode = parsedTimestampComponents[amPmIndex];
+                int amPmCode = (int) parsedTimestampComponents[amPmIndex];
                 if (amPmCode == TimestampComponentType.AM_CODE && hour == 12) {
                     hour = 0; // 12 AM is midnight
                 } else if (amPmCode == TimestampComponentType.PM_CODE && hour < 12) {
                     hour += 12; // Convert PM hour to 24-hour format
                 }
             }
-            minute = minuteIndex >= 0 ? parsedTimestampComponents[minuteIndex] : 0;
-            second = secondIndex >= 0 ? parsedTimestampComponents[secondIndex] : 0;
+            minute = minuteIndex >= 0 ? (int) parsedTimestampComponents[minuteIndex] : 0;
+            second = secondIndex >= 0 ? (int) parsedTimestampComponents[secondIndex] : 0;
         }
         if (millisecondIndex >= 0) {
-            nanos = parsedTimestampComponents[millisecondIndex] * 1_000_000;
+            nanos = (int) parsedTimestampComponents[millisecondIndex] * 1_000_000;
         } else if (microsecondIndex >= 0) {
-            nanos = parsedTimestampComponents[microsecondIndex] * 1000;
+            nanos = (int) parsedTimestampComponents[microsecondIndex] * 1000;
         } else if (nanosecondIndex >= 0) {
-            nanos = parsedTimestampComponents[nanosecondIndex];
+            nanos = (int) parsedTimestampComponents[nanosecondIndex];
         } else {
             nanos = 0;
         }

@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.EncodingTy
  */
 public final class IPv4Argument extends ByteEncodedArgument {
 
-    public IPv4Argument(int startPosition, int length, int[] octets, int firstOctetIndex) {
+    public IPv4Argument(int startPosition, int length, long[] octets, int firstOctetIndex) {
         super(startPosition, length, 4);
         for (int i = firstOctetIndex; i < 4; i++) {
             if (octets[i] < 0 || octets[i] > 255) {

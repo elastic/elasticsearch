@@ -174,7 +174,7 @@ public class PatternedTextParserBenchmark {
                 // Only add if not overlapping with existing arguments
                 if (isOverlappingWithExistingArguments(arguments, startPos, length) == false) {
                     String[] octets = ipStr.split("\\.");
-                    int[] octetValues = new int[4];
+                    long[] octetValues = new long[4];
                     for (int j = 0; j < 4; j++) {
                         octetValues[j] = Integer.parseInt(octets[j]);
                     }

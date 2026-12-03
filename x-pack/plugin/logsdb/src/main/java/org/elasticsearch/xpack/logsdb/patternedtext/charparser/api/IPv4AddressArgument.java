@@ -22,7 +22,7 @@ public final class IPv4AddressArgument extends ByteEncodedArgument {
 
     private final int port;
 
-    public IPv4AddressArgument(int startPosition, int length, int[] octets, int firstOctetIndex, int port) {
+    public IPv4AddressArgument(int startPosition, int length, long[] octets, int firstOctetIndex, int port) {
         super(startPosition, length, 6);
 
         for (int i = firstOctetIndex; i < 4; i++) {

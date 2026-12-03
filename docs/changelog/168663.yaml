@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168663
+summary: Fix PromQL histogram functions failing over a vector without an `le` label
+type: bug

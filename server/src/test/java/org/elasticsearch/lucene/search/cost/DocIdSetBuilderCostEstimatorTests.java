@@ -57,16 +57,30 @@ public class DocIdSetBuilderCostEstimatorTests extends ESTestCase {
         assertThat(estimator.estimate(), greaterThanOrEqualTo((long) FixedBitSet.bits2words(maxDoc) * Long.BYTES));
     }
 
-    /** {@code forPoints} turns the doc count estimate back into points: twice it plus one, times the average values per doc. */
+    /**
+     * {@code forPoints} turns the doc count estimate back into points: twice it plus one, times the average values per doc.
+     * Random costs almost always land in the dense case, where the estimate ignores the count, so this pins costs on both
+     * sides of the sparse/dense threshold: the largest cost whose points stay sparse and the next one up.
+     */
     public void testForPointsGrowsCostByValuesPerDoc() {
-        int maxDoc = between(1, 1 << 20);
-        int docCount = between(1, maxDoc);
-        int valuesPerDoc = between(1, 8);
-        long cost = randomLongBetween(0, docCount);
-        assertEquals(
-            new DocIdSetBuilderCostEstimator(2 * (cost + 1) * valuesPerDoc, maxDoc).estimate(),
-            DocIdSetBuilderCostEstimator.forPoints(cost, (long) docCount * valuesPerDoc, docCount, maxDoc).estimate()
-        );
+        int maxDoc = 1 << 20;
+        int docCount = maxDoc / 2;
+        long threshold = maxDoc >>> 7;
+        long lastSparse = (threshold - DocIdSetBuilderCostEstimator.MIN_BUFFER_SLACK) / (DocIdSetBuilderCostEstimator.ALLOCATION_FACTOR
+            + 1);
+        for (int valuesPerDoc = 1; valuesPerDoc <= 4; valuesPerDoc++) {
+            long size = (long) docCount * valuesPerDoc;
+            long sparseCost = lastSparse / (2L * valuesPerDoc) - 1;
+            for (long cost : new long[] { sparseCost - 1, sparseCost, sparseCost + 1, sparseCost + 2 }) {
+                long grown = 2 * (cost + 1) * valuesPerDoc;
+                DocIdSetBuilderCostEstimator estimator = DocIdSetBuilderCostEstimator.forPoints(cost, size, docCount, maxDoc);
+                String context = "[valuesPerDoc=" + valuesPerDoc + ", cost=" + cost + ", grown=" + grown + "]";
+                assertEquals(context, grown > lastSparse, estimator.isDense());
+                assertEquals(context, new DocIdSetBuilderCostEstimator(grown, maxDoc).estimate(), estimator.estimate());
+            }
+            assertFalse(DocIdSetBuilderCostEstimator.forPoints(sparseCost, size, docCount, maxDoc).isDense());
+            assertTrue(DocIdSetBuilderCostEstimator.forPoints(sparseCost + 1, size, docCount, maxDoc).isDense());
+        }
     }
 
     public void testForPointsOnFieldWithoutDocsAssumesOneValuePerDoc() {

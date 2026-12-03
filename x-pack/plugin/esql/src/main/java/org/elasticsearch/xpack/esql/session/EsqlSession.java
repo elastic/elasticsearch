@@ -886,6 +886,13 @@ public class EsqlSession {
         request.setRequestedTimeRange(
             QueryTimeRangeExtractor.requestedTimeRange(plan, timestampBounds, finalConfiguration, functionRegistry)
         );
+        // The time range of a WHERE ahead of METRICS_INFO and TS_INFO, which is read from the plan before it is analyzed
+        final QueryTimeRangeExtractor.TimeRange infoCommandsTimeRange = MetricsInfoTimeRangeRewriter.queryTimeRange(
+            plan,
+            flags.metricsInfoMaxTimeRange(),
+            finalConfiguration,
+            functionRegistry
+        );
 
         analyzedPlan(
             plan,
@@ -966,6 +973,7 @@ public class EsqlSession {
                             afterViewFilter,
                             flags.metricsInfoMaxTimeRange(),
                             request.filter(),
+                            infoCommandsTimeRange,
                             finalConfiguration.now()
                         );
                     } catch (Exception e) {
@@ -1054,6 +1062,8 @@ public class EsqlSession {
                                 approximationApplied,
                                 minimumVersion
                             );
+                            // The completion info is the query total, rolled up on every node whether or not profiles are kept.
+                            executionInfo.queryProfile().bytesScanned(withAdditionalData.inner().completionInfo().externalBytesRead());
                             l.onResponse(withAdditionalData);
                         })
                         .addListener(listener);
@@ -3963,9 +3973,10 @@ public class EsqlSession {
             Into.class,
             into -> into.withDestination(IndexNameExpressionResolver.resolveDateMathExpression(into.destination()))
         );
-        String target = resolved.collect(Into.class).getFirst().destination();
+        Into into = resolved.collect(Into.class).getFirst();
+        String target = into.destination();
         boolean exists = isWritableDestination(project.getIndicesLookup().get(target));
-        authorizer.authorize(target, listener.map(ignored -> {
+        authorizer.authorize(target, into.options().collisions().opType(), listener.map(ignored -> {
             // TODO: the design allows a destination that a composable template matches, which the first bulk creates. Let it through
             // here once that is supported, and have the authorizer ask for the privileges that create it.
             if (requireExisting && exists == false) {

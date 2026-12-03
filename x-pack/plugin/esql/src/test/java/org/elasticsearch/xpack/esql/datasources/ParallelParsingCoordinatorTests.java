@@ -806,9 +806,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 assertTrue("a later segment should produce a page while the leader is parked", it.hasNext());
                 // A page from a later segment says nothing about where the leader got to. Opening its stream is
                 // not enough either: a leader still reading its first batch when the close sets the closed flag
-                // stops on its own and closes its stream itself, which removes it before the abort looks, so
-                // the warning is never logged. Only a leader parked past that check can be released by the
-                // abort alone, which is what makes the warning this asserts reachable on every schedule.
+                // stops on its own and closes its stream itself, and if that close removes the stream before the
+                // abort does, the warning is never logged. A leader parked past that check holds its stream until
+                // the abort closes it or its stall times out, so waiting for the park is what makes the warning
+                // this asserts reachable.
                 assertTrue("the leading segment never parked", leaderParked.await(30, TimeUnit.SECONDS));
             }
             mockLog.assertAllExpectationsMatched();
@@ -2584,7 +2585,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             this(blockFactory, leaderRelease, new CountDownLatch(1));
         }
 
-        /** {@code leaderParked} is counted down once the leader is blocked waiting for {@code leaderRelease}. */
+        /** {@code leaderParked} is counted down when the leader reaches the stall, just before it waits on {@code leaderRelease}. */
         FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease, CountDownLatch leaderParked) {
             super(blockFactory);
             this.leaderRelease = leaderRelease;
@@ -3532,9 +3533,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * Path, plus a leading-segment stream that cannot be released. Only that one fails: a finished worker
-     * closes its own stream, and the leader never finishes, so the throw can only come from the abort. The
-     * close counts the latch down before throwing, so the abort releases the parked leader itself instead
-     * of the surrounding close waiting out the stall.
+     * closes its own stream, and the test abandons the read while the leader is parked, so the throw comes
+     * from the abort. The close counts the latch down before throwing, so the abort releases the parked
+     * leader itself instead of the surrounding close waiting out the stall.
      */
     private static final class FailingAbortStorageObject extends InMemoryStorageObject {
         private final StoragePath path;
@@ -3557,8 +3558,6 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             if (position != 0) {
                 return in;
             }
-            // The leading segment is registered as a live stream from here on, which is what the abort
-            // reaches. A worker that has not got this far returns before opening anything.
             return new FilterInputStream(in) {
                 @Override
                 public void close() throws IOException {

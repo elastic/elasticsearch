@@ -11,14 +11,13 @@ products:
 
 # Score by distance with {{esql}} `DECAY` [esql-decay-scoring]
 
-[`DECAY`](/reference/query-languages/esql/functions-operators/search-functions/decay.md) gives a value a score between
-0 and 1 based on its distance from an origin. Values at the origin score 1, and the score drops smoothly as the
-distance grows. Use it to prefer recent documents, places near a location, or prices near a target, and to blend that
-preference with the relevance score of a search.
-
-This guide shows how to score rows by distance and combine that score with search relevance and other factors. For
-the parameters, units, and curve formulas, refer to
+Use `DECAY` to score rows by how close a number, date, or point is to an origin, and to combine that score with search
+relevance. For the parameters, units, and curve formulas, refer to
 [](/reference/query-languages/esql/functions-operators/search-functions/decay.md).
+
+`DECAY` returns a score between 0 and 1. Values at the origin score 1, and the score falls as the distance grows, so a
+row far from the origin isn't excluded but ranks lower. Use it to boost recent documents, places near a location, or
+prices near a target.
 
 This query scores employees by how close their salary is to 50,000:
 
@@ -27,7 +26,7 @@ This query scores employees by how close their salary is to 50,000:
 
 ## Choose a curve [esql-decay-scoring-curves]
 
-The `type` option sets the shape of the curve:
+To change how quickly the score falls, set the `type` option:
 
 `linear`
 :   The default. Falls in a straight line and reaches 0.
@@ -49,8 +48,9 @@ The following chart compares the three curves for the same origin, offset, and s
 
 ## Choose `scale`, `offset`, and `decay` [esql-decay-scoring-parameters]
 
-You choose a distance and the score it should get. A `scale` of 10 with the default `decay` of 0.5 means a value 10
-away from the origin scores 0.5, and `DECAY` works out the curve through that point.
+To control how quickly the score falls, choose a distance and the score it should get. A `scale` of 10 with the
+default `decay` of 0.5 means a value 10 away from the origin scores 0.5, and `DECAY` works out the curve through that
+point.
 
 * Set `scale` to the distance at which the score should drop to `decay`.
 * Set `offset` to the distance from the origin within which distance shouldn't matter. Values within `offset` score 1,
@@ -76,7 +76,7 @@ the curve then falls as before:
 ## Combine with relevance [esql-decay-scoring-relevance]
 
 To boost search results, multiply the relevance score [`_score`](/reference/query-languages/esql/esql-metadata-fields.md)
-by `DECAY`. This query finds books by Faulkner and favors those published close to 2005. The `exp` curve with a
+by `DECAY`. This query finds books by Faulkner and boosts those published close to 2005. The `exp` curve with a
 `decay` of 0.25 and a `scale` of 1 keeps a quarter of the score for each year away from 2005:
 
 :::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decayBoostBooks.md
@@ -94,10 +94,10 @@ Multiplying keeps the order of documents at the same distance and scales the oth
 
 ## Boost recent documents [esql-decay-scoring-recent]
 
-To favor recent documents in search results, multiply `_score` by the `DECAY` of their timestamp. Add an `offset` so
-that the newest documents all keep their full score.
+To boost recent documents, multiply `_score` by the `DECAY` of their timestamp. Add an `offset` so that the newest
+documents all keep their full score.
 
-This query finds log messages about cats and favors the newest ones. The messages are a minute apart, so the query
+This query finds log messages about cats and boosts the newest ones. The messages are a minute apart, so the query
 uses a `scale` of 1 minute and an `offset` of 30 seconds. The origin is the time of the latest message, so the results
 stay the same over time:
 
@@ -111,8 +111,8 @@ shards in the index, but `boosted` is always `_score` times `recency`. On live d
 
 ## Rank nearby places [esql-decay-scoring-nearby]
 
-To score geo points, pass the origin as a `geo_point` and `scale` as a distance string such as `"100km"` or `"50mi"`.
-This query ranks airports by their distance from the center of Paris:
+To rank places by distance, pass the origin as a `geo_point` and `scale` as a distance string such as `"100km"` or
+`"50mi"`. This query ranks airports by their distance from the center of Paris:
 
 :::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decayNearby.md
 :::
@@ -122,7 +122,7 @@ The `linear` curve reaches 0, at 200 km in this query, so filtering on the score
 
 ## Combine several factors [esql-decay-scoring-several]
 
-To score on several criteria, multiply their decay scores. This query looks for airports near Paris and favors the
+To combine several criteria, multiply their decay scores. This query looks for airports near Paris and boosts the
 major ones. The `scalerank` field is 1 for the largest airports:
 
 :::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decaySeveralFactors.md
@@ -132,8 +132,8 @@ Orly is closer to the center of Paris, but Charles de Gaulle ranks first because
 
 ## Score multivalued fields [esql-decay-scoring-multivalued]
 
-`DECAY` scores a single value. For a [multivalued field](/reference/query-languages/esql/esql-multivalued-fields.md)
-it returns `null` and adds a warning.
+To score a [multivalued field](/reference/query-languages/esql/esql-multivalued-fields.md), score each value
+separately, because `DECAY` returns `null` with a warning for multivalued input.
 
 To score the value closest to the origin, expand the field with
 [`MV_EXPAND`](/reference/query-languages/esql/commands/mv_expand.md) and keep the highest score of each document with
@@ -145,8 +145,9 @@ the best one. Use `MIN` instead to score the value farthest from the origin.
 
 ## Handle missing values [esql-decay-scoring-missing]
 
-When `value` is `null`, for example because a document doesn't have the field, `DECAY` returns `null`. A descending
-sort places `null` values first, so these documents would rank above all others. To give them a fixed score, use
-[`COALESCE`](/reference/query-languages/esql/functions-operators/conditional-functions-and-expressions/coalesce.md).
-Use `1` to treat them like values at the origin and `0` to rank them last. For example,
+To control where documents without the field rank, give them a fixed score. `DECAY` returns `null` when `value` is
+`null`, for example because a document doesn't have the field, and a descending sort places `null` values first, so
+these documents would rank above all others. Use
+[`COALESCE`](/reference/query-languages/esql/functions-operators/conditional-functions-and-expressions/coalesce.md) to
+set the score. Use `1` to treat them like values at the origin and `0` to rank them last. For example,
 `COALESCE(DECAY(year, 2011, 10), 0.5)` scores books without a year 0.5.

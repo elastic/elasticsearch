@@ -132,12 +132,15 @@ final class ScalarArrowFormatters {
                     DoubleVector vector = block.asVector();
                     if (vector != null) {
                         double[] values = state.doubles(positions);
+                        // Arrow wants the IEEE 754 bits in little endian, which are written in bulk like longs.
+                        long[] bits = state.longs(positions);
                         for (int start = 0; start < positions; start += values.length) {
                             int length = Math.min(values.length, positions - start);
                             vector.copyTo(start, values, 0, length);
                             for (int i = 0; i < length; i++) {
-                                out.writeDoubleLE(values[i]);
+                                bits[i] = Double.doubleToRawLongBits(values[i]);
                             }
+                            out.writeLongsLE(bits, 0, length);
                         }
                     } else {
                         for (int position = 0; position < positions; position++) {

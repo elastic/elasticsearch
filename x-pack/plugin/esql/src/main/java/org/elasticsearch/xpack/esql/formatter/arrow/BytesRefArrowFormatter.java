@@ -75,9 +75,9 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         return (long) Integer.BYTES * (arrowValueCount(block, asList) + 1L);
     }
 
-    private static long writeOffsets(RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
+    private long writeOffsets(RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
         // The cursor gives a value's length without copying it, which getBytesRef does for values that span storage pages.
-        PagedBytesCursor cursor = new PagedBytesCursor();
+        PagedBytesCursor cursor = state.cursor();
         // Without multivalued positions, the value index of a position is the position itself.
         boolean singleValued = block.mayHaveMultivaluedFields() == false;
         int offset = 0;
@@ -99,9 +99,9 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         return offsetVectorByteSize(block, asList);
     }
 
-    private static long writeData(RecyclerBytesStreamOutput out, BytesRefBlock block) throws IOException {
-        PagedBytesCursor cursor = new PagedBytesCursor();
-        BytesRef chunk = new BytesRef();
+    private long writeData(RecyclerBytesStreamOutput out, BytesRefBlock block) throws IOException {
+        PagedBytesCursor cursor = state.cursor();
+        BytesRef chunk = state.chunk();
         boolean singleValued = block.mayHaveMultivaluedFields() == false;
         long startPosition = out.position();
         for (int position = 0; position < block.getPositionCount(); position++) {
@@ -122,10 +122,10 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         return out.position() - startPosition;
     }
 
-    private static long dataVectorByteSize(BytesRefBlock block) {
+    private long dataVectorByteSize(BytesRefBlock block) {
         // TODO we can probably get the length from the vector without all this sum
         int length = 0;
-        PagedBytesCursor cursor = new PagedBytesCursor();
+        PagedBytesCursor cursor = state.cursor();
         boolean singleValued = block.mayHaveMultivaluedFields() == false;
         for (int position = 0; position < block.getPositionCount(); position++) {
             if (block.isNull(position)) {

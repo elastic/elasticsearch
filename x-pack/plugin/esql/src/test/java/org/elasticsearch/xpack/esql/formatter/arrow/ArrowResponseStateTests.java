@@ -43,4 +43,19 @@ public class ArrowResponseStateTests extends ESTestCase {
         assertEquals(2, state.ints(4)[0]);
         assertEquals(3.0, state.doubles(4)[0], 0.0);
     }
+
+    public void testCursorAndChunkAreShared() {
+        ArrowResponseState state = new ArrowResponseState();
+        assertSame(state.cursor(), state.cursor());
+        assertSame(state.chunk(), state.chunk());
+    }
+
+    public void testCloseDropsScratchAndStaysUsable() {
+        ArrowResponseState state = new ArrowResponseState();
+        long[] longs = state.longs(8);
+        var cursor = state.cursor();
+        state.close();
+        assertNotSame(longs, state.longs(8));
+        assertNotSame(cursor, state.cursor());
+    }
 }

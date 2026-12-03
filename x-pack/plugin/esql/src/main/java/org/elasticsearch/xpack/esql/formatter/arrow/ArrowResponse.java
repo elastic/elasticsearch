@@ -57,6 +57,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
     private record IndexedColumn(Column column, BlockArrowFormatter converter, int blockIndex, boolean asList) {}
 
     private final List<IndexedColumn> columns;
+    private final ArrowResponseState state;
     private Iterator<ResponseSegment> segments;
     private ResponseSegment currentSegment;
 
@@ -77,7 +78,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
                     + "] columns"
             );
         }
-        ArrowResponseState state = new ArrowResponseState();
+        this.state = new ArrowResponseState();
         List<IndexedColumn> indexedColumns = new ArrayList<>(columns.size());
         for (int blockIndex = 0; blockIndex < columns.size(); blockIndex++) {
             if (dropColumns[blockIndex] == false) {
@@ -150,6 +151,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
     public void close() {
         currentSegment = null;
         segments = null;
+        state.close();
     }
 
     /**

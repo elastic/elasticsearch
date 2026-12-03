@@ -47,8 +47,8 @@ public final class NodeSearchLoadCalculator {
         Map<String, NodeSearchCapacity> nodeSearchCapacities,
         Metadata metadata
     ) {
-        this.searchCopyDemands = Map.copyOf(searchCopyDemands);
-        this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
+        this.searchCopyDemands = searchCopyDemands;
+        this.nodeSearchCapacities = nodeSearchCapacities;
         this.metadata = metadata;
     }
 
@@ -77,7 +77,7 @@ public final class NodeSearchLoadCalculator {
         private final Metadata metadata;
         private final Map<ShardId, SearchCopyDemand> shardDemands;
         private Map<ShardId, PerReplicaDemand> perReplicaDemands;
-        private final Map<String, NodeState> nodes = new HashMap<>();
+        private final Map<String, NodeState> nodes;
         private NodeSearchLoads calculation;
 
         IncrementalRoutingNodeSearchLoadCalculation(
@@ -90,6 +90,7 @@ public final class NodeSearchLoadCalculator {
             this.nodeSearchCapacities = nodeSearchCapacities;
             this.metadata = metadata;
             this.shardDemands = shardDemands(searchCopyDemands);
+            this.nodes = Maps.newHashMapWithExpectedSize(routingNodes.size());
             for (RoutingNode routingNode : routingNodes) {
                 NodeState nodeState = null;
                 for (ShardRouting shardRouting : routingNode) {
@@ -173,17 +174,16 @@ public final class NodeSearchLoadCalculator {
         }
 
         private SearchCopyDemand perReplicaShare(ShardId shardId) {
-            ensurePerReplicaDemand(shardId);
-            final PerReplicaDemand perReplicaDemand = perReplicaDemands.get(shardId);
+            final PerReplicaDemand perReplicaDemand = ensurePerReplicaDemand(shardId);
             return new SearchCopyDemand(perReplicaDemand.cpu(), perReplicaDemand.threads());
         }
 
         /** The per-replica share is recorded when a charged search copy needs it */
-        private void ensurePerReplicaDemand(ShardId shardId) {
+        private PerReplicaDemand ensurePerReplicaDemand(ShardId shardId) {
             if (perReplicaDemands == null) {
                 perReplicaDemands = new HashMap<>();
             }
-            perReplicaDemands.computeIfAbsent(shardId, this::perReplicaDemand);
+            return perReplicaDemands.computeIfAbsent(shardId, this::perReplicaDemand);
         }
 
         private static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
@@ -191,12 +191,7 @@ public final class NodeSearchLoadCalculator {
             for (Map.Entry<ClusterInfo.NodeAndShard, SearchCopyDemand> entry : searchCopyDemands.entrySet()) {
                 final ShardId shardId = entry.getKey().shardId();
                 final SearchCopyDemand demand = entry.getValue();
-                shardDemands.compute(shardId, (ignored, existing) -> {
-                    if (existing == null) {
-                        return demand;
-                    }
-                    return new SearchCopyDemand(existing.cpuDemand() + demand.cpuDemand(), existing.threadDemand() + demand.threadDemand());
-                });
+                shardDemands.compute(shardId, (ignored, existing) -> existing == null ? demand : existing.addTo(demand));
             }
             return Map.copyOf(shardDemands);
         }

@@ -268,6 +268,17 @@ public class FillNullTests extends ESTestCase {
         List.of("841f059ffffffff")
     );
 
+    /** The types that DEFAULT fills, because {@link FillNull#defaultForType} gives each of them a zero-like literal. */
+    private static final Set<DataType> FILLED_BY_DEFAULT = Set.of(
+        DataType.INTEGER,
+        DataType.LONG,
+        DataType.UNSIGNED_LONG,
+        DataType.DOUBLE,
+        DataType.KEYWORD,
+        DataType.TEXT,
+        DataType.BOOLEAN
+    );
+
     public void testDefaultFillLeavesTypesWithoutADefaultUnchanged() {
         for (DataType type : UNFILLABLE_TYPES) {
             Attribute column = getFieldAttribute("c", type);
@@ -306,6 +317,54 @@ public class FillNullTests extends ESTestCase {
                 assertTrue(fill + " is not converted into " + type, materialized.fillAliases().isEmpty());
                 assertEquals(type + " is reported", Set.of("c"), unfillableNames(materialized));
             }
+        }
+    }
+
+    /**
+     * Every type a column can carry into a result is either one DEFAULT fills or one FILLNULL reports as un-fillable: unfilled and
+     * unreported is the one outcome FILLNULL must never produce. Driving this off {@link DataType#isRepresentableInOutput} rather than
+     * the hand-kept {@link #UNFILLABLE_TYPES} matrix means a type added to ES|QL has to be classified here before it can slip through
+     * silently, which the fixed matrix cannot catch on its own.
+     */
+    public void testEveryRepresentableColumnTypeIsEitherFilledByDefaultOrReported() {
+        for (DataType type : DataType.values()) {
+            if (DataType.isRepresentableInOutput(type) == false
+                || type == DataType.NULL             // a NULL column has its own coverage, see testNullTypedColumnIsSkipped
+                || type == DataType.UNSUPPORTED      // FILLNULL does not yet report an unsupported-type column, tracked by #167575
+                || type == DataType.SOURCE           // _source/_tsid: a bare `*` skips them by their underscore names and no mapped
+                || type == DataType.TSID_DATA_TYPE) {// field carries them; the renamed case is testRenamedSourceAndTsidColumnsAreReported
+                continue;
+            }
+            Attribute column = getFieldAttribute("c", type);
+            FillNull materialized = materialize(allFields(List.of(column)), List.of(column), TEST_CFG);
+            if (FILLED_BY_DEFAULT.contains(type)) {
+                assertEquals(type + " has a DEFAULT, so it is filled", Set.of("c"), filledNames(materialized));
+                assertTrue(type + " is filled, so it must not also be reported", unfillableNames(materialized).isEmpty());
+            } else {
+                assertTrue(type + " has no DEFAULT, so DEFAULT must leave it unchanged", materialized.fillAliases().isEmpty());
+                assertEquals(type + " must be reported, not silently dropped", Set.of("c"), unfillableNames(materialized));
+            }
+        }
+    }
+
+    /**
+     * {@code RENAME _source AS s} (or {@code _tsid}) strips the underscore, so the column is no longer left alone by name and a bare
+     * {@code *} targets it as an ordinary {@link ReferenceAttribute}. Neither type has a default, so it must be reported, not silently
+     * skipped. {@link #testEveryRepresentableColumnTypeIsEitherFilledByDefaultOrReported} excludes these two types because a bare
+     * {@code *} skips _source/_tsid by their underscore names and no mapped field carries them; this covers the one way they reach a
+     * {@code *} under an ordinary name.
+     */
+    public void testRenamedSourceAndTsidColumnsAreReported() {
+        for (DataType type : List.of(DataType.SOURCE, DataType.TSID_DATA_TYPE)) {
+            Attribute renamed = new ReferenceAttribute(Source.EMPTY, "renamed", type);
+            List<Attribute> output = List.of(renamed);
+            FillNull materialized = materialize(allFields(output), output, TEST_CFG);
+            assertTrue(type + " has no default, so it is left unchanged", materialized.fillAliases().isEmpty());
+            assertEquals(
+                type + " under an ordinary name must be reported, not silently skipped",
+                Set.of("renamed"),
+                unfillableNames(materialized)
+            );
         }
     }
 

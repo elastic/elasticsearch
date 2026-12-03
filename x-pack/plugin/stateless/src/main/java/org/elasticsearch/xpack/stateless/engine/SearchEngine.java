@@ -548,6 +548,11 @@ public class SearchEngine extends Engine {
     }
 
     // visible for testing
+    public long getTotalPrefetchedMergeBlobBytes() {
+        return commitPrefetcher.getTotalPrefetchedMergeBlobBytes();
+    }
+
+    // visible for testing
     public SearchCommitPrefetcher.BCCPreFetchedOffset getMaxPrefetchedOffset() {
         return commitPrefetcher.getMaxPrefetchedOffset();
     }

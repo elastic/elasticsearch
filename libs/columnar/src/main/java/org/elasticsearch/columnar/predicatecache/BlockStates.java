@@ -51,7 +51,7 @@ public final class BlockStates {
     BlockStates(int maxDoc, int shift) {
         this.maxDoc = maxDoc;
         this.shift = shift;
-        this.blockCount = (int) (((long) maxDoc + (1L << shift) - 1) >>> shift);
+        this.blockCount = blockCount(maxDoc, shift);
         this.words = new AtomicLongArray((blockCount + 31) >>> 5);
     }
 
@@ -123,7 +123,17 @@ public final class BlockStates {
     }
 
     public long ramBytesUsed() {
-        return words.length() * 8L + 32L;
+        return ramBytesUsed(blockCount);
+    }
+
+    /** What states of {@code blockCount} blocks come to, without making them. */
+    static long ramBytesUsed(int blockCount) {
+        return ((blockCount + 31) >>> 5) * 8L + 32L;
+    }
+
+    /** How many blocks of {@code 2^shift} documents a segment of {@code maxDoc} documents has. */
+    static int blockCount(int maxDoc, int shift) {
+        return (int) (((long) maxDoc + (1L << shift) - 1) >>> shift);
     }
 
     /** How many blocks are in each state, for tests and benchmarks: {@code [unknown, none, all, mixed]}. */

@@ -149,7 +149,7 @@ public final class BlockPredicateCache implements Releasable {
         if (closed) {
             return null;
         }
-        final long entryBytes = new BlockStates(maxDoc, blockShift).ramBytesUsed() + ENTRY_OVERHEAD_BYTES;
+        final long entryBytes = BlockStates.ramBytesUsed(BlockStates.blockCount(maxDoc, blockShift)) + ENTRY_OVERHEAD_BYTES;
         if (entryBytes > maxBytes) {
             return null;
         }

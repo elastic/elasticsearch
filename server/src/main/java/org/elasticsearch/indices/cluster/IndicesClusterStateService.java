@@ -1762,7 +1762,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         // invalidates this exact ticket first, inside the same synchronized section. The same should
         // hold for the shard's primary term (any update to it goes through the same synchronized
         // path), but Shard doesn't currently expose it, so that part isn't asserted here.
+        //
+        // IndicesService can close the shard without clearing the ticket, treat like ABORT
         final Shard shard = indicesService.getShardOrNull(shardRouting.shardId());
+        if (shard != null && shard.state() == IndexShardState.CLOSED) {
+            pendingAllocationStates.remove(key, inFlightTicket);
+            logger.debug("{} ignoring recovery failure, shard already closed concurrently", key);
+            return;
+        }
         assert shard == null || shard.routingEntry().isSameAllocation(shardRouting)
             : "found shard for different allocation despite live ticket: " + shard.routingEntry() + " vs " + shardRouting;
         assert shard == null

@@ -536,8 +536,11 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
                 @Override
                 public void onResponse(PersistentTasksCustomMetadata.PersistentTask<StartDatafeedAction.DatafeedParams> persistentTask) {
                     if (persistentTask == null) {
-                        // Removed already, so there is no task left to cancel
-                        listener.onFailure(predicate.exception);
+                        // Removed already, so there is no task left to cancel. The observer reads the cluster state again, so the
+                        // predicate may not have recorded the removal.
+                        listener.onFailure(
+                            predicate.exception != null ? predicate.exception : taskRemovedBeforeStart(params.getDatafeedId())
+                        );
                     } else if (predicate.exception != null) {
                         // We want to return to the caller without leaving an unassigned persistent task, to match
                         // what would have happened if the error had been detected in the "fast fail" validation
@@ -917,6 +920,15 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
      * Important: the methods of this class must NOT throw exceptions.  If they did then the callers
      * of endpoints waiting for a condition tested by this predicate would never get a response.
      */
+    static ElasticsearchStatusException taskRemovedBeforeStart(String datafeedId) {
+        return new ElasticsearchStatusException(
+            "Could not start datafeed [{}]. Its persistent task was removed before the datafeed started. "
+                + "Check the job audit messages and the ML node logs for the cause.",
+            RestStatus.CONFLICT,
+            datafeedId
+        );
+    }
+
     static class DatafeedPredicate implements Predicate<PersistentTasksCustomMetadata.PersistentTask<?>> {
 
         private final String datafeedId;
@@ -943,12 +955,7 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
                 if (taskSeen) {
                     // The task was removed before the datafeed started: it failed on the node (for example a preflight check)
                     // or a concurrent stop removed it. The cause is not known here, so point the user at the audit messages.
-                    exception = new ElasticsearchStatusException(
-                        "Could not start datafeed [{}]. Its persistent task was removed before the datafeed started. "
-                            + "Check the job audit messages and the ML node logs for the cause.",
-                        RestStatus.CONFLICT,
-                        datafeedId
-                    );
+                    exception = taskRemovedBeforeStart(datafeedId);
                     return true;
                 }
                 return false;

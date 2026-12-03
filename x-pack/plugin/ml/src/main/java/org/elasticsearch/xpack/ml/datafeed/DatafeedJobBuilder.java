@@ -313,7 +313,7 @@ public class DatafeedJobBuilder {
             DatafeedJobValidator.validate(datafeedConfig, job, xContentRegistry);
         } catch (ElasticsearchException e) {
             // The start API tells users to check the job audit messages when the task disappears, so record the cause here
-            auditor.error(job.getId(), e.getMessage());
+            auditor.error(job.getId(), "Datafeed start validation failed: " + e.getMessage());
             listener.onFailure(e);
             return true;
         }

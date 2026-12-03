@@ -602,7 +602,15 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         // the start API points users at the job audit messages, so the preflight failure must be audited with the real cause
         verify(auditor).error(
             eq(jobBuilder.getId()),
-            eq(Messages.getMessage(Messages.DATAFEED_NEEDS_REMOTE_CLUSTER_SEARCH, "datafeed1", "[remotecluster:index-*]", "test_node"))
+            eq(
+                "Datafeed start validation failed: "
+                    + Messages.getMessage(
+                        Messages.DATAFEED_NEEDS_REMOTE_CLUSTER_SEARCH,
+                        "datafeed1",
+                        "[remotecluster:index-*]",
+                        "test_node"
+                    )
+            )
         );
     }
 

@@ -1715,8 +1715,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // in the same BCC, hence we need to ensure that those are also present in the recovered BCC BlobReference
             final var recoveredBCCFilesUsedByRecoveredCommit = new HashSet<String>();
             for (Map.Entry<String, BlobLocation> referencedBlob : recoveredCommit.commitFiles().entrySet()) {
-                var fileName = referencedBlob.getKey();
-                var blobLocation = referencedBlob.getValue();
+                final var fileName = referencedBlob.getKey();
+                final var blobLocation = referencedBlob.getValue();
 
                 // The recoveredCommit may contain non-internal files that belong to the same BCC,
                 // that's why we consider all the BCC internal files when we check if we need to
@@ -3749,7 +3749,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             public PrimaryTermAndGeneration getPrimaryTermAndGeneration() {
                 return switch (blob) {
                     case BccBlob bccBlob -> bccBlob.termAndGeneration();
-                    case MergeBlob mergeBlob -> throw new IllegalStateException("merge blob [" + mergeBlob + "] has no generation");
+                    case MergeBlob mergeBlob -> {
+                        final var exception = new IllegalStateException("merge blob [" + mergeBlob + "] has no generation");
+                        assert false : exception;
+                        throw exception;
+                    }
                 };
             }
 

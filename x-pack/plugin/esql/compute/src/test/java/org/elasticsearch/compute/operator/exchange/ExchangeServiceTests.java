@@ -30,6 +30,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.EsqlRefCountingListener;
+import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
@@ -1328,6 +1329,44 @@ public class ExchangeServiceTests extends ESTestCase {
                     instanceOf(TaskCancelledException.class)
                 );
                 assertTrue(exchange1.isEmpty());
+            } finally {
+                node0.getTaskManager().unregister(parent);
+            }
+        }
+    }
+
+    /**
+     * A batch exchange can write a page into its sink after a cancelled fetch has aborted the sink and removed it from the service.
+     * The cleanup of the exchange finishes the sink by id and cannot find it any more, so the aborted buffer releases the page.
+     */
+    public void testCancelledFetchReleasesLateBatchPage() throws Exception {
+        BlockFactory blockFactory = blockFactory();
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory);
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(farReaperSettings(), threadPool, ESQL_TEST_EXECUTOR, blockFactory);
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        try (exchange0; exchange1; node0; node1) {
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+            // as BidirectionalBatchExchangeServer#initialize gets its sink
+            ExchangeSinkHandler sinkHandler = exchange1.getOrCreateSinkHandler("batch", randomExchangeBuffer());
+            ExchangeSink sink = sinkHandler.createExchangeSink(() -> {});
+
+            CancellableTask parent = (CancellableTask) node0.getTaskManager().register("transport", "test", new CancellableTestRequest());
+            try {
+                PlainActionFuture<Boolean> finished = new PlainActionFuture<>();
+                exchange0.newRemoteSink(parent, "batch", node0, connection).fetchPageAsync(false, finished.map(ExchangeResponse::finished));
+                assertBusy(() -> assertTrue(sinkHandler.hasListeners()));
+
+                node0.getTaskManager().cancelTaskAndDescendants(parent, "test", false, ActionListener.noop());
+                assertTrue(finished.get(10, TimeUnit.SECONDS));
+                assertBusy(() -> assertTrue(exchange1.isEmpty()));
+
+                IntBlock block = blockFactory.newConstantIntBlockWith(1, 1);
+                sink.addPage(new Page(new BatchMetadata(1, 0, true), block));
+                assertTrue("the aborted buffer releases the page written after the abort", block.isReleased());
             } finally {
                 node0.getTaskManager().unregister(parent);
             }

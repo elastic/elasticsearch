@@ -4609,6 +4609,13 @@ public class EsqlCapabilities {
         FILLNULL_INLINE_STATS_PASS_THROUGH(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL} fills an {@code unsigned_long} column with a whole-number value such as {@code 7}, where it used to leave
+         * the column unchanged and warn that the value could not be applied; a negative value is still refused.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/162987">#162987</a>.
+         */
+        FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG(FILLNULL.isEnabled()),
+
+        /**
          * {@code FILLNULL ... ON *} leaves alone every column whose name starts with an underscore, such as {@code _index} or
          * {@code _score}, also after a union of subqueries or a {@code FORK} has turned a metadata column into a plain one. A column
          * that is named is still filled.

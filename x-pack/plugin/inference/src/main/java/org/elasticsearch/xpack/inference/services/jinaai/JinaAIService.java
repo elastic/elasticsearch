@@ -45,6 +45,7 @@ import org.elasticsearch.xpack.inference.services.SenderService;
 import org.elasticsearch.xpack.inference.services.ServiceComponents;
 import org.elasticsearch.xpack.inference.services.ServiceUtils;
 import org.elasticsearch.xpack.inference.services.jinaai.action.JinaAIActionCreator;
+import org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings;
 import org.elasticsearch.xpack.inference.services.jinaai.embeddings.JinaAIEmbeddingType;
 import org.elasticsearch.xpack.inference.services.jinaai.embeddings.JinaAIEmbeddingsModel;
 import org.elasticsearch.xpack.inference.services.jinaai.embeddings.JinaAIEmbeddingsModelCreator;
@@ -65,6 +66,7 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.DIMENSION
 import static org.elasticsearch.xpack.inference.services.ServiceFields.EMBEDDING_TYPE;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
+import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createInvalidModelException;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.throwUnsupportedUnifiedCompletionOperation;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.updateEmbeddingDetails;
@@ -72,6 +74,7 @@ import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJ
 public class JinaAIService extends SenderService<JinaAIModel> implements EmbeddingInferenceService, RerankingInferenceService {
 
     public static final TransportVersion JINA_AI_EMBEDDING_REFACTOR = TransportVersion.fromName("jina_ai_embedding_refactor");
+    public static final TransportVersion JINA_AI_CUSTOM_URL_SUPPORT_ADDED = TransportVersion.fromName("jina_ai_custom_url_support_added");
 
     public static final String NAME = "jinaai";
 
@@ -96,6 +99,8 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Embeddi
         InputType.INTERNAL_SEARCH
     );
 
+    private final ClusterService clusterService;
+
     public JinaAIService(
         HttpRequestSender.Factory factory,
         ServiceComponents serviceComponents,
@@ -106,6 +111,37 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Embeddi
 
     public JinaAIService(HttpRequestSender.Factory factory, ServiceComponents serviceComponents, ClusterService clusterService) {
         super(factory, serviceComponents, clusterService, MODEL_CREATORS);
+        this.clusterService = clusterService;
+    }
+
+    /**
+     * Rejects creating an endpoint with a custom {@code url} until every node in the cluster supports it. Without this, during a rolling
+     * upgrade an older node that loads the persisted endpoint would ignore the unknown {@code url} field and send the inference inputs
+     * and API key to the default JinaAI endpoint instead of the configured one.
+     */
+    @Override
+    public void parseRequestConfig(
+        String inferenceEntityId,
+        TaskType taskType,
+        Map<String, Object> config,
+        ActionListener<Model> parsedModelListener
+    ) {
+        super.parseRequestConfig(inferenceEntityId, taskType, config, parsedModelListener.delegateFailureAndWrap((listener, model) -> {
+            var usesCustomUrl = model.getServiceSettings() instanceof BaseJinaAIEmbeddingsServiceSettings settings
+                && settings.url() != null;
+            if (usesCustomUrl && clusterService.state().getMinTransportVersion().supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED) == false) {
+                listener.onFailure(
+                    new ElasticsearchStatusException(
+                        "Not all nodes in the cluster support the [url] service setting for the [{}] service. "
+                            + "Wait for the cluster to finish upgrading and try again.",
+                        RestStatus.BAD_REQUEST,
+                        NAME
+                    )
+                );
+                return;
+            }
+            listener.onResponse(model);
+        }));
     }
 
     @Override
@@ -393,6 +429,20 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Embeddi
                         )
                     )
                         .setLabel("Similarity")
+                        .setRequired(false)
+                        .setSensitive(false)
+                        .setUpdatable(false)
+                        .setType(SettingsConfigurationFieldType.STRING)
+                        .build()
+                );
+
+                configurationMap.put(
+                    URL,
+                    new SettingsConfiguration.Builder(EnumSet.of(TaskType.TEXT_EMBEDDING, TaskType.EMBEDDING)).setDescription(
+                        "The full URL of the embeddings endpoint, for example https://my-host/v1/embeddings. Use this to send requests "
+                            + "to a self-hosted server that implements the JinaAI embeddings API instead of the default JinaAI endpoint."
+                    )
+                        .setLabel("URL")
                         .setRequired(false)
                         .setSensitive(false)
                         .setUpdatable(false)

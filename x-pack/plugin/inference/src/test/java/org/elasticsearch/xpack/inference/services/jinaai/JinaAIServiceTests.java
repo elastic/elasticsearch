@@ -10,8 +10,10 @@ package org.elasticsearch.xpack.inference.services.jinaai;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.TestPlainActionFuture;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
@@ -105,6 +107,7 @@ import static org.elasticsearch.xpack.inference.services.ServiceComponentsTests.
 import static org.elasticsearch.xpack.inference.services.ServiceFields.DIMENSIONS;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.EMBEDDING_TYPE;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MULTIMODAL_MODEL;
+import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
 import static org.elasticsearch.xpack.inference.services.jinaai.AbstractJinaAIServiceSettingsTests.buildServiceSettingsMap;
 import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIServiceSettings.DEFAULT_RATE_LIMIT_SETTINGS;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettingsTests.getMapOfCommonEmbeddingSettings;
@@ -119,6 +122,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class JinaAIServiceTests extends InferenceServiceTestCase {
     private static final String DEFAULT_EMBEDDING_URL = "https://api.jina.ai/v1/embeddings";
@@ -209,6 +213,82 @@ public class JinaAIServiceTests extends InferenceServiceTestCase {
                 apiKey
             );
         }
+    }
+
+    public void testParseRequestConfig_embeddingWithUrl_createsModelWithUrl_whenAllNodesSupportCustomUrl() throws IOException {
+        try (var service = createServiceWithMinTransportVersion(JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED)) {
+            var url = "https://my-host.example.com/v1/embeddings";
+
+            var model = parseEmbeddingRequestConfigWithUrl(service, url);
+
+            assertThat(((JinaAIEmbeddingsModel) model).uri().toString(), is(url));
+        }
+    }
+
+    public void testParseRequestConfig_embeddingWithUrl_fails_whenNotAllNodesSupportCustomUrl() throws IOException {
+        try (var service = createServiceWithMinTransportVersion(TransportVersion.minimumCompatible())) {
+            var exception = expectThrows(
+                ElasticsearchStatusException.class,
+                () -> parseEmbeddingRequestConfigWithUrl(service, "https://my-host.example.com/v1/embeddings")
+            );
+
+            assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+            assertThat(exception.getMessage(), containsString("Not all nodes in the cluster support the [url] service setting"));
+        }
+    }
+
+    public void testParseRequestConfig_embeddingWithoutUrl_succeeds_whenNotAllNodesSupportCustomUrl() throws IOException {
+        try (var service = createServiceWithMinTransportVersion(TransportVersion.minimumCompatible())) {
+            var serviceSettingsMap = getMapOfCommonEmbeddingSettings(randomAlphanumericOfLength(8), null, null, null, null, null, null);
+
+            var modelListener = new TestPlainActionFuture<Model>();
+            service.parseRequestConfig(
+                INFERENCE_ID_VALUE,
+                TaskType.EMBEDDING,
+                getRequestConfigMap(
+                    serviceSettingsMap,
+                    JinaAIEmbeddingsTaskSettingsTests.getTaskSettingsMap(null, null),
+                    getSecretSettingsMap(randomAlphanumericOfLength(8))
+                ),
+                modelListener
+            );
+
+            assertThat(((JinaAIEmbeddingsModel) modelListener.actionGet()).uri().toString(), is("https://api.jina.ai/v1/embeddings"));
+        }
+    }
+
+    private Model parseEmbeddingRequestConfigWithUrl(JinaAIService service, String url) {
+        var serviceSettingsMap = getMapOfCommonEmbeddingSettings(randomAlphanumericOfLength(8), null, null, null, null, null, null);
+        serviceSettingsMap.put(URL, url);
+
+        var modelListener = new TestPlainActionFuture<Model>();
+        service.parseRequestConfig(
+            INFERENCE_ID_VALUE,
+            TaskType.EMBEDDING,
+            getRequestConfigMap(
+                serviceSettingsMap,
+                JinaAIEmbeddingsTaskSettingsTests.getTaskSettingsMap(null, null),
+                getSecretSettingsMap(randomAlphanumericOfLength(8))
+            ),
+            modelListener
+        );
+        return modelListener.actionGet();
+    }
+
+    /**
+     * Builds a service whose cluster reports the given minimum transport version. A mocked {@link ClusterState} is used because the
+     * service only reads {@code getMinTransportVersion()} from it and building a real multi-version cluster state is not needed here.
+     */
+    private JinaAIService createServiceWithMinTransportVersion(TransportVersion minTransportVersion) {
+        var clusterState = mock(ClusterState.class);
+        when(clusterState.getMinTransportVersion()).thenReturn(minTransportVersion);
+        var clusterService = mockClusterServiceEmpty();
+        when(clusterService.state()).thenReturn(clusterState);
+        return new JinaAIService(
+            HttpRequestSenderTests.createSenderFactory(threadPool, clientManager),
+            createWithEmptySettings(threadPool),
+            clusterService
+        );
     }
 
     public void testParseRequestConfig_createsRerankModel() throws IOException {
@@ -1946,6 +2026,15 @@ public class JinaAIServiceTests extends InferenceServiceTestCase {
                                 "similarity": {
                                     "description": "The similarity measure. One of [cosine, dot_product, l2_norm]. For float embeddings, the default similarity is cosine. For bit and binary embeddings, the default similarity is l2_norm.",
                                     "label": "Similarity",
+                                    "required": false,
+                                    "sensitive": false,
+                                    "updatable": false,
+                                    "type": "str",
+                                    "supported_task_types": ["text_embedding", "embedding"]
+                                },
+                                "url": {
+                                    "description": "The full URL of the embeddings endpoint, for example https://my-host/v1/embeddings. Use this to send requests to a self-hosted server that implements the JinaAI embeddings API instead of the default JinaAI endpoint.",
+                                    "label": "URL",
                                     "required": false,
                                     "sensitive": false,
                                     "updatable": false,

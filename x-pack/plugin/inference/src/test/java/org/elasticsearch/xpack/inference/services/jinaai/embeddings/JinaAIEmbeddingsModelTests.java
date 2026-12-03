@@ -17,6 +17,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
+import java.net.URI;
 import java.util.Map;
 
 import static org.elasticsearch.inference.TaskType.EMBEDDING;
@@ -37,6 +38,40 @@ public class JinaAIEmbeddingsModelTests extends ESTestCase {
         String url = "some_URL";
         var model = createTextEmbeddingModel(url, randomAlphaOfLength(10), randomAlphaOfLength(10));
         assertThat(model.uri().toString(), is(url));
+    }
+
+    public void testConstructor_usesUrlFromServiceSettings() {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var serviceSettings = new JinaAIEmbeddingServiceSettings("modelName", null, null, null, null, false, true, URI.create(url), null);
+        var model = new JinaAIEmbeddingsModel(
+            "inferenceId",
+            serviceSettings,
+            new JinaAIEmbeddingsTaskSettings(null, null),
+            null,
+            new DefaultSecretSettings(new SecureString("api_key".toCharArray())),
+            null,
+            EMBEDDING
+        );
+
+        assertThat(model.uri().toString(), is(url));
+    }
+
+    public void testConstructor_fromModelConfigurations_usesUrlFromServiceSettings() {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var serviceSettings = new JinaAIEmbeddingServiceSettings("modelName", null, null, null, null, false, true, URI.create(url), null);
+        var original = new JinaAIEmbeddingsModel(
+            "inferenceId",
+            serviceSettings,
+            new JinaAIEmbeddingsTaskSettings(null, null),
+            null,
+            new DefaultSecretSettings(new SecureString("api_key".toCharArray())),
+            null,
+            EMBEDDING
+        );
+
+        var rebuilt = new JinaAIEmbeddingsModel(original.getConfigurations(), original.getSecrets());
+
+        assertThat(rebuilt.uri().toString(), is(url));
     }
 
     public void testOf_DoesNotOverrideAndModelRemainsEqual_WhenSettingsAreEmpty() {

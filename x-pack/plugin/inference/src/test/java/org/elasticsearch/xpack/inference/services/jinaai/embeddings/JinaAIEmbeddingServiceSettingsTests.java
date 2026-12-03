@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.jinaai.embeddings;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
@@ -28,9 +29,11 @@ import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettingsTests;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.inference.EmbeddingRequest.JINA_AI_EMBEDDING_TASK_ADDED;
@@ -45,8 +48,10 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.MAX_INPUT
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MULTIMODAL_MODEL;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
+import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.is;
 
@@ -77,6 +82,7 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
         var embeddingType = randomBoolean() ? null : randomFrom(JinaAIEmbeddingType.values());
         var dimensionsSetByUser = randomBoolean();
         var multimodalModel = randomBoolean();
+        var url = randomBoolean() ? null : randomUrl();
 
         return new JinaAIEmbeddingServiceSettings(
             randomAlphaOfLength(15),
@@ -86,8 +92,13 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
             embeddingType,
             dimensionsSetByUser,
             multimodalModel,
+            url,
             RateLimitSettingsTests.createRandom()
         );
+    }
+
+    private static URI randomUrl() {
+        return URI.create("https://" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT) + ".example.com/v1/embeddings");
     }
 
     public static JinaAIEmbeddingServiceSettings createRandomWithNoNullValues() {
@@ -99,6 +110,7 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
             randomFrom(JinaAIEmbeddingType.values()),
             randomBoolean(),
             randomBoolean(),
+            randomUrl(),
             RateLimitSettingsTests.createRandom()
         );
     }
@@ -129,7 +141,13 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
 
     @Override
     protected List<String> additionalImmutableFields() {
-        return List.of(ServiceFields.SIMILARITY, ServiceFields.DIMENSIONS, ServiceFields.EMBEDDING_TYPE, ServiceFields.MULTIMODAL_MODEL);
+        return List.of(
+            ServiceFields.SIMILARITY,
+            ServiceFields.DIMENSIONS,
+            ServiceFields.EMBEDDING_TYPE,
+            ServiceFields.MULTIMODAL_MODEL,
+            ServiceFields.URL
+        );
     }
 
     public void testFromMap_Persistent_AllFields_CreatesSettingsCorrectly() {
@@ -422,10 +440,59 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
             settings.getEmbeddingType(),
             settings.dimensionsSetByUser(),
             settings.isMultimodal(),
+            settings.url(),
             settings.rateLimitSettings()
         );
 
         assertThat(newSettings, is(expectedSettings));
+    }
+
+    public void testFromMap_WithUrl_ParsesUrl() {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, url));
+
+        var serviceSettings = JinaAIEmbeddingServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(serviceSettings.url(), is(URI.create(url)));
+    }
+
+    public void testFromMap_WithoutUrl_UrlIsNull() {
+        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID));
+
+        var serviceSettings = JinaAIEmbeddingServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
+
+        assertNull(serviceSettings.url());
+    }
+
+    public void testFromMap_InvalidUrl_ThrowsError() {
+        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, "^^^"));
+
+        var exception = expectThrows(
+            Exception.class,
+            () -> JinaAIEmbeddingServiceSettings.fromMap(settingsMap, ConfigurationParseContext.REQUEST)
+        );
+
+        assertThat(ExceptionsHelper.stackTrace(exception), containsString("^^^"));
+    }
+
+    public void testToXContent_WithUrl_WritesUrl() throws IOException {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var serviceSettings = new JinaAIEmbeddingServiceSettings(
+            TEST_MODEL_ID,
+            null,
+            null,
+            null,
+            TEST_EMBEDDING_TYPE,
+            false,
+            TEST_MULTIMODAL_MODEL,
+            URI.create(url),
+            new RateLimitSettings(TEST_RATE_LIMIT)
+        );
+
+        XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
+        serviceSettings.toXContent(builder, null);
+
+        assertThat(Strings.toString(builder), containsString("\"url\":\"" + url + "\""));
     }
 
     @Override
@@ -448,7 +515,8 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
         var embeddingType = instance.getEmbeddingType();
         var dimensionsSetByUser = instance.dimensionsSetByUser();
         var multimodal = instance.isMultimodal();
-        switch (randomInt(7)) {
+        var url = instance.url();
+        switch (randomInt(8)) {
             case 0 -> modelId = randomValueOtherThan(modelId, () -> randomAlphaOfLength(15));
             case 1 -> rateLimitSettings = randomValueOtherThan(rateLimitSettings, RateLimitSettingsTests::createRandom);
             case 2 -> similarity = randomValueOtherThan(similarity, () -> randomFrom(randomSimilarityMeasure(), null));
@@ -457,6 +525,7 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
             case 5 -> embeddingType = randomValueOtherThan(embeddingType, () -> randomFrom(JinaAIEmbeddingType.values()));
             case 6 -> dimensionsSetByUser = randomValueOtherThan(dimensionsSetByUser, ESTestCase::randomBoolean);
             case 7 -> multimodal = randomValueOtherThan(multimodal, ESTestCase::randomBoolean);
+            case 8 -> url = randomValueOtherThan(url, () -> randomBoolean() ? null : randomUrl());
             default -> throw new AssertionError("Illegal randomisation branch");
         }
 
@@ -468,6 +537,7 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
             embeddingType,
             dimensionsSetByUser,
             multimodal,
+            url,
             rateLimitSettings
         );
     }
@@ -498,6 +568,8 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
             embeddingType,
             dimensionsSetByUser,
             multimodalModel,
+            // default to null url if node is on a version before custom url support was introduced
+            version.supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED) ? instance.url() : null,
             instance.rateLimitSettings()
         );
     }

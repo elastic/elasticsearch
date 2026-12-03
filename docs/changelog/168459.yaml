@@ -1,0 +1,5 @@
+area: Inference
+issues: []
+pr: 168459
+summary: Add optional custom url to JinaAI text_embedding and embedding service settings
+type: enhancement

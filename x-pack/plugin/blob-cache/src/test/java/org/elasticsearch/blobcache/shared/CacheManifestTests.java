@@ -36,7 +36,7 @@ public class CacheManifestTests extends ESTestCase {
     }
 
     public void testRegionCovers() {
-        final var region = new CacheManifest.Region(1L, List.of(ByteRange.of(0, 20), ByteRange.of(40, 60)));
+        final var region = new CacheManifest.RegionPopulationMetadata(1L, List.of(ByteRange.of(0, 20), ByteRange.of(40, 60)));
 
         assertTrue(region.covers(List.of()));
         assertTrue(region.covers(List.of(ByteRange.of(0, 20), ByteRange.of(45, 50))));
@@ -49,14 +49,14 @@ public class CacheManifestTests extends ESTestCase {
 
     public void testCoversAgreesWithCheckingEveryCandidateAgainstEveryRange() {
         for (int iteration = 0; iteration < 200; iteration++) {
-            final var region = new CacheManifest.Region(0L, randomRanges(randomIntBetween(0, 8)));
+            final var region = new CacheManifest.RegionPopulationMetadata(0L, randomRanges(randomIntBetween(0, 8)));
             final var candidates = randomRanges(randomIntBetween(0, 6));
 
             final boolean expected = CacheManifest.normalize(candidates)
                 .stream()
-                .allMatch(candidate -> region.ranges().stream().anyMatch(candidate::isSubRangeOf));
+                .allMatch(candidate -> region.populatedByteRanges().stream().anyMatch(candidate::isSubRangeOf));
 
-            assertThat(region.ranges() + " covers " + candidates, region.covers(candidates), equalTo(expected));
+            assertThat(region.populatedByteRanges() + " covers " + candidates, region.covers(candidates), equalTo(expected));
         }
     }
 
@@ -70,25 +70,35 @@ public class CacheManifestTests extends ESTestCase {
     }
 
     public void testRegionJoinsRangesOnConstruction() {
-        final var region = new CacheManifest.Region(1L, List.of(ByteRange.of(10, 20), ByteRange.of(0, 10), ByteRange.of(40, 60)));
+        final var region = new CacheManifest.RegionPopulationMetadata(
+            1L,
+            List.of(ByteRange.of(10, 20), ByteRange.of(0, 10), ByteRange.of(40, 60))
+        );
 
-        assertThat(region.ranges(), equalTo(List.of(ByteRange.of(0, 20), ByteRange.of(40, 60))));
+        assertThat(region.populatedByteRanges(), equalTo(List.of(ByteRange.of(0, 20), ByteRange.of(40, 60))));
         assertThat(region.totalBytes(), equalTo(40L));
         // a candidate that spans the join of two touching ranges is covered
         assertTrue(region.covers(List.of(ByteRange.of(5, 15))));
-        assertThat(region, equalTo(new CacheManifest.Region(1L, List.of(ByteRange.of(0, 20), ByteRange.of(40, 60)))));
+        assertThat(region, equalTo(new CacheManifest.RegionPopulationMetadata(1L, List.of(ByteRange.of(0, 20), ByteRange.of(40, 60)))));
+    }
+
+    public void testBuilderRejectsRegionWaitingForTimestamp() {
+        final var builder = CacheManifest.<Key>builder();
+        expectThrows(
+            IllegalStateException.class,
+            () -> builder.add(randomKey(), 1, BACKFILL_IN_PROGRESS_TIMESTAMP, List.of(ByteRange.of(0, 5)))
+        );
     }
 
     public void testBuilder() {
         final var key = randomKey();
         final var manifest = CacheManifest.<Key>builder()
             .add(key, 3, 42L, List.of(ByteRange.of(10, 20), ByteRange.of(0, 10)))
-            .add(key, 1, BACKFILL_IN_PROGRESS_TIMESTAMP, List.of(ByteRange.of(0, 5)))
             .add(key, 2, 7L, List.of())
+            .add(key, 1, UNKNOWN_TIMESTAMP, List.of(ByteRange.of(0, 5)))
             .build();
 
-        assertThat(manifest.get(key, 3), equalTo(new CacheManifest.Region(42L, List.of(ByteRange.of(0, 20)))));
-        assertThat(manifest.get(key, 1).timestampMillis(), equalTo(UNKNOWN_TIMESTAMP));
+        assertThat(manifest.get(key, 3), equalTo(new CacheManifest.RegionPopulationMetadata(42L, List.of(ByteRange.of(0, 20)))));
         assertNull("regions without ranges are not recorded", manifest.get(key, 2));
         assertNull(manifest.get(randomKey(), 3));
         assertThat(manifest.regionCount(), equalTo(2));

@@ -25,17 +25,12 @@ import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.LazyRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
-import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
-import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
-import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 
 import java.nio.ByteBuffer;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -43,24 +38,30 @@ import java.util.TreeSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.function.BiPredicate;
-import java.util.function.Supplier;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.blobcache.shared.SharedBytes.MAX_BYTES_PER_WRITE;
 
 /**
  * Records the state of this node's shared blob cache and later restores the cache to a recorded state.
+ * Intended for use on search nodes only.
  * <p>
- * This lets a benchmark start every iteration from exactly the same cache, whatever the previous
+ * This lets a benchmark start every iteration from the same cached data, whatever the previous
  * iteration read or evicted: the driver prepares the cache once, calls {@link #snapshot}, and then
  * calls {@link #restore} before each iteration. A restore removes cache entries not mentioned in
  * the manifest and re-downloads entries that may have been evicted since the snapshot was taken.
+ * Note that the snapshot does not record or restore usage counts, so it is most usefully taken
+ * before any queries are run.
  * <p>
  * Snapshot manifests are kept in memory on the node, and are lost on restart.
  * <p>
- * A snapshot only describes the node and its shards as they were when it was taken, so a restore does not work after the cluster has
- * changed shape: a shard that moved away is skipped, a shard that moved in is evicted as the manifest does not describe it, and a node
- * that restarted or joined has no snapshot at all. In those cases take a new snapshot.
+ * If the snapshot refers to a blob that is no longer available (for example due to merges on
+ * the indexing node), the restore will fail. To ensure a static state, callers should
+ * flush all indices and wait for all merges to finish before taking the snapshot.
+ * <p>
+ * A snapshot only describes the node and its shards as they were when it was taken, so a restore
+ * may not work if the cluster has changed shape in the meantime.
  * <p>
  * Both snapshot and restore expect that the cache is static while they execute - no indexing,
  * merging or querying should be running.
@@ -86,9 +87,8 @@ public class BlobCacheSnapshotService {
      * @param regionsEvicted    the number of regions evicted because the snapshot does not describe them
      * @param rangesDownloaded  the number of snapshot ranges for which data was downloaded
      * @param bytesCopied       the number of bytes copied from the object store into the cache
-     * @param shardsSkipped     the number of shards in the snapshot that are no longer on this node
      */
-    public record RestoreSummary(int regionsEvicted, int rangesDownloaded, long bytesCopied, int shardsSkipped) {}
+    public record RestoreSummary(int regionsEvicted, int rangesDownloaded, long bytesCopied) {}
 
     /**
      * How many failures a failed restore keeps as suppressed exceptions, as one missing blob fails every range that is read from it.
@@ -102,97 +102,61 @@ public class BlobCacheSnapshotService {
     static final int MAX_SNAPSHOTS = 5;
 
     private final StatelessSharedBlobCacheService cacheService;
-    private final Supplier<Map<ShardId, BlobStoreCacheDirectory>> localShardDirectories;
-    private final BiPredicate<ShardId, PrimaryTermAndGeneration> indexingBccUploaded;
+    private final Function<ShardId, BlobStoreCacheDirectory> localShardDirectory;
     private final ThreadPool threadPool;
     // ordered from the oldest snapshot to the newest, guarded by itself
     private final Map<String, CacheManifest<FileCacheKey>> snapshots = new LinkedHashMap<>();
 
-    /**
-     * @param commitService the commit service that knows what indexing shards have uploaded, or {@code null} on a node without the index
-     *                      role
-     */
-    public BlobCacheSnapshotService(
-        StatelessSharedBlobCacheService cacheService,
-        IndicesService indicesService,
-        ThreadPool threadPool,
-        @Nullable StatelessCommitService commitService
-    ) {
-        this(
-            cacheService,
-            () -> localShardDirectories(indicesService),
-            (shardId, bcc) -> bccUploaded(commitService, shardId, bcc),
-            threadPool
-        );
+    public BlobCacheSnapshotService(StatelessSharedBlobCacheService cacheService, IndicesService indicesService, ThreadPool threadPool) {
+        this(cacheService, shardId -> localShardDirectory(indicesService, shardId), threadPool);
     }
 
+    /**
+     * @param localShardDirectory gives the directory of a shard that is on this node, or {@code null} for any other shard
+     */
     BlobCacheSnapshotService(
         StatelessSharedBlobCacheService cacheService,
-        Supplier<Map<ShardId, BlobStoreCacheDirectory>> localShardDirectories,
-        BiPredicate<ShardId, PrimaryTermAndGeneration> indexingBccUploaded,
+        Function<ShardId, BlobStoreCacheDirectory> localShardDirectory,
         ThreadPool threadPool
     ) {
         this.cacheService = cacheService;
-        this.localShardDirectories = localShardDirectories;
-        this.indexingBccUploaded = indexingBccUploaded;
+        this.localShardDirectory = localShardDirectory;
         this.threadPool = threadPool;
     }
 
     /**
-     * Records the populated ranges of the regions referenced by the current commits of this node's shards, and keeps the record under
-     * {@code name}. An earlier snapshot with the same name is replaced. Only the {@value #MAX_SNAPSHOTS} most recent snapshots are kept,
-     * so taking another one drops the oldest. Regions of blobs that are no longer referenced by a live commit are skipped, as a restore
-     * could not download them.
-     *
-     * @throws IllegalStateException if a recorded blob is not uploaded to the object store yet, so a restore could not download it
+     * Records the populated ranges of every cached region of the shards that are on this node, and
+     * keeps the record under {@code name}. An earlier snapshot with the same name is replaced. Only
+     * the {@value #MAX_SNAPSHOTS} most recent snapshots are kept, so taking another one drops the
+     * oldest.
+     * <p>
+     * This scans the whole cache, so it runs on a generic thread, not on the calling thread.
+     * <p>
+     * The listener fails with an {@link IllegalStateException} if a region is still waiting for its
+     * data timestamp, as the node is recovering a shard and the cache is not stable yet.
      */
-    public SnapshotSummary snapshot(String name) {
-        final Map<ShardId, BlobStoreCacheDirectory> directories = localShardDirectories.get();
-        final Map<ShardId, BiPredicate<FileCacheKey, Integer>> obsoleteRegionPredicates = new HashMap<>();
-        final CacheManifest.Builder<FileCacheKey> builder = CacheManifest.builder();
-        final Set<String> notUploaded = new TreeSet<>();
-        final Set<ShardId> recordedShards = new HashSet<>();
-        // the cache is scanned once, however many shards the node has
-        for (var keyRegions : cacheService.captureManifest(key -> directories.containsKey(key.shardId())).regions().entrySet()) {
-            final FileCacheKey key = keyRegions.getKey();
-            final BlobStoreCacheDirectory directory = directories.get(key.shardId());
-            final var isObsolete = obsoleteRegionPredicates.computeIfAbsent(key.shardId(), shardId -> directory.obsoleteRegionPredicate());
-            boolean referenced = false;
-            for (var regionEntry : keyRegions.getValue().entrySet()) {
-                if (isObsolete.test(key, regionEntry.getKey()) == false) {
-                    final var region = regionEntry.getValue();
-                    builder.add(key, regionEntry.getKey(), region.timestampMillis(), region.ranges());
-                    referenced = true;
-                }
-            }
-            if (referenced) {
-                recordedShards.add(key.shardId());
-                if (isUploaded(directory, key) == false) {
-                    notUploaded.add(key.fileName());
-                }
-            }
-        }
-        if (notUploaded.isEmpty() == false) {
-            throw new IllegalStateException(
-                "cannot snapshot the blob cache: ["
-                    + notUploaded.size()
-                    + "] blobs are not uploaded to the object store yet, for example "
-                    + notUploaded.iterator().next()
-                    + ". Flush all indices and wait for the uploads before taking a snapshot"
-            );
-        }
-        final CacheManifest<FileCacheKey> manifest = builder.build();
+    public void snapshot(String name, ActionListener<SnapshotSummary> listener) {
+        threadPool.generic().execute(ActionRunnable.supply(listener, () -> takeSnapshot(name)));
+    }
+
+    private SnapshotSummary takeSnapshot(String name) {
+        final Map<ShardId, Boolean> shardIsLocal = new HashMap<>();
+        final CacheManifest<FileCacheKey> manifest = cacheService.captureManifest(
+            key -> shardIsLocal.computeIfAbsent(key.shardId(), shardId -> localShardDirectory.apply(shardId) != null)
+        );
         keep(name, manifest);
+        final Set<ShardId> recordedShards = manifest.regions().keySet().stream().map(FileCacheKey::shardId).collect(Collectors.toSet());
         return new SnapshotSummary(recordedShards.size(), manifest.regionCount(), manifest.totalBytes());
     }
 
     /**
-     * Puts the cache back into the state recorded under {@code name}: evicts every region that holds data not described by
-     * the snapshot, then downloads any snapshot ranges that are missing. The listener is completed once all of the data is in the cache.
+     * Puts the cache back into the state recorded under {@code name}: evicts every
+     * region that holds data not described by the snapshot, then downloads any snapshot
+     * ranges that are missing. The listener is completed once all of the data is in the cache.
      * <p>
-     * The listener fails if a blob cannot be downloaded, for example because it was deleted after the snapshot was taken, or if some of
-     * the data is still missing at the end. In that case the cache is only partly restored. Shards in the snapshot that are no longer on
-     * this node are skipped.
+     * The listener fails if a shard of the snapshot is no longer on this node. It also fails if
+     * a blob cannot be downloaded, for example because it was deleted after the snapshot was taken,
+     * or if some of the data is still missing at the end.
      */
     public void restore(String name, ActionListener<RestoreSummary> listener) {
         final CacheManifest<FileCacheKey> manifest;
@@ -208,13 +172,27 @@ public class BlobCacheSnapshotService {
             return;
         }
         // the directories only create blob readers for warming on a generic thread
-        threadPool.generic()
-            .execute(
-                ActionRunnable.wrap(
-                    listener,
-                    restoreListener -> new Restore(name, manifest, cacheService.evictNotCoveredBy(manifest), restoreListener).run()
-                )
-            );
+        threadPool.generic().execute(ActionRunnable.wrap(listener, restoreListener -> {
+            final Set<ShardId> missingShards = new TreeSet<>();
+            for (FileCacheKey key : manifest.regions().keySet()) {
+                if (localShardDirectory.apply(key.shardId()) == null) {
+                    missingShards.add(key.shardId());
+                }
+            }
+            if (missingShards.isEmpty() == false) {
+                restoreListener.onFailure(
+                    new IllegalStateException(
+                        "cannot restore blob cache snapshot ["
+                            + name
+                            + "] because shards "
+                            + missingShards
+                            + " are no longer on this node. Take a new snapshot after the cluster has changed shape"
+                    )
+                );
+                return;
+            }
+            new Restore(name, manifest, cacheService.evictNotCoveredBy(manifest), restoreListener).run();
+        }));
     }
 
     private void keep(String name, CacheManifest<FileCacheKey> manifest) {
@@ -230,40 +208,19 @@ public class BlobCacheSnapshotService {
         }
     }
 
-    // An indexing shard warms its cache from a batched compound commit before it is uploaded, so the cache can hold blobs that a restore
-    // would not find in the object store.
-    private boolean isUploaded(BlobStoreCacheDirectory directory, FileCacheKey key) {
-        final PrimaryTermAndGeneration bcc = new BccBlob(key.fileName(), key.primaryTerm()).termAndGeneration();
-        if (directory instanceof SearchDirectory searchDirectory) {
-            return searchDirectory.isBccUploaded(bcc);
-        }
-        return indexingBccUploaded.test(key.shardId(), bcc);
-    }
-
-    static boolean bccUploaded(@Nullable StatelessCommitService commitService, ShardId shardId, PrimaryTermAndGeneration bcc) {
-        if (commitService == null) {
-            return false;
+    @Nullable
+    private static BlobStoreCacheDirectory localShardDirectory(IndicesService indicesService, ShardId shardId) {
+        final IndexService indexService = indicesService.indexService(shardId.getIndex());
+        final IndexShard shard = indexService == null ? null : indexService.getShardOrNull(shardId.id());
+        if (shard == null) {
+            return null;
         }
         try {
-            final BatchedCompoundCommit latestUploaded = commitService.getLatestUploadedBcc(shardId);
-            return latestUploaded != null && bcc.generation() <= latestUploaded.primaryTermAndGeneration().generation();
+            return BlobStoreCacheDirectory.unwrapDirectory(shard.store().directory());
         } catch (AlreadyClosedException e) {
-            return false;
+            // the shard is closing, so its cache regions are about to be evicted
+            return null;
         }
-    }
-
-    private static Map<ShardId, BlobStoreCacheDirectory> localShardDirectories(IndicesService indicesService) {
-        final Map<ShardId, BlobStoreCacheDirectory> directories = new HashMap<>();
-        for (IndexService indexService : indicesService) {
-            for (IndexShard shard : indexService) {
-                try {
-                    directories.put(shard.shardId(), BlobStoreCacheDirectory.unwrapDirectory(shard.store().directory()));
-                } catch (AlreadyClosedException e) {
-                    // the shard is closing, so its cache regions are about to be evicted
-                }
-            }
-        }
-        return directories;
     }
 
     private class Restore {
@@ -271,7 +228,6 @@ public class BlobCacheSnapshotService {
         private final CacheManifest<FileCacheKey> manifest;
         private final int regionsEvicted;
         private final ActionListener<RestoreSummary> listener;
-        private final Set<ShardId> skippedShards = new HashSet<>();
         private final AtomicInteger failedRanges = new AtomicInteger();
         private Exception firstFailure; // guarded by this
         private final AtomicInteger rangesDownloaded = new AtomicInteger();
@@ -285,67 +241,70 @@ public class BlobCacheSnapshotService {
         }
 
         void run() {
-            final Map<ShardId, BlobStoreCacheDirectory> directories = localShardDirectories.get();
             final Executor fetchExecutor = threadPool.executor(StatelessThreadPools.PREWARM_THREAD_POOL);
             try (var refs = new RefCountingRunnable(this::finish)) {
-                for (var keyRegions : manifest.regions().entrySet()) {
-                    final FileCacheKey key = keyRegions.getKey();
-                    final BlobStoreCacheDirectory directory = directories.get(key.shardId());
-                    if (directory == null) {
-                        skippedShards.add(key.shardId());
-                        continue;
-                    }
-                    final CacheBlobReader reader;
-                    try {
-                        reader = directory.getCacheBlobReaderForWarming(new BccBlob(key.fileName(), key.primaryTerm()));
-                    } catch (Exception e) {
-                        recordFailure(e);
-                        continue;
-                    }
-                    for (var regionEntry : keyRegions.getValue().entrySet()) {
-                        final int region = regionEntry.getKey();
-                        final long regionStart = cacheService.getRegionStart(region);
-                        for (ByteRange relativeRange : regionEntry.getValue().ranges()) {
-                            final ByteRange range = relativeRange.shift(regionStart);
-                            cacheService.fetchRange(
-                                key,
-                                region,
-                                range,
-                                (long) (region + 1) * cacheService.getRegionSize(),
-                                new LazyRangeMissingHandler<>(
-                                    () -> new SequentialRangeMissingHandler(
-                                        this,
-                                        key.fileName(),
-                                        range,
-                                        reader,
-                                        () -> writeBuffer.get().clear(),
-                                        bytes -> bytesCopied.add(bytes),
-                                        StatelessThreadPools.PREWARM_THREAD_POOL
-                                    )
-                                ),
-                                fetchExecutor,
-                                // The snapshot came from this cache and everything it does not describe was evicted, so there is room for
-                                // every region it needs. Without force, fetching more ranges into a region that took the last free slot
-                                // would be skipped, or would evict a region that the snapshot needs.
-                                true,
-                                regionEntry.getValue().timestampMillis(),
-                                true,
-                                ActionListener.releaseAfter(ActionListener.wrap(downloaded -> {
-                                    if (downloaded) {
-                                        rangesDownloaded.incrementAndGet();
-                                    }
-                                }, this::recordFailure), refs.acquire())
-                            );
+                try {
+                    for (var keyRegions : manifest.regions().entrySet()) {
+                        final FileCacheKey key = keyRegions.getKey();
+                        final CacheBlobReader reader;
+                        try {
+                            final BlobStoreCacheDirectory directory = localShardDirectory.apply(key.shardId());
+                            if (directory == null) {
+                                throw new IllegalStateException("shard [" + key.shardId() + "] is no longer on this node");
+                            }
+                            reader = directory.getCacheBlobReaderForWarming(new BccBlob(key.fileName(), key.primaryTerm()));
+                        } catch (Exception e) {
+                            recordFailure(e);
+                            continue;
+                        }
+                        for (var regionEntry : keyRegions.getValue().entrySet()) {
+                            final int region = regionEntry.getKey();
+                            final long regionStart = cacheService.getRegionStart(region);
+                            for (ByteRange relativeRange : regionEntry.getValue().populatedByteRanges()) {
+                                final ByteRange range = relativeRange.shift(regionStart);
+                                cacheService.fetchRange(
+                                    key,
+                                    region,
+                                    range,
+                                    (long) (region + 1) * cacheService.getRegionSize(),
+                                    new LazyRangeMissingHandler<>(
+                                        () -> new SequentialRangeMissingHandler(
+                                            this,
+                                            key.fileName(),
+                                            range,
+                                            reader,
+                                            () -> writeBuffer.get().clear(),
+                                            bytes -> bytesCopied.add(bytes),
+                                            StatelessThreadPools.PREWARM_THREAD_POOL
+                                        )
+                                    ),
+                                    fetchExecutor,
+                                    // The snapshot came from this cache and everything it does not describe was evicted, so there is
+                                    // room for every region it needs. Without force, fetching more ranges into a region that took the
+                                    // last free slot would be skipped, or would evict a region that the snapshot needs.
+                                    true,
+                                    regionEntry.getValue().timestampMillis(),
+                                    true,
+                                    ActionListener.releaseAfter(ActionListener.wrap(downloaded -> {
+                                        if (downloaded) {
+                                            rangesDownloaded.incrementAndGet();
+                                        }
+                                    }, this::recordFailure), refs.acquire())
+                                );
+                            }
                         }
                     }
+                } catch (Exception e) {
+                    // The listener is completed once, by finish, when the references are released. An exception that left this method
+                    // would go on to fail the listener a second time.
+                    recordFailure(e);
                 }
             }
         }
 
         private synchronized void recordFailure(Exception e) {
-            // the number of the failure and the choice of the cause are made under one lock, so the first failure is always the cause and
-            // at
-            // most MAX_REPORTED_FAILURES - 1 others are kept with it, whatever order the callbacks run in
+            // the number of the failure and the choice of the cause are made under one lock, so the first failure is always the cause
+            // and at most MAX_REPORTED_FAILURES - 1 others are kept with it, whatever order the callbacks run in
             final int failures = failedRanges.incrementAndGet();
             if (firstFailure == null) {
                 firstFailure = e;
@@ -374,7 +333,7 @@ public class BlobCacheSnapshotService {
                     )
                 );
             } else {
-                listener.onResponse(new RestoreSummary(regionsEvicted, rangesDownloaded.get(), bytesCopied.sum(), skippedShards.size()));
+                listener.onResponse(new RestoreSummary(regionsEvicted, rangesDownloaded.get(), bytesCopied.sum()));
             }
         }
 
@@ -382,14 +341,11 @@ public class BlobCacheSnapshotService {
             final CacheManifest<FileCacheKey> current = cacheService.captureManifest(key -> true);
             int missing = 0;
             for (var keyRegions : manifest.regions().entrySet()) {
-                if (skippedShards.contains(keyRegions.getKey().shardId())) {
-                    continue;
-                }
                 for (var regionEntry : keyRegions.getValue().entrySet()) {
                     final var present = current.get(keyRegions.getKey(), regionEntry.getKey());
                     final var wanted = regionEntry.getValue();
                     if (present == null
-                        || present.covers(wanted.ranges()) == false
+                        || present.covers(wanted.populatedByteRanges()) == false
                         || present.timestampMillis() != wanted.timestampMillis()) {
                         missing++;
                     }

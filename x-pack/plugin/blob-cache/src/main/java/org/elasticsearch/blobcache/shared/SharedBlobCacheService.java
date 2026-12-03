@@ -353,7 +353,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         return ((LFUCache) cache).epoch.get();
     }
 
-    private interface Cache<K extends KeyBase, T> extends Releasable {
+    private interface Cache<K, T> extends Releasable {
         CacheEntry<T> get(K cacheKey, long fileLength, int region, long timestampMillis);
 
         /// Returns the entry for the provided `cacheKey` and `region` if it exists and is fully initialized
@@ -370,10 +370,6 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         int forceEvict(ShardId shard, Predicate<K> cacheKeyPredicate);
 
         int forceEvict(ShardId shard, BiPredicate<K, Integer> regionPredicate);
-
-        CacheManifest<K> captureManifest(Predicate<K> cacheKeyPredicate);
-
-        int evictNotCoveredBy(CacheManifest<K> manifest);
 
         void backfillRegionTimestamps(ShardId shard, Function<K, Long> timestampForKey);
 
@@ -979,7 +975,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @return the manifest, which holds metadata only
      */
     public CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
-        return cache.captureManifest(cacheKeyPredicate);
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.captureManifest(cacheKeyPredicate);
+        }
+        throw new UnsupportedOperationException("capturing a manifest needs the LFU cache");
     }
 
     /**
@@ -991,7 +990,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @return the number of regions evicted
      */
     public int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
-        return cache.evictNotCoveredBy(manifest);
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.evictNotCoveredBy(manifest);
+        }
+        throw new UnsupportedOperationException("evicting by manifest needs the LFU cache");
     }
 
     /**
@@ -2597,8 +2599,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             });
         }
 
-        @Override
-        public CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
+        CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
             final CacheManifest.Builder<KeyType> builder = CacheManifest.builder();
             keyMapping.forEach((regionKey, entry) -> {
                 final CacheFileRegion<KeyType> region = entry.chunk;
@@ -2609,14 +2610,13 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             return builder.build();
         }
 
-        @Override
-        public int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
+        int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
             final List<LFUCacheEntry> matchingEntries = new ArrayList<>();
             keyMapping.forEach((regionKey, entry) -> {
-                final CacheManifest.Region wanted = manifest.get(regionKey.file, regionKey.region);
+                final CacheManifest.RegionPopulationMetadata wanted = manifest.get(regionKey.file, regionKey.region);
                 if (wanted == null
                     || wanted.covers(entry.chunk.tracker.getCompletedRanges()) == false
-                    || wanted.timestampMillis() != CacheManifest.manifestTimestamp(entry.chunk.timestampMillis())) {
+                    || wanted.timestampMillis() != entry.chunk.timestampMillis()) {
                     matchingEntries.add(entry);
                 }
             });

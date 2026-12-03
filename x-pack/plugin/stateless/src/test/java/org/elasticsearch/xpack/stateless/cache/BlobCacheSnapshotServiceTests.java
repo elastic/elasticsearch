@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.stateless.cache;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ResourceNotFoundException;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.blobcache.common.ByteRange;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
@@ -28,32 +27,22 @@ import org.elasticsearch.xpack.stateless.cache.BlobCacheSnapshotService.RestoreS
 import org.elasticsearch.xpack.stateless.cache.BlobCacheSnapshotService.SnapshotSummary;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
-import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges;
-import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
-import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
-import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.blobcache.shared.SharedBytes.MAX_BYTES_PER_WRITE;
-import static org.elasticsearch.xpack.stateless.commits.BlobLocationTestUtils.createBlobLocation;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -100,6 +89,10 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         };
     }
 
+    private static SnapshotSummary snapshot(BlobCacheSnapshotService service, String name) {
+        return safeAwait(listener -> service.snapshot(name, listener));
+    }
+
     private static RestoreSummary restoreSnapshot(BlobCacheSnapshotService service, String name) {
         return safeAwait(listener -> service.restore(name, listener));
     }
@@ -107,8 +100,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
     private static BlobCacheSnapshotService serviceFor(FakeStatelessNode node) {
         return new BlobCacheSnapshotService(
             node.sharedCacheService,
-            () -> Map.<ShardId, BlobStoreCacheDirectory>of(node.shardId, node.searchDirectory),
-            (shardId, bcc) -> false,
+            shardId -> shardId.equals(node.shardId) ? node.searchDirectory : null,
             node.threadPool
         );
     }
@@ -228,7 +220,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
                 fill(node, key, region, ByteRange.of(2 * PAGE, 3 * PAGE));
             }
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            service.snapshot("bench");
+            snapshot(service, "bench");
             node.sharedCacheService.forceEvict(k -> true);
             // an evicted region only gives its slot back when the thread that filled it lets go of it, and the restore needs every slot
             assertBusy(() -> assertThat(SharedBlobCacheServiceTestUtils.freeRegionCount(node.sharedCacheService), equalTo(3)));
@@ -250,7 +242,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             fill(node, key, 2, ByteRange.of(PAGE, 3 * PAGE));
             final var recorded = cache.captureManifest(k -> true);
 
-            assertThat(service.snapshot("bench"), equalTo(new SnapshotSummary(1, 3, recorded.totalBytes())));
+            assertThat(snapshot(service, "bench"), equalTo(new SnapshotSummary(1, 3, recorded.totalBytes())));
 
             // the cache drifts: a region is lost, a region gains data, and another region appears
             cache.forceEvict(node.shardId, (k, region) -> region == 0);
@@ -261,7 +253,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
 
             // region 1 held more than the snapshot and region 3 is not in it, so both are evicted. Region 0 and the part of region 1
             // that was in the snapshot are downloaded again, and region 2 was already as recorded.
-            assertThat(restore, equalTo(new RestoreSummary(2, 2, REGION_SIZE + 2 * PAGE, 0)));
+            assertThat(restore, equalTo(new RestoreSummary(2, 2, REGION_SIZE + 2 * PAGE)));
             assertThat(cache.captureManifest(k -> true), equalTo(recorded));
             // the restored ranges hold the bytes of the blob, including ranges that do not start at the beginning of the blob
             assertCachedBytes(node, key, 0, ByteRange.of(0, REGION_SIZE));
@@ -270,94 +262,16 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         }
     }
 
-    public void testSnapshotCountsOnlyShardsWithRecordedRegions() throws Exception {
+    public void testSnapshotIgnoresRegionsOfShardsThatAreNotOnTheNode() throws Exception {
         try (var node = createNode()) {
-            final var otherShard = new ShardId(node.shardId.getIndex(), node.shardId.id() + 1);
-            final var service = new BlobCacheSnapshotService(
-                node.sharedCacheService,
-                () -> Map.<ShardId, BlobStoreCacheDirectory>of(node.shardId, node.searchDirectory, otherShard, node.searchDirectory),
-                (shardId, bcc) -> false,
-                node.threadPool
-            );
+            final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 1);
             fill(node, key, 0, ByteRange.of(0, PAGE));
+            final var otherShard = new ShardId(node.shardId.getIndex(), node.shardId.id() + 1);
+            fillWithoutData(node, new FileCacheKey(otherShard, PRIMARY_TERM, key.fileName()), 0, ByteRange.of(0, PAGE));
 
-            assertThat(service.snapshot("bench").shards(), equalTo(1));
+            assertThat(snapshot(service, "bench"), equalTo(new SnapshotSummary(1, 1, PAGE)));
         }
-    }
-
-    public void testSnapshotChecksUploadsOfIndexingShardsToo() throws Exception {
-        try (var node = createIndexNode()) {
-            final var indexingDirectory = IndexBlobStoreCacheDirectory.unwrapDirectory(node.indexingDirectory);
-            final var unknownShard = new ShardId(node.shardId.getIndex(), node.shardId.id() + 1);
-            final var service = new BlobCacheSnapshotService(
-                node.sharedCacheService,
-                () -> Map.<ShardId, BlobStoreCacheDirectory>of(node.shardId, indexingDirectory, unknownShard, indexingDirectory),
-                // the check of the production code, answered by the real commit service of the node
-                (shardId, bcc) -> BlobCacheSnapshotService.bccUploaded(node.commitService, shardId, bcc),
-                node.threadPool
-            );
-
-            // the first two commits are batched into one BCC, which is named after the first of them
-            final var firstBatch = createCommits(node, 2);
-            uploadUpTo(node, firstBatch.getLast());
-            final long uploadedBcc = firstBatch.getFirst();
-            assertThat(node.commitService.getLatestUploadedBcc(node.shardId).primaryTermAndGeneration().generation(), equalTo(uploadedBcc));
-            final var uploaded = new FileCacheKey(node.shardId, PRIMARY_TERM, BccBlob.blobNameFromGeneration(uploadedBcc));
-            fillWithoutData(node, uploaded, 0, ByteRange.of(0, PAGE));
-            assertThat(service.snapshot("bench").regions(), greaterThanOrEqualTo(1));
-
-            // The next commits start a new BCC that is only pending, as uploads are delayed until there are more commits or a flush. The
-            // cache of an indexing shard is warmed from a BCC before it is uploaded, so the cache can hold a blob that a restore cannot
-            // download. The BCC is named after the first commit that it holds.
-            final var pendingBatch = createCommits(node, 2);
-            final long pendingBcc = pendingBatch.getFirst();
-            assertThat(pendingBcc, greaterThan(uploadedBcc));
-            final var pending = new FileCacheKey(node.shardId, PRIMARY_TERM, BccBlob.blobNameFromGeneration(pendingBcc));
-            // the whole region is filled, as the warming that comes with the upload would otherwise fill the rest of a partly filled region
-            fillWithoutData(node, pending, 0, ByteRange.of(0, REGION_SIZE));
-
-            final var e = expectThrows(IllegalStateException.class, () -> service.snapshot("bench"));
-            assertThat(e.getMessage(), containsString("[1] blobs are not uploaded"));
-            assertThat(e.getMessage(), containsString(pending.fileName()));
-
-            // once the BCC is uploaded the same blob is accepted
-            uploadUpTo(node, pendingBatch.getLast());
-            assertThat(node.commitService.getLatestUploadedBcc(node.shardId).primaryTermAndGeneration().generation(), equalTo(pendingBcc));
-            assertThat(service.snapshot("bench").regions(), greaterThanOrEqualTo(2));
-
-            // the shard that the cached blob belongs to is the one that is asked, and a shard that the commit service does not know has
-            // uploaded nothing
-            final var otherShardBlob = new FileCacheKey(unknownShard, PRIMARY_TERM, BccBlob.blobNameFromGeneration(1L));
-            fillWithoutData(node, otherShardBlob, 0, ByteRange.of(0, PAGE));
-            final var unknown = expectThrows(IllegalStateException.class, () -> service.snapshot("bench"));
-            assertThat(unknown.getMessage(), containsString(otherShardBlob.fileName()));
-        }
-    }
-
-    /**
-     * Creates commits on the indexing shard of the node. Uploads are delayed, so they are batched into a BCC that is pending until it
-     * is uploaded.
-     *
-     * @return the generations of the commits, in order
-     */
-    private static List<Long> createCommits(FakeStatelessNode node, int commits) throws IOException {
-        final List<Long> generations = new ArrayList<>();
-        for (var commit : node.generateIndexCommits(commits, false)) {
-            node.commitService.onCommitCreation(commit);
-            generations.add(commit.getGeneration());
-        }
-        return generations;
-    }
-
-    /**
-     * Uploads the pending commits of the indexing shard up to the generation, and waits until they are in the object store.
-     */
-    private static void uploadUpTo(FakeStatelessNode node, long generation) {
-        node.commitService.ensureMaxGenerationToUploadForFlush(node.shardId, generation);
-        final var uploaded = new CountDownLatch(1);
-        node.commitService.addListenerForUploadedGeneration(node.shardId, generation, ActionListener.releasing(uploaded::countDown));
-        safeAwait(uploaded);
     }
 
     public void testRestoreReplacesARegionWithADifferentTimestamp() throws Exception {
@@ -367,7 +281,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE), 100L);
             fill(node, key, 1, ByteRange.of(0, REGION_SIZE), 100L);
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            service.snapshot("bench");
+            snapshot(service, "bench");
 
             // region 0 is filled again with the same ranges but another timestamp, which fetching into an existing region cannot change
             node.sharedCacheService.forceEvict(node.shardId, (k, region) -> region == 0);
@@ -390,7 +304,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
                 fill(node, key, region, ByteRange.of(0, PAGE));
                 fill(node, key, region, ByteRange.of(2 * PAGE, 3 * PAGE));
             }
-            service.snapshot("bench");
+            snapshot(service, "bench");
             node.sharedCacheService.forceEvict(k -> true);
             node.searchDirectory.getBlobContainer(PRIMARY_TERM)
                 .deleteBlobsIgnoringIfNotExists(OperationPurpose.INDICES, List.of(key.fileName()).iterator());
@@ -410,11 +324,11 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
             fill(node, key, 1, ByteRange.of(0, PAGE));
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            service.snapshot("bench");
+            snapshot(service, "bench");
 
             final RestoreSummary restore = restoreSnapshot(service, "bench");
 
-            assertThat(restore, equalTo(new RestoreSummary(0, 0, 0L, 0)));
+            assertThat(restore, equalTo(new RestoreSummary(0, 0, 0L)));
             assertThat(node.sharedCacheService.captureManifest(k -> true), equalTo(recorded));
         }
     }
@@ -424,66 +338,15 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 3);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
-            service.snapshot("bench");
+            snapshot(service, "bench");
             fill(node, key, 1, ByteRange.of(0, REGION_SIZE));
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            service.snapshot("bench");
+            snapshot(service, "bench");
 
             node.sharedCacheService.forceEvict(k -> true);
             restoreSnapshot(service, "bench");
 
             assertThat(node.sharedCacheService.captureManifest(k -> true), equalTo(recorded));
-        }
-    }
-
-    public void testSnapshotFailsWhenABlobIsNotUploaded() throws Exception {
-        try (var node = createNode()) {
-            final var service = serviceFor(node);
-            final var uploaded = writeUploadedBlob(node, 1L, 1);
-            final var pending = new FileCacheKey(node.shardId, PRIMARY_TERM, BccBlob.blobNameFromGeneration(2L));
-            fill(node, uploaded, 0, ByteRange.of(0, REGION_SIZE));
-            fillWithoutData(node, pending, 0, ByteRange.of(0, PAGE));
-
-            final var e = expectThrows(IllegalStateException.class, () -> service.snapshot("bench"));
-
-            assertThat(e.getMessage(), containsString(pending.fileName()));
-            // the failed snapshot recorded nothing
-            final var restoreFailure = safeAwaitFailure(RestoreSummary.class, l -> service.restore("bench", l));
-            assertThat(restoreFailure, instanceOf(ResourceNotFoundException.class));
-        }
-    }
-
-    public void testSnapshotLeavesOutRegionsOfBlobsTheCurrentCommitDoesNotReference() throws Exception {
-        try (var node = createNode()) {
-            final var service = serviceFor(node);
-            final var old = writeUploadedBlob(node, 1L, 1);
-            final var current = writeUploadedBlob(node, 2L, 2);
-            node.searchDirectory.updateCommit(
-                new StatelessCompoundCommit(
-                    node.shardId,
-                    new PrimaryTermAndGeneration(PRIMARY_TERM, 2L),
-                    1L,
-                    node.node.getId(),
-                    Map.of("_0.cfs", createBlobLocation(PRIMARY_TERM, 2L, 0L, REGION_SIZE)),
-                    2 * REGION_SIZE,
-                    Set.of("_0.cfs"),
-                    0L,
-                    InternalFilesReplicatedRanges.EMPTY,
-                    Map.of(),
-                    null
-                )
-            );
-            fill(node, old, 0, ByteRange.of(0, REGION_SIZE));
-            fill(node, current, 0, ByteRange.of(0, REGION_SIZE));
-            fill(node, current, 1, ByteRange.of(0, PAGE));
-
-            // the older blob is not referenced by the commit, so a restore could download its data but nothing would use it
-            assertThat(service.snapshot("bench").regions(), equalTo(2));
-
-            final RestoreSummary restore = restoreSnapshot(service, "bench");
-            assertThat(restore.regionsEvicted(), equalTo(1));
-            assertThat(node.sharedCacheService.captureManifest(key -> key.equals(old)).regionCount(), equalTo(0));
-            assertThat(node.sharedCacheService.captureManifest(key -> key.equals(current)).regionCount(), equalTo(2));
         }
     }
 
@@ -493,7 +356,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             final var key = writeUploadedBlob(node, 1L, 2);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
             fill(node, key, 1, ByteRange.of(0, REGION_SIZE));
-            service.snapshot("bench");
+            snapshot(service, "bench");
 
             node.sharedCacheService.forceEvict(k -> true);
             node.searchDirectory.getBlobContainer(PRIMARY_TERM)
@@ -506,25 +369,20 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         }
     }
 
-    public void testRestoreSkipsShardsThatAreNoLongerOnTheNode() throws Exception {
+    public void testRestoreFailsWhenAShardIsNoLongerOnTheNode() throws Exception {
         try (var node = createNode()) {
-            final var shards = new AtomicReference<Map<ShardId, BlobStoreCacheDirectory>>(Map.of(node.shardId, node.searchDirectory));
-            final var service = new BlobCacheSnapshotService(
-                node.sharedCacheService,
-                shards::get,
-                (shardId, bcc) -> false,
-                node.threadPool
-            );
+            final var shards = new AtomicReference<>(node.searchDirectory);
+            final var service = new BlobCacheSnapshotService(node.sharedCacheService, shardId -> shards.get(), node.threadPool);
             final var key = writeUploadedBlob(node, 1L, 1);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
-            service.snapshot("bench");
+            snapshot(service, "bench");
 
-            shards.set(Map.of());
+            shards.set(null);
             node.sharedCacheService.forceEvict(k -> true);
-            final RestoreSummary restore = restoreSnapshot(service, "bench");
+            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("bench", listener));
 
-            assertThat(restore, equalTo(new RestoreSummary(0, 0, 0L, 1)));
-            assertThat(node.sharedCacheService.captureManifest(k -> true).regionCount(), equalTo(0));
+            assertThat(e, instanceOf(IllegalStateException.class));
+            assertThat(e.getMessage(), containsString("are no longer on this node"));
         }
     }
 
@@ -542,7 +400,7 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             for (int i = 0; i <= BlobCacheSnapshotService.MAX_SNAPSHOTS; i++) {
-                service.snapshot("snapshot-" + i);
+                snapshot(service, "snapshot-" + i);
             }
 
             // the oldest snapshot is gone, and the message says why
@@ -560,11 +418,11 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             final var service = serviceFor(node);
             final var names = List.of("a", "b", "c", "d", "e");
             assertThat(names.size(), equalTo(BlobCacheSnapshotService.MAX_SNAPSHOTS));
-            names.forEach(service::snapshot);
+            names.forEach(name -> snapshot(service, name));
 
             // "a" was the oldest, but it is the newest again, so the next snapshot drops "b" instead
-            service.snapshot("a");
-            service.snapshot("f");
+            snapshot(service, "a");
+            snapshot(service, "f");
 
             final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("b", listener));
             assertThat(e, instanceOf(ResourceNotFoundException.class));

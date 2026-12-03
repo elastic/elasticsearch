@@ -517,16 +517,20 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             testCache.populate(keyA, 1, ByteRange.of(0, size(10)), 222L);
             testCache.populate(keyA, 1, ByteRange.of(size(10), size(20)), 222L);
             testCache.populate(keyA, 1, ByteRange.of(size(30), size(40)), 222L);
-            // a region still waiting for its timestamp is recorded with an unknown one
-            testCache.populate(keyB, 0, ByteRange.of(0, size(5)), BACKFILL_IN_PROGRESS_TIMESTAMP);
+            testCache.populate(keyB, 0, ByteRange.of(0, size(5)), UNKNOWN_TIMESTAMP);
             testCache.populate(keyC, 2, ByteRange.of(0, size(5)), 333L);
 
             final var manifest = testCache.cacheService.captureManifest(key -> true);
 
-            assertThat(manifest.get(keyA, 0), equalTo(new CacheManifest.Region(111L, List.of(ByteRange.of(0, regionSize)))));
+            assertThat(
+                manifest.get(keyA, 0),
+                equalTo(new CacheManifest.RegionPopulationMetadata(111L, List.of(ByteRange.of(0, regionSize))))
+            );
             assertThat(
                 manifest.get(keyA, 1),
-                equalTo(new CacheManifest.Region(222L, List.of(ByteRange.of(0, size(20)), ByteRange.of(size(30), size(40)))))
+                equalTo(
+                    new CacheManifest.RegionPopulationMetadata(222L, List.of(ByteRange.of(0, size(20)), ByteRange.of(size(30), size(40))))
+                )
             );
             assertThat(manifest.get(keyB, 0).timestampMillis(), equalTo(UNKNOWN_TIMESTAMP));
             assertThat(manifest.get(keyC, 2).timestampMillis(), equalTo(333L));
@@ -582,7 +586,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             // fetching the manifest ranges fills only the gaps and puts the cache back in the recorded state
             for (var keyRegions : manifest.regions().entrySet()) {
                 for (var regionEntry : keyRegions.getValue().entrySet()) {
-                    for (ByteRange range : regionEntry.getValue().ranges()) {
+                    for (ByteRange range : regionEntry.getValue().populatedByteRanges()) {
                         testCache.populate(keyRegions.getKey(), regionEntry.getKey(), range, regionEntry.getValue().timestampMillis());
                     }
                 }
@@ -602,19 +606,19 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             testCache.populate(sameTimestamp, 0, wholeRegion, 10L);
             testCache.populate(otherTimestamp, 0, wholeRegion, 20L);
-            testCache.populate(waitingForTimestamp, 0, wholeRegion, BACKFILL_IN_PROGRESS_TIMESTAMP);
             final var manifest = testCache.cacheService.captureManifest(key -> true);
+            testCache.populate(waitingForTimestamp, 0, wholeRegion, BACKFILL_IN_PROGRESS_TIMESTAMP);
 
             // fetching into an existing region does not change its timestamp, so a region with the same ranges and another timestamp is
             // evicted for the caller to fetch it again
             testCache.cacheService.forceEvict(otherTimestamp::equals);
             testCache.populate(otherTimestamp, 0, wholeRegion, 99L);
 
-            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(1));
+            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(2));
 
             assertThat(testCache.cacheService.captureManifest(otherTimestamp::equals).regionCount(), equalTo(0));
-            // a region that is still waiting for its timestamp is recorded as unknown, and is the same region when it is still waiting
-            assertThat(testCache.cacheService.captureManifest(waitingForTimestamp::equals).regionCount(), equalTo(1));
+            // a region that is not in the manifest is evicted, whatever its timestamp
+            assertThat(testCache.cacheService.forceEvict(waitingForTimestamp::equals), equalTo(0));
             assertThat(testCache.cacheService.captureManifest(sameTimestamp::equals).regionCount(), equalTo(1));
         }
     }

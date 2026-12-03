@@ -23,6 +23,9 @@ import java.util.TreeMap;
  * A record of which byte ranges of which cache regions held data at one moment. It holds metadata only, so it stays small even for a
  * large cache.
  * <p>
+ * The size is proportional to the number of cached regions plus the number of separate populated ranges in them: roughly 100 bytes per
+ * region and per range, so about 10MB for a cache of 100,000 regions that are each populated by a few ranges.
+ * <p>
  * A manifest lets a caller put the cache back into a known state: {@link SharedBlobCacheService#evictNotCoveredBy} removes whatever the
  * manifest does not describe, and the caller then fetches the ranges that are missing.
  *
@@ -35,13 +38,15 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
      *
      * @param timestampMillis the data timestamp of the region. Never {@link SharedBlobCacheService#BACKFILL_IN_PROGRESS_TIMESTAMP},
      *                        because a restored region has no backfill pass to resolve it.
-     * @param ranges          the populated ranges, relative to the start of the region. The constructor sorts them and joins any that
-     *                        overlap or touch, so the stored ranges are sorted, disjoint and never adjacent.
+     * @param populatedByteRanges the populated ranges, relative to the start of the region. The constructor sorts them and joins any that
+     *                           overlap or touch, so the stored ranges are sorted, disjoint and never adjacent.
      */
-    public record Region(long timestampMillis, List<ByteRange> ranges) {
+    public record RegionPopulationMetadata(long timestampMillis, List<ByteRange> populatedByteRanges) {
 
-        public Region {
-            ranges = List.copyOf(normalize(ranges));
+        public RegionPopulationMetadata {
+            assert timestampMillis != SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP
+                : "a manifest cannot record a region waiting for its timestamp";
+            populatedByteRanges = List.copyOf(normalize(populatedByteRanges));
         }
 
         /**
@@ -51,10 +56,10 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
             // both lists are sorted and disjoint, so one forward pass over the ranges of this region is enough
             int next = 0;
             for (ByteRange candidate : normalize(candidates)) {
-                while (next < ranges.size() && ranges.get(next).end() < candidate.end()) {
+                while (next < populatedByteRanges.size() && populatedByteRanges.get(next).end() < candidate.end()) {
                     next++;
                 }
-                if (next == ranges.size() || candidate.isSubRangeOf(ranges.get(next)) == false) {
+                if (next == populatedByteRanges.size() || candidate.isSubRangeOf(populatedByteRanges.get(next)) == false) {
                     return false;
                 }
             }
@@ -62,13 +67,13 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
         }
 
         public long totalBytes() {
-            return ranges.stream().mapToLong(ByteRange::length).sum();
+            return populatedByteRanges.stream().mapToLong(ByteRange::length).sum();
         }
     }
 
-    private final Map<KeyType, SortedMap<Integer, Region>> regionsByKey;
+    private final Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey;
 
-    private CacheManifest(Map<KeyType, SortedMap<Integer, Region>> regionsByKey) {
+    private CacheManifest(Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey) {
         this.regionsByKey = regionsByKey;
     }
 
@@ -79,7 +84,7 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
     /**
      * @return what the manifest records for the given region, or {@code null} if the region is not in the manifest
      */
-    public Region get(KeyType key, int region) {
+    public RegionPopulationMetadata get(KeyType key, int region) {
         final var regions = regionsByKey.get(key);
         return regions == null ? null : regions.get(region);
     }
@@ -87,7 +92,7 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
     /**
      * @return the regions of every key, in region order. The map is unmodifiable.
      */
-    public Map<KeyType, SortedMap<Integer, Region>> regions() {
+    public Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regions() {
         return regionsByKey;
     }
 
@@ -96,7 +101,11 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
     }
 
     public long totalBytes() {
-        return regionsByKey.values().stream().flatMap(regions -> regions.values().stream()).mapToLong(Region::totalBytes).sum();
+        return regionsByKey.values()
+            .stream()
+            .flatMap(regions -> regions.values().stream())
+            .mapToLong(RegionPopulationMetadata::totalBytes)
+            .sum();
     }
 
     @Override
@@ -134,35 +143,30 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
         return merged;
     }
 
-    /**
-     * The timestamp that a manifest records for a region with the given timestamp. A region that is waiting for its timestamp is recorded
-     * with an unknown one, because a restored region has no backfill pass to resolve it.
-     */
-    static long manifestTimestamp(long regionTimestampMillis) {
-        return regionTimestampMillis == SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP
-            ? SharedBlobCacheService.UNKNOWN_TIMESTAMP
-            : regionTimestampMillis;
-    }
-
     public static final class Builder<KeyType extends SharedBlobCacheService.KeyBase> {
 
-        private final Map<KeyType, SortedMap<Integer, Region>> regionsByKey = new HashMap<>();
+        private final Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey = new HashMap<>();
 
         private Builder() {}
 
         /**
          * Adds a region. Regions with no ranges are ignored.
+         *
+         * @throws IllegalStateException if the region is still waiting for its data timestamp, as the cache is not stable
          */
         public Builder<KeyType> add(KeyType key, int region, long timestampMillis, Collection<ByteRange> populatedRanges) {
+            if (timestampMillis == SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP) {
+                throw new IllegalStateException("region [" + region + "] of [" + key + "] is still waiting for its data timestamp");
+            }
             final List<ByteRange> ranges = normalize(populatedRanges);
             if (ranges.isEmpty() == false) {
-                regionsByKey.computeIfAbsent(key, k -> new TreeMap<>()).put(region, new Region(manifestTimestamp(timestampMillis), ranges));
+                regionsByKey.computeIfAbsent(key, k -> new TreeMap<>()).put(region, new RegionPopulationMetadata(timestampMillis, ranges));
             }
             return this;
         }
 
         public CacheManifest<KeyType> build() {
-            final Map<KeyType, SortedMap<Integer, Region>> copy = new HashMap<>();
+            final Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> copy = new HashMap<>();
             regionsByKey.forEach((key, regions) -> copy.put(key, Collections.unmodifiableSortedMap(new TreeMap<>(regions))));
             return new CacheManifest<>(Collections.unmodifiableMap(copy));
         }

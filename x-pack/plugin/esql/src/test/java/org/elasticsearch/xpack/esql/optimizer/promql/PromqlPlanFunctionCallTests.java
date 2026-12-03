@@ -346,6 +346,16 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
         }
     }
 
+    /** Parentheses make no new vector: Prometheus reads the scrape timestamp of a selector through them. */
+    public void testTimestampOfParenthesizedSelectorReadsScrapeTimestamp() {
+        String query = "PROMQL index=k8s step=1m result=(timestamp(((network.eth0.tx))))";
+        List<LastOverTime> selected = new ArrayList<>();
+        planPromql(query, false).forEachExpressionDown(LastOverTime.class, selected::add);
+        assertThat(selected, hasSize(1));
+        assertThat(Expressions.name(selected.getFirst().field()), equalTo("@timestamp"));
+        assertThat(Expressions.name(as(selected.getFirst().filter(), IsNotNull.class).field()), equalTo("network.eth0.tx"));
+    }
+
     /** The argument of the one {@code CASE(<argument> IS NOT NULL, step)} that stamps a sample at the evaluation time. */
     private Expression timestampedSample(String query) {
         List<Case> stamps = new ArrayList<>();

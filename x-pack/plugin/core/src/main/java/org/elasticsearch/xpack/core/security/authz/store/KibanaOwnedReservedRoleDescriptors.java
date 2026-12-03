@@ -75,6 +75,8 @@ class KibanaOwnedReservedRoleDescriptors {
                 "manage_index_templates",
                 // manage_inference required for Kibana's inference plugin to setup an ELSER endpoint.
                 "manage_inference",
+                // For Kibana to call the Context Engine APIs
+                "manage_context_engine",
                 MonitoringBulkAction.NAME,
                 "manage_saml",
                 "manage_token",
@@ -131,9 +133,9 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("all")
                     .allowRestrictedIndices(true)
                     .build(),
-                // Context Engine system indices defined in ContextEnginePlugin
+                // Context Engine session data streams defined in ContextEnginePlugin
                 RoleDescriptor.IndicesPrivileges.builder()
-                    .indices(".context-engine-*", ".contextengine-*")
+                    .indices(".context-engine-session-events*", ".context-engine-session-memory*")
                     .privileges("read", "write", "manage")
                     .allowRestrictedIndices(true)
                     .build(),

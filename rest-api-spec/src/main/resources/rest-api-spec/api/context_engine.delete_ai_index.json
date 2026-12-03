@@ -1,0 +1,38 @@
+{
+  "context_engine.delete_ai_index": {
+    "documentation": {
+      "url": null,
+      "description": "Delete an AI index registry record"
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/ai_index/{id}",
+          "methods": [
+            "DELETE"
+          ],
+          "parts": {
+            "id": {
+              "type": "string",
+              "description": "The identifier of the AI index, which is unique within a space."
+            }
+          }
+        }
+      ]
+    },
+    "params": {
+      "space": {
+        "type": "string",
+        "description": "The Kibana space that the AI index belongs to.",
+        "required": true
+      }
+    }
+  }
+}

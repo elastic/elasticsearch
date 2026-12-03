@@ -17,20 +17,38 @@ import org.elasticsearch.action.datastreams.DeleteDataStreamAction.Request;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.indices.ExecutorNames;
 import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptor;
-import org.elasticsearch.indices.SystemIndexDescriptor.Type;
+import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.contextengine.aiindex.AiIndexRegistryService;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexTemplateRegistry;
+import org.elasticsearch.xpack.contextengine.aiindex.action.DeleteAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.GetAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.ListAiIndicesAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.PutAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.RestDeleteAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.RestGetAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.RestListAiIndicesAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.RestPutAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.TransportDeleteAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.TransportGetAiIndexAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.TransportListAiIndicesAction;
+import org.elasticsearch.xpack.contextengine.aiindex.action.TransportPutAiIndexAction;
+import org.elasticsearch.xpack.core.action.XPackInfoFeatureAction;
+import org.elasticsearch.xpack.core.action.XPackUsageFeatureAction;
 import org.elasticsearch.xpack.core.template.TemplateUtils;
 
 import java.io.IOException;
@@ -39,11 +57,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Hosts the Elasticsearch components owned by Context Engine.
  */
-public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
+public class ContextEnginePlugin extends Plugin implements ActionPlugin, SystemIndexPlugin {
 
     private static final List<String> KIBANA_PRODUCT_ORIGIN = List.of("kibana");
 
@@ -51,9 +71,6 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
 
     /** Substitution key for the stack version in each Context Engine data stream template. */
     public static final String CONTEXT_ENGINE_VERSION_VARIABLE = "kibana.context.engine.version";
-
-    /** Context Engine system indices, minus the session data streams, which a system index pattern must not overlap. */
-    public static final String CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN = ".context-engine-~(session-memory*|session-events*)";
 
     private static final int CONTEXT_ENGINE_SESSION_EVENTS_MAPPINGS_VERSION = 1;
 
@@ -78,23 +95,6 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
     /** Substitution key for managed index version in {@value #CONTEXT_ENGINE_SESSION_MEMORY_COMPOSABLE_TEMPLATE_RESOURCE}. */
     public static final String CONTEXT_ENGINE_SESSION_MEMORY_MANAGED_INDEX_VERSION_VARIABLE =
         "kibana.context.engine.session.memory.managed.index.version";
-
-    public static final SystemIndexDescriptor CONTEXT_ENGINE_INDEX_DESCRIPTOR = SystemIndexDescriptor.builder()
-        .setIndexPattern(CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN)
-        .setDescription("Context Engine system indices")
-        .setType(Type.EXTERNAL_UNMANAGED)
-        .setAllowedElasticProductOrigins(KIBANA_PRODUCT_ORIGIN)
-        .setAllowsTemplates()
-        .build();
-
-    // TODO: Remove once all system indices have been ported from .contextengine-* to .context-engine-*
-    public static final SystemIndexDescriptor CONTEXT_ENGINE_LEGACY_INDEX_DESCRIPTOR = SystemIndexDescriptor.builder()
-        .setIndexPattern(".contextengine-*")
-        .setDescription("Legacy Context Engine system indices")
-        .setType(Type.EXTERNAL_UNMANAGED)
-        .setAllowedElasticProductOrigins(KIBANA_PRODUCT_ORIGIN)
-        .setAllowsTemplates()
-        .build();
 
     private final Settings settings;
 
@@ -122,8 +122,34 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
     }
 
     @Override
+    public List<ActionHandler> getActions() {
+        return List.of(
+            new ActionHandler(PutAiIndexAction.INSTANCE, TransportPutAiIndexAction.class),
+            new ActionHandler(GetAiIndexAction.INSTANCE, TransportGetAiIndexAction.class),
+            new ActionHandler(ListAiIndicesAction.INSTANCE, TransportListAiIndicesAction.class),
+            new ActionHandler(DeleteAiIndexAction.INSTANCE, TransportDeleteAiIndexAction.class),
+            new ActionHandler(XPackUsageFeatureAction.CONTEXT_ENGINE, ContextEngineUsageTransportAction.class),
+            new ActionHandler(XPackInfoFeatureAction.CONTEXT_ENGINE, ContextEngineInfoTransportAction.class)
+        );
+    }
+
+    @Override
+    public List<RestHandler> getRestHandlers(
+        RestHandlersServices restHandlersServices,
+        Supplier<DiscoveryNodes> nodesInCluster,
+        Predicate<NodeFeature> clusterSupportsFeature
+    ) {
+        return List.of(
+            new RestPutAiIndexAction(),
+            new RestGetAiIndexAction(),
+            new RestListAiIndicesAction(),
+            new RestDeleteAiIndexAction()
+        );
+    }
+
+    @Override
     public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
-        return List.of(CONTEXT_ENGINE_INDEX_DESCRIPTOR, CONTEXT_ENGINE_LEGACY_INDEX_DESCRIPTOR);
+        return List.of(AiIndexRegistryService.getSystemIndexDescriptor());
     }
 
     @Override

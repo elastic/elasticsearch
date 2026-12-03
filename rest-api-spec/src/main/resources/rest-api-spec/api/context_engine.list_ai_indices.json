@@ -1,0 +1,32 @@
+{
+  "context_engine.list_ai_indices": {
+    "documentation": {
+      "url": null,
+      "description": "List the AI index registry records in a space"
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/ai_index",
+          "methods": [
+            "GET"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "space": {
+        "type": "string",
+        "description": "The Kibana space that the AI index belongs to.",
+        "required": true
+      }
+    }
+  }
+}

@@ -21,6 +21,7 @@ base {
 
 dependencies {
   compileOnly project(path: xpackModule('core'))
+  testImplementation(testArtifact(project(xpackModule('core'))))
   clusterModules project(':modules:data-streams')
   // Required to support semantic_text fields in defined templates
   clusterModules project(xpackModule('inference'))
@@ -28,7 +29,7 @@ dependencies {
 
 restResources {
   restApi {
-    include '_common', 'cluster', 'indices', 'index'
+    include '_common', 'cluster', 'indices', 'index', 'context_engine'
   }
 }
 

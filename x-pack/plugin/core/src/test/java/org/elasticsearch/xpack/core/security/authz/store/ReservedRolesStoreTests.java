@@ -837,6 +837,10 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/inference/put", request, authentication));
         assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/inference/delete", request, authentication));
 
+        // Context Engine
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/context_engine/memory/put", request, authentication));
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/context_engine/memory/get", request, authentication));
+
         // Enrich
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/put", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/execute", request, authentication), is(true));
@@ -1054,8 +1058,9 @@ public class ReservedRolesStoreTests extends ESTestCase {
             ".slo-observability." + randomAlphaOfLength(randomIntBetween(0, 13))
         ).forEach(index -> assertAllIndicesAccessAllowed(kibanaRole, index));
 
-        assertReadWriteAndManage(kibanaRole, ".context-engine-" + randomAlphaOfLength(randomIntBetween(0, 13)));
-        assertReadWriteAndManage(kibanaRole, ".contextengine-" + randomAlphaOfLength(randomIntBetween(0, 13)));
+        assertReadWriteAndManage(kibanaRole, ".context-engine-session-events" + randomAlphaOfLength(randomIntBetween(0, 13)));
+        assertReadWriteAndManage(kibanaRole, ".context-engine-session-memory" + randomAlphaOfLength(randomIntBetween(0, 13)));
+        assertNoAccessAllowed(kibanaRole, ".context-engine-ai-indices");
 
         // Alerting V2 views prefix: Kibana system user has create_view only
         Arrays.asList(ReservedRolesStore.ALERTING_V2_ALERT_VIEWS, ReservedRolesStore.ALERTING_V2_RULE_VIEWS).forEach(index -> {

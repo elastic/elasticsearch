@@ -14,6 +14,7 @@ import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.contextengine.aiindex.AiIndexRegistryService;
 
 import java.util.List;
 import java.util.Map;
@@ -30,7 +31,7 @@ public class ContextEnginePluginTests extends ESTestCase {
                 .stream()
                 .map(SystemIndexDescriptor::getIndexPattern)
                 .toList(),
-            contains(ContextEnginePlugin.CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN, ".contextengine-*")
+            contains(AiIndexRegistryService.AI_INDICES_INDEX_NAME_PATTERN)
         );
     }
 
@@ -51,13 +52,6 @@ public class ContextEnginePluginTests extends ESTestCase {
         var indexDescriptors = new ContextEnginePlugin(Settings.EMPTY).getSystemIndexDescriptors(Settings.EMPTY);
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-events")));
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-memory")));
-    }
-
-    public void testContextEngineSystemIndexDescriptorStillCoversOtherContextEngineIndices() {
-        assertTrue(ContextEnginePlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-ai-indices"));
-        assertTrue(ContextEnginePlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-improvements"));
-        assertFalse(ContextEnginePlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-memory"));
-        assertFalse(ContextEnginePlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-events"));
     }
 
     /** Kibana writes these fields and nothing in Elasticsearch reads them, so only this test would catch a change that drops one. */

@@ -137,3 +137,28 @@ A new family (keyword, date, ...) needs its own generator and mapping fragment b
 fixture. Keep building batches through `IndexingFixture`'s `BulkShardBatch` round trip: ESCF long
 columns are not 8-byte aligned, so `EscfBatch.parse` over a paged `BytesReference` asserts under
 `-ea` and silently drops off the columnar path without it.
+
+## ES|QL response formats: JSON vs CSV vs Arrow
+
+`org.elasticsearch.benchmark.esql.ResponseFormatBenchmark` serializes one `EsqlQueryResponse` as `json`, `csv` or
+`arrow`, draining each as a chunked REST body with netty's 256 KiB size hint. Use it to A/B changes to
+`org.elasticsearch.xpack.esql.formatter` (e.g. the Arrow `BlockArrowFormatter` family).
+
+- Per-row timing (`ns/op` is per row), `-prof gc` for B/row allocated, plus aux counters `maxChunkBytes`
+  (largest chunk held in memory before being written), `chunks` and `outputBytes`.
+- With the default `recycler=pooled`, `gc.alloc.rate.norm` is what the formatter allocates beyond the output pages.
+  `-p recycler=nonRecycling` adds the output size to it.
+- Schemas (`-p schema=`): `numeric`, `strings`, `mixed`, `nullable`, `multivalued`, `ip`, `ordinals`, `booleans`, `wide`.
+  `-p pageRows=` sets rows per page; ES|QL targets about 256 KiB of block data per page, so narrow schemas have far more
+  rows per page than `wide` ones.
+- `ip` is the only transformed-column schema: `version` needs the `mapper-version` module, which is not on the benchmark
+  classpath.
+
+```
+cd benchmarks
+../gradlew run --args "org.elasticsearch.benchmark.esql.ResponseFormatBenchmark -p format=arrow -prof gc -rf json -rff build/jmh-result.json" > /tmp/bench/response_format_arrow 2>&1
+```
+
+`./gradlew run` exits 0 even when the benchmark throws, so grep the output for `Exception`. The self-test runs when
+the class loads; do not skip it. Correctness of the Arrow output across block implementations is covered by
+`ArrowBlockImplementationsTests`.

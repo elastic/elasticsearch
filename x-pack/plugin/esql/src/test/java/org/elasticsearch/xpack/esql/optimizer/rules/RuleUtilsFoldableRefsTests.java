@@ -17,9 +17,12 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
@@ -31,7 +34,7 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * A constant collected below a node holds above it only where the node passes the column's values through: a LEFT
- * {@link HashJoin} fills its build side's columns with null for a probe row without a match, and a {@link UnionAll}'s
+ * {@link HashJoin} fills its build side's columns with null for a probe row without a match, and a {@link MergePlan}'s
  * columns carry every branch's values.
  */
 public class RuleUtilsFoldableRefsTests extends ESTestCase {
@@ -39,45 +42,48 @@ public class RuleUtilsFoldableRefsTests extends ESTestCase {
     public void testLeftHashJoinBuildSideIsNotFoldable() {
         Attribute probeKey = new ReferenceAttribute(Source.EMPTY, "probe_key", DataType.INTEGER);
         Attribute buildKey = new ReferenceAttribute(Source.EMPTY, "build_key", DataType.INTEGER);
-        Alias constant = new Alias(Source.EMPTY, "c", new Literal(Source.EMPTY, 1, DataType.INTEGER));
-        LogicalPlan probe = relation(probeKey);
-        LogicalPlan build = new Eval(Source.EMPTY, relation(buildKey), List.of(constant));
-        List<Attribute> added = List.of(constant.toAttribute());
+        Alias probeConstant = new Alias(Source.EMPTY, "p", new Literal(Source.EMPTY, 2, DataType.INTEGER));
+        Alias buildConstant = new Alias(Source.EMPTY, "c", new Literal(Source.EMPTY, 1, DataType.INTEGER));
+        LogicalPlan probe = new Eval(Source.EMPTY, relation(probeKey), List.of(probeConstant));
+        LogicalPlan build = new Eval(Source.EMPTY, relation(buildKey), List.of(buildConstant));
+        List<Attribute> added = List.of(buildConstant.toAttribute());
 
-        LogicalPlan inner = new HashJoin(
-            Source.EMPTY,
-            probe,
-            build,
-            List.of(probeKey),
-            List.of(buildKey),
-            added,
-            HashJoin.Kind.ESQL_INNER_JOIN
-        );
-        assertThat(foldable(inner).get(constant.toAttribute()), notNullValue());
-
-        LogicalPlan left = new HashJoin(
-            Source.EMPTY,
-            probe,
-            build,
-            List.of(probeKey),
-            List.of(buildKey),
-            added,
-            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
-        );
-        assertThat(foldable(left).get(constant.toAttribute()), nullValue());
+        for (HashJoin.Kind kind : HashJoin.Kind.values()) {
+            HashJoin join = new HashJoin(Source.EMPTY, probe, build, List.of(probeKey), List.of(buildKey), added, kind);
+            AttributeMap<Expression> foldable = foldable(join);
+            // A probe row keeps its own columns whether it has a match or not.
+            assertThat(kind.toString(), foldable.get(probeConstant.toAttribute()), notNullValue());
+            // Every row of an INNER join has a match, so only there does the build side's constant hold.
+            boolean inner = join.config().type() == JoinTypes.INNER;
+            assertThat(kind.toString(), foldable.get(buildConstant.toAttribute()), inner ? notNullValue() : nullValue());
+        }
     }
 
-    public void testUnionColumnIsNotFoldable() {
+    public void testMergeColumnIsNotFoldable() {
         Attribute key = new ReferenceAttribute(Source.EMPTY, "key", DataType.INTEGER);
         Alias one = new Alias(Source.EMPTY, "c", new Literal(Source.EMPTY, 1, DataType.INTEGER));
         Alias two = new Alias(Source.EMPTY, "c", new Literal(Source.EMPTY, 2, DataType.INTEGER));
+        // A column the first branch does not have: the merge takes it, and its id, from the second branch.
+        Alias other = new Alias(Source.EMPTY, "d", new Literal(Source.EMPTY, 3, DataType.INTEGER));
         LogicalPlan first = new Eval(Source.EMPTY, relation(key), List.of(one));
-        LogicalPlan second = new Eval(Source.EMPTY, relation(key), List.of(two));
+        LogicalPlan second = new Eval(Source.EMPTY, relation(key), List.of(two, other));
         assertThat(foldable(first).get(one.toAttribute()), notNullValue());
+        assertThat(foldable(second).get(other.toAttribute()), notNullValue());
 
-        // The union's column shares its id with the first branch's.
-        LogicalPlan union = new UnionAll(Source.EMPTY, List.of(first, second), List.of(key, one.toAttribute()));
-        assertThat(foldable(union).get(one.toAttribute()), nullValue());
+        // The merge's columns share their ids with the columns of the branch that brings them.
+        List<LogicalPlan> branches = List.of(first, second);
+        List<Attribute> output = List.of(key, one.toAttribute(), other.toAttribute());
+        for (MergePlan merge : List.of(new UnionAll(Source.EMPTY, branches, output), new Fork(Source.EMPTY, branches, output))) {
+            assertThat(merge.nodeName(), foldable(merge).get(one.toAttribute()), nullValue());
+            assertThat(merge.nodeName(), foldable(merge).get(other.toAttribute()), nullValue());
+
+            // Neither is what the plan above derives from them, as the projection of a command's output does.
+            Alias renamed = new Alias(Source.EMPTY, "renamed", one.toAttribute());
+            Alias above = new Alias(Source.EMPTY, "above", new Literal(Source.EMPTY, 4, DataType.INTEGER));
+            AttributeMap<Expression> foldable = foldable(new Eval(Source.EMPTY, merge, List.of(renamed, above)));
+            assertThat(merge.nodeName(), foldable.get(renamed.toAttribute()), nullValue());
+            assertThat(merge.nodeName(), foldable.get(above.toAttribute()), notNullValue());
+        }
     }
 
     private static LogicalPlan relation(Attribute attribute) {

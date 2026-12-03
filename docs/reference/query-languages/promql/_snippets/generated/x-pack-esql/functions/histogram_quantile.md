@@ -28,5 +28,5 @@ histogram_quantile(0.9, rate(http_request_duration_seconds_bucket[5m]))
 :::{note}
 **Differences from {{prom}}**
 
-A quantile that isn't a number literal, such as `histogram_quantile(scalar(a), b)`, isn't supported yet. {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` An argument computed by `topk`, `bottomk`, `limitk`, `limit_ratio`, or `without(...)`, such as `histogram_quantile(0.9, topk(5, a))`, isn't supported yet. Aggregate with `by(...)` first, such as `histogram_quantile(0.9, topk(5, sum by (job, le) (a)))`.
+A quantile that isn't a number literal, such as `histogram_quantile(scalar(a), b)`, isn't supported yet. {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` An argument computed by `topk`, `bottomk`, `limitk`, `limit_ratio`, or `without(...)`, such as `histogram_quantile(0.9, topk(5, a))`, isn't supported yet. Aggregate with `by(...)` first, such as `histogram_quantile(0.9, topk(5, sum by (job, le) (a)))`. On native histograms, results can differ, more so with wider buckets: {{es}} places all values of a bucket at one point in it, interpolates linearly between neighboring values, and keeps the result between the histogram's minimum and maximum, where {{prom}} interpolates within the bucket.
 :::

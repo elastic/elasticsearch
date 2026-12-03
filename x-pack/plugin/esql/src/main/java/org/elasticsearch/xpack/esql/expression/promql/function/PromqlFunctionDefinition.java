@@ -384,9 +384,15 @@ public final class PromqlFunctionDefinition {
         "Accepts only native histograms. Classic histogram buckets, such as `rate(x_bucket[5m])`, return an error, where "
             + "{{prom}} returns no results.";
     public static final String COUNT_NOTE = "Returns a `long` integer count rather than a floating-point value.";
+    /**
+     * Shared "Differences from Prometheus" note for the quantiles computed by {@code Percentile}. Its default HYBRID
+     * digest keeps every value, and returns the same linear interpolation as Prometheus, until it holds 20 times the
+     * compression ({@code QuantileStates.DEFAULT_COMPRESSION}, 1000) values. It then switches to a t-digest. Update the
+     * threshold here when either of them changes.
+     */
     public static final String QUANTILE_APPROXIMATION_NOTE =
-        "Computed using the {{es}} t-digest percentile aggregation, so results are approximate and may differ slightly "
-            + "from {{prom}}'s exact linear interpolation, particularly for small sample sets.";
+        "With 20,000 or more values, results are approximate, using a t-digest, and can differ slightly from {{prom}}. "
+            + "With fewer values, results are exact, with the same linear interpolation as {{prom}}.";
     /**
      * Extends {@link #QUANTILE_APPROXIMATION_NOTE} for the quantiles that rank non-finite samples rather than
      * discarding them. Only accurate for a quantile backed by the non-finite-preserving aggregator.

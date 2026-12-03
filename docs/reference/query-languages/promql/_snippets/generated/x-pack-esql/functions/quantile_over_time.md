@@ -28,5 +28,5 @@ quantile_over_time(0.5, http_requests_total[1h])
 :::{note}
 **Differences from {{prom}}**
 
-Computed using the {{es}} t-digest percentile aggregation, so results are approximate and may differ slightly from {{prom}}'s exact linear interpolation, particularly for small sample sets.
+With 20,000 or more values, results are approximate, using a t-digest, and can differ slightly from {{prom}}. With fewer values, results are exact, with the same linear interpolation as {{prom}}.
 :::

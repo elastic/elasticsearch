@@ -475,6 +475,33 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A {@code scalar()} of a vector beside a vector without labels, or beside another scalar, shares their aggregate as it
+     * does without the label container functions: where the vector of the scalar has no element the aggregate still has the
+     * step, for which the scalar is NaN as in Prometheus, while a join would drop the step. Only a vector with labels takes
+     * the join, which broadcasts the scalar to its series.
+     */
+    public void testScalarOfVectorSharesTheAggregateOfAnOperandWithoutLabels() {
+        for (String query : List.of(
+            "sum(network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"})",
+            "scalar(network.eth0.tx{pod=\"one\"}) + scalar(network.eth0.rx{pod=\"two\"})"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(0));
+            assertThat(query, plan.collect(TimeSeriesAggregate.class), hasSize(1));
+        }
+        String labeled = "PROMQL index=k8s step=1m result=(sum by (cluster) (network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"}))";
+        if (containerFunctions()) {
+            assertThat(planPromql(labeled).collect(HashJoin.class), hasSize(1));
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(labeled));
+        assertThat(
+            e.getMessage(),
+            containsString("binary operations between scalar() of a vector and a vector with labels are not supported at this time")
+        );
+    }
+
     private static List<Duration> instantBuckets(LogicalPlan plan) {
         return plan.collect(TimeSeriesAggregate.class)
             .stream()

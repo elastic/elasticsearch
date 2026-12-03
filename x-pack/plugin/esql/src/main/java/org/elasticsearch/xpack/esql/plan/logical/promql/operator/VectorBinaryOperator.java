@@ -355,20 +355,18 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /**
      * Whether the operands cannot fold into one shared aggregate, which the verifier rejects without the label container
-     * functions: a source-backed scalar, which broadcasts on the step; operands disagreeing on {@code offset}, as one
-     * aggregate has one evaluation time, or in an instant query on the window they read, as it has one bucket; an operand
-     * aggregated across series beside a raw one, or nested aggregations, which no single aggregate computes; a
-     * {@code topk}-like reduction, which ranks after its own aggregate; and operands reading different metrics stored as
-     * separate series, which never share a series.
+     * functions: a source-backed scalar beside a vector with labels, which it broadcasts to on the step; operands
+     * disagreeing on {@code offset}, as one aggregate has one evaluation time, or in an instant query on the window they
+     * read, as it has one bucket; an operand aggregated across series beside a raw one, or nested aggregations, which no
+     * single aggregate computes; a {@code topk}-like reduction, which ranks after its own aggregate; and operands reading
+     * different metrics stored as separate series, which never share a series.
+     * <p>
+     * Other operands keep sharing an aggregate: there a {@code scalar()} of a vector without an element at a step is
+     * {@code NaN} as long as the other operand has samples, while a join drops the step.
      */
     private boolean requiresIndependentPipelines(TranslationContext context) {
-        boolean leftScalar = PromqlPlan.returnsScalar(left());
-        boolean rightScalar = PromqlPlan.returnsScalar(right());
-        if (leftScalar && rightScalar) {
-            return hasSourceBackedExpression(left()) && hasSourceBackedExpression(right());
-        }
-        if (leftScalar || rightScalar) {
-            return hasSourceBackedExpression(leftScalar ? left() : right());
+        if (broadcasts(left(), right()) || broadcasts(right(), left())) {
+            return true;
         }
         // Different metrics stored as separate series never share a series, so no shared per-series aggregate pairs them.
         if (context.cmd().storesMetricName()
@@ -390,6 +388,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     private static boolean hasSourceBackedExpression(LogicalPlan plan) {
         return plan.anyMatch(p -> p instanceof Selector && (p instanceof LiteralSelector) == false);
+    }
+
+    /** Whether {@code scalar} is a scalar read from the source and {@code vector} a vector whose series carry labels. */
+    private static boolean broadcasts(LogicalPlan scalar, LogicalPlan vector) {
+        return PromqlPlan.returnsScalar(scalar)
+            && hasSourceBackedExpression(scalar)
+            && PromqlPlan.returnsScalar(vector) == false
+            && vector.output().isEmpty() == false;
     }
 
     /**

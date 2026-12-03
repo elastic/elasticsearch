@@ -324,7 +324,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@code DateUtils.UTC_DATE_TIME_FORMATTER}). The downstream {@code DateFormatters.from} call
      * already defaults to {@link ZoneOffset#UTC} when the parsed accessor carries no zone, so the
      * extra {@code withZone} call would only allocate a second {@link DateFormatter} for no
-     * behavioural difference on this hot path.
+     * behavioural difference on this hot path. A zoned formatter also declines every
+     * {@link DateFormatter#tryParseMillis}, which would turn {@link #tryParseIsoDate} off.
      */
     private static final DateFormatter ISO_DATETIME_FAST_FORMATTER = DateFormatter.forPattern("strict_date_optional_time");
 
@@ -412,6 +413,40 @@ public class CsvFormatReader implements SegmentableFormatReader {
             result = result * 10 + (c - '0');
         }
         return result;
+    }
+
+    /** Longest cell {@link #tryParseIsoDate} takes: {@code YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM}. */
+    private static final int MAX_ISO_DATE_LENGTH = 35;
+
+    /**
+     * Allocation-free parse of a UTF-8 ISO-8601 date cell to the epoch millis or nanos the String path
+     * ({@code tryParseDatetime} / {@code tryParseDateNanos}) yields for a column without a format;
+     * {@link DateFormatter#DECLINED} defers to that path.
+     * Millis also take the {@link #tryParseSpaceSeparatedDatetimeMillis} shapes, with the space in {@code b} swapped
+     * for a {@code T} during the parse only.
+     */
+    static long tryParseIsoDate(byte[] b, int len, boolean nanos) {
+        if (nanos) {
+            return EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER.tryParseNanos(b, 0, len);
+        }
+        boolean space = (len == 19 || (len == 23 && b[19] == '.' && b[22] >= '0' && b[22] <= '9')) && b[10] == ' ';
+        if (space) {
+            b[10] = 'T';
+        }
+        long millis = ISO_DATETIME_FAST_FORMATTER.tryParseMillis(b, 0, len);
+        if (space) {
+            b[10] = ' ';
+        }
+        return millis;
+    }
+
+    /** Cheap necessary condition for {@link #tryParseIsoDate} to take a cell; one failing it is spared the UTF-8 copy. */
+    static boolean isIsoDateShaped(char[] buf, int start, int len, boolean nanos) {
+        return len >= 10
+            && len <= MAX_ISO_DATE_LENGTH
+            && buf[start + 4] == '-'
+            && (len == 10
+                || (len >= 19 && (buf[start + 10] == 'T' || (nanos == false && buf[start + 10] == ' ' && (len == 19 || len == 23)))));
     }
 
     static final String CONFIG_DELIMITER = "delimiter";
@@ -4564,6 +4599,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private boolean csvIteratorDeliversDecoded;
         private List<String[]> prefetchedRows;
         private long prefetchedRowsBytes;
+        /** Breaker bytes charged for the rows or lines of the batch being read; see {@link #chargeScratch}. */
+        private long batchScratchBytes;
+        /** Estimated bytes of the batch's rows or lines read so far; the part of {@link #batchScratchBytes} in use. */
+        private long batchScratchUsed;
+        private static final long SCRATCH_RESERVE_CHUNK_BYTES = 32 * 1024;
+        /** Breaker bytes charged for the reused direct-path keyword buffers; released on close. */
+        private long retainChargedBytes;
         // Inner close flag: gates hasNext() short-circuit after close and the one-shot teardown below. The base
         // BufferingPageIterator separately gates close()/closeInternal() re-entry; this one also stops iteration.
         private boolean closed = false;
@@ -4609,7 +4651,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final boolean directBlockPlain;
         /** True when the direct-to-block quoted (RFC 4180) path is eligible (decided once in {@link #read}). */
         private final boolean directBlockQuoted;
-        /** Per-projected-column reusable UTF-8 scratch for keyword/text fields; null until first use. */
+        /** Per-projected-column reusable UTF-8 scratch for keyword/text and date fields; null until first use. */
         private BytesRef[] keywordScratch;
         /** Reusable accumulator for quoted/escaped field content on the direct quoted path. */
         private StringBuilder quotedBuf;
@@ -5012,6 +5054,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
         protected void closeInternal() throws IOException {
             if (closed == false) {
                 closed = true;
+                releaseScratch();
+                if (retainChargedBytes > 0) {
+                    blockFactory.breaker().addWithoutBreaking(-retainChargedBytes);
+                    retainChargedBytes = 0;
+                }
                 if (prefetchedRowsBytes > 0) {
                     blockFactory.breaker().addWithoutBreaking(-prefetchedRowsBytes);
                     prefetchedRowsBytes = 0;
@@ -5284,112 +5331,208 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 || (statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false);
             while (true) {
                 if (useFusedBracketPath && prefetchedRows == null && columnCount > 0) {
-                    List<String> lines = new ArrayList<>();
-                    List<Long> lineStartBytes = trackOffsets ? new ArrayList<>() : null;
-                    readLogicalLinesBracketAware(lines, lineStartBytes, batchSize);
-                    if (lines.isEmpty()) {
-                        return null;
+                    Page page;
+                    try {
+                        List<String> lines = new ArrayList<>();
+                        List<Long> lineStartBytes = trackOffsets ? new ArrayList<>() : null;
+                        readLogicalLinesBracketAware(lines, lineStartBytes, batchSize);
+                        if (lines.isEmpty()) {
+                            return null;
+                        }
+                        rowStartBytes = trackOffsets ? toLongArray(lineStartBytes) : null;
+                        trimScratchSlack();
+                        page = convertLinesToPage(lines);
+                    } finally {
+                        releaseScratch();
                     }
-                    rowStartBytes = trackOffsets ? toLongArray(lineStartBytes) : null;
-                    Page page = convertLinesToPage(lines);
                     if (page != null || modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
                         return page;
                     }
                 } else {
-                    List<String[]> rows = new ArrayList<>();
-                    List<Long> rowStartBytesList = trackOffsets ? new ArrayList<>() : null;
-                    if (prefetchedRows != null) {
-                        // Replay the schema-sample rows with the offsets captured during sampling.
-                        rows.addAll(prefetchedRows);
-                        if (trackOffsets && prefetchedRowStartBytes != null) {
-                            for (long offset : prefetchedRowStartBytes) {
-                                rowStartBytesList.add(offset);
+                    Page page;
+                    try {
+                        List<String[]> rows = new ArrayList<>();
+                        List<Long> rowStartBytesList = trackOffsets ? new ArrayList<>() : null;
+                        if (prefetchedRows != null) {
+                            // Replay the schema-sample rows with the offsets captured during sampling.
+                            rows.addAll(prefetchedRows);
+                            if (trackOffsets && prefetchedRowStartBytes != null) {
+                                for (long offset : prefetchedRowStartBytes) {
+                                    rowStartBytesList.add(offset);
+                                }
+                            }
+                            prefetchedRows = null;
+                            prefetchedRowStartBytes = null;
+                            // The replayed rows stay on the heap until the batch is converted: hand their charge to the batch.
+                            batchScratchBytes += prefetchedRowsBytes;
+                            batchScratchUsed += prefetchedRowsBytes;
+                            prefetchedRowsBytes = 0;
+                        }
+                        if (bracketAware) {
+                            readRowsBracketAware(rows, rowStartBytesList, batchSize - rows.size());
+                        } else {
+                            while (rows.size() < batchSize) {
+                                try {
+                                    if (csvIterator.hasNext() == false) {
+                                        break;
+                                    }
+                                    // Bulk path: read the row's start byte from the parser's char offset BEFORE
+                                    // next() advances it. Record-reader path: capture AFTER next(), when bytesRead /
+                                    // lastRecordBytes reflect the just-returned record (cumulative across any
+                                    // blank/comment lines this next() consumed on the way to it).
+                                    long rowStartByte = 0L;
+                                    if (bulkByteTracker != null) {
+                                        // The parser's current-token char offset is the row's first char (its
+                                        // location reports char offsets for CSV; byte offsets are always -1). If it
+                                        // is unavailable (-1) or non-monotonic, we cannot map this record to a byte
+                                        // offset, so disable stripe capture for the file — a safe miss; the query
+                                        // still runs and a warm query simply re-scans rather than serving stale stats.
+                                        long charOff = bulkRows.getParser().currentTokenLocation().getCharOffset();
+                                        if (charOff < 0 || charOff < bulkLastCharOffset) {
+                                            stripeCaptureDisabled = true;
+                                        } else {
+                                            bulkLastCharOffset = charOff;
+                                            rowStartByte = bulkByteTracker.byteOffsetAtChar(charOff);
+                                        }
+                                    }
+                                    List<?> rowList = csvIterator.next();
+                                    if (bulkByteTracker == null && trackOffsets) {
+                                        rowStartByte = splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes();
+                                    }
+                                    String[] row = new String[rowList.size()];
+                                    for (int i = 0; i < rowList.size(); i++) {
+                                        Object val = rowList.get(i);
+                                        // decodeFieldValue must run exactly once per field. Jackson bulk iterators
+                                        // deliver RAW values; CsvRecordIterator.parseRecord (house path, including
+                                        // escaped) already decoded. This seam therefore decodes only the raw arm.
+                                        // Decoding both would un-escape \t \n \\ twice and collapse a whole-field \N.
+                                        String value = val != null ? val.toString() : null;
+                                        row[i] = csvIteratorDeliversDecoded ? value : decodeFieldValue(value);
+                                    }
+                                    if (hasCommentFilter && row.length > 0 && row[0] != null) {
+                                        String trimmedFirstCell = row[0].trim();
+                                        if (trimmedFirstCell.startsWith(options.commentPrefix())) {
+                                            continue;
+                                        }
+                                    }
+                                    chargeScratch(estimateRowBytes(row));
+                                    rows.add(row);
+                                    if (trackOffsets) {
+                                        rowStartBytesList.add(rowStartByte);
+                                    }
+                                } catch (CircuitBreakingException e) {
+                                    // A breaker rejection is a resource failure, not a malformed row the error policy may skip.
+                                    throw e;
+                                } catch (RuntimeException e) {
+                                    rethrowIfLineSpanningRecord(e);
+                                    totalRowCount++;
+                                    if (isRecordCapDrop(e)) {
+                                        // An over-external_max_record_size record dropped by the record-reader path
+                                        // (rowPositionSlot >= 0): CsvRecordIterator.hasNext launders the typed
+                                        // CsvRecordTooLargeException through surfaceReadFailure, so it arrives
+                                        // here as the cause of an unchecked wrapper. Same survivor loss as
+                                        // readBracketAwareRecord's typed catch: the cap is a query pragma outside the
+                                        // cache fingerprint, so the whole publish must safe-miss rather than cache a
+                                        // pragma-dependent count.
+                                        recordCapDropped = true;
+                                    }
+                                    onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
+                                }
                             }
                         }
-                        prefetchedRows = null;
-                        prefetchedRowStartBytes = null;
-                        blockFactory.breaker().addWithoutBreaking(-prefetchedRowsBytes);
-                        prefetchedRowsBytes = 0;
-                    }
-                    if (bracketAware) {
-                        readRowsBracketAware(rows, rowStartBytesList, batchSize - rows.size());
-                    } else {
-                        while (rows.size() < batchSize) {
-                            try {
-                                if (csvIterator.hasNext() == false) {
-                                    break;
-                                }
-                                // Bulk path: read the row's start byte from the parser's char offset BEFORE
-                                // next() advances it. Record-reader path: capture AFTER next(), when bytesRead /
-                                // lastRecordBytes reflect the just-returned record (cumulative across any
-                                // blank/comment lines this next() consumed on the way to it).
-                                long rowStartByte = 0L;
-                                if (bulkByteTracker != null) {
-                                    // The parser's current-token char offset is the row's first char (its
-                                    // location reports char offsets for CSV; byte offsets are always -1). If it
-                                    // is unavailable (-1) or non-monotonic, we cannot map this record to a byte
-                                    // offset, so disable stripe capture for the file — a safe miss; the query
-                                    // still runs and a warm query simply re-scans rather than serving stale stats.
-                                    long charOff = bulkRows.getParser().currentTokenLocation().getCharOffset();
-                                    if (charOff < 0 || charOff < bulkLastCharOffset) {
-                                        stripeCaptureDisabled = true;
-                                    } else {
-                                        bulkLastCharOffset = charOff;
-                                        rowStartByte = bulkByteTracker.byteOffsetAtChar(charOff);
-                                    }
-                                }
-                                List<?> rowList = csvIterator.next();
-                                if (bulkByteTracker == null && trackOffsets) {
-                                    rowStartByte = splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes();
-                                }
-                                String[] row = new String[rowList.size()];
-                                for (int i = 0; i < rowList.size(); i++) {
-                                    Object val = rowList.get(i);
-                                    // decodeFieldValue must run exactly once per field. Jackson bulk iterators
-                                    // deliver RAW values; CsvRecordIterator.parseRecord (house path, including
-                                    // escaped) already decoded. This seam therefore decodes only the raw arm.
-                                    // Decoding both would un-escape \t \n \\ twice and collapse a whole-field \N.
-                                    String value = val != null ? val.toString() : null;
-                                    row[i] = csvIteratorDeliversDecoded ? value : decodeFieldValue(value);
-                                }
-                                if (hasCommentFilter && row.length > 0 && row[0] != null) {
-                                    String trimmedFirstCell = row[0].trim();
-                                    if (trimmedFirstCell.startsWith(options.commentPrefix())) {
-                                        continue;
-                                    }
-                                }
-                                rows.add(row);
-                                if (trackOffsets) {
-                                    rowStartBytesList.add(rowStartByte);
-                                }
-                            } catch (RuntimeException e) {
-                                rethrowIfLineSpanningRecord(e);
-                                totalRowCount++;
-                                if (isRecordCapDrop(e)) {
-                                    // An over-external_max_record_size record dropped by the record-reader path
-                                    // (rowPositionSlot >= 0): CsvRecordIterator.hasNext launders the typed
-                                    // CsvRecordTooLargeException through surfaceReadFailure, so it arrives
-                                    // here as the cause of an unchecked wrapper. Same survivor loss as
-                                    // readBracketAwareRecord's typed catch: the cap is a query pragma outside the
-                                    // cache fingerprint, so the whole publish must safe-miss rather than cache a
-                                    // pragma-dependent count.
-                                    recordCapDropped = true;
-                                }
-                                onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
-                            }
+
+                        if (rows.isEmpty()) {
+                            return null;
                         }
-                    }
 
-                    if (rows.isEmpty()) {
-                        return null;
+                        rowStartBytes = trackOffsets ? toLongArray(rowStartBytesList) : null;
+                        trimScratchSlack();
+                        page = convertRowsToPage(rows);
+                    } finally {
+                        releaseScratch();
                     }
-
-                    rowStartBytes = trackOffsets ? toLongArray(rowStartBytesList) : null;
-                    Page page = convertRowsToPage(rows);
                     if (page != null || modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
                         return page;
                     }
                 }
+            }
+        }
+
+        /**
+         * Charges one retained row or line of a non-direct batch to the request breaker as it is read, so a large page of
+         * wide records trips the breaker before the whole batch is on the heap. The rows' size grows with the batch size,
+         * which the {@code page_size} pragma controls. Pair every batch read with {@link #releaseScratch} in a
+         * {@code finally}.
+         */
+        private void chargeScratch(long bytes) {
+            batchScratchUsed += bytes;
+            if (batchScratchUsed > batchScratchBytes) {
+                // Reserve in chunks so a narrow row does not reach the breaker (and its parent check) on its own, while a
+                // batch that outgrows the breaker still fails within one chunk of the limit.
+                long needed = batchScratchUsed - batchScratchBytes;
+                long reserve = Math.max(SCRATCH_RESERVE_CHUNK_BYTES, needed);
+                try {
+                    blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                } catch (CircuitBreakingException e) {
+                    if (reserve == needed) {
+                        throw e;
+                    }
+                    // Near the limit the chunk's slack must not reject a batch whose rows fit: reserve just what they need.
+                    reserve = needed;
+                    blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                }
+                batchScratchBytes += reserve;
+            }
+        }
+
+        /**
+         * Returns the unused part of the last chunk reservation before the batch is converted into blocks, so the slack is
+         * not held (and cannot make the blocks' own reservation fail) while the output is allocated.
+         */
+        private void trimScratchSlack() {
+            long slack = batchScratchBytes - batchScratchUsed;
+            if (slack > 0) {
+                blockFactory.breaker().addWithoutBreaking(-slack);
+                batchScratchBytes = batchScratchUsed;
+            }
+        }
+
+        private void releaseScratch() {
+            if (batchScratchBytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-batchScratchBytes);
+            }
+            batchScratchBytes = 0;
+            batchScratchUsed = 0;
+        }
+
+        /**
+         * Charges a replacement of the direct path's retained keyword buffer in full, before it is allocated, because the old
+         * array is still live while it is copied. The charge for the new array stays until {@link #closeInternal}; the
+         * old array's charge is returned by {@link #releaseRetained} once the copy has succeeded.
+         */
+        private void chargeRetainGrowth(long bytes) {
+            blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_retained_values");
+            retainChargedBytes += bytes;
+        }
+
+        private void releaseRetained(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-bytes);
+                retainChargedBytes -= bytes;
+            }
+        }
+
+        /** Charges the direct path's per-batch stripe-offset arrays up front; returns the bytes to release. */
+        private long reserveBatchBytes(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_batch_rows");
+            }
+            return bytes;
+        }
+
+        private void releaseBatchBytes(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-bytes);
             }
         }
 
@@ -5438,6 +5581,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 long rowStartByte = trackOffsets ? splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes() : 0L;
                 try {
                     String[] row = splitLineBracketAware(record);
+                    chargeScratch(estimateRowBytes(row));
                     rows.add(row);
                     if (trackOffsets) {
                         rowStartBytesList.add(rowStartByte);
@@ -6000,6 +6144,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 if (isBlankOrComment(record, options.commentPrefix(), options.delimiter())) {
                     continue;
                 }
+                chargeScratch(40L + (long) record.length() * 2);
                 lines.add(record);
                 if (trackOffsets) {
                     lineStartBytes.add(splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes());
@@ -6220,6 +6365,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * @return the page, or {@code null} when no rows were accepted (end of stream or all rows dropped)
          */
         private Page convertDirectBatchToPage(int batchSize) throws IOException {
+            final boolean captureStripeOffsets = statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false;
+            long offsetBytes = reserveBatchBytes(captureStripeOffsets ? (long) batchSize * (Long.BYTES + 1) : 0L);
+            try {
+                return convertDirectBatchToPage(batchSize, captureStripeOffsets);
+            } finally {
+                releaseBatchBytes(offsetBytes);
+            }
+        }
+
+        private Page convertDirectBatchToPage(int batchSize, boolean captureStripeOffsets) throws IOException {
             directBatchRecordsRead = 0;
             lastBatchAccumulatedStats = accumulateDirectStats;
             // Stripe capture on the direct path: record each data record's file-global byte start (the same
@@ -6227,7 +6382,6 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // the bulk reader once nextRecord() commits byte accounting), then hand the SURVIVING rows' offsets to
             // captureBlockStats->accumulateStripes via rowStartBytes/acceptedRowStartBytes. The emit-time
             // byte-exactness tripwire safe-misses on any skew, so a misattribution never serves a wrong value.
-            final boolean captureStripeOffsets = statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false;
             final long[] directOffsets = captureStripeOffsets ? new long[batchSize] : null;
             final boolean[] directSurvived = captureStripeOffsets ? new boolean[batchSize] : null;
             if (columnCount == 0) {
@@ -6371,7 +6525,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 int[] valueLen = kwRetainValueLen[slot];
                 if (valueLen == null || row >= valueLen.length) {
                     int newLen = valueLen == null ? Math.max(16, row + 1) : Math.max(row + 1, valueLen.length * 2);
+                    long oldLenBytes = valueLen == null ? 0L : (long) valueLen.length * Integer.BYTES;
+                    chargeRetainGrowth((long) newLen * Integer.BYTES);
                     valueLen = valueLen == null ? new int[newLen] : Arrays.copyOf(valueLen, newLen);
+                    releaseRetained(oldLenBytes);
                     kwRetainValueLen[slot] = valueLen;
                 }
                 if (stageNull[i]) {
@@ -6386,7 +6543,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     int need = used + v.length;
                     if (data == null || need > data.length) {
                         int newCap = data == null ? Math.max(64, need) : Math.max(need, data.length * 2);
+                        long oldDataBytes = data == null ? 0L : data.length;
+                        chargeRetainGrowth(newCap);
                         data = data == null ? new byte[newCap] : Arrays.copyOf(data, newCap);
+                        releaseRetained(oldDataBytes);
                         kwRetainData[slot] = data;
                     }
                     System.arraycopy(v.bytes, v.offset, data, used, v.length);
@@ -6918,7 +7078,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * Direct-to-block field splitting and typed conversion for the plain (unquoted, unescaped,
          * non-bracket) path. Walks the record range {@code [from, to)} once, splitting on the delimiter,
          * and converts each projected field straight from its character range into the typed staging
-         * slots, with no per-cell {@link String} for integers, longs, doubles, or keyword/text values.
+         * slots, with no per-cell {@link String} for integers, longs, doubles, ISO-8601 dates, or keyword/text values.
          *
          * @return {@code true} if the row was accepted, {@code false} if rejected by the error policy
          */
@@ -6969,8 +7129,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         /**
          * Converts the character range {@code [start, end)} of {@code line} for the given target type
          * and stores the result in the typed staging slot {@code bufIdx} (see {@link #appendStagedRow}).
-         * The hot numeric, double, and keyword types are parsed directly from the character range; the
-         * remaining types fall back to the shared {@link #emitConvertedStageField} path on a (cold)
+         * The hot numeric, double, keyword, and ISO-8601 date types are parsed directly from the character range; the
+         * remaining types and cells fall back to the shared {@link #emitConvertedStageField} path on a (cold)
          * substring so error handling and value semantics stay identical to the Jackson path.
          *
          * @return {@code true} if the field was accepted, {@code false} if a row-level error was
@@ -7082,10 +7242,25 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                     }
                 }
+                case DATETIME, DATE_NANOS -> {
+                    // An ISO-8601 cell of a column without a format parses with no String; the rest keeps the String path.
+                    boolean nanos = dt == DataType.DATE_NANOS;
+                    if (datetimeFormatter == null
+                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)
+                        && isIsoDateShaped(buf, start, len, nanos)) {
+                        BytesRef utf8 = keywordRef(bufIdx, buf, start, len);
+                        long epoch = tryParseIsoDate(utf8.bytes, utf8.length, nanos);
+                        if (epoch != DateFormatter.DECLINED) {
+                            stageLongValue(bufIdx, epoch);
+                            return true;
+                        }
+                    }
+                    return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
+                }
                 // UNSIGNED_LONG must stay on this cold path: the LONG fast arm above accumulates a raw signed
                 // value and can neither sign-flip nor represent anything above Long.MAX_VALUE, so routing
                 // unsigned_long through it would silently corrupt exactly the (2^63, 2^64) values it exists for.
-                case UNSIGNED_LONG, DATETIME, DATE_NANOS, BOOLEAN, IP, VERSION, NULL -> {
+                case UNSIGNED_LONG, BOOLEAN, IP, VERSION, NULL -> {
                     return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                 }
                 default -> throw new IllegalArgumentException("Unsupported data type: " + dt);
@@ -7171,7 +7346,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * {@link BytesRef} and returns it. The caller stages the reference in a typed staging slot and
          * the page builder copies the bytes synchronously on append, so reusing one scratch per column
          * across rows is safe (a distinct scratch per column avoids in-row aliasing between two
-         * keyword columns).
+         * keyword columns). A date column only parses the bytes, right away.
          */
         private BytesRef keywordRef(int bufIdx, char[] buf, int start, int len) {
             BytesRef ref = keywordScratch[bufIdx];

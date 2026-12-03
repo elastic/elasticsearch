@@ -13,6 +13,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -69,7 +70,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testNewExtractorShouldMapContextFields() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(1000L, 2000L);
 
@@ -83,12 +84,39 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(context.end(), equalTo(2000L));
         assertThat(context.requiredSummaryCountField(), nullValue());
         assertThat(context.projectRouting(), nullValue());
+        assertThat(context.extraFilters(), nullValue());
+    }
+
+    public void testNewExtractorShouldPassTheExtraFilterIntoContext() {
+        Job job = buildJob("job-1", TIME_FIELD, null);
+        DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
+        QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, extra);
+
+        EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(1000L, 2000L);
+
+        assertThat(extractor.getContext().extraFilters(), sameInstance(extra));
+    }
+
+    public void testCreateShouldKeepTheExtraFilterAndPassItToTheExtractors() {
+        QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+        StubRunner runner = new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null)));
+
+        EsqlDataExtractorFactory factory = createFactory(
+            runner,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, null),
+            extra
+        );
+
+        assertThat(factory.extraFilters(), sameInstance(extra));
+        assertThat(((EsqlDataExtractor) factory.newExtractor(0L, 1000L)).getContext().extraFilters(), sameInstance(extra));
     }
 
     public void testDelayedDataCheckEnabledShouldSetRequiredSummaryCountFieldOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig(), null);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(0L, 1000L);
 
@@ -99,7 +127,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         Job job = buildJob("job-1", TIME_FIELD, null);
         Map<String, String> headers = Map.of("es-security-runas-user", "test-user");
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, headers);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(0L, 1000L);
 
@@ -109,7 +137,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testProjectRoutingShouldBeCopiedIntoContextOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeedWithProjectRouting("datafeed-1", "job-1", "_alias:_origin");
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(0L, 1000L);
 
@@ -195,7 +223,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         }
     }
 
-    public void testCreateShouldDescribeTheSummaryCountColumnWhenDelayedDataCheckNeedsIt() {
+    public void testCreateShouldDescribeTheSummaryCountColumnWhenTheJobSetsIt() {
         Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig(), null);
         StubRunner runner = new StubRunner(
@@ -218,6 +246,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(runner.params, equalTo(describeParams(TIME_FIELD, TIME_FIELD)));
     }
 
+    public void testCreateShouldFailWhenTimeColumnIsBucketedAndJobHasNoSummaryCountField() {
+        Exception failure = createFactoryFailure(
+            new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", "1 hour"))),
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, null)
+        );
+
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(failure.getMessage(), containsString("summary_count_field_name"));
+    }
+
     public void testCreateShouldFailWhenTimeColumnIsNotDate() {
         Exception failure = createFactoryFailure(
             new StubRunner(describeResponse(row(TIME_FIELD, "keyword", null, null, "computed", null)))
@@ -238,6 +277,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
     }
 
+    public void testCreateShouldFailWhenSummaryCountColumnIsMissingAndDelayedDataCheckIsDisabled() {
+        Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
+        DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.disabledDelayedDataCheckConfig(), null);
+        StubRunner runner = new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", null)));
+
+        Exception failure = createFactoryFailure(runner, datafeed, job);
+
+        // Autodetect reports the missing field for every row, so the column is required with or without the delayed data check.
+        assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
+    }
+
     public void testCreateShouldFailWhenOnlyRemoteWasSkippedWithoutDescribeRows() {
         EsqlQueryResponse response = describeResponse(List.of(new EsqlClusterInfo("east", "logs-*", EsqlClusterInfo.Status.SKIPPED)));
 
@@ -250,7 +300,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactoryWithInterval(String interval) {
-        return createFactory(new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", interval))));
+        // A bucketed time column means aggregated rows, so the job must set summary_count_field_name.
+        return createFactory(
+            new StubRunner(
+                describeResponse(
+                    row(TIME_FIELD, "date", "time", null, "computed", interval),
+                    row(SUMMARY_COUNT_FIELD, "long", "metric", null, "computed", null)
+                )
+            ),
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD)
+        );
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner) {
@@ -262,6 +322,10 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner, DatafeedConfig datafeed, Job job) {
+        return createFactory(runner, datafeed, job, null);
+    }
+
+    private EsqlDataExtractorFactory createFactory(StubRunner runner, DatafeedConfig datafeed, Job job, QueryBuilder extraFilters) {
         AtomicReference<DataExtractorFactory> onResponse = new AtomicReference<>();
         AtomicReference<Exception> onFailure = new AtomicReference<>();
         EsqlDataExtractorFactory.create(
@@ -270,6 +334,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             datafeed,
             job,
             timingStatsReporter,
+            extraFilters,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onFailure.get(), nullValue());
@@ -295,6 +360,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             datafeed,
             job,
             timingStatsReporter,
+            null,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onResponse.get(), nullValue());

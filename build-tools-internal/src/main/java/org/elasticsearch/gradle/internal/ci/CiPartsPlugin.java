@@ -27,6 +27,9 @@ import java.util.regex.Pattern;
 
 import javax.inject.Inject;
 
+import static org.elasticsearch.gradle.internal.util.ParamsUtils.BUILD_PARAMS_SERVICE_NAME;
+import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams;
+
 /**
  * Registers {@code checkPart1..N}, which split {@code check} across CI jobs one whole project at a time, as listed in the
  * checked-in {@link CiPartAssignment}: in each project, the part task of the project's home part depends on its
@@ -48,11 +51,22 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
     @Inject
     protected abstract ProviderFactory getProviders();
 
+    /**
+     * Release builds verify {@code assemble} alongside {@code check}, so a release build's home part runs both.
+     * Builds without {@code elasticsearch.global-build-info}, like plugin tests, are treated as snapshot builds.
+     */
+    private static boolean isReleaseBuild(Project project) {
+        if (project.getGradle().getSharedServices().getRegistrations().findByName(BUILD_PARAMS_SERVICE_NAME) == null) {
+            return false;
+        }
+        return loadBuildParams(project).get().getSnapshotBuild() == false;
+    }
+
     @Override
     public void apply(Project project) {
         project.getPluginManager().apply(LifecycleBasePlugin.class);
         CiPartsExtension extension = project.getExtensions().create("ciParts", CiPartsExtension.class);
-        extension.getIncludeAssemble().convention(false);
+        extension.getIncludeAssemble().convention(getProviders().provider(() -> isReleaseBuild(project)));
         CiPartAssignment assignment = assignmentService(project).get().assignment();
         int home = assignment.homePart(project.getPath());
 

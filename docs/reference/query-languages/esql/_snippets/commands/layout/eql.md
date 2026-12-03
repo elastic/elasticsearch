@@ -107,14 +107,28 @@ command as described above, the command uses the default size and the query retu
 The command honors the enclosing {{esql}} query's
 [`allow_partial_results`](/reference/query-languages/esql/esql-rest.md) setting. When partial results are not
 allowed, a shard failure fails the query. When they are allowed and a shard fails, an event or `sample` query
-returns the events or samples it could, and a `sequence` query follows the
-`xpack.eql.default_allow_partial_sequence_results` cluster setting, the same as a standalone EQL search: for an
-index pattern that targets a single remote cluster, that is the remote cluster's setting. The setting defaults to
-`false`, which returns no sequences rather than the ones found on the remaining shards.
+returns the events or samples it could, and a `sequence` query follows the coordinating cluster's
+`xpack.eql.default_allow_partial_sequence_results` setting, also when the index pattern targets a remote cluster.
+The setting defaults to `false`, which returns no sequences rather than the ones found on the remaining shards.
 `WITH { "allow_partial_sequence_results": … }` overrides the setting for a single query; set it to `true` to
 prefer resilience over completeness. Whenever a shard fails and the query still returns, even with no sequences,
 the response sets `is_partial` to `true` and lists the failed shards under `_clusters`, on the cluster each
-belongs to. Each EQL search lists at most five failed shards per cluster, so the list can be incomplete.
+belongs to. A `sequence` or `sample` match is dropped, and reported the same way, when the fetch does not
+return one of its documents. Each EQL search lists at most five failed shards per cluster, so the list can
+be incomplete.
+
+### Unavailable remote clusters
+
+A remote cluster that is unavailable follows its `skip_unavailable` setting. When the setting is `true`, the EQL
+search leaves the cluster out, or skips it if it becomes unavailable during the search, and returns the events of
+the other clusters. The response marks the cluster `skipped` under `_clusters` when it contributed no events, or
+`partial` when it already contributed events, with the failure, and sets `is_partial` to `true`. When the setting
+is `false`, the query fails. When it is `true` and a remote cluster is lost after the EQL search matched some of
+its documents, the `sequence` or `sample` matches holding those documents are dropped and reported on that cluster,
+which is marked `partial`; a `sequence` query then returns no sequences unless partial sequence results are
+allowed (see [Partial results](#partial-results)). A remote cluster lost while its shards are being searched counts
+as failed shards instead. When partial results are not allowed, a shard failure on a remote cluster fails the query
+whatever its `skip_unavailable` setting, while `FROM` skips that cluster when the setting is `true`.
 
 ### Unmapped fields
 
@@ -143,8 +157,8 @@ line 1:1: EQL query failed with 2 problems:
 ```
 
 When the EQL command is in the body of a view, the {{esql}} position names the view, as `line l:c (in view [v])`.
-An error from the EQL engine of a remote cluster has the same form. A failure that is not about the EQL
-query, such as a shard failure when [partial results](#partial-results) are not allowed, is returned unchanged.
+A failure that is not about the EQL query, such as a shard failure when [partial results](#partial-results) are not
+allowed, is returned unchanged.
 
 ## Metadata [metadata]
 
@@ -280,6 +294,9 @@ EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WIT
 * **No remote `ENRICH` after the command.** The EQL events arrive on the coordinating node even when the
   pattern targets a remote cluster, so `ENRICH _remote:` after an `EQL` source is rejected. `LOOKUP JOIN`
   and the other `ENRICH` modes use the lookup index or enrich policy of the coordinating cluster.
+* **No shard counts or per-cluster times from the EQL search.** The EQL search reports neither, so under
+  `_clusters` a cluster that only the command searches shows `0` shards and, as its `took`, the time since the
+  query started.
 * **Compute derived columns after the command, not inside it.** The EQL predicate matches against the index
   mapping; there is no way to define an {{esql}}-computed field for use inside it. Compute derived columns
   *after* the command with [`EVAL`](/reference/query-languages/esql/commands/eval.md).
@@ -307,3 +324,8 @@ EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WIT
   reuse the field list {{esql}} resolved, which leaves out nested fields. When it does, a query that names one fails
   with a different error than `_eql/search` returns, and one named with the optional `?` syntax is treated as
   missing instead of failing the query.
+* **A remote cluster lost before the EQL search resolves its fields can fail the query.** The EQL search resolves
+  the fields of a pattern with a remote cluster again. If a remote cluster became unavailable after {{esql}}
+  planned the query, the pattern also targets a cluster that is still available, and the EQL query uses a field
+  mapped only on the lost cluster, the query fails with an unknown-column error instead of skipping the cluster
+  under `skip_unavailable`.

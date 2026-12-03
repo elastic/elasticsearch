@@ -84,10 +84,13 @@ import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -393,38 +396,20 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
         int nDims = config.projectedDims(dims);
         int maxSample = config.flushTrainingFactor() * dims;
-        try (Directory dir = newDirectory()) {
-            IndexWriterConfig iwc = newIndexWriterConfig();
-            iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
-            iwc.setMergePolicy(NoMergePolicy.INSTANCE);
-            // one segment per commit
-            iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
-            iwc.setRAMBufferSizeMB(256);
-            // at least twice as many vectors as projected dimensions, so that each projection is learned
-            int[] docsPerSegment = new int[] { randomIntBetween(2 * nDims, maxSample - 1), randomIntBetween(maxSample, 2 * maxSample) };
-            try (IndexWriter w = new IndexWriter(dir, iwc)) {
-                for (int docs : docsPerSegment) {
-                    for (int i = 0; i < docs; i++) {
-                        Document doc = new Document();
-                        doc.add(new KnnFloatVectorField("f", randomVector(dims), VectorSimilarityFunction.DOT_PRODUCT));
-                        w.addDocument(doc);
-                    }
-                    w.commit();
-                }
+        // at least twice as many vectors as projected dimensions, so that each projection is learned
+        int[] docsPerSegment = new int[] { randomIntBetween(2 * nDims, maxSample - 1), randomIntBetween(maxSample, 2 * maxSample) };
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
+            List<AshProjectionMatrix> matrices = projectionMatrices(w);
+            assertThat(matrices, hasSize(docsPerSegment.length));
+            Set<UUID> ids = new HashSet<>();
+            for (int s = 0; s < matrices.size(); s++) {
+                AshProjectionMatrix matrix = matrices.get(s);
+                assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                assertThat(matrix.trainingSampleSize(), equalTo(Math.min(maxSample, docsPerSegment[s])));
+                ids.add(matrix.id());
             }
-            try (IndexReader reader = DirectoryReader.open(dir)) {
-                assertThat(reader.leaves(), hasSize(docsPerSegment.length));
-                Set<UUID> ids = new HashSet<>();
-                for (LeafReaderContext ctx : reader.leaves()) {
-                    LeafReader leafReader = ctx.reader();
-                    FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo("f");
-                    AshProjectionMatrix matrix = ashReader(leafReader, "f").getProjectionMatrix(fieldInfo);
-                    assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                    assertEquals(Math.min(maxSample, leafReader.maxDoc()), matrix.trainingSampleSize());
-                    ids.add(matrix.id());
-                }
-                assertEquals("every segment learned its own projection", docsPerSegment.length, ids.size());
-            }
+            assertThat("every segment learned its own projection", ids, hasSize(docsPerSegment.length));
         }
     }
 
@@ -438,13 +423,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(dims);
         int docs = 2 * nDims + 10;
         try (Directory source = newDirectory(); Directory target = newDirectory()) {
-            IndexWriterConfig sourceConfig = newIndexWriterConfig();
-            sourceConfig.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
-            sourceConfig.setMergePolicy(NoMergePolicy.INSTANCE);
-            // one segment
-            sourceConfig.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
-            sourceConfig.setRAMBufferSizeMB(256);
-            try (IndexWriter w = new IndexWriter(source, sourceConfig)) {
+            try (IndexWriter w = new IndexWriter(source, segmentPerCommitConfig(ashTestFormat()))) {
                 for (int i = 0; i < docs; i++) {
                     Document doc = new Document();
                     // another ASH field of the same shape comes first, so it takes the field number the target gives "f": looked
@@ -461,10 +440,10 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 }
                 w.commit();
             }
-            IndexWriterConfig targetConfig = newIndexWriterConfig();
-            targetConfig.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
-            targetConfig.setMergePolicy(NoMergePolicy.INSTANCE);
-            try (DirectoryReader sourceReader = DirectoryReader.open(source); IndexWriter w = new IndexWriter(target, targetConfig)) {
+            try (
+                DirectoryReader sourceReader = DirectoryReader.open(source);
+                IndexWriter w = new IndexWriter(target, segmentPerCommitConfig(ashTestFormat()))
+            ) {
                 assertThat(sourceReader.leaves(), hasSize(1));
                 LeafReader sourceLeaf = sourceReader.leaves().get(0).reader();
                 FieldInfo sourceField = sourceLeaf.getFieldInfos().fieldInfo("f");
@@ -498,6 +477,301 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
+    /** The dimensions of the vectors the merge tests index with {@link #ashTestFormat}. */
+    private static final int MERGE_DIMS = 64;
+    /** The sample a merge learns W from at {@link #MERGE_DIMS}, which an input W needs to be reused. */
+    private static final int FULL_SAMPLE = IvfSegmentConfig.AshConfig.defaults().trainingFactor() * MERGE_DIMS;
+    /** The fewest vectors a segment learns W from at {@link #MERGE_DIMS}, rather than use the seeded projection. */
+    private static final int MIN_LEARNED = 2 * IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+
+    private static void assertLearned(AshProjectionMatrix matrix, boolean fromFullSample) {
+        assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        assertThat("learned from a full sample", matrix.trainingSampleSize() >= FULL_SAMPLE, is(fromFullSample));
+    }
+
+    private static List<UUID> ids(List<AshProjectionMatrix> matrices) {
+        return matrices.stream().map(AshProjectionMatrix::id).toList();
+    }
+
+    /** A merge reuses as-is the full-sample W of the input with the most live vectors, whichever input comes first. */
+    public void testMergeReusesFullSampleProjectionOfMostLiveVectors() throws IOException {
+        // without deletes, then deleting most of the larger input, which leaves the smaller one the most live vectors
+        for (boolean deleteMostOfLarger : new boolean[] { false, true }) {
+            int smaller = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+            int larger = smaller + randomIntBetween(1, FULL_SAMPLE);
+            boolean largerFirst = random().nextBoolean();
+            try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+                int[] docs = largerFirst ? new int[] { larger, smaller } : new int[] { smaller, larger };
+                int[] firstIds = writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+                List<AshProjectionMatrix> inputs = projectionMatrices(w);
+                assertThat(inputs, hasSize(2));
+                inputs.forEach(input -> assertLearned(input, true));
+                assertThat(inputs.get(0).id(), not(equalTo(inputs.get(1).id())));
+                int largerIndex = largerFirst ? 0 : 1;
+                if (deleteMostOfLarger) {
+                    // leaving it fewer live vectors than the smaller input
+                    for (int i = 0; i < larger - smaller / 2; i++) {
+                        w.deleteDocuments(new Term("id", Integer.toString(firstIds[largerIndex] + i)));
+                    }
+                    w.commit();
+                }
+                AshProjectionMatrix expected = inputs.get(deleteMostOfLarger ? 1 - largerIndex : largerIndex);
+
+                w.forceMerge(1);
+                List<AshProjectionMatrix> merged = projectionMatrices(w);
+                assertThat(merged, hasSize(1));
+                assertThat(merged.get(0).id(), equalTo(expected.id()));
+                assertThat(merged.get(0).trainingSampleSize(), equalTo(expected.trainingSampleSize()));
+                assertThat(merged.get(0).wT(), equalTo(expected.wT()));
+            }
+        }
+    }
+
+    /** A merge learns a new W when the input W does not fit the merged vectors, as after the indexed data shifts. */
+    public void testMergeReplacesProjectionThatDoesNotFitMergedVectors() throws IOException {
+        int smaller = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { smaller + randomIntBetween(1, FULL_SAMPLE) });
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { smaller });
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            inputs.forEach(input -> assertLearned(input, true));
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged, hasSize(1));
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
+            assertLearned(merged.get(0), true);
+        }
+    }
+
+    /** Without a full-sample input W, a merge warm-starts a new W, learned from the merged sample. */
+    public void testMergeWarmStartsWithoutFullSampleProjection() throws IOException {
+        int[] docs = new int[] { randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1), randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1) };
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            inputs.forEach(input -> assertLearned(input, false));
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged, hasSize(1));
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
+            assertThat(merged.get(0).trainingSampleSize(), equalTo(Math.min(FULL_SAMPLE, docs[0] + docs[1])));
+        }
+    }
+
+    /**
+     * Flushes sample with the flush training factor and merges with the merge one: with a merge factor below the flush
+     * factor, a flush learns from more vectors than a merge sample, and a warm-starting merge caps its sample.
+     */
+    public void testFlushAndMergeUseTheirOwnTrainingFactors() throws IOException {
+        int mergeFactor = 5;
+        IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
+            IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION,
+            IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS,
+            IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
+            0,
+            mergeFactor
+        );
+        assertThat("the factors differ", config.flushTrainingFactor(), greaterThan(mergeFactor));
+        int mergeSample = mergeFactor * MERGE_DIMS;
+        int flushSample = config.flushTrainingFactor() * MERGE_DIMS;
+        // enough vectors to learn W, fewer than a merge sample each, more than one together
+        int minDocs = Math.max(MIN_LEARNED, mergeSample / 2 + 1);
+        int[] docs = new int[] { randomIntBetween(minDocs, mergeSample - 1), randomIntBetween(minDocs, mergeSample - 1) };
+        ESNextDiskASHVectorsFormat format = ashFormat(AshConfigResolver.fixed(config));
+        // in an index of its own, as a segment with a full merge sample would be reused by the merge below
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(format))) {
+            int flushed = randomIntBetween(mergeSample + 1, flushSample - 1);
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { flushed });
+            assertThat("a flush samples with the flush factor", projectionMatrices(w).get(0).trainingSampleSize(), equalTo(flushed));
+        }
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(format))) {
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            for (int s = 0; s < inputs.size(); s++) {
+                assertThat("a flush learns from all its vectors", inputs.get(s).trainingSampleSize(), equalTo(docs[s]));
+            }
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
+            assertThat("a merge caps its sample at the merge factor", merged.get(0).trainingSampleSize(), equalTo(mergeSample));
+        }
+    }
+
+    /**
+     * An input whose vectors are all deleted, kept in the merge by a document without a vector, doesn't decide W: here the
+     * merge has too few vectors left to learn W, so it uses the seeded projection rather than that input's W.
+     */
+    public void testMergeIgnoresProjectionOfSegmentWithoutLiveVectors() throws IOException {
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+            float[] planted = plantedSubspace(MERGE_DIMS);
+            int deletedDocs = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+            for (float[] vector : VectorTestUtils.plantedVectors(random(), MERGE_DIMS, PLANTED_RANK, deletedDocs, planted)) {
+                Document doc = new Document();
+                doc.add(new StringField("deleted", "true", Field.Store.NO));
+                doc.add(new KnnFloatVectorField("f", vector, VectorSimilarityFunction.EUCLIDEAN));
+                w.addDocument(doc);
+            }
+            w.addDocument(new Document());
+            w.commit();
+            writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(1, MIN_LEARNED - 1) });
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            assertLearned(inputs.get(0), true);
+            assertThat(inputs.get(1).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+            w.deleteDocuments(new Term("deleted", "true"));
+            w.commit();
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged, hasSize(1));
+            assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+        }
+    }
+
+    /**
+     * A merge of inputs with different projected dimensions, as after the configuration changes, ignores W of the other
+     * shape, though its input has more vectors: it reuses the configured shape's full-sample W, or without full samples
+     * warm-starts. The output can't tell a warm start from training, so then it only checks that the merge succeeds.
+     */
+    public void testMergeSkipsProjectionOfAnotherShape() throws IOException {
+        IvfSegmentConfig.AshConfig oldConfig = fixedFractionConfig(0.25f);
+        IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
+        int newNDims = newConfig.projectedDims(MERGE_DIMS);
+        assertThat(oldConfig.projectedDims(MERGE_DIMS), not(equalTo(newNDims)));
+        for (boolean fullSamples : new boolean[] { true, false }) {
+            int newShapeDocs = fullSamples
+                ? randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE)
+                : randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 2);
+            int oldShapeDocs = fullSamples
+                ? newShapeDocs + randomIntBetween(1, FULL_SAMPLE)
+                : randomIntBetween(newShapeDocs + 1, FULL_SAMPLE - 1);
+            float[] planted = plantedSubspace(MERGE_DIMS);
+            try (Directory dir = newDirectory()) {
+                try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
+                    writeSegments(w, MERGE_DIMS, planted, new int[] { oldShapeDocs });
+                }
+                try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(newConfig))))) {
+                    writeSegments(w, MERGE_DIMS, planted, new int[] { newShapeDocs });
+                    List<AshProjectionMatrix> inputs = projectionMatrices(w);
+                    assertThat(inputs, hasSize(2));
+                    inputs.forEach(input -> assertLearned(input, fullSamples));
+                    assertThat(inputs.get(1).nDims(), equalTo(newNDims));
+
+                    w.forceMerge(1);
+                    AshProjectionMatrix merged = projectionMatrices(w).get(0);
+                    assertThat(merged.nDims(), equalTo(newNDims));
+                    if (fullSamples) {
+                        assertThat(merged.id(), equalTo(inputs.get(1).id()));
+                        assertThat(merged.wT(), equalTo(inputs.get(1).wT()));
+                    } else {
+                        // learned, not the seeded projection, which would also have the configured shape and a new id
+                        assertThat(merged.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                        assertThat(merged.id(), not(in(ids(inputs))));
+                    }
+                }
+            }
+        }
+    }
+
+    /** The default configuration, but projecting to {@code projectedDimsFraction} of the dimensions. */
+    private static IvfSegmentConfig.AshConfig fixedFractionConfig(float projectedDimsFraction) {
+        return new IvfSegmentConfig.AshConfig(
+            projectedDimsFraction,
+            IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS,
+            IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_ITERATIONS,
+            IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
+        );
+    }
+
+    /** Without dimensionality reduction, but with Procrustes iterations, a merge never reuses an input's rotation. */
+    public void testMergeWithoutDimensionalityReductionDoesNotReuseProjection() throws IOException {
+        IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
+            1.0f,
+            Integer.MAX_VALUE,
+            IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
+            randomIntBetween(1, 3),
+            IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
+        );
+        assertThat(config.projectedDims(MERGE_DIMS), equalTo(MERGE_DIMS));
+        int[] docs = new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE), randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) };
+        try (
+            Directory dir = newDirectory();
+            IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(config))))
+        ) {
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            inputs.forEach(input -> assertLearned(input, true));
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged.get(0).id(), not(in(ids(inputs))));
+            assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        }
+    }
+
+    /** A writer configuration that writes a segment per commit, and merges only when forced to. */
+    private static IndexWriterConfig segmentPerCommitConfig(KnnVectorsFormat format) {
+        IndexWriterConfig iwc = newIndexWriterConfig();
+        iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(format));
+        iwc.setMergePolicy(newLogMergePolicy(100));
+        iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+        iwc.setRAMBufferSizeMB(256);
+        return iwc;
+    }
+
+    /** The dimensions of the subspaces {@link #plantedSubspace} draws. */
+    private static final int PLANTED_RANK = 8;
+
+    /**
+     * A random low-rank subspace for {@link #writeSegments}: segments drawn from one subspace share a distribution, so that a
+     * W learned from one fits the others; on isotropic vectors no W fits much better than another.
+     */
+    private static float[] plantedSubspace(int dims) {
+        return VectorTestUtils.plantedSubspace(random(), dims, PLANTED_RANK);
+    }
+
+    /**
+     * Writes a segment per entry of {@code docsPerSegment}, with sequential {@code id}s and vectors close to the subspace
+     * {@code planted} (see {@link #plantedSubspace}), and returns the id of each segment's first document.
+     */
+    private static int[] writeSegments(IndexWriter w, int dims, float[] planted, int[] docsPerSegment) throws IOException {
+        int[] firstIds = new int[docsPerSegment.length];
+        for (int s = 0; s < docsPerSegment.length; s++) {
+            firstIds[s] = w.getDocStats().maxDoc;
+            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, PLANTED_RANK, docsPerSegment[s], planted)) {
+                Document doc = new Document();
+                doc.add(new StringField("id", Integer.toString(w.getDocStats().maxDoc), Field.Store.NO));
+                doc.add(new KnnFloatVectorField("f", vector, VectorSimilarityFunction.EUCLIDEAN));
+                w.addDocument(doc);
+            }
+            w.commit();
+        }
+        return firstIds;
+    }
+
+    /** Returns the projection matrices of field {@code f} in the segments of {@code w}, in segment order. */
+    private static List<AshProjectionMatrix> projectionMatrices(IndexWriter w) throws IOException {
+        List<AshProjectionMatrix> matrices = new ArrayList<>();
+        try (IndexReader reader = DirectoryReader.open(w)) {
+            for (LeafReaderContext ctx : reader.leaves()) {
+                LeafReader leafReader = ctx.reader();
+                matrices.add(ashReader(leafReader, "f").getProjectionMatrix(leafReader.getFieldInfos().fieldInfo("f")));
+            }
+        }
+        return matrices;
+    }
+
     /**
      * Segments with fewer than twice as many vectors as projected dimensions use the seeded random projection: they store
      * only its seed, and share its id, and the query projection searches use, with every other such segment.
@@ -512,12 +786,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         int dims = 64;
         int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(dims);
         try (Directory dir = newDirectory()) {
-            IndexWriterConfig iwc = newIndexWriterConfig();
-            iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashTestFormat()));
-            iwc.setMergePolicy(NoMergePolicy.INSTANCE);
-            // one segment per commit
-            iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
-            iwc.setRAMBufferSizeMB(256);
+            IndexWriterConfig iwc = segmentPerCommitConfig(ashTestFormat());
             int hits = 10;
             int queriesPerSegment = 5;
             int checkedSeededSize = 4 * hits;
@@ -938,8 +1207,13 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     }
 
     private static ESNextDiskASHVectorsFormat ashDimsDerivedFormat(Integer bits) {
+        return ashFormat(AshConfigResolver.dimsDerived(bits, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM));
+    }
+
+    /** An ASH format resolving each field's configuration with {@code resolver}, otherwise with the test defaults. */
+    private static ESNextDiskASHVectorsFormat ashFormat(AshConfigResolver resolver) {
         return new ESNextDiskASHVectorsFormat(
-            AshConfigResolver.dimsDerived(bits, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM),
+            resolver,
             MIN_VECTORS_PER_CLUSTER,
             ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
             DenseVectorFieldMapper.ElementType.FLOAT,

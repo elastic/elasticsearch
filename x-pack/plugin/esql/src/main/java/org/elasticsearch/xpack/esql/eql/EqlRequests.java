@@ -8,20 +8,28 @@
 package org.elasticsearch.xpack.esql.eql;
 
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
+import org.elasticsearch.xpack.eql.action.RequestDefaults;
+import org.elasticsearch.xpack.eql.parser.EqlQueryIntrospection;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
+import org.elasticsearch.xpack.ql.QlClientException;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,10 +51,8 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.NULL;
  * under {@code SET unmapped_fields} follow their kind: nullified ({@code NULL}) columns carry no fetch, LOAD columns
  * fetch from {@code _source} with {@code include_unmapped}.
  *
- * <p>The request {@code size} follows an explicit precedence: a {@code WITH {"size"}} option wins; otherwise the
- * row {@code LIMIT} folded into the plan ({@code pushedLimit}); otherwise the ES|QL result-truncation cap
- * ({@link EnclosingQuery#truncationCap}). Only the last case can silently truncate, so the caller warns on it (see
- * {@link #usesTruncationCapSize}).
+ * <p>The request {@code size} is the EQL engine's default unless a {@code WITH {"size"}} option sets it. A row
+ * {@code LIMIT} folded into the plan ({@code pushedLimit}) can only lower it, never raise it.
  *
  * <p>The supported {@code WITH} options are the single source of truth in {@link #OPTIONS}: {@link #validateOptions}
  * rejects anything else (or a wrong-typed value) at parse time, and {@link #applyOptions} applies exactly these.
@@ -62,12 +68,17 @@ public final class EqlRequests {
      */
     private record Option(Class<?> type, String typeName, int min, Set<String> allowedValues, BiConsumer<EqlSearchRequest, Object> apply) {}
 
+    private static final String SIZE_OPTION = "size";
+    private static final String RESULT_POSITION_OPTION = "result_position";
+    private static final String RESULT_POSITION_HEAD = "head";
+    private static final String RESULT_POSITION_TAIL = "tail";
+
     private static final Map<String, Option> OPTIONS = options();
 
     private static Map<String, Option> options() {
         Map<String, Option> options = new LinkedHashMap<>();
         // Minimums mirror EqlSearchRequest.validate() so a below-range value fails at parse, not mid-execution.
-        intOption(options, "size", 0, EqlSearchRequest::size);
+        intOption(options, SIZE_OPTION, 0, EqlSearchRequest::size);
         intOption(options, "fetch_size", 2, EqlSearchRequest::fetchSize);
         intOption(options, "max_samples_per_key", 1, EqlSearchRequest::maxSamplesPerKey);
         stringOption(options, "timestamp_field", EqlSearchRequest::timestampField);
@@ -75,9 +86,8 @@ public final class EqlRequests {
         stringOption(options, "event_category_field", EqlSearchRequest::eventCategoryField);
         // result_position is the one string option with a closed value set; validate it at parse time (the others are
         // free-form field names) so a miscased "TAIL" fails loud here rather than as a late engine-worded error.
-        stringOption(options, "result_position", Set.of("head", "tail"), EqlSearchRequest::resultPosition);
-        // The one EQL knob ESQL has no equivalent for: whether a sequence that spanned a failed shard may be
-        // returned. Defaulted false in build() (fail-safe) and opted into here.
+        stringOption(options, RESULT_POSITION_OPTION, Set.of(RESULT_POSITION_HEAD, RESULT_POSITION_TAIL), EqlSearchRequest::resultPosition);
+        // The one EQL knob ESQL has no equivalent for: whether a sequence that spanned a failed shard may be returned.
         options.put(
             "allow_partial_sequence_results",
             new Option(Boolean.class, "boolean", 0, Set.of(), (request, value) -> request.allowPartialSequenceResults((Boolean) value))
@@ -105,6 +115,26 @@ public final class EqlRequests {
         BiConsumer<EqlSearchRequest, String> apply
     ) {
         options.put(name, new Option(String.class, "string", 0, allowedValues, (request, value) -> apply.accept(request, (String) value)));
+    }
+
+    public record QueryShape(EqlRelation.Mode mode, boolean hasExplicitLimit) {}
+
+    public static QueryShape inspectQuery(Source source, String query) {
+        EqlQueryIntrospection.Shape shape;
+        try {
+            shape = EqlQueryIntrospection.inspect(query);
+        } catch (org.elasticsearch.xpack.eql.parser.ParsingException e) {
+            String position = e.getLineNumber() > 0 ? "line " + e.getLineNumber() + ":" + e.getColumnNumber() + " of the EQL query: " : "";
+            throw new ParsingException(source, "cannot parse EQL query [{}]: {}{}", query, position, e.getErrorMessage());
+        } catch (QlClientException e) {
+            throw new ParsingException(source, "cannot parse EQL query [{}]: {}", query, e.getMessage());
+        }
+        EqlRelation.Mode mode = switch (shape.mode()) {
+            case EVENT -> EqlRelation.Mode.EVENT;
+            case SEQUENCE -> EqlRelation.Mode.SEQUENCE;
+            case SAMPLE -> EqlRelation.Mode.SAMPLE;
+        };
+        return new QueryShape(mode, shape.hasExplicitLimit());
     }
 
     /**
@@ -164,20 +194,90 @@ public final class EqlRequests {
         }
     }
 
+    // The expressions stay as written: a user's own -cluster:* fails once no expression before it includes that cluster.
+    public static String[] searchableIndices(String[] indices, EsqlExecutionInfo executionInfo, boolean crossProject) {
+        if (crossProject) {
+            return indices;
+        }
+        boolean planningSnapshot = executionInfo.hasPlanningClusterStatuses();
+        Set<String> searched = searchedClusters(indices, executionInfo.clusterAliases(), false);
+        List<String> skipped = new ArrayList<>();
+        for (String cluster : searched) {
+            if (RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(cluster)) {
+                continue;
+            }
+            EsqlExecutionInfo.Cluster.Status status = planningSnapshot
+                ? executionInfo.planningClusterStatus(cluster)
+                : liveStatus(executionInfo, cluster);
+            if (status == EsqlExecutionInfo.Cluster.Status.SKIPPED) {
+                skipped.add(cluster);
+            }
+        }
+        if (skipped.isEmpty()) {
+            return indices;
+        }
+        if (skipped.size() == searched.size()) {
+            return Strings.EMPTY_ARRAY;
+        }
+        List<String> searchable = new ArrayList<>(List.of(indices));
+        skipped.sort(null);
+        for (String cluster : skipped) {
+            searchable.add("-" + cluster + ":*");
+        }
+        return searchable.toArray(String[]::new);
+    }
+
+    // As cross-cluster search reads them: -cluster:* excludes the cluster, while -cluster:index includes it and excludes the index.
+    // Cross-project search can read any project for any expression, so none is known for sure.
+    public static Set<String> searchedClusters(String[] indices, Set<String> queryClusters, boolean crossProject) {
+        if (crossProject) {
+            return Set.of();
+        }
+        Set<String> clusters = new HashSet<>();
+        for (String index : indices) {
+            RemoteClusterAware.QualifiedIndexExpression expression = RemoteClusterAware.splitIndexName(index);
+            String cluster = expression.getClusterGroupingKey();
+            if (cluster.startsWith("-") && expression.indexExpression().equals("*")) {
+                clusters.removeAll(clustersMatching(cluster.substring(1), queryClusters));
+            } else {
+                clusters.addAll(clustersMatching(cluster.startsWith("-") ? cluster.substring(1) : cluster, queryClusters));
+            }
+        }
+        return clusters;
+    }
+
+    private static EsqlExecutionInfo.Cluster.Status liveStatus(EsqlExecutionInfo executionInfo, String cluster) {
+        EsqlExecutionInfo.Cluster info = executionInfo.getCluster(cluster);
+        return info == null ? null : info.getStatus();
+    }
+
+    private static List<String> clustersMatching(String cluster, Set<String> queryClusters) {
+        if (Regex.isSimpleMatchPattern(cluster) == false) {
+            return List.of(cluster);
+        }
+        List<String> matching = new ArrayList<>();
+        for (String alias : queryClusters) {
+            if (RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(alias) == false && Regex.simpleMatch(cluster, alias)) {
+                matching.add(alias);
+            }
+        }
+        return matching;
+    }
+
+    public static boolean readsFromHead(Map<String, Object> options) {
+        return RESULT_POSITION_HEAD.equals(options.get(RESULT_POSITION_OPTION));
+    }
+
+    public static boolean usesDefaultSize(Map<String, Object> options, @Nullable Integer pushedLimit) {
+        return options.containsKey(SIZE_OPTION) == false && (pushedLimit == null || pushedLimit > RequestDefaults.SIZE);
+    }
+
     /**
      * The settings an EQL source inherits from the ES|QL query that hosts it — bridged from the query, not from the
      * command's own {@code WITH} options, so an EQL source honors the same contract as a {@code FROM} source in the
-     * same query: the result-truncation cap (the {@code size} fallback), the partial-results contract, and cross-project
-     * routing. The out-of-band request {@code filter} is reserved for a future bridge and is always null today —
-     * {@code EsqlSession} rejects a query that combines a request filter with an EQL source rather than applying it
-     * post-hoc, which would strip events out of sequence matches.
+     * same query: the partial-results contract, cross-project routing, and the out-of-band request {@code filter}.
      */
-    public record EnclosingQuery(
-        int truncationCap,
-        boolean allowPartialSearchResults,
-        @Nullable String projectRouting,
-        @Nullable QueryBuilder filter
-    ) {}
+    public record EnclosingQuery(boolean allowPartialSearchResults, @Nullable String projectRouting, @Nullable QueryBuilder filter) {}
 
     public static EqlSearchRequest build(
         String query,
@@ -198,13 +298,13 @@ public final class EqlRequests {
         // pin the same options here (the command surface differs from standalone _eql/search defaults). This is also the
         // prerequisite that makes reusing the resolved field-caps sound.
         request.indicesOptions(IndexResolver.DEFAULT_OPTIONS);
+        // Run every cross-cluster search here rather than hand a single-remote one to that cluster: only then does the response
+        // name the clusters its searches skipped and the cluster each failed shard belongs to.
+        request.ccsMinimizeRoundtrips(false);
         request.query(query);
         // Honor the enclosing ES|QL query's own partial-results contract: an event source then behaves exactly like a
-        // FROM source under a shard failure. Sequences are a separate axis, defaulted fail-safe just below.
+        // FROM source under a shard failure. Sequences are a separate axis, left to the EQL cluster default unless WITH sets it.
         request.allowPartialSearchResults(enclosing.allowPartialSearchResults());
-        // Fail-safe default: a sequence that lost a stage on a failed shard is a corrupt match, not a shorter one.
-        // A WITH {"allow_partial_sequence_results": true} option opts into resilience over completeness.
-        request.allowPartialSequenceResults(false);
         if (enclosing.projectRouting() != null) {
             request.projectRouting(enclosing.projectRouting());
         }
@@ -215,18 +315,11 @@ public final class EqlRequests {
         if (fetchFields.isEmpty() == false) {
             request.fetchFields(fetchFields);
         }
-        // Effective size default; a WITH {"size"} option overrides it in applyOptions.
-        request.size(pushedLimit != null ? pushedLimit : enclosing.truncationCap());
         applyOptions(request, options);
+        if (pushedLimit != null) {
+            request.size(Math.min(pushedLimit, request.size()));
+        }
         return request;
-    }
-
-    /**
-     * Whether the effective request size came from the truncation cap (no {@code WITH {"size"}} and no pushed
-     * {@code LIMIT}) — the only case where a full response may be silently incomplete, so the caller warns on it.
-     */
-    public static boolean usesTruncationCapSize(Map<String, Object> options, Integer pushedLimit) {
-        return options.get("size") instanceof Number == false && pushedLimit == null;
     }
 
     /**

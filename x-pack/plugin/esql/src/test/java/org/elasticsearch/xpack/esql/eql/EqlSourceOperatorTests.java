@@ -10,13 +10,16 @@ package org.elasticsearch.xpack.esql.eql;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.document.DocumentField;
+import org.elasticsearch.common.io.stream.NotSerializableExceptionWrapper;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
@@ -26,37 +29,61 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.test.AnyOperatorTestCase;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.transport.NoSeedNodeLeftException;
+import org.elasticsearch.transport.NoSuchRemoteClusterException;
+import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.xpack.eql.EqlClientException;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Hits;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
+import org.elasticsearch.xpack.ql.InvalidArgumentException;
+import org.elasticsearch.xpack.ql.ParsingException;
+import org.elasticsearch.xpack.ql.common.Failure;
+import org.elasticsearch.xpack.ql.expression.UnresolvedAttribute;
 import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.regex.MatchResult;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Unit tests for {@link EqlSourceOperator}: the coordinator-local source operator that issues a single async
@@ -72,6 +99,8 @@ import static org.hamcrest.Matchers.nullValue;
  */
 public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
+    private static final String LOCAL = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+    private static final Pattern KIBANA_MARKER = Pattern.compile("line \\d+:\\d+:");
     private static final List<Attribute> SEQUENCE_SYNTHETICS = List.of(
         new ReferenceAttribute(Source.EMPTY, "_sequence", LONG),
         new ReferenceAttribute(Source.EMPTY, "_sequence_stage", INTEGER),
@@ -95,10 +124,12 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         return new EqlSourceOperator.Factory(
             new CapturingEqlClient(threadPool),
             eqlRequest(1000),
+            Set.of(LOCAL),
             EqlRelation.Mode.EVENT,
             List.of(fieldAttribute("process.name", KEYWORD)),
             Source.EMPTY,
-            false
+            false,
+            executionInfo(LOCAL)
         );
     }
 
@@ -153,10 +184,12 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         EqlSourceOperator.Factory factory = new EqlSourceOperator.Factory(
             client,
             eqlRequest(1000),
+            Set.of(LOCAL),
             EqlRelation.Mode.EVENT,
             List.of(fieldAttribute("process.name", KEYWORD)),
             Source.EMPTY,
-            false
+            false,
+            executionInfo(LOCAL)
         );
         DriverContext driverContext = driverContext();
         try (SourceOperator operator = factory.get(driverContext)) {
@@ -177,7 +210,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             )
         );
 
-        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.EVENT, schema, false);
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.EVENT, schema);
         Page page = null;
         try {
             // Before the response, the operator blocks and yields nothing.
@@ -225,7 +258,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         Event missing = new Event("", "", null, null, true);
         EqlSearchResponse response = sequenceResponse(List.of(new Sequence(List.of("host-a"), List.of(present, missing))));
 
-        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.SEQUENCE, schema, false);
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.SEQUENCE, schema);
         Page page = null;
         try {
             assertBlocked(operator); // first poll issues the request and captures the listener
@@ -266,8 +299,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         Page page = null;
         try {
@@ -308,8 +340,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         try {
             assertBlocked(operator); // issue the request, capture the listener
@@ -341,8 +372,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         try {
             assertBlocked(operator);
@@ -370,8 +400,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         Page page = null;
         try {
@@ -405,8 +434,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         try {
             assertBlocked(operator);
@@ -434,21 +462,176 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         try {
             assertBlocked(operator);
-            client.capturedListener.onFailure(new ElasticsearchException("eql boom"));
+            ElasticsearchException failure = new ElasticsearchException("eql boom");
+            client.capturedListener.onFailure(failure);
 
             assertNotBlocked(operator);
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
-            assertThat(e.getMessage(), containsString("eql boom"));
+            assertThat(e, sameInstance(failure));
         } finally {
             operator.close();
         }
         // No page was ever built on the failure path, so nothing to release.
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testEqlFailureIsLocatedInTheEsqlQueryAndItsPositionsInTheEqlQuery() {
+        assertLocatedFailure(
+            new Source(2, 4, "eqlq"),
+            new org.elasticsearch.xpack.eql.analysis.VerificationException(
+                List.of(eqlProblem(1, 14, "Unknown column [a]"), eqlProblem(3, 0, "Unknown column [b]"), eqlProblem(-1, -2, "no position"))
+            ),
+            """
+                line 2:5: EQL query failed with 3 problems:
+                    line 1:15 of the EQL query: Unknown column [a]
+                    line 3:1 of the EQL query: Unknown column [b]
+                    no position"""
+        );
+    }
+
+    public void testEqlParserFailureAtRunTimeIsLocatedInTheEqlQuery() {
+        assertLocatedFailure(
+            new Source(1, 0, "eqlq"),
+            new org.elasticsearch.xpack.eql.parser.ParsingException("mismatched input", null, 1, 14),
+            "line 1:1: EQL query failed: line 1:15 of the EQL query: mismatched input"
+        );
+    }
+
+    public void testPositionsInAnEqlMessageAreRelabelled() {
+        assertLocatedFailure(
+            new Source(1, 0, "eqlq"),
+            new EqlClientException("Found 2 problems\nline 1:15: Unknown column [a]\nline 1:30: Unknown column [b]"),
+            """
+                line 1:1: EQL query failed with 2 problems:
+                    line 1:15 of the EQL query: Unknown column [a]
+                    line 1:30 of the EQL query: Unknown column [b]"""
+        );
+    }
+
+    public void testEqlFailureWithoutProblemsKeepsItsMessage() {
+        assertLocatedFailure(
+            new Source(1, 0, "eqlq"),
+            new EqlClientException("unsupported option [{}]", "x"),
+            "line 1:1: EQL query failed: unsupported option [x]"
+        );
+    }
+
+    public void testEqlEngineParsingFailureIsLocatedInTheEqlQuery() {
+        assertLocatedFailure(
+            new Source(1, 0, "eqlq"),
+            new ParsingException("error building [between]: expects three or four arguments", null, 1, 14),
+            "line 1:1: EQL query failed: line 1:15 of the EQL query: error building [between]: expects three or four arguments"
+        );
+    }
+
+    public void testEqlFailureWrappedInATransportExceptionIsLocated() {
+        EqlClientException eqlFailure = new EqlClientException("unsupported option [x]");
+        assertLocatedFailure(
+            new Source(1, 0, "eqlq"),
+            new RemoteTransportException("remote failure", eqlFailure),
+            eqlFailure,
+            "line 1:1: EQL query failed: unsupported option [x]"
+        );
+    }
+
+    public void testRemoteFailureThatIsNotAClientErrorIsPassedThrough() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        SourceOperator operator = operator(
+            client,
+            driverContext,
+            eqlRequest(1000),
+            EqlRelation.Mode.EVENT,
+            List.of(fieldAttribute("process.name", KEYWORD))
+        );
+        try {
+            assertBlocked(operator);
+            Exception remoteFailure = fromRemote(new ElasticsearchException("line 1:15: remote node failed"));
+            client.capturedListener.onFailure(remoteFailure);
+            assertThat(expectThrows(RuntimeException.class, operator::getOutput), sameInstance(remoteFailure));
+        } finally {
+            operator.close();
+        }
+    }
+
+    public void testEveryLocatedFailureKeepsTheEsqlPositionAsTheOnlyMarker() {
+        List<Exception> failures = List.of(
+            new org.elasticsearch.xpack.eql.analysis.VerificationException(
+                List.of(eqlProblem(1, 14, "Unknown column [a]"), eqlProblem(2, 0, "Unknown column [b]"))
+            ),
+            new org.elasticsearch.xpack.eql.parser.ParsingException("mismatched input", null, 1, 14),
+            new ParsingException("error building [between]", null, 1, 14),
+            new EqlClientException("line 1:15: Unknown column [a]"),
+            new EqlClientException("Unknown column [a] near line 2:3: x"),
+            new org.elasticsearch.xpack.eql.analysis.VerificationException(List.of(eqlProblem(1, 14, "see line 2:3: x"))),
+            new InvalidArgumentException("Invalid sequence - escape character is not followed by special wildcard char")
+        );
+        for (Exception failure : failures) {
+            String message = locate(randomFrom(new Source(1, 0, "eqlq"), new Source(3, 6, "eqlq")), failure).getMessage();
+            List<Integer> markers = KIBANA_MARKER.matcher(message).results().map(MatchResult::start).toList();
+            assertThat(message, markers, equalTo(List.of(0)));
+        }
+    }
+
+    public void testAMultiLineProblemStaysOneProblemAndAMissingPositionIsDropped() {
+        String eqlText = "Found 2 problems\nline 1:15: first argument of [length(\n 1)] must be [string]\nline -1:-1: no position";
+        String expected = "line 1:1: EQL query failed with 2 problems:\n"
+            + "    line 1:15 of the EQL query: first argument of [length(\n"
+            + "     1)] must be [string]\n"
+            + "    no position";
+        assertLocatedFailure(new Source(1, 0, "eqlq"), new EqlClientException(eqlText), expected);
+    }
+
+    private static Exception fromRemote(Exception eqlFailure) {
+        return new RemoteTransportException("remote failure", new NotSerializableExceptionWrapper(eqlFailure));
+    }
+
+    private void assertLocatedFailure(Source source, Exception eqlFailure, String expectedMessage) {
+        assertLocatedFailure(source, eqlFailure, eqlFailure, expectedMessage);
+    }
+
+    private void assertLocatedFailure(Source source, Exception delivered, Throwable eqlFailure, String expectedMessage) {
+        VerificationException e = locate(source, delivered);
+        assertThat(e.getMessage(), equalTo(expectedMessage));
+        assertThat(e.getSuppressed(), arrayContaining(sameInstance(eqlFailure)));
+    }
+
+    private VerificationException locate(Source source, Exception delivered) {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        SourceOperator operator = new EqlSourceOperator.Factory(
+            client,
+            eqlRequest(1000),
+            Set.of(LOCAL),
+            EqlRelation.Mode.EVENT,
+            List.of(fieldAttribute("process.name", KEYWORD)),
+            source,
+            false,
+            executionInfo(LOCAL)
+        ).get(driverContext);
+        VerificationException e;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onFailure(delivered);
+            e = expectThrows(VerificationException.class, operator::getOutput);
+        } finally {
+            operator.close();
+        }
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertThat(e.getCause(), nullValue());
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        return e;
+    }
+
+    private static Failure eqlProblem(int line, int charPositionInLine, String message) {
+        return new Failure(
+            new UnresolvedAttribute(new org.elasticsearch.xpack.ql.tree.Source(line, charPositionInLine, "x"), "x"),
+            message
+        );
     }
 
     /**
@@ -463,7 +646,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         List<Attribute> schema = List.of(metadata("_score"));
         EqlSearchResponse response = eventResponse(List.of(fieldEvent("a")));
 
-        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.EVENT, schema, false);
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.EVENT, schema);
         try {
             assertBlocked(operator);
             client.capturedListener.onResponse(response);
@@ -493,8 +676,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         try {
             assertBlocked(operator);
@@ -523,8 +705,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             driverContext,
             eqlRequest(1000),
             EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            List.of(fieldAttribute("process.name", KEYWORD))
         );
         try {
             assertFalse(operator.isFinished());
@@ -536,112 +717,227 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
     }
 
-    /**
-     * With {@code warnOnTruncation} and a response that fills the request size cap, a truncation warning is emitted —
-     * and only from the {@code getOutput()} (driver-thread) path, never from the response callback. In production the
-     * callback runs on a transport thread whose thread-context headers are not collected, so the operator defers the
-     * warning to {@code getOutput()}; here we assert the callback emits no warning header and only {@code getOutput()}
-     * does.
-     */
-    public void testTruncationWarningEmittedFromGetOutputNotCallback() {
-        CapturingEqlClient client = new CapturingEqlClient(threadPool);
-        DriverContext driverContext = driverContext();
-        int size = 2;
-        Source source = new Source(1, 0, "eqlq");
-        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a"), fieldEvent("b"))); // fills the cap of 2
-
-        String expected = "Line "
-            + source.lineNumber()
-            + ":"
-            + source.columnNumber()
-            + " ["
-            + source.text()
-            + "]: EQL query returned the maximum number of results ["
-            + size
-            + "]; results may be incomplete. Raise the size option or the [esql.query.result_truncation_max_size] setting";
-
-        SourceOperator operator = operator(client, driverContext, eqlRequest(size), EqlRelation.Mode.EVENT, source, true);
-        Page page = null;
-        try {
-            assertBlocked(operator);
-            client.capturedListener.onResponse(response);
-            page = operator.getOutput();
-            assertThat(page.getPositionCount(), equalTo(2));
-        } finally {
-            if (page != null) {
-                page.releaseBlocks();
-            }
-            operator.close();
-            response.decRef();
-        }
-        // The warning is registered on the driver context during getOutput(), not the response callback.
-        assertThat(collectWarnings(driverContext), equalTo(List.of(expected)));
-        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    public void testLostShardIsListedOnItsCluster() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        ShardSearchFailure lost = shardFailure(new IllegalStateException("shard failure"), 0, "n1", null);
+        DriverContext driverContext = pullEventPage(executionInfo, eqlRequestOn("logs"), false, lost);
+        assertThat(collectWarnings(driverContext), empty());
+        assertTrue(executionInfo.isPartial());
+        EsqlExecutionInfo.Cluster local = executionInfo.getCluster(LOCAL);
+        assertThat(local.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+        assertThat(local.getFailures(), equalTo(List.of(lost)));
     }
 
-    /** A partial EQL response (a shard failed while the enclosing query allowed partial results) surfaces as a warning. */
-    public void testPartialResponseEmitsWarning() {
-        CapturingEqlClient client = new CapturingEqlClient(threadPool);
-        DriverContext driverContext = driverContext();
-        Source source = new Source(1, 0, "eqlq");
-        Hits hits = new Hits(List.of(fieldEvent("a")), null, new TotalHits(1, TotalHits.Relation.EQUAL_TO));
-        // isPartial=true: the delegate returned partial results because the enclosing ES|QL query allowed them.
-        EqlSearchResponse response = new EqlSearchResponse(hits, 1, false, null, false, true, new ShardSearchFailure[0]);
+    public void testTimedOutResponseIsPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        DriverContext driverContext = pullEventPage(executionInfo, eqlRequestOn("logs"), true);
+        assertThat(collectWarnings(driverContext), empty());
+        assertTrue(executionInfo.isPartial());
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
+    }
 
-        SourceOperator operator = operator(
-            client,
-            driverContext,
-            eqlRequest(1000),
-            EqlRelation.Mode.EVENT,
-            source,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+    public void testCompleteResponseIsNotPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        DriverContext driverContext = pullEventPage(executionInfo, eqlRequestOn("logs"), false);
+        assertThat(collectWarnings(driverContext), empty());
+        assertFalse(executionInfo.isPartial());
+        assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
+    }
+
+    public void testLostShardsAreListedOnceUpToALimit() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        ShardSearchFailure listedBefore = shardFailure(new IllegalStateException("earlier branch"), 0, "n1", null);
+        executionInfo.swapCluster(
+            LOCAL,
+            (alias, cluster) -> new EsqlExecutionInfo.Cluster.Builder(cluster).setStatus(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL)
+                .addFailures(List.of(listedBefore))
+                .build()
         );
-        Page page = null;
-        try {
-            assertBlocked(operator);
-            client.capturedListener.onResponse(response);
-            page = operator.getOutput();
-            assertThat(page.getPositionCount(), equalTo(1));
-        } finally {
-            if (page != null) {
-                page.releaseBlocks();
-            }
-            operator.close();
-            response.decRef();
+        IllegalStateException noShard = new IllegalStateException("no shard");
+        List<ShardSearchFailure> failures = new ArrayList<>();
+        failures.add(shardFailure(new IllegalStateException("again"), 0, "n2", null));
+        failures.add(shardFailure(new IllegalStateException("first"), 1, "n1", null));
+        failures.add(shardFailure(new IllegalStateException("other copy"), 1, "n2", null));
+        failures.add(new ShardSearchFailure(noShard));
+        failures.add(new ShardSearchFailure(noShard));
+        for (int shard = 2; shard < 6; shard++) {
+            failures.add(shardFailure(new IllegalStateException("shard " + shard), shard, "n1", null));
         }
-        // The warning is registered on the driver context during getOutput(), not the response callback.
+        pullEventPage(executionInfo, eqlRequestOn("logs"), false, failures.toArray(ShardSearchFailure[]::new));
+        EsqlExecutionInfo.Cluster local = executionInfo.getCluster(LOCAL);
+        assertThat(local.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
         assertThat(
-            collectWarnings(driverContext),
-            equalTo(
-                List.of(
-                    "Line "
-                        + source.lineNumber()
-                        + ":"
-                        + source.columnNumber()
-                        + " ["
-                        + source.text()
-                        + "]: EQL query returned partial results (one or more shards failed or timed out); some events may be missing"
-                )
-            )
+            local.getFailures(),
+            equalTo(List.of(listedBefore, failures.get(1), failures.get(3), failures.get(5), failures.get(6), failures.get(7)))
         );
-        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
     }
 
-    /** No warning when the result count is below the size cap, even with {@code warnOnTruncation} on. */
-    public void testNoTruncationWarningBelowCap() {
+    public void testLostShardsAreListedOnTheClusterTheyBelongTo() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        ShardSearchFailure remote = shardFailure(new IllegalStateException("remote"), 0, "n1", "remote1");
+        ShardSearchFailure local = shardFailure(new IllegalStateException("local"), 0, "n1", null);
+        pullEventPage(executionInfo, eqlRequestOn("logs", "remote1:logs"), false, remote, local);
+        assertThat(executionInfo.getCluster("remote1").getFailures(), equalTo(List.of(remote)));
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), equalTo(List.of(local)));
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+        assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+    }
+
+    public void testLostShardsOfASingleRemoteClusterSearchAreListedOnThatCluster() {
+        for (String[] indices : List.of(new String[] { "remote1:logs", "remote1:other" }, new String[] { "remote*:logs" })) {
+            EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+            ShardSearchFailure lost = shardFailure(new IllegalStateException("lost"), 0, "n1", null);
+            pullEventPage(executionInfo, eqlRequestOn(indices), false, lost);
+            assertThat(String.join(",", indices), executionInfo.getCluster("remote1").getFailures(), equalTo(List.of(lost)));
+            assertThat(String.join(",", indices), executionInfo.getCluster(LOCAL).getFailures(), empty());
+        }
+    }
+
+    public void testLostShardInASubplanLeavesARemoteClusterStatusToTheMainPlan() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        executionInfo.startSubPlans(true);
+        ShardSearchFailure remote = shardFailure(new IllegalStateException("remote"), 0, "n1", "remote1");
+        ShardSearchFailure local = shardFailure(new IllegalStateException("local"), 0, "n1", null);
+        pullEventPage(executionInfo, eqlRequestOn("logs", "remote1:logs"), false, remote, local);
+        assertTrue(executionInfo.isPartial());
+        assertThat(executionInfo.getCluster("remote1").getFailures(), equalTo(List.of(remote)));
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), equalTo(List.of(local)));
+        assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+    }
+
+    public void testLostShardOfAnUnlistedClusterOnlyMarksTheResultPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        pullEventPage(executionInfo, eqlRequestOn("logs"), false, shardFailure(new IllegalStateException("x"), 0, "n1", "remote9"));
+        assertTrue(executionInfo.isPartial());
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
+        assertThat(executionInfo.getCluster("remote9"), nullValue());
+    }
+
+    public void testNothingIsSearchedWithoutARequest() {
         CapturingEqlClient client = new CapturingEqlClient(threadPool);
         DriverContext driverContext = driverContext();
-        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a"))); // one result, cap is 5
+        SourceOperator operator = operator(client, driverContext, null, EqlRelation.Mode.EVENT, keywordSchema(), executionInfo(LOCAL));
+        try {
+            assertNotBlocked(operator);
+            assertThat(operator.getOutput(), nullValue());
+            assertTrue(operator.isFinished());
+            assertThat(client.executions, equalTo(0));
+        } finally {
+            operator.close();
+        }
+    }
 
+    public void testClustersTheSearchSkippedAreMarkedSkipped() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1", "remote2");
+        ShardSearchFailure unavailable = new ShardSearchFailure(new NoSuchRemoteClusterException("remote1"));
+        Map<String, List<ShardSearchFailure>> skipped = Map.of(
+            "remote1",
+            List.of(unavailable),
+            LOCAL,
+            List.of(new ShardSearchFailure(new IllegalStateException("local"))),
+            "remote9",
+            List.of(new ShardSearchFailure(new IllegalStateException("remote9")))
+        );
+        pullEventPage(executionInfo, eqlRequestOn("logs", "remote*:logs"), false, skipped);
+        assertTrue(executionInfo.isPartial());
+        EsqlExecutionInfo.Cluster remote1 = executionInfo.getCluster("remote1");
+        assertThat(remote1.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+        assertThat(remote1.getFailures(), equalTo(List.of(unavailable)));
+        assertThat(remote1.getTotalShards(), equalTo(0));
+        assertThat(executionInfo.getCluster("remote2").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+        assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
+        assertThat(executionInfo.getCluster("remote9"), nullValue());
+    }
+
+    public void testASubplanDoesNotPromoteARemoteThatReturnedEvents() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        executionInfo.startSubPlans(false);
+        pullResponse(executionInfo, eventResponse(List.of(envelopeEvent("remote1:logs", "1", null, Map.of("process.name", List.of("a"))))));
+        assertFalse(executionInfo.clusterReturnedEvents("remote1"));
+
+        ShardSearchFailure lost = new ShardSearchFailure(new NoSuchRemoteClusterException("remote1"));
+        EqlSearchResponse skipped = eventResponse(List.of(fieldEvent("local")));
+        skipped.setSkippedClusters(Map.of("remote1", List.of(lost)));
+        pullResponse(executionInfo, skipped);
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+        executionInfo.finishSubPlans();
+    }
+
+    public void testReturnedEventsDoNotCarryIntoTheNextPhase() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        executionInfo.noteClusterReturnedEvents("remote1");
+        executionInfo.clearClustersReturningEvents();
+        assertFalse(executionInfo.clusterReturnedEvents("remote1"));
+    }
+
+    public void testSuccessfulBranchPromotesAClusterAnEarlierBranchSkipped() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        ShardSearchFailure lost = new ShardSearchFailure(new NoSuchRemoteClusterException("remote1"));
+        EqlSearchResponse skipped = eventResponse(List.of(fieldEvent("local")));
+        skipped.setSkippedClusters(Map.of("remote1", List.of(lost)));
+        pullResponse(executionInfo, skipped);
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+
+        pullResponse(executionInfo, eventResponse(List.of(envelopeEvent("remote1:logs", "1", null, Map.of("process.name", List.of("a"))))));
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+        assertThat(executionInfo.getCluster("remote1").getFailures(), equalTo(List.of(lost)));
+    }
+
+    public void testEventsFromAnEarlierBranchKeepALaterSkipPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        pullResponse(executionInfo, eventResponse(List.of(envelopeEvent("remote1:logs", "1", null, Map.of("process.name", List.of("a"))))));
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+
+        ShardSearchFailure lost = new ShardSearchFailure(new NoSuchRemoteClusterException("remote1"));
+        EqlSearchResponse skipped = eventResponse(List.of(fieldEvent("local")));
+        skipped.setSkippedClusters(Map.of("remote1", List.of(lost)));
+        pullResponse(executionInfo, skipped);
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+        assertThat(executionInfo.getCluster("remote1").getFailures(), equalTo(List.of(lost)));
+    }
+
+    public void testUnavailableRemoteAfterAnotherBranchReturnedEventsIsPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(alias -> true, LOCAL, "remote1");
+        pullResponse(executionInfo, eventResponse(List.of(envelopeEvent("remote1:logs", "1", null, Map.of("process.name", List.of("a"))))));
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
         SourceOperator operator = operator(
             client,
             driverContext,
-            eqlRequest(5),
+            eqlRequestOn("remote1:logs"),
             EqlRelation.Mode.EVENT,
-            new Source(1, 0, "eqlq"),
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            true
+            keywordSchema(),
+            executionInfo
+        );
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onFailure(new NoSuchRemoteClusterException("remote1"));
+            assertThat(operator.getOutput(), nullValue());
+            assertTrue(operator.isFinished());
+        } finally {
+            operator.close();
+        }
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+    }
+
+    public void testClusterSkippedAfterItReturnedEventsIsPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        Event remoteEvent = envelopeEvent("remote1:logs", "1", null, Map.of("process.name", List.of("a")));
+        EqlSearchResponse response = eventResponse(List.of(remoteEvent));
+        ShardSearchFailure lost = new ShardSearchFailure(new NoSuchRemoteClusterException("remote1"));
+        response.setSkippedClusters(Map.of("remote1", List.of(lost)));
+        SourceOperator operator = operator(
+            client,
+            driverContext,
+            eqlRequestOn("logs", "remote1:logs"),
+            EqlRelation.Mode.EVENT,
+            keywordSchema(),
+            executionInfo
         );
         Page page = null;
         try {
@@ -655,38 +951,209 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             operator.close();
             response.decRef();
         }
-        assertThat("below the cap must not warn", collectWarnings(driverContext), equalTo(List.of()));
-        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+        assertThat(executionInfo.getCluster("remote1").getFailures(), equalTo(List.of(lost)));
     }
 
-    /** With {@code warnOnTruncation} off, a full response does not warn (the size did not come from the cap). */
-    public void testNoTruncationWarningWhenFlagDisabled() {
+    public void testFailuresOfASkippedClusterAreListedUpToALimit() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "remote1");
+        List<ShardSearchFailure> failures = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            failures.add(new ShardSearchFailure(new IllegalStateException("failure " + i)));
+        }
+        pullEventPage(executionInfo, eqlRequestOn("logs", "remote1:logs"), false, Map.of("remote1", failures));
+        assertThat(executionInfo.getCluster("remote1").getFailures(), equalTo(failures.subList(0, 5)));
+    }
+
+    public void testClusterSkippedOutsideTheExecutionInfoOnlyMarksTheResultPartial() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        ShardSearchFailure lost = new ShardSearchFailure(new NoSuchRemoteClusterException("remote9"));
+        pullEventPage(executionInfo, eqlRequestOn("logs"), false, Map.of("remote9", List.of(lost)));
+        assertTrue(executionInfo.isPartial());
+        assertThat(executionInfo.getCluster("remote9"), nullValue());
+        assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+    }
+
+    public void testUnavailableRemoteClustersAreSkippedWhenSkipUnavailableAllowsIt() {
+        NoSuchRemoteClusterException noSuchCluster = new NoSuchRemoteClusterException("remote1");
+        List<Exception> unavailable = List.of(
+            noSuchCluster,
+            new RemoteTransportException("remote", noSuchCluster),
+            new ConnectTransportException(DiscoveryNodeUtils.create("n1"), "unreachable"),
+            new NoSeedNodeLeftException("no seed node left"),
+            new IllegalStateException("Unable to open any connections to remote cluster [remote1]")
+        );
+        for (Exception failure : unavailable) {
+            EsqlExecutionInfo executionInfo = executionInfo(
+                alias -> alias.equals("remote3") == false,
+                LOCAL,
+                "remote1",
+                "remote2",
+                "remote3"
+            );
+            CapturingEqlClient client = new CapturingEqlClient(threadPool);
+            DriverContext driverContext = driverContext();
+            SourceOperator operator = operator(
+                client,
+                driverContext,
+                eqlRequestOn("remote*:logs", "-remote3:*"),
+                EqlRelation.Mode.EVENT,
+                keywordSchema(),
+                executionInfo
+            );
+            try {
+                assertBlocked(operator);
+                client.capturedListener.onFailure(failure);
+                assertNotBlocked(operator);
+                assertThat(operator.getOutput(), nullValue());
+                assertTrue(operator.isFinished());
+            } finally {
+                operator.close();
+            }
+            assertTrue(executionInfo.isPartial());
+            for (String remote : List.of("remote1", "remote2")) {
+                EsqlExecutionInfo.Cluster cluster = executionInfo.getCluster(remote);
+                assertThat(cluster.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+                assertThat(cluster.getFailures(), hasSize(1));
+                assertThat(cluster.getFailures().get(0).getCause(), sameInstance(ExceptionsHelper.unwrapCause(failure)));
+            }
+            assertThat(executionInfo.getCluster("remote3").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+            assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+        }
+    }
+
+    public void testLocalClusterSkippedWhilePlanningDoesNotStopTheSkip() {
+        EsqlExecutionInfo executionInfo = executionInfo(alias -> true, LOCAL, "remote1");
+        executionInfo.swapCluster(
+            LOCAL,
+            (alias, info) -> new EsqlExecutionInfo.Cluster.Builder(info).setStatus(EsqlExecutionInfo.Cluster.Status.SKIPPED).build()
+        );
         CapturingEqlClient client = new CapturingEqlClient(threadPool);
         DriverContext driverContext = driverContext();
-        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a"), fieldEvent("b"))); // fills the cap of 2
-
         SourceOperator operator = operator(
             client,
             driverContext,
-            eqlRequest(2),
+            eqlRequestOn("red-local*", "remote1:logs"),
             EqlRelation.Mode.EVENT,
-            new Source(1, 0, "eqlq"),
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            false
+            keywordSchema(),
+            executionInfo
         );
-        Page page = null;
         try {
             assertBlocked(operator);
-            client.capturedListener.onResponse(response);
-            page = operator.getOutput();
+            client.capturedListener.onFailure(new NoSuchRemoteClusterException("remote1"));
+            assertThat(operator.getOutput(), nullValue());
+            assertTrue(operator.isFinished());
         } finally {
-            if (page != null) {
-                page.releaseBlocks();
+            operator.close();
+        }
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+        assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
+    }
+
+    public void testSearchFailureIsRaisedWhenCheckingTheClustersFails() {
+        NoSuchRemoteClusterException removed = new NoSuchRemoteClusterException("remote1");
+        EsqlExecutionInfo executionInfo = executionInfo(alias -> { throw removed; }, LOCAL, "remote1");
+        NoSuchRemoteClusterException unavailable = new NoSuchRemoteClusterException("remote1");
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        SourceOperator operator = operator(
+            client,
+            driverContext,
+            eqlRequestOn("remote1:logs"),
+            EqlRelation.Mode.EVENT,
+            keywordSchema(),
+            executionInfo
+        );
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onFailure(unavailable);
+            assertNotBlocked(operator);
+            RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
+            assertThat(e, sameInstance(unavailable));
+            assertThat(e.getSuppressed(), arrayContaining((Throwable) removed));
+        } finally {
+            operator.close();
+        }
+        assertThat(executionInfo.getCluster("remote1").getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+    }
+
+    public void testSearchFailureIsRaisedWhenTheClustersCannotBeSkipped() {
+        record Case(Predicate<String> skippable, Exception failure, String... indices) {}
+        List<Case> cases = List.of(
+            new Case(alias -> false, new NoSuchRemoteClusterException("remote1"), "remote1:logs"),
+            new Case(alias -> alias.equals("remote1"), new NoSuchRemoteClusterException("remote2"), "remote1:logs", "remote2:logs"),
+            new Case(alias -> true, new NoSuchRemoteClusterException("remote1"), "logs", "remote1:logs"),
+            new Case(alias -> true, new ElasticsearchException("not about the cluster"), "remote1:logs"),
+            new Case(
+                alias -> true,
+                new ElasticsearchException("lost a shard", new NoSuchRemoteClusterException("remote1")),
+                "remote1:logs"
+            ),
+            new Case(alias -> true, new NoSuchRemoteClusterException("remote9"), "remote9:logs")
+        );
+        for (Case c : cases) {
+            EsqlExecutionInfo executionInfo = executionInfo(c.skippable(), LOCAL, "remote1", "remote2");
+            CapturingEqlClient client = new CapturingEqlClient(threadPool);
+            DriverContext driverContext = driverContext();
+            SourceOperator operator = operator(
+                client,
+                driverContext,
+                eqlRequestOn(c.indices()),
+                EqlRelation.Mode.EVENT,
+                keywordSchema(),
+                executionInfo
+            );
+            try {
+                assertBlocked(operator);
+                client.capturedListener.onFailure(c.failure());
+                RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
+                assertThat(String.join(",", c.indices()), e.getMessage(), equalTo(c.failure().getMessage()));
+            } finally {
+                operator.close();
             }
+            for (String cluster : List.of(LOCAL, "remote1", "remote2")) {
+                assertThat(executionInfo.getCluster(cluster).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
+            }
+        }
+    }
+
+    public void testDefaultSizeWarningIsRegisteredWhenTheSearchIsIssued() {
+        assertDefaultSizeWarning(
+            new Source(1, 0, "eqlq"),
+            "Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more."
+        );
+    }
+
+    public void testDefaultSizeWarningNamesTheViewWithoutEchoingItsDefinition() {
+        assertDefaultSizeWarning(
+            new Source(1, 0, "EQL logs \"process where secret_field == \\\"secret\\\"\"").withViewName("eql_view"),
+            "Line 1:1 (in view [eql_view]): EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more."
+        );
+    }
+
+    private void assertDefaultSizeWarning(Source source, String expectedWarning) {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a")));
+        SourceOperator operator = new EqlSourceOperator.Factory(
+            client,
+            eqlRequest(10),
+            Set.of(LOCAL),
+            EqlRelation.Mode.EVENT,
+            List.of(fieldAttribute("process.name", KEYWORD)),
+            source,
+            true,
+            executionInfo(LOCAL)
+        ).get(driverContext);
+        try {
+            assertBlocked(operator);
+            assertThat(collectWarnings(driverContext), equalTo(List.of(expectedWarning)));
+            operator.close();
+            client.capturedListener.onResponse(response);
+        } finally {
             operator.close();
             response.decRef();
         }
-        assertThat("flag off must not warn", collectWarnings(driverContext), equalTo(List.of()));
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
     }
 
@@ -720,10 +1187,9 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         DriverContext driverContext,
         EqlSearchRequest request,
         EqlRelation.Mode mode,
-        List<Attribute> schema,
-        boolean warnOnTruncation
+        List<Attribute> schema
     ) {
-        return operator(client, driverContext, request, mode, Source.EMPTY, schema, warnOnTruncation);
+        return operator(client, driverContext, request, mode, schema, executionInfo(LOCAL));
     }
 
     private SourceOperator operator(
@@ -731,22 +1197,99 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         DriverContext driverContext,
         EqlSearchRequest request,
         EqlRelation.Mode mode,
-        Source source,
-        boolean warnOnTruncation
+        List<Attribute> schema,
+        EsqlExecutionInfo executionInfo
     ) {
-        return operator(client, driverContext, request, mode, source, List.of(fieldAttribute("process.name", KEYWORD)), warnOnTruncation);
+        Set<String> searched = request == null
+            ? Set.of()
+            : EqlRequests.searchedClusters(request.indices(), executionInfo.clusterAliases(), false);
+        return new EqlSourceOperator.Factory(client, request, searched, mode, schema, Source.EMPTY, false, executionInfo).get(
+            driverContext
+        );
     }
 
-    private SourceOperator operator(
-        CapturingEqlClient client,
-        DriverContext driverContext,
+    private static List<Attribute> keywordSchema() {
+        return List.of(fieldAttribute("process.name", KEYWORD));
+    }
+
+    private static EsqlExecutionInfo executionInfo(String... clusters) {
+        return executionInfo(alias -> false, clusters);
+    }
+
+    private static EsqlExecutionInfo executionInfo(Predicate<String> skipUnavailable, String... clusters) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(skipUnavailable, EsqlExecutionInfo.IncludeExecutionMetadata.CCS_ONLY);
+        for (String cluster : clusters) {
+            executionInfo.initCluster(cluster, EsqlExecutionInfo.LOCAL_CLUSTER_NAME_REPRESENTATION, "logs");
+        }
+        return executionInfo;
+    }
+
+    private static ShardSearchFailure shardFailure(Exception cause, int shard, String node, String clusterAlias) {
+        return new ShardSearchFailure(cause, new SearchShardTarget(node, new ShardId("logs", "_na_", shard), clusterAlias));
+    }
+
+    private void pullResponse(EsqlExecutionInfo executionInfo, EqlSearchResponse response) {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        SourceOperator operator = operator(
+            client,
+            driverContext,
+            eqlRequestOn("logs", "remote1:logs"),
+            EqlRelation.Mode.EVENT,
+            keywordSchema(),
+            executionInfo
+        );
+        Page page = null;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+            page = operator.getOutput();
+        } finally {
+            if (page != null) {
+                page.releaseBlocks();
+            }
+            operator.close();
+            response.decRef();
+        }
+    }
+
+    private DriverContext pullEventPage(
+        EsqlExecutionInfo executionInfo,
         EqlSearchRequest request,
-        EqlRelation.Mode mode,
-        Source source,
-        List<Attribute> schema,
-        boolean warnOnTruncation
+        boolean timedOut,
+        ShardSearchFailure... failures
     ) {
-        return new EqlSourceOperator.Factory(client, request, mode, schema, source, warnOnTruncation).get(driverContext);
+        return pullEventPage(executionInfo, request, timedOut, Map.of(), failures);
+    }
+
+    private DriverContext pullEventPage(
+        EsqlExecutionInfo executionInfo,
+        EqlSearchRequest request,
+        boolean timedOut,
+        Map<String, List<ShardSearchFailure>> skippedClusters,
+        ShardSearchFailure... failures
+    ) {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        Hits hits = new Hits(List.of(fieldEvent("a")), null, new TotalHits(1, TotalHits.Relation.EQUAL_TO));
+        EqlSearchResponse response = new EqlSearchResponse(hits, 1, timedOut, List.of(failures));
+        response.setSkippedClusters(skippedClusters);
+        SourceOperator operator = operator(client, driverContext, request, EqlRelation.Mode.EVENT, keywordSchema(), executionInfo);
+        Page page = null;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+            page = operator.getOutput();
+            assertThat(page.getPositionCount(), equalTo(1));
+        } finally {
+            if (page != null) {
+                page.releaseBlocks();
+            }
+            operator.close();
+            response.decRef();
+        }
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        return driverContext;
     }
 
     private static void assertBlocked(SourceOperator operator) {
@@ -759,6 +1302,10 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
     private static EqlSearchRequest eqlRequest(int size) {
         return new EqlSearchRequest().indices("logs").query("any where true").size(size);
+    }
+
+    private static EqlSearchRequest eqlRequestOn(String... indices) {
+        return new EqlSearchRequest().indices(indices).query("any where true").size(1000);
     }
 
     private static MetadataAttribute metadata(String name) {
@@ -781,12 +1328,12 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
     private static EqlSearchResponse eventResponse(List<Event> events) {
         Hits hits = new Hits(events, null, new TotalHits(events.size(), TotalHits.Relation.EQUAL_TO));
-        return new EqlSearchResponse(hits, 1, false, new ShardSearchFailure[0]);
+        return new EqlSearchResponse(hits, 1, false, List.of());
     }
 
     private static EqlSearchResponse sequenceResponse(List<Sequence> sequences) {
         Hits hits = new Hits(null, sequences, new TotalHits(sequences.size(), TotalHits.Relation.EQUAL_TO));
-        return new EqlSearchResponse(hits, 1, false, new ShardSearchFailure[0]);
+        return new EqlSearchResponse(hits, 1, false, List.of());
     }
 
     private static List<Attribute> concat(List<Attribute> head, Attribute tail) {

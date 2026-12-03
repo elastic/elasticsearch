@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
@@ -17,11 +19,12 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
@@ -29,6 +32,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -51,10 +55,10 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -930,40 +934,47 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * Plans against the layout of {@code metrics-prometheus@template}: {@code labels} and {@code metrics} are passthrough
-     * objects, so each sub-field is also exposed under its bare name, and {@code labels.__name__} is a dimension.
+     * Value transforms, arithmetic and {@code bool} comparisons decide at analysis, by the cluster's minimum version, whether
+     * they drop a stored {@code __name__}: with a node that predates the label container functions they keep it, as before.
+     * The translation agrees with the output they declare either way: the result reads the series' labels without the name,
+     * or the source's.
      */
-    private LogicalPlan planPrometheusLayout(String promql) {
-        EsField name = dimension("__name__");
-        EsField instance = dimension("instance");
-        EsField job = dimension("job");
-        EsField available = metric("node_memory_MemAvailable_bytes", DataType.DOUBLE);
-        EsField total = metric("node_memory_MemTotal_bytes", DataType.DOUBLE);
-        EsField cpu = metric("node_cpu_seconds_total", DataType.COUNTER_DOUBLE);
-        Map<String, EsField> labels = Map.of(name.getName(), name, instance.getName(), instance, job.getName(), job);
-        Map<String, EsField> metrics = Map.of(available.getName(), available, total.getName(), total, cpu.getName(), cpu);
-        Map<String, EsField> mapping = new HashMap<>(labels);
-        mapping.putAll(metrics);
-        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
-        mapping.put("labels", new EsField("labels", DataType.OBJECT, labels, false, EsField.TimeSeriesFieldType.NONE));
-        mapping.put("metrics", new EsField("metrics", DataType.OBJECT, metrics, false, EsField.TimeSeriesFieldType.NONE));
-        var index = new EsIndex(
-            "metrics-node.prometheus-default",
-            mapping,
-            Map.of("metrics-node.prometheus-default", new IndexProperties(IndexMode.TIME_SERIES, 0)),
-            Map.of(),
-            Map.of()
+    public void testStoredMetricNameDropFollowsTheMinimumVersion() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            boolean drops = PromqlCommand.enableTsMetaFunctions(version);
+            assertThat(leavesOutMetricName("abs(node_memory_MemTotal_bytes)", version), equalTo(drops));
+            assertThat(leavesOutMetricName("node_memory_MemTotal_bytes > bool 1", version), equalTo(drops));
+            assertThat(leavesOutMetricName("node_memory_MemTotal_bytes > 1", version), equalTo(false));
+            for (String promql : List.of("abs(node_memory_MemTotal_bytes)", "node_memory_MemTotal_bytes > 1")) {
+                assertThat(projectedFrom(promql, version, MetadataAttribute.TIMESERIES), equalTo(MetadataAttribute.TIMESERIES));
+            }
+            assertThat(
+                projectedFrom("sum by (__name__, job) (node_memory_MemTotal_bytes * 2)", version, "__name__"),
+                equalTo(drops ? "__name__" : "labels.__name__")
+            );
+        }
+    }
+
+    /** Whether the {@code _timeseries} the plan loads leaves the metric name out. */
+    private boolean leavesOutMetricName(String promql, TransportVersion version) {
+        var found = new boolean[1];
+        planPrometheusLayout(promql, version).forEachExpressionDown(
+            TimeSeriesMetadataAttribute.class,
+            attribute -> found[0] |= attribute.excludedFields().stream().anyMatch(field -> field.endsWith(LabelMatcher.NAME))
         );
-        var analyzed = tsAnalyzer().addIndex(index).query("PROMQL index=metrics-node.prometheus-default step=1m result=(" + promql + ")");
-        return logicalOptimizerWithLatestVersion.optimize(analyzed);
+        return found[0];
     }
 
-    private static EsField dimension(String name) {
-        return new KeywordEsField(name, Map.of(), true, 0, false, false, EsField.TimeSeriesFieldType.DIMENSION);
-    }
-
-    private static EsField metric(String name, DataType type) {
-        return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.METRIC);
+    /** The name of the attribute the command projects as its output column {@code column}. */
+    private String projectedFrom(String promql, TransportVersion version, String column) {
+        Project project = as(planPrometheusLayout(promql, version), Project.class);
+        for (NamedExpression projection : project.projections()) {
+            if (projection.name().equals(column)) {
+                return as(Alias.unwrap(projection), Attribute.class).name();
+            }
+        }
+        throw new AssertionError("no column [" + column + "] in " + project.projections());
     }
 
     private List<String> outputNames(String promql) {

@@ -120,6 +120,22 @@ public final class HeapEstimates {
         return bytes;
     }
 
+    /**
+     * A deep estimate of a value built of maps and strings at any depth: the per-entry charge of {@link #mapBytes} for
+     * each map entry, plus every key and value string. For a record nested deeper than the two levels {@link #mapBytes}
+     * weighs.
+     */
+    public static long deepBytes(@Nullable Object value) {
+        if (value instanceof Map<?, ?> map) {
+            long bytes = mapShapeBytes(map);
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                bytes += deepBytes(entry.getKey()) + deepBytes(entry.getValue());
+            }
+            return bytes;
+        }
+        return valuePayloadBytes(value);
+    }
+
     private static long valuePayloadBytes(@Nullable Object value) {
         if (value instanceof String s) {
             return stringBytes(s);

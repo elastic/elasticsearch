@@ -1476,8 +1476,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     private static boolean anyMatchVectorBinaryOperator(LogicalPlan plan) {
         return plan.anyMatch(p -> {
             if (p instanceof VectorBinaryOperator vbo) {
+                // A set operator matches its operands with or without modifiers.
                 VectorMatch match = vbo.match();
-                return match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE;
+                return p instanceof VectorBinarySet || match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE;
             }
             return false;
         });

@@ -3442,3 +3442,40 @@ result:double | cluster:keyword
 1914.0        | qa
 1266.0        | staging
 ;
+
+// A set operator joins or unions pipelines of its own, so arithmetic over one joins its operands on their labels,
+// also where both select the same metric.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+arithmetic_over_or_of_same_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster!="prod"} * (network.eth0.tx{cluster="qa"} or network.eth0.tx{cluster="staging", pod="one"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+256036.0      | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+250000.0      | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+824464.0      | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+119716.0      | "{""labels"":{""cluster"":""staging"",""pod"":""one"",""region"":""us""}}"
+;
+
+// At 00:10 pods one and two are above 500.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+arithmetic_over_and_of_same_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} and network.eth0.tx{cluster="qa"} > 500) + network.eth0.tx{cluster="qa"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1012.0        | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+1816.0        | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+;

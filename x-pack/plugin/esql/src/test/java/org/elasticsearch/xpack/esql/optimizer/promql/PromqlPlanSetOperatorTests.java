@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 
@@ -106,6 +107,27 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
             assertThat(promql, dedups, hasSize(1));
             assertThat(promql, Expressions.names(dedups.getFirst().groupings()), containsInAnyOrder("step", TranslationContext.SIGNATURE));
         }
+    }
+
+    /**
+     * A set operator matches or unions pipelines of its own, so an operator over one joins its operands on their labels,
+     * also where the other operand selects the same metric: the two share no aggregate.
+     */
+    public void testBinaryOperatorOverSetOperatorJoins() {
+        assumeTrue("and, unless and a nested or require the label container functions", containerFunctions());
+        for (String promql : List.of(
+            "(node_memory_MemTotal_bytes and node_memory_MemTotal_bytes{job=\"a\"}) + node_memory_MemTotal_bytes",
+            "node_memory_MemTotal_bytes - (node_memory_MemTotal_bytes unless node_memory_MemTotal_bytes{job=\"a\"})",
+            "node_memory_MemTotal_bytes * (node_memory_MemTotal_bytes{job=\"a\"} or node_memory_MemTotal_bytes{job=\"b\"})",
+            "(node_memory_MemTotal_bytes and node_memory_MemTotal_bytes{job=\"a\"}) > bool node_memory_MemTotal_bytes",
+            "max_over_time(node_memory_MemTotal_bytes[5m]) / abs(node_memory_MemTotal_bytes and node_memory_MemTotal_bytes{job=\"a\"})"
+        )) {
+            assertThat(promql, joinKinds(planPrometheusLayout(promql)), hasItem(HashJoin.Kind.PROMQL_ONE_TO_ONE));
+        }
+    }
+
+    private static List<HashJoin.Kind> joinKinds(LogicalPlan plan) {
+        return plan.collect(HashJoin.class).stream().map(HashJoin::kind).toList();
     }
 
     public void testSimpleUnionShape() {

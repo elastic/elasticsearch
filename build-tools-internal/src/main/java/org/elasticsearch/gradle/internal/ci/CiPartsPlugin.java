@@ -53,14 +53,36 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
  * Every other invocation (including {@code check} and reproducing a failure) runs whole test tasks as usual.
  *
  * <p>When part tasks are requested, test tasks that start clusters are also limited by {@link CiHeavyTestThrottle}.
+ *
+ * <p>The {@code bcUpgradeTest} suite ({@code bcUpgradeTestPartN}) works the same way, with {@code bcUpgradeTest} in place
+ * of {@code check} and an assignment of its own. Splitting it by class is safe because each upgrade test class starts and
+ * upgrades its own cluster. One build runs the part tasks of one suite.
  */
 public abstract class CiPartsPlugin implements Plugin<Project> {
 
     public static final String ASSIGNMENT_FILE = ".ci/test-parts/assignment.json";
     public static final String CHECK_PART_TASK_PREFIX = "checkPart";
+    public static final String BC_UPGRADE_ASSIGNMENT_FILE = ".ci/test-parts/bc-upgrade/assignment.json";
+    public static final String BC_UPGRADE_PART_TASK_PREFIX = "bcUpgradeTestPart";
     static final String REST_TESTS_SHARD_PROPERTY = "tests.rest.shard";
-    /** Matches a requested part task, e.g. {@code checkPart3} or {@code :server:checkPart3}; group 1 is the part. */
-    private static final Pattern PART_TASK = Pattern.compile("(?:^|:)" + CHECK_PART_TASK_PREFIX + "(\\d+)$");
+
+    /**
+     * A set of part tasks: {@code <taskPrefix>N} runs the share of {@code rootTask} that the assignment in
+     * {@code assignmentFile} gives part N, and, if {@code assembles}, the home part also runs {@code assemble} when
+     * {@link CiPartsExtension#getIncludeAssemble()} asks for it. Every project is in a suite of {@code everyProject}
+     * (every project has a {@code check}); otherwise only the projects its assignment places are (see
+     * {@link #inSuite}).
+     */
+    record Suite(String taskPrefix, String rootTask, String assignmentFile, boolean assembles, boolean everyProject) {
+        /** Matches a requested part task, e.g. {@code checkPart3} or {@code :server:checkPart3}; group 1 is the part. */
+        Pattern partTaskPattern() {
+            return Pattern.compile("(?:^|:)" + taskPrefix + "(\\d+)$");
+        }
+    }
+
+    static final Suite CHECK = new Suite(CHECK_PART_TASK_PREFIX, LifecycleBasePlugin.CHECK_TASK_NAME, ASSIGNMENT_FILE, true, true);
+    static final Suite BC_UPGRADE = new Suite(BC_UPGRADE_PART_TASK_PREFIX, "bcUpgradeTest", BC_UPGRADE_ASSIGNMENT_FILE, true, false);
+    static final List<Suite> SUITES = List.of(CHECK, BC_UPGRADE);
 
     @Inject
     protected abstract ProviderFactory getProviders();
@@ -81,46 +103,98 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         project.getPluginManager().apply(LifecycleBasePlugin.class);
         CiPartsExtension extension = project.getExtensions().create("ciParts", CiPartsExtension.class);
         extension.getIncludeAssemble().convention(getProviders().provider(() -> isReleaseBuild(project)));
-        CiPartAssignment assignment = assignmentService(project).get().assignment();
-        int home = assignment.homePart(project.getPath());
+        List<String> taskNames = project.getGradle().getStartParameter().getTaskNames();
+        Suite requestedSuite = null;
+        for (Suite suite : SUITES) {
+            CiPartAssignment assignment = assignmentService(project, suite).get().assignment();
+            registerPartTasks(project, suite, assignment, extension);
+            Set<Integer> requested = requestedParts(suite, taskNames);
+            if (requested.isEmpty() == false) {
+                if (requestedSuite != null) {
+                    throw new IllegalArgumentException(
+                        "CI part tasks of [" + requestedSuite.taskPrefix() + "] and [" + suite.taskPrefix() + "] cannot run in one build"
+                    );
+                }
+                requestedSuite = suite;
+                configureRequestedParts(project, suite, assignment, requested);
+            }
+        }
+        if (requestedSuite != null) {
+            throttleHeavyTests(project);
+        }
+    }
 
+    private static void registerPartTasks(Project project, Suite suite, CiPartAssignment assignment, CiPartsExtension extension) {
+        int home = assignment.homePart(project.getPath());
         List<String> splitTasks = splitTaskNames(project, assignment);
         for (int part = 1; part <= assignment.parts(); part++) {
             int thisPart = part;
-            project.getTasks().register(CHECK_PART_TASK_PREFIX + part, t -> {
+            project.getTasks().register(suite.taskPrefix() + part, t -> {
                 t.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
-                t.setDescription("Runs the share of 'check' that CI part " + thisPart + " of " + assignment.parts() + " holds.");
+                t.setDescription(
+                    "Runs the share of '" + suite.rootTask() + "' that CI part " + thisPart + " of " + assignment.parts() + " holds."
+                );
                 if (thisPart == home) {
-                    t.dependsOn(LifecycleBasePlugin.CHECK_TASK_NAME);
-                    t.dependsOn(
-                        (Callable<List<String>>) () -> extension.getIncludeAssemble().get()
-                            ? List.of(LifecycleBasePlugin.ASSEMBLE_TASK_NAME)
-                            : List.of()
-                    );
+                    // most projects have no bcUpgradeTest; their part tasks are empty (but for assemble below)
+                    t.dependsOn((Callable<List<String>>) () -> {
+                        if (project.getTasks().getNames().contains(suite.rootTask()) == false) {
+                            return List.of();
+                        }
+                        if (inSuite(suite, assignment, project.getPath()) == false) {
+                            warnUnplaced(project, suite, thisPart);
+                        }
+                        return List.of(suite.rootTask());
+                    });
+                    if (suite.assembles()) {
+                        t.dependsOn(
+                            (Callable<List<String>>) () -> extension.getIncludeAssemble().get()
+                                ? List.of(LifecycleBasePlugin.ASSEMBLE_TASK_NAME)
+                                : List.of()
+                        );
+                    }
                 }
                 if (splitTasks.isEmpty() == false) {
                     t.dependsOn((Callable<List<String>>) () -> splitTasksInPart(project, assignment, splitTasks, thisPart));
                 }
             });
         }
+    }
 
-        Set<Integer> requested = requestedParts(project.getGradle().getStartParameter().getTaskNames());
-        if (requested.isEmpty()) {
+    /**
+     * Whether {@code projectPath} is in {@code suite}: every project for a suite of every project, else the projects its
+     * assignment places. Only a project in the suite has its test tasks limited to its home part: a project outside it can
+     * still have test tasks that a project in the suite depends on, which then run wherever they are needed. Placing such
+     * a project by the hash of its path would skip them in every part but one, possibly one that does not need them.
+     */
+    static boolean inSuite(Suite suite, CiPartAssignment assignment, String projectPath) {
+        return suite.everyProject() || assignment.places(projectPath);
+    }
+
+    /**
+     * Logs that {@code project} runs in {@code part} only because of the hash of its path: a project the assignment does
+     * not place (one added since it was generated, say) is not balanced against the others until it is regenerated.
+     */
+    private static void warnUnplaced(Project project, Suite suite, int part) {
+        project.getLogger()
+            .warn(
+                "Project [{}] is not in [{}]; CI part [{}] runs it, chosen by a hash of its path. Regenerate the assignment "
+                    + "to place it by its duration, see .ci/test-parts/README.md.",
+                project.getPath(),
+                suite.assignmentFile(),
+                part
+            );
+    }
+
+    private static void configureRequestedParts(Project project, Suite suite, CiPartAssignment assignment, Set<Integer> requested) {
+        if (inSuite(suite, assignment, project.getPath()) == false) {
             return;
         }
-        if (requested.contains(home) && assignment.places(project.getPath()) == false) {
-            project.getLogger()
-                .warn(
-                    "Project [{}] is not in [{}]; CI part [{}] runs it, chosen by a hash of its path. Regenerate the assignment "
-                        + "to place it by its duration, see .ci/test-parts/README.md.",
-                    project.getPath(),
-                    ASSIGNMENT_FILE,
-                    home
-                );
-        }
+        int home = assignment.homePart(project.getPath());
         boolean homeRequested = requested.contains(home);
+        if (homeRequested && assignment.places(project.getPath()) == false) {
+            warnUnplaced(project, suite, home);
+        }
         project.getTasks().withType(Test.class).configureEach(test -> configureTest(test, assignment, requested, homeRequested));
-        throttleHeavyTests(project);
     }
 
     /**
@@ -198,20 +272,23 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         }
     }
 
-    private Provider<CiPartsBuildService> assignmentService(Project project) {
-        return project.getGradle().getSharedServices().registerIfAbsent("ciParts", CiPartsBuildService.class, spec -> {
-            spec.getParameters().getAssignmentFile().set(ASSIGNMENT_FILE);
-            spec.getParameters()
-                .getAssignmentJson()
-                .set(getProviders().fileContents(project.getLayout().getSettingsDirectory().file(ASSIGNMENT_FILE)).getAsText());
-        });
+    private Provider<CiPartsBuildService> assignmentService(Project project, Suite suite) {
+        return project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent("ciParts-" + suite.taskPrefix(), CiPartsBuildService.class, spec -> {
+                spec.getParameters().getAssignmentFile().set(suite.assignmentFile());
+                spec.getParameters()
+                    .getAssignmentJson()
+                    .set(getProviders().fileContents(project.getLayout().getSettingsDirectory().file(suite.assignmentFile())).getAsText());
+            });
     }
 
-    /** The parts named by part task requests, e.g. {@code checkPart3} or {@code :server:checkPart3}. */
-    static Set<Integer> requestedParts(List<String> taskNames) {
+    /** The parts named by part task requests of {@code suite}, e.g. {@code checkPart3} or {@code :server:checkPart3}. */
+    static Set<Integer> requestedParts(Suite suite, List<String> taskNames) {
+        Pattern pattern = suite.partTaskPattern();
         Set<Integer> parts = new TreeSet<>();
         for (String name : taskNames) {
-            Matcher matcher = PART_TASK.matcher(name);
+            Matcher matcher = pattern.matcher(name);
             if (matcher.find()) {
                 parts.add(Integer.parseInt(matcher.group(1)));
             }

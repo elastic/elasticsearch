@@ -1,0 +1,160 @@
+{
+ "source": "median executed duration (s) in elasticsearch-pull-request jobs matching 'pr-upgrade-part-[0-9]+' of PRs against main, 14 days to 2026-12-03, retried jobs left out; exported by .buildkite/scripts/ci-parts/export.ts",
+ "tests": {
+  ":modules:ingest-geoip:qa:full-cluster-restart:bcUpgradeTest": 55,
+  ":modules:ip-location:qa:full-cluster-restart:bcUpgradeTest": 56,
+  ":qa:full-cluster-restart:bcUpgradeTest": 630,
+  ":qa:rolling-upgrade:bcUpgradeTest": 2259,
+  ":x-pack:plugin:ent-search:qa:full-cluster-restart:bcUpgradeTest": 154,
+  ":x-pack:plugin:eql:qa:mixed-node:bcUpgradeTest": 112,
+  ":x-pack:plugin:esql:qa:server:mixed-cluster:bcUpgradeTest": 129,
+  ":x-pack:plugin:inference:qa:mixed-cluster:bcUpgradeTest": 172,
+  ":x-pack:plugin:inference:qa:rolling-upgrade:bcUpgradeTest": 376,
+  ":x-pack:plugin:logsdb:qa:legacy-rolling-upgrade:bcUpgradeTest": 480,
+  ":x-pack:plugin:logsdb:qa:rolling-upgrade:bcUpgradeTest": 2614,
+  ":x-pack:plugin:security:qa:multi-cluster:bcUpgradeTest": 76,
+  ":x-pack:plugin:shutdown:qa:full-cluster-restart:bcUpgradeTest": 193,
+  ":x-pack:plugin:shutdown:qa:rolling-upgrade:bcUpgradeTest": 266,
+  ":x-pack:plugin:sql:qa:mixed-node:bcUpgradeTest": 112,
+  ":x-pack:qa:full-cluster-restart:bcUpgradeTest": 429,
+  ":x-pack:qa:rolling-upgrade-basic:bcUpgradeTest": 240,
+  ":x-pack:qa:rolling-upgrade:bcUpgradeTest": 2343
+ },
+ "projects": {},
+ "overheads": {
+  ":qa:full-cluster-restart:bcUpgradeTest": 15,
+  ":qa:rolling-upgrade:bcUpgradeTest": 16,
+  ":x-pack:plugin:logsdb:qa:legacy-rolling-upgrade:bcUpgradeTest": 165,
+  ":x-pack:plugin:logsdb:qa:rolling-upgrade:bcUpgradeTest": 17,
+  ":x-pack:qa:rolling-upgrade:bcUpgradeTest": 143
+ },
+ "items": {
+  ":qa:full-cluster-restart:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.upgrades.ColumnarCollapseFullClusterRestartIT": 42.4,
+    "org.elasticsearch.upgrades.ColumnarIndexModesFullClusterRestartIT": 51.4,
+    "org.elasticsearch.upgrades.ColumnarPlainSkipIndexFullClusterRestartIT": 47.6,
+    "org.elasticsearch.upgrades.ColumnarSequenceNumbersFullClusterRestartIT": 40.9,
+    "org.elasticsearch.upgrades.FullClusterRestartArchivedSettingsIT": 45.7,
+    "org.elasticsearch.upgrades.FullClusterRestartDownsampleIT": 58.9,
+    "org.elasticsearch.upgrades.FullClusterRestartIT": 157.9,
+    "org.elasticsearch.upgrades.LogsIndexModeFullClusterRestartIT": 40.9,
+    "org.elasticsearch.upgrades.MappingSupplementaryCharacterFullClusterRestartIT": 41.1,
+    "org.elasticsearch.upgrades.QueryBuilderBWCIT": 45.5,
+    "org.elasticsearch.upgrades.tsdb.TimeSeriesES95FullClusterRestartIT": 43.3
+   }
+  },
+  ":qa:rolling-upgrade:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.upgrades.AddIndexBlockRollingUpgradeIT": 87.1,
+    "org.elasticsearch.upgrades.ColumnarCollapseRollingUpgradeIT": 87.6,
+    "org.elasticsearch.upgrades.ColumnarIndexModeRollingUpgradeIT": 103.4,
+    "org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT": 92,
+    "org.elasticsearch.upgrades.ColumnarPlainSkipIndexRollingUpgradeIT": 94.7,
+    "org.elasticsearch.upgrades.CombineDynamicMappingUpdatesRollingUpgradeIT": 91.6,
+    "org.elasticsearch.upgrades.DenseVectorRollingUpgradeIT": 103.2,
+    "org.elasticsearch.upgrades.DesiredNodesUpgradeIT": 85.3,
+    "org.elasticsearch.upgrades.DownsampleIT": 99,
+    "org.elasticsearch.upgrades.FailureStoreUpgradeIT": 93.6,
+    "org.elasticsearch.upgrades.FeatureUpgradeIT": 84.4,
+    "org.elasticsearch.upgrades.FieldCapsIT": 86.8,
+    "org.elasticsearch.upgrades.FileSettingsUpgradeIT": 0,
+    "org.elasticsearch.upgrades.IgnoredMetaFieldRollingUpgradeIT": 85.2,
+    "org.elasticsearch.upgrades.IncludeExcludeRegexRollingUpgradeIT": 82.2,
+    "org.elasticsearch.upgrades.IndexSortUpgradeIT": 85.4,
+    "org.elasticsearch.upgrades.IndexingIT": 90.4,
+    "org.elasticsearch.upgrades.MappingSupplementaryCharacterRollingUpgradeIT": 84.5,
+    "org.elasticsearch.upgrades.RecoveryIT": 203.9,
+    "org.elasticsearch.upgrades.RunningSnapshotIT": 83.8,
+    "org.elasticsearch.upgrades.SnapshotBasedRecoveryIT": 84.7,
+    "org.elasticsearch.upgrades.SourceModeRollingUpgradeIT": 82,
+    "org.elasticsearch.upgrades.SupplementaryCharacterValueEncodingRollingUpgradeIT": 21.3,
+    "org.elasticsearch.upgrades.SystemIndicesUpgradeIT": 84,
+    "org.elasticsearch.upgrades.TimeSeriesES95RollingUpgradeIT": 87.2,
+    "org.elasticsearch.upgrades.UpgradeWithOldIndexSettingsIT": 83,
+    "org.elasticsearch.upgrades.VectorSearchIT": 88.7
+   }
+  },
+  ":x-pack:plugin:inference:qa:rolling-upgrade:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.xpack.application.AuthorizationTaskExecutorUpgradeIT": 174.1,
+    "org.elasticsearch.xpack.application.AzureOpenAiServiceUpgradeIT": 0.2,
+    "org.elasticsearch.xpack.application.CohereServiceUpgradeIT": 181.3,
+    "org.elasticsearch.xpack.application.ElasticInferenceServiceReasoningUpgradeIT": 172.6,
+    "org.elasticsearch.xpack.application.EndpointMetadataClusterStateUpgradeIT": 95.6,
+    "org.elasticsearch.xpack.application.HuggingFaceServiceUpgradeIT": 179.5,
+    "org.elasticsearch.xpack.application.ModelRegistryUpgradeIT": 97.1,
+    "org.elasticsearch.xpack.application.OpenAiServiceUpgradeIT": 87.4
+   }
+  },
+  ":x-pack:plugin:logsdb:qa:legacy-rolling-upgrade:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.upgrades.LogsUsageRollingUpgradeIT": 176.8,
+    "org.elasticsearch.upgrades.NoLogsUsageRollingUpgradeIT": 135.5
+   }
+  },
+  ":x-pack:plugin:logsdb:qa:rolling-upgrade:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.xpack.logsdb.FlattenedNoIndexRollingUpgradeIT": 265.3,
+    "org.elasticsearch.xpack.logsdb.FlattenedRollingUpgradeIT": 155.3,
+    "org.elasticsearch.xpack.logsdb.IgnoreMalformedColumnarRollingUpgradeIT": 115.8,
+    "org.elasticsearch.xpack.logsdb.KeywordRollingUpgradeIT": 116.6,
+    "org.elasticsearch.xpack.logsdb.LogsdbIndexingRollingUpgradeIT": 269,
+    "org.elasticsearch.xpack.logsdb.MatchOnlyTextRollingUpgradeIT": 116.1,
+    "org.elasticsearch.xpack.logsdb.OnFailureColumnarRollingUpgradeIT": 109.9,
+    "org.elasticsearch.xpack.logsdb.OversizedArrayOffsetsRollingUpgradeIT": 112.4,
+    "org.elasticsearch.xpack.logsdb.PatternTextRollingUpgradeIT": 118.4,
+    "org.elasticsearch.xpack.logsdb.RandomizedRollingUpgradeIT": 468.2,
+    "org.elasticsearch.xpack.logsdb.StandardToLogsDbIndexModeRollingUpgradeIT": 114.1,
+    "org.elasticsearch.xpack.logsdb.SyntheticSourceRollingUpgradeIT": 118.9,
+    "org.elasticsearch.xpack.logsdb.TSDBSyntheticIdUpgradeIT": 111,
+    "org.elasticsearch.xpack.logsdb.TextRollingUpgradeIT": 117.6,
+    "org.elasticsearch.xpack.logsdb.TsdbIT": 106.3,
+    "org.elasticsearch.xpack.logsdb.TsdbIndexingRollingUpgradeIT": 114,
+    "org.elasticsearch.xpack.logsdb.WildcardRollingUpgradeIT": 107.1
+   }
+  },
+  ":x-pack:qa:full-cluster-restart:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.xpack.restart.CoreFullClusterRestartIT": 320.6,
+    "org.elasticsearch.xpack.restart.FullClusterRestartIT": 178.7,
+    "org.elasticsearch.xpack.restart.MLModelDeploymentFullClusterRestartIT": 94.1,
+    "org.elasticsearch.xpack.restart.MlConfigIndexMappingsFullClusterRestartIT": 166.2,
+    "org.elasticsearch.xpack.restart.MlHiddenIndicesFullClusterRestartIT": 84.8,
+    "org.elasticsearch.xpack.restart.QueryBuilderBWCIT": 105.9
+   }
+  },
+  ":x-pack:qa:rolling-upgrade:bcUpgradeTest": {
+   "by": "class",
+   "seconds": {
+    "org.elasticsearch.upgrades.ApiKeyBackwardsCompatibilityIT": 203.9,
+    "org.elasticsearch.upgrades.DataStreamsUpgradeIT": 151.3,
+    "org.elasticsearch.upgrades.DiskBBQVectorSearchIT": 95,
+    "org.elasticsearch.upgrades.EsqlFetchPhaseRollingUpgradeIT": 95.9,
+    "org.elasticsearch.upgrades.GeoIpUpgradeIT": 89,
+    "org.elasticsearch.upgrades.ILMHistoryManagedTemplateUpgradeIT": 90.2,
+    "org.elasticsearch.upgrades.IndexingIT": 93.2,
+    "org.elasticsearch.upgrades.MLModelDeploymentsUpgradeIT": 125.3,
+    "org.elasticsearch.upgrades.MlAssignmentPlannerUpgradeIT": 125,
+    "org.elasticsearch.upgrades.MlJobSnapshotUpgradeIT": 98.7,
+    "org.elasticsearch.upgrades.MlMappingsUpgradeIT": 70.2,
+    "org.elasticsearch.upgrades.MlTrainedModelsUpgradeIT": 102.4,
+    "org.elasticsearch.upgrades.QueryableBuiltInRolesUpgradeIT": 117.5,
+    "org.elasticsearch.upgrades.RolesBackwardsCompatibilityIT": 116.7,
+    "org.elasticsearch.upgrades.SLMHistoryManagedTemplateUpgradeIT": 88.9,
+    "org.elasticsearch.upgrades.SearchableSnapshotsRollingUpgradeIT": 101.3,
+    "org.elasticsearch.upgrades.SecurityIndexRolesMetadataMigrationIT": 117.5,
+    "org.elasticsearch.upgrades.SemanticTextUpgradeIT": 91.4,
+    "org.elasticsearch.upgrades.TokenBackwardsCompatibilityIT": 121.5,
+    "org.elasticsearch.upgrades.WatcherRestartIT": 89.2,
+    "org.elasticsearch.upgrades.XpackSystemIndicesUpgradeIT": 118
+   }
+  }
+ }
+}

@@ -315,10 +315,8 @@ public final class UnmappedFields {
     }
 
     /**
-     * Like {@link #skipped(String, String)} for a key found while walking a document, whose path and the token of whose value are
-     * known. This is called for every key of every row, so it reuses the path and spares the lookup of a plain scalar: it has nothing
-     * below it for a field that takes an object to skip, and the lookup of the type of the field, which a value that is read makes
-     * anyway, takes a mapped field out.
+     * Like {@link #skipped(String, String)} for a key of the walk. A scalar under a key without dots isn't looked up:
+     * {@link #value} already leaves it out if it's mapped.
      */
     private boolean skipped(String prefix, String key, String path, XContentParser.Token token) {
         assert prefix.isEmpty() || prefix.endsWith(".") : prefix;

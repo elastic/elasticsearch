@@ -69,6 +69,7 @@ import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_Q
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_TOOK_MILLIS_SUFFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_TOOK_SUFFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_VIEW_SETTINGS;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.is;
@@ -409,6 +410,19 @@ public class EsqlQueryLogTests extends ESTestCase {
         ).build(ActionResponse.Empty.INSTANCE);
         return new EsqlLogProducer().produce(context, new ActionLoggingFields(new ActionLoggingFieldsContext()) {}, ToXContent.EMPTY_PARAMS)
             .orElseThrow();
+    }
+
+    /** The datasets and data sources a query resolved are logged sorted, each once. */
+    public void testProducerLogsDatasetsAndDataSources() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.addDataset("sales", "s3_main");
+        executionInfo.addDataset("clicks", "gcs_web");
+        executionInfo.addDataset("returns", "s3_main");
+
+        ESLogMessage msg = produce(executionInfo, syncEsqlQueryRequest("FROM sales, clicks, returns"));
+
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));
     }
 
     public void testSinkDescriptionNamesTheProducer() {

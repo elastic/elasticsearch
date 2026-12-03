@@ -1024,24 +1024,19 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
         assertNull(ShardBatchMapper.resolveMappers(schemaOf("dim"), ms.mappingLookup(), ms.getIndexSettings()));
     }
 
-    /**
-     * Strict columnar rejects {@code include_in_parent} and {@code include_in_root} on new indices. Older indices keep accepting them,
-     * and the batch path cannot copy the child fields to another document, so those fall back.
-     */
-    public void testNestedIncludeInParentOrRootFallsBack() throws IOException {
+    /** An index created before strict columnar rejected include_in_parent and include_in_root can still have them, so it falls back. */
+    public void testNestedInIndexBeforeIncludeInParentRejectionFallsBack() throws IOException {
         final IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_NESTED_INCLUDE_IN_PARENT);
-        for (String include : List.of("include_in_parent", "include_in_root")) {
-            MapperService ms = createMapperService(
-                olderVersion,
-                Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build(),
-                mapping(b -> {
-                    b.startObject("comments").field("type", "nested").field(include, true).startObject("properties");
-                    b.startObject("text").field("type", "keyword").endObject();
-                    b.endObject().endObject();
-                })
-            );
-            assertNull(include, ShardBatchMapper.resolveMappers(schemaOf("host"), ms.mappingLookup(), ms.getIndexSettings()));
-        }
+        MapperService ms = createMapperService(
+            olderVersion,
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build(),
+            mapping(b -> {
+                b.startObject("comments").field("type", "nested").field("include_in_parent", true).startObject("properties");
+                b.startObject("text").field("type", "keyword").endObject();
+                b.endObject().endObject();
+            })
+        );
+        assertNull(ShardBatchMapper.resolveMappers(schemaOf("host"), ms.mappingLookup(), ms.getIndexSettings()));
     }
 
     private static void assumeUnmappedSinkAvailable() {

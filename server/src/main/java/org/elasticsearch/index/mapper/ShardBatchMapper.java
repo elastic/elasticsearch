@@ -19,6 +19,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.index.engine.IndexOperationBatch;
@@ -161,19 +162,17 @@ public final class ShardBatchMapper {
             return null;
         }
         // Nested values become child documents, which only the strict columnar modes support: they nest one level deep and reject
-        // copy_to. A nested mapper in any other mode, or one that copies its fields to the parent or root (older indices still accept
-        // include_in_parent and include_in_root), needs the sequential path.
+        // copy_to, include_in_parent and include_in_root. A nested mapper in any other mode needs the sequential path, and so does one
+        // in an index created before include_in_parent and include_in_root were rejected, which can still have them.
         final Map<String, NestedObjectMapper> nestedMappers = lookup.nestedLookup().getNestedMappers();
         if (nestedMappers.isEmpty() == false) {
             if (indexSettings.getMode().isStrictColumnar() == false) {
                 logger.debug("batch indexing disabled: nested objects need a strict columnar index mode");
                 return null;
             }
-            for (NestedObjectMapper nested : nestedMappers.values()) {
-                if (nested.isIncludeInParent() || nested.isIncludeInRoot()) {
-                    logger.debug("batch indexing disabled: nested object [{}] has include_in_parent or include_in_root", nested.fullPath());
-                    return null;
-                }
+            if (indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_REJECTS_NESTED_INCLUDE_IN_PARENT)) {
+                logger.debug("batch indexing disabled: nested objects need an index created on or after the include_in_parent rejection");
+                return null;
             }
         }
 

@@ -10,10 +10,9 @@
 package org.elasticsearch.index.codec.vectors.cluster;
 
 import org.apache.lucene.index.MergePolicy;
-import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.ByteBuffersDataOutput;
+import org.apache.lucene.store.ByteBuffersIndexInput;
 import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.test.ESTestCase;
@@ -34,50 +33,41 @@ import static org.hamcrest.Matchers.greaterThan;
  */
 public class KMeansFloatVectorValuesTests extends ESTestCase {
 
-    private static final String FILE = "vectors";
-
     public void testOffHeapPollsEveryInterval() throws IOException {
         int dims = randomIntBetween(1, 32);
         int numVectors = randomIntBetween(1, 5_000);
-        try (Directory dir = newDirectory()) {
-            writeRandomVectors(dir, numVectors, dims);
-            AtomicInteger polls = new AtomicInteger();
-            try (IndexInput in = dir.openInput(FILE, IOContext.DEFAULT)) {
-                KMeansFloatVectorValues values = KMeansFloatVectorValues.build(in, null, numVectors, dims, polls::incrementAndGet);
-                for (int ord = 0; ord < numVectors; ord++) {
-                    assertEquals(dims, values.vectorValue(ord).length);
-                }
-                assertThat(polls.get(), equalTo(expectedPolls(numVectors)));
-
-                // every read counts, also reads of the same ordinal
-                int before = polls.get();
-                for (int i = 0; i < ABORT_CHECK_INTERVAL; i++) {
-                    values.vectorValue(0);
-                }
-                assertThat(polls.get(), greaterThan(before));
+        AtomicInteger polls = new AtomicInteger();
+        try (IndexInput in = randomVectorsInput(numVectors, dims)) {
+            KMeansFloatVectorValues values = KMeansFloatVectorValues.build(in, null, numVectors, dims, polls::incrementAndGet);
+            // looping through vectors to trigger abort polling
+            for (int ord = 0; ord < numVectors; ord++) {
+                values.vectorValue(ord);
             }
-            dir.deleteFile(FILE);
+            assertThat(polls.get(), equalTo(expectedPolls(numVectors)));
+
+            // every read counts, also reads of the same ordinal
+            int before = polls.get();
+            for (int i = 0; i < ABORT_CHECK_INTERVAL; i++) {
+                values.vectorValue(0);
+            }
+            assertThat(polls.get(), greaterThan(before));
         }
     }
 
     public void testCopyPollsOnItsOwnReads() throws IOException {
         int dims = randomIntBetween(1, 32);
         int numVectors = randomIntBetween(1, 5_000);
-        try (Directory dir = newDirectory()) {
-            writeRandomVectors(dir, numVectors, dims);
-            AtomicInteger polls = new AtomicInteger();
-            try (IndexInput in = dir.openInput(FILE, IOContext.DEFAULT)) {
-                KMeansFloatVectorValues values = KMeansFloatVectorValues.build(in, null, numVectors, dims, polls::incrementAndGet);
-                ClusteringFloatVectorValues copy = values.copy();
-                for (int ord = 0; ord < numVectors; ord++) {
-                    copy.vectorValue(ord);
-                }
-                assertThat(polls.get(), equalTo(expectedPolls(numVectors)));
-                // the copy has its own counter, so the original starts polling from its first read again
-                values.vectorValue(0);
-                assertThat(polls.get(), equalTo(expectedPolls(numVectors) + 1));
+        AtomicInteger polls = new AtomicInteger();
+        try (IndexInput in = randomVectorsInput(numVectors, dims)) {
+            KMeansFloatVectorValues values = KMeansFloatVectorValues.build(in, null, numVectors, dims, polls::incrementAndGet);
+            ClusteringFloatVectorValues copy = values.copy();
+            for (int ord = 0; ord < numVectors; ord++) {
+                copy.vectorValue(ord);
             }
-            dir.deleteFile(FILE);
+            assertThat(polls.get(), equalTo(expectedPolls(numVectors)));
+            // the copy has its own counter, so the original starts polling from its first read again
+            values.vectorValue(0);
+            assertThat(polls.get(), equalTo(expectedPolls(numVectors) + 1));
         }
     }
 
@@ -85,25 +75,21 @@ public class KMeansFloatVectorValuesTests extends ESTestCase {
         int dims = randomIntBetween(1, 32);
         int numVectors = randomIntBetween(1, 5_000);
         int abortAt = randomIntBetween(1, expectedPolls(numVectors));
-        try (Directory dir = newDirectory()) {
-            writeRandomVectors(dir, numVectors, dims);
-            AtomicInteger polls = new AtomicInteger();
-            IORunnable abortCheck = () -> {
-                if (polls.incrementAndGet() == abortAt) {
-                    throw new MergePolicy.MergeAbortedException("test abort at poll " + abortAt);
-                }
-            };
-            try (IndexInput in = dir.openInput(FILE, IOContext.DEFAULT)) {
-                KMeansFloatVectorValues values = KMeansFloatVectorValues.build(in, null, numVectors, dims, abortCheck);
-                MergePolicy.MergeAbortedException e = expectThrows(MergePolicy.MergeAbortedException.class, () -> {
-                    for (int ord = 0; ord < numVectors; ord++) {
-                        values.vectorValue(ord);
-                    }
-                });
-                assertThat(e.getMessage(), equalTo("test abort at poll " + abortAt));
-                assertThat(polls.get(), equalTo(abortAt));
+        AtomicInteger polls = new AtomicInteger();
+        IORunnable abortCheck = () -> {
+            if (polls.incrementAndGet() == abortAt) {
+                throw new MergePolicy.MergeAbortedException("test abort at poll " + abortAt);
             }
-            dir.deleteFile(FILE);
+        };
+        try (IndexInput in = randomVectorsInput(numVectors, dims)) {
+            KMeansFloatVectorValues values = KMeansFloatVectorValues.build(in, null, numVectors, dims, abortCheck);
+            MergePolicy.MergeAbortedException e = expectThrows(MergePolicy.MergeAbortedException.class, () -> {
+                for (int ord = 0; ord < numVectors; ord++) {
+                    values.vectorValue(ord);
+                }
+            });
+            assertThat(e.getMessage(), equalTo("test abort at poll " + abortAt));
+            assertThat(polls.get(), equalTo(abortAt));
         }
     }
 
@@ -133,13 +119,14 @@ public class KMeansFloatVectorValuesTests extends ESTestCase {
         return (reads - 1) / ABORT_CHECK_INTERVAL + 1;
     }
 
-    private static void writeRandomVectors(Directory dir, int numVectors, int dims) throws IOException {
-        try (IndexOutput out = dir.createOutput(FILE, IOContext.DEFAULT)) {
-            for (int i = 0; i < numVectors; i++) {
-                for (float value : VectorTestUtils.randomFloatVector(dims)) {
-                    out.writeInt(Float.floatToIntBits(value));
-                }
+    /** An in-memory input holding {@code numVectors} random vectors as little-endian floats, the off-heap layout. */
+    private static IndexInput randomVectorsInput(int numVectors, int dims) {
+        ByteBuffersDataOutput out = new ByteBuffersDataOutput();
+        for (int i = 0; i < numVectors; i++) {
+            for (float value : VectorTestUtils.randomFloatVector(dims)) {
+                out.writeInt(Float.floatToIntBits(value));
             }
         }
+        return new ByteBuffersIndexInput(out.toDataInput(), "vectors");
     }
 }

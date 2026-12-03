@@ -913,9 +913,11 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
         }
         LinkedHashMap<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
         properties.put("@timestamp", DatasetFieldMapping.withFormat("date", "start", "epoch_second"));
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
         return registerNonStrictDataset(
             name,
-            StoragePath.fileUri(root) + "/**/*.parquet",
+            glob,
             properties,
             Map.of(
                 "schema_resolution",

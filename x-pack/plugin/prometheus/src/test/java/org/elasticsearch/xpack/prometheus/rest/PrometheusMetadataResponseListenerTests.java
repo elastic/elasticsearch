@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
@@ -142,21 +144,21 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
     public void testBuildSuccessResponseStatusIsSuccess() throws Exception {
         LinkedHashMap<String, List<MetadataEntry>> entries = new LinkedHashMap<>();
         entries.put("up", List.of(new MetadataEntry("gauge", "")));
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"status\":\"success\""));
     }
 
     public void testBuildSuccessResponseDataIsObject() throws Exception {
         LinkedHashMap<String, List<MetadataEntry>> entries = new LinkedHashMap<>();
         entries.put("up", List.of(new MetadataEntry("gauge", "")));
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"data\":{"));
     }
 
     public void testBuildSuccessResponseEntryHasTypeHelpUnit() throws Exception {
         LinkedHashMap<String, List<MetadataEntry>> entries = new LinkedHashMap<>();
         entries.put("up", List.of(new MetadataEntry("gauge", "bytes")));
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"type\":\"gauge\""));
         assertThat(body, containsString("\"help\":\"\""));
         assertThat(body, containsString("\"unit\":\"bytes\""));
@@ -165,12 +167,12 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
     public void testBuildSuccessResponseHelpIsAlwaysEmpty() throws Exception {
         LinkedHashMap<String, List<MetadataEntry>> entries = new LinkedHashMap<>();
         entries.put("up", List.of(new MetadataEntry("gauge", "")));
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"help\":\"\""));
     }
 
     public void testBuildSuccessResponseEmptyData() throws Exception {
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(new LinkedHashMap<>(), 0).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(new LinkedHashMap<>(), 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"status\":\"success\""));
         assertThat(body, containsString("\"data\":{}"));
     }
@@ -182,7 +184,7 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
         entries.put("a", List.of(new MetadataEntry("gauge", "")));
         entries.put("b", List.of(new MetadataEntry("counter", "")));
         // limit=5, only 2 distinct metrics → no truncation
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 5).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 5, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
     }
 
@@ -192,7 +194,7 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
         entries.put("a", List.of(new MetadataEntry("gauge", "")));
         entries.put("b", List.of(new MetadataEntry("counter", "")));
         entries.put("c", List.of(new MetadataEntry("gauge", "")));
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 2).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 2, List.of()).content().utf8ToString();
         assertThat(body, containsString("warnings"));
         assertThat(body, containsString("results truncated due to limit"));
         assertThat(body, not(containsString("\"c\"")));
@@ -204,7 +206,7 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
         entries.put("a", List.of(new MetadataEntry("gauge", "")));
         entries.put("b", List.of(new MetadataEntry("counter", "")));
         entries.put("c", List.of(new MetadataEntry("gauge", "")));
-        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0).content().utf8ToString();
+        String body = PrometheusMetadataResponseListener.buildSuccessResponse(entries, 0, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
         assertThat(body, containsString("\"c\""));
     }
@@ -214,7 +216,12 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
     public void testOnFailureBadRequest() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusMetadataResponseListener.create(channel, 0, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusMetadataResponseListener.create(
+            channel,
+            0,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("bad selector syntax", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);
@@ -226,7 +233,12 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
     public void testOnFailureInternalError() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusMetadataResponseListener.create(channel, 0, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusMetadataResponseListener.create(
+            channel,
+            0,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         listener.onFailure(new RuntimeException("something went wrong"));
 
@@ -237,7 +249,12 @@ public class PrometheusMetadataResponseListenerTests extends ESTestCase {
     public void testOnFailureResponseBodyContainsErrorFields() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusMetadataResponseListener.create(channel, 0, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusMetadataResponseListener.create(
+            channel,
+            0,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("invalid parameter", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);

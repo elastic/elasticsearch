@@ -388,7 +388,8 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
                 )
             );
         }
-        // reject `TS metrics | LEFT OUTER JOIN (...) ON ... | STATS ...`: the join runs on the coordinator, away from the time series
+        // reject a JOIN on a subquery, e.g., `TS metrics | INNER JOIN (...) ON ... | STATS ...`: the join runs on the coordinator,
+        // away from the time series
         if (p instanceof SubqueryJoin subqueryJoin) {
             failures.add(
                 fail(

@@ -20,17 +20,57 @@ import java.lang.annotation.Target;
  * calls, which is faster for short, leaf-style functions but forbids upcalls back into Java and
  * pins any on-heap {@link java.lang.foreign.MemorySegment} arguments for the duration of the call.
  *
- * <p>Use {@code @Critical} for hot, well-bounded native routines such as compression primitives.
- * Pair it with {@link Function @Function} on the same method:
+ * <p>Only bind a function this way if it is critical in the sense of the JDK's
+ * {@code Linker.Option.critical(boolean)}: it has "an extremely short running time in all cases (similar
+ * to calling an empty function)" and never calls back into Java. Linking any other function as critical
+ * "is likely to have adverse effects, such as loss of performance or JVM crashes". A function whose cost
+ * does not depend on its arguments qualifies, such as libc's {@code fmax} (illustrative only: Java has
+ * {@code Math.max}):
  *
  * <pre>{@code
- * @Function("ZSTD_decompress")
- * @Critical
- * long decompressHeap(MemorySegment dst, long dstCap, MemorySegment src, long srcSize);
+ * @Function("fmax")
+ * @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+ * double fmax(double x, double y);
  * }</pre>
  *
+<<<<<<< HEAD
  * <p>The processor wires the generated downcall with {@code Linker.Option.critical(true)} so the
  * linker accepts heap-backed {@link java.lang.foreign.MemorySegment} arguments directly.
+=======
+ * <p>So can a function whose cost grows with an argument, if that argument is bounded by something the
+ * caller cannot exceed. The pairwise float32 dot product of {@code SimdVecLibrary} touches two vectors, and
+ * Elasticsearch limits dense vectors to 4096 dimensions
+ * ({@code DenseVectorFieldMapper.MAX_DIMS_COUNT}); the binding itself does not enforce that limit, the
+ * index mapping does. A function with no such bound, such as {@code memcmp} or {@code strlen} on arbitrary
+ * input, does not qualify, and one that can block or run long, such as {@code fread}, never does.
+ *
+ * <p>A critical call also has a cost outside its own thread. A thread inside a critical call cannot
+ * respond to the JVM-wide handshake that closing a shared {@link java.lang.foreign.Arena} requires, so
+ * every such close elsewhere in the process waits until the call returns
+ * (see <a href="https://github.com/elastic/elasticsearch/issues/160667">#160667</a>). Prefer passing
+ * off-heap segments to a binding without {@code @Critical}. Add a {@code @Critical} overload that takes
+ * heap segments only when copying the data off-heap is measurably too expensive, and keep it next to an
+ * off-heap twin that has no {@code @Critical}.
+ *
+ * <h2>JDK 21 fallback (required)</h2>
+ *
+ * The {@code Linker.Option.critical(boolean)} flag that lets the downcall accept heap segments is
+ * only available from JDK 22. On JDK 21 the raw downcall would reject any heap {@link
+ * java.lang.foreign.MemorySegment} argument, so every {@code @Critical} binding must declare a
+ * {@link #fallbackAdapter()}. This can be done in 2 ways:
+ *
+ * <ul>
+ *   <li>A real adapter class that stages the call. The adapter declares a {@code public static}
+ *   method whose name matches the annotated method, with parameter list
+ *   {@code (MethodHandle, …originalParams)} and the same return type as the annotated method. The
+ *   processor validates the adapter at compile time and, on JDK 21, wraps the raw downcall handle in
+ *   {@code <clinit>} so the binding routes through the adapter. On JDK 22+ the adapter is never
+ *   resolved — the linker's {@code critical(true)} option handles heap segments directly.</li>
+ *   <li>The {@link UnsupportedFallback} sentinel, for bindings whose callers guarantee the function
+ *   is only invoked on JDK 22+. On JDK 21 the binding is wired to a handle that throws {@link AssertionError}
+ *   on any invocation. On JDK 22+ the binding operates as a normal critical call.</li>
+ * </ul>
+>>>>>>> 67529d35e4dc57a4f29706740780f4147655dd75
  */
 @Retention(RetentionPolicy.SOURCE)
 @Target(ElementType.METHOD)

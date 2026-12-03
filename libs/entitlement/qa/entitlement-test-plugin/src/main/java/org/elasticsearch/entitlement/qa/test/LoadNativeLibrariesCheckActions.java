@@ -9,6 +9,8 @@
 
 package org.elasticsearch.entitlement.qa.test;
 
+import org.elasticsearch.core.SuppressForbidden;
+
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.PLUGINS;
 
 // Each action intentionally calls a restricted native-access method to verify the entitlement check fires.
@@ -16,6 +18,7 @@ import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAcce
 class LoadNativeLibrariesCheckActions {
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on Runtime.load")
     static void runtimeLoad() {
         try {
             Runtime.getRuntime().load(FileCheckActions.readDir().resolve("libSomeLibFile.so").toString());
@@ -25,6 +28,7 @@ class LoadNativeLibrariesCheckActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on System.load")
     static void systemLoad() {
         try {
             System.load(FileCheckActions.readDir().resolve("libSomeLibFile.so").toString());
@@ -34,6 +38,7 @@ class LoadNativeLibrariesCheckActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on Runtime.loadLibrary")
     static void runtimeLoadLibrary() {
         try {
             Runtime.getRuntime().loadLibrary("SomeLib");
@@ -43,6 +48,7 @@ class LoadNativeLibrariesCheckActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on System.loadLibrary")
     static void systemLoadLibrary() {
         try {
             System.loadLibrary("SomeLib");

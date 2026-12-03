@@ -189,7 +189,9 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
 
     /**
      * The label a metric shadows, see {@link #testLabelNamedLikeAMetric}, through the nodes that name a label, and the
-     * metric selected next to it. Every result is what Prometheus answers over the same samples.
+     * metric selected next to it. A grouping by a label named like a metric that no series carries, as {@code http_requests}
+     * is here, groups by an absent label and not by the value of the metric. Every result is what Prometheus answers over
+     * the same samples.
      */
     public void testLabelNamedLikeAMetricReadsAsInPrometheus() throws Exception {
         long timestamp = System.currentTimeMillis();
@@ -245,6 +247,10 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
         );
         assertSeries("status{status!=\"\"}", timestamp, Map.of());
         assertSeries("sum by (status) (status)", timestamp, Map.of(Map.of(), 11.0));
+
+        // no series carries a label named http_requests
+        assertSeries("topk by (http_requests) (1, http_requests)", timestamp, Map.of(apiOk, 11.0));
+        assertSeries("sum by (http_requests, status) (http_requests)", timestamp, byStatus);
     }
 
     /** Asserts the series of a range query around {@code timestamp}: the labels and the last value of each. */

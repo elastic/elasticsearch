@@ -1645,12 +1645,15 @@ public class NdJsonPageDecoder implements Closeable {
         // We also close `parser` so its internal buffers (small but real) are released on the byte-array
         // path, where there is no `input` to close. AUTO_CLOSE_SOURCE is disabled on the shared
         // JsonFactory, so closing the parser does not double-close the wrapping codec stream.
-        IOUtils.close(parser, input);
-        input = null;
-        parser = null;
-        if (chunkBytesCharged > 0) {
-            blockFactory.breaker().addWithoutBreaking(-chunkBytesCharged);
-            chunkBytesCharged = 0;
+        try {
+            IOUtils.close(parser, input);
+        } finally {
+            input = null;
+            parser = null;
+            if (chunkBytesCharged > 0) {
+                blockFactory.breaker().addWithoutBreaking(-chunkBytesCharged);
+                chunkBytesCharged = 0;
+            }
         }
     }
 

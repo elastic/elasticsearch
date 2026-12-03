@@ -40,6 +40,7 @@ import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -2293,8 +2294,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * The streaming path recovers by rescanning its line-aligned chunk from the failed record's first byte. Two good lines follow the bad one so the assertion fails if recovery lands anywhere but the
-     * very next record.
+     * The streaming path recovers by rescanning its line-aligned chunk from the failed record's first byte. Two good
+     * lines follow the bad one so the assertion fails if recovery lands anywhere but the very next record.
      */
     public void testConstraintViolationRecoversOnStreamingPath() throws IOException {
         String ndjson = "{\"v\":1}\n" + oversizedNumberRecord() + "\n{\"v\":3}\n{\"v\":4}\n";
@@ -2560,8 +2561,36 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     private static final String VALUE_SPANS_LINES = "{\"v\":1}\n{\"a\":\n{\"v\":3}\n";
-    private static final String TRAILING_CONTENT = "{\"v\":1}\n{\"v\":2}/**/\n{\"v\":3}\n";
+    private static final String TRAILING_CONTENT = "{\"v\":1}\n{\"v\":2} x\n{\"v\":3}\n";
     private static final String TWO_VALUES_ON_A_LINE = "{\"v\":1}\n{\"v\":8}{\"v\":9}\n{\"v\":3}\n";
+
+    /** The chunk buffer's breaker charge comes back even when closing the input fails. */
+    public void testChunkBufferChargeReturnedWhenInputCloseFails() throws IOException {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        InputStream failingClose = new ByteArrayInputStream("{\"v\":1}\n".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("close failed");
+            }
+        };
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            failingClose,
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10,
+            trackingFactory,
+            ErrorPolicy.STRICT,
+            "test://close-fails",
+            new NdJsonReaderCounters()
+        );
+        try (Page page = decoder.decodePage()) {
+            assertNotNull(page);
+        }
+        expectThrows(IOException.class, decoder::close);
+        assertEquals("chunk buffer charge must be released", 0L, breaker.used());
+    }
 
     /** A value that runs onto the next line drops its own line, and the record on that next line is read. */
     public void testValueSpanningALineTerminatorDropsSelf() throws IOException {

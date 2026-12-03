@@ -284,6 +284,30 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         check(ndjson, field("a", DataType.INTEGER, true));
     }
 
+    /** A wide record that is also mis-framed is dropped like any other, not refused as too wide. */
+    public void testWideRecordWithTrailingContentIsDroppedNotRefused() throws IOException {
+        int maxFields = between(1, 20);
+        String ndjson = "{\"a\":1}\n" + wideFlatRecord(maxFields + 1).stripTrailing() + " x\n{\"a\":3}\n";
+        List<Attribute> schema = infer(ndjson, maxFields, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.size(), equalTo(1));
+        assertThat(schema.get(0).name(), equalTo("a"));
+    }
+
+    /**
+     * A malformed token with no location of its own (an over-long number) on the line after a good record belongs to
+     * that next line, so the record before it keeps its columns.
+     */
+    public void testConstraintViolationOnNextLineKeepsPrecedingRecord() throws IOException {
+        String ndjson = "{\"only_first\":1}\n" + "1".repeat(1200) + "\n{\"a\":3}\n";
+        check(ndjson, field("only_first", DataType.INTEGER, true), field("a", DataType.INTEGER, true));
+    }
+
+    /** A rejected record adds nothing to the types of the columns it shares with the good records. */
+    public void testMisFramedLineDoesNotWidenExistingColumn() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"a\":\"x\"}{\"b\":2}\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
     /**
      * A bare JSON number on its own line must not cause the following record to be dropped from the
      * inference sample. The record after the bare number is the only

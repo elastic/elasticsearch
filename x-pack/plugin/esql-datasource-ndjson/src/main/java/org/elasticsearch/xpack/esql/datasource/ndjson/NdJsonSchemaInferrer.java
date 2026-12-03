@@ -186,20 +186,62 @@ public class NdJsonSchemaInferrer {
         reservedBytes += bytes;
     }
 
+    /** How a record that parsed sits on its line. */
+    private enum Framing {
+        WELL_FRAMED,
+        /** The record ran across a line terminator. */
+        SPANS_LINES,
+        /** Another value or stray content follows the record on its line. */
+        SHARES_LINE
+    }
+
+    /** The token read ahead after a record, which opens the next record when {@link #hasPeeked}. */
+    private JsonToken peeked;
+    private boolean hasPeeked;
+    /** Malformed content that starts on a later line than the record just read, left in the parser. */
+    private boolean junkAfterRecord;
+
+    /**
+     * Reads one token past a record that parsed, to see whether anything shares its line. That token opens the next
+     * record, so it is kept in {@link #peeked}.
+     */
+    private Framing framingAfterRecord(JsonParser parser, int startLine) throws IOException {
+        int endLine = parser.getCurrentLocation().getLineNr();
+        hasPeeked = false;
+        junkAfterRecord = false;
+        try {
+            peeked = parser.nextToken();
+            hasPeeked = true;
+            if (peeked != null && parser.getTokenLocation().getLineNr() == endLine) {
+                return Framing.SHARES_LINE;
+            }
+        } catch (JsonParseException | StreamConstraintsException e) {
+            // Malformed content right after the record. On its line it is trailing content; on a later line it is the
+            // next record's own failure. Not the exception's location: an over-long number carries none.
+            if (parser.getTokenLocation().getLineNr() == endLine) {
+                return Framing.SHARES_LINE;
+            }
+            junkAfterRecord = true;
+        }
+        return endLine == startLine ? Framing.WELL_FRAMED : Framing.SPANS_LINES;
+    }
+
+    private JsonParser restartAfterLine(JsonParser parser, InputStream tracking) throws IOException {
+        hasPeeked = false;
+        return NdJsonUtils.JSON_FACTORY.createParser(NdJsonUtils.moveToNextLine(parser, tracking));
+    }
+
     private List<Attribute> doInferSchema(InputStream inputStream, int maxLines, List<Widening> widenings) throws IOException {
         this.widenings = widenings;
         FieldInfo root = new FieldInfo(null, null);
         NdJsonUtils.LineTerminatorTrackingStream tracking = new NdJsonUtils.LineTerminatorTrackingStream(inputStream);
         JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(tracking);
-        // The token read ahead after a record to see whether anything else shares its line; it opens the next record.
-        boolean havePending = false;
-        JsonToken pending = null;
         try {
             while (lineCount < maxLines) {
                 try {
-                    if (havePending) {
-                        havePending = false;
-                        if (pending == null) {
+                    if (hasPeeked) {
+                        hasPeeked = false;
+                        if (peeked == null) {
                             break; // End of stream
                         }
                     } else if (parser.nextToken() == null) {
@@ -219,69 +261,58 @@ public class NdJsonSchemaInferrer {
                     // the fields it introduced are discarded, so it contributes no columns to the sample,
                     // and the slice read is where it either fails the query or drops with a warning.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);
-                    inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                    parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                    parser = restartAfterLine(parser, tracking);
                     continue;
                 }
 
                 int lineStart = fields.size();
                 int startLine = parser.getTokenLocation().getLineNr();
+                beginRecord();
                 try {
                     inferObjectSchema(parser, root);
-                    int endLine = parser.getCurrentLocation().getLineNr();
-                    boolean spansLines = endLine != startLine;
-                    boolean sharesItsLine;
-                    boolean junkOnNextLine = false;
-                    try {
-                        pending = parser.nextToken();
-                        havePending = true;
-                        sharesItsLine = pending != null && parser.getTokenLocation().getLineNr() == endLine;
-                    } catch (JsonParseException | StreamConstraintsException e) {
-                        // Malformed content right after the record. On its line it is trailing content; on a later
-                        // line it is the next record's own failure, which the next loop pass would have skipped.
-                        sharesItsLine = e.getLocation() == null || e.getLocation().getLineNr() == endLine;
-                        junkOnNextLine = sharesItsLine == false;
-                    }
-                    if (sharesItsLine) {
+                    Framing framing = framingAfterRecord(parser, startLine);
+                    if (framing == Framing.SHARES_LINE) {
                         // Another value follows on the record's line. The slice read drops the whole line, so the
                         // sample must not keep the columns of its first record either.
                         logger.debug("Mis-framed NDJSON at line {}: more than one value on a line", lineCount);
-                        discardFieldsFrom(lineStart);
-                        havePending = false;
-                        inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                        parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                        rollbackRecord(lineStart);
+                        parser = restartAfterLine(parser, tracking);
                     } else {
-                        if (spansLines) {
+                        if (framing == Framing.SPANS_LINES) {
                             logger.debug("Mis-framed NDJSON at line {}: record continues past its line terminator", lineCount);
-                            discardFieldsFrom(lineStart);
+                            rollbackRecord(lineStart);
                         } else {
                             lineCount++;
                         }
-                        if (junkOnNextLine) {
+                        if (junkAfterRecord) {
                             logger.debug("Malformed NDJSON after line {}", lineCount);
-                            inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                            parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                            parser = restartAfterLine(parser, tracking);
                         }
                     }
                 } catch (JsonParseException | StreamConstraintsException e) {
                     // See comment above: deferred to the slice read for policy-driven handling.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);
-                    discardFieldsFrom(lineStart);
-                    inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                    parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                    rollbackRecord(lineStart);
+                    parser = restartAfterLine(parser, tracking);
                 } catch (FieldCapExceeded e) {
                     // Fields are created while the line is still being parsed, so the line that crossed the cap may
-                    // yet turn out to be malformed. Only a well-formed line fails inference; a malformed one is
-                    // skipped like any other, without its fields counting toward the cap.
-                    if (restOfRecordParses(parser)) {
-                        // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that every
-                        // rail keeps the message, and the same refusal CSV, TSV and Parquet give.
-                        throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
+                    // yet turn out to be malformed or mis-framed. Only a well-formed, well-framed line fails
+                    // inference; any other is skipped like it is by the read, without its fields counting toward the cap.
+                    Framing framing = Framing.SHARES_LINE;
+                    boolean parses = restOfRecordParses(parser);
+                    if (parses) {
+                        framing = framingAfterRecord(parser, startLine);
+                        if (framing == Framing.WELL_FRAMED) {
+                            // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that
+                            // every rail keeps the message, and the same refusal CSV, TSV and Parquet give.
+                            throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
+                        }
                     }
-                    logger.debug("Malformed NDJSON at line {} past the field cap", lineCount);
-                    discardFieldsFrom(lineStart);
-                    inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                    parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                    logger.debug("Malformed or mis-framed NDJSON at line {} past the field cap", lineCount);
+                    rollbackRecord(lineStart);
+                    if (parses == false || framing == Framing.SHARES_LINE || junkAfterRecord) {
+                        parser = restartAfterLine(parser, tracking);
+                    }
                 }
 
                 // Mark fields we haven't seen in this round as nullable
@@ -301,6 +332,50 @@ public class NdJsonSchemaInferrer {
         List<Attribute> attributes = new ArrayList<>();
         buildSchema(root, attributes);
         return attributes;
+    }
+
+    /** A field's state before the current record first changed it, so a rejected record can be undone. */
+    private record FieldSnapshot(
+        FieldInfo field,
+        EnumSet<DataType> types,
+        boolean isArray,
+        boolean nullable,
+        DataType runningType,
+        boolean sawPrecisionLosingLong
+    ) {
+        void restore() {
+            field.types.clear();
+            field.types.addAll(types);
+            field.isArray = isArray;
+            field.nullable = nullable;
+            field.runningType = runningType;
+            field.sawPrecisionLosingLong = sawPrecisionLosingLong;
+        }
+    }
+
+    private final List<FieldSnapshot> journal = new ArrayList<>();
+    private int recordEpoch;
+    private int wideningsAtRecordStart;
+
+    private void beginRecord() {
+        recordEpoch++;
+        journal.clear();
+        wideningsAtRecordStart = widenings.size();
+    }
+
+    /**
+     * Undoes the current record: what it did to columns that already existed, the widenings it reported, and the
+     * columns it created. A record the read drops must leave no trace in the sample.
+     */
+    private void rollbackRecord(int lineStart) {
+        for (int i = journal.size() - 1; i >= 0; i--) {
+            journal.get(i).restore();
+        }
+        journal.clear();
+        if (widenings.size() > wideningsAtRecordStart) {
+            widenings.subList(wideningsAtRecordStart, widenings.size()).clear();
+        }
+        discardFieldsFrom(lineStart);
     }
 
     /**
@@ -400,6 +475,7 @@ public class NdJsonSchemaInferrer {
     private void inferValueSchema(JsonParser parser, FieldInfo field) throws IOException {
         switch (parser.currentToken()) {
             case START_ARRAY -> {
+                field.journal();
                 field.isArray = true;
                 while (parser.nextToken() != JsonToken.END_ARRAY) {
                     inferValueSchema(parser, field);
@@ -429,7 +505,10 @@ public class NdJsonSchemaInferrer {
             } // conservative size
             case VALUE_NUMBER_FLOAT -> field.addType(DataType.DOUBLE, lineCount + 1, parser::getText); // conservative size
             case VALUE_TRUE, VALUE_FALSE -> field.addType(DataType.BOOLEAN, lineCount + 1, parser::getText);
-            case VALUE_NULL -> field.nullable = true;
+            case VALUE_NULL -> {
+                field.journal();
+                field.nullable = true;
+            }
             // Ignore all other events
         }
     }
@@ -535,6 +614,15 @@ public class NdJsonSchemaInferrer {
          * there, since every value round-trips through double exactly. See {@link #addLongType}.
          */
         boolean sawPrecisionLosingLong;
+        private int journaledEpoch = -1;
+
+        /** Saves this field's state the first time the current record changes it. */
+        void journal() {
+            if (journaledEpoch != recordEpoch) {
+                journaledEpoch = recordEpoch;
+                journal.add(new FieldSnapshot(this, EnumSet.copyOf(types), isArray, nullable, runningType, sawPrecisionLosingLong));
+            }
+        }
 
         FieldInfo(FieldInfo parent, String name) {
             // fields holds the root too, so this admits exactly maxFields fields below it.
@@ -605,6 +693,7 @@ public class NdJsonSchemaInferrer {
          * {@code JsonParser} stays positioned on the current token for the whole call.
          */
         void addType(DataType type, int row, CheckedSupplier<String, IOException> value) throws IOException {
+            journal();
             fieldsSeen.set(idx);
             if (types.add(type) == false) {
                 return;
@@ -652,6 +741,7 @@ public class NdJsonSchemaInferrer {
          * field is already settled on {@code LONG}.
          */
         void addLongType(int row, long longValue, CheckedSupplier<String, IOException> value) throws IOException {
+            journal();
             fieldsSeen.set(idx);
             boolean precisionLatchJustSet = false;
             if (sawPrecisionLosingLong == false) {

@@ -897,8 +897,15 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * series the comparison holds for, with its own value whichever side the scalar is on, as Prometheus does. A vector
      * that reads no source either, as {@code vector(1)} does, has no series to aggregate: it stays an expression of the
      * step, like every other operator over it, without a value where the comparison fails.
+     * <p>
+     * Without the label container functions the comparison is at the top level with a literal on the right: its left
+     * operand passes through, and {@link TranslationContext#translateIntermediate} filters it once collapsed.
      */
     private IntermediateResult translateFilter(TranslationContext context, VectorBinaryComparison comparison) {
+        if (context.enableTsMetaFunctions() == false) {
+            IntermediateResult left = context.translate(left());
+            return left.with(left.plan(), left.schema(), new ToDouble(left.value().source(), left.value()));
+        }
         boolean scalarLeft = PromqlPlan.returnsScalar(left());
         LogicalPlan operand = scalarLeft ? right() : left();
         // The comparison filters each series, so the vector keeps one row per series up to the filter.
@@ -933,7 +940,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         IntermediateResult right = context.translate(right());
         Expression rightExpr = new ToDouble(right.value().source(), right.value());
         Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, context.configuration());
-        if (this instanceof VectorBinaryComparison) {
+        if (this instanceof VectorBinaryComparison && outer.enableTsMetaFunctions()) {
             // bool yields 1 or 0: a number, which an enclosing aggregate reads like any other value
             binaryExpr = new ToDouble(source(), binaryExpr);
         }

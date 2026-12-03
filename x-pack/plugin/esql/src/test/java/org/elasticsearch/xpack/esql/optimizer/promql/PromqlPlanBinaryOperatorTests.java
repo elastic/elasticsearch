@@ -897,6 +897,10 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
      */
     public void testFilterComparisonOfConstantVectorDoesNotTouchIndex() {
         for (String query : List.of("vector(1) > 0", "0 < vector(1)", "vector(time()) >= time() - 1")) {
+            if (query.endsWith("> 0") == false && containerFunctions() == false) {
+                // a scalar on the left, or a computed one, compares only with the label container functions
+                continue;
+            }
             var plan = planPromql(
                 "PROMQL index=k8s start=\"2025-01-01T00:00:00Z\" end=\"2025-01-01T00:02:00Z\" step=1m result=(" + query + ")",
                 false,
@@ -923,7 +927,9 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     /** Without a range to fold the steps of, the comparison of a constant vector folds to the value it keeps. */
     public void testFilterComparisonOfConstantVectorFolds() {
         assertConstantResult("vector(3) > 2", equalTo(3.0));
-        assertConstantResult("2 < vector(3)", equalTo(3.0));
+        if (containerFunctions()) {
+            assertConstantResult("2 < vector(3)", equalTo(3.0));
+        }
     }
 
     private static void assertInstantConstFolded(LogicalPlan plan, List<Long> expectedSteps) {

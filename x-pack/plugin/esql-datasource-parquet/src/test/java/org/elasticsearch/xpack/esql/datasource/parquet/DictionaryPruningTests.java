@@ -178,6 +178,44 @@ public class DictionaryPruningTests extends ESTestCase {
         assertFalse(DictionaryPruning.canDrop(notEqPos, block, store(negativeZero)));
     }
 
+    public void testProbeDoesNotReadAnEqualityHiddenByAnUnprunableOr() throws IOException {
+        BlockMetaData block = block(intCol("a", 0, 10), intCol("b", 0, 100), intCol("c", 0, 10));
+        FilterPredicate pred = FilterApi.and(
+            FilterApi.or(FilterApi.eq(FilterApi.intColumn("a"), 1), FilterApi.gt(FilterApi.intColumn("b"), 10)),
+            FilterApi.eq(FilterApi.intColumn("c"), 9)
+        );
+        assertEquals(Set.of("c"), DictionaryPruning.columns(pred, block));
+        // a does not contain 1, so a probe that ignores the selected set would GET it before the range blocks the OR.
+        RecordingStore absent = store(Map.of("a", () -> ints(0, 2), "b", () -> ints(0, 100), "c", () -> ints(0, 1)));
+        assertTrue(DictionaryPruning.canDrop(pred, block, absent));
+        assertEquals(List.of("c"), absent.reads);
+
+        RecordingStore present = store(Map.of("a", () -> ints(0, 2), "b", () -> ints(0, 100), "c", () -> ints(9)));
+        assertFalse(DictionaryPruning.canDrop(pred, block, present));
+        assertEquals(List.of("c"), present.reads);
+    }
+
+    public void testNegatedUdpThatRejectsNullsKeepsGroupsWithNulls() throws IOException {
+        FilterPredicate pred = FilterApi.not(FilterApi.userDefined(FilterApi.intColumn("id"), RejectNullAcceptValuesUdp.class));
+        IntStatistics withNulls = new IntStatistics();
+        withNulls.setMinMax(1, 1);
+        withNulls.setNumNulls(3);
+        BlockMetaData nulls = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, withNulls, PURE, 100L, 1L, 200L));
+        assertTrue(DictionaryPruning.columns(pred, nulls).isEmpty());
+        RecordingStore store = store(Map.of("id", () -> ints(1)));
+        assertFalse(DictionaryPruning.canDrop(pred, nulls, store));
+        assertEquals(List.of(), store.reads);
+        // parquet-mr drops the group. Null rows satisfy NOT(udp) when udp rejects nulls, so the rows would be lost.
+        assertTrue(DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), nulls.getColumns(), store(Map.of("id", () -> ints(1)))));
+
+        BlockMetaData noNulls = block(intCol("id", 1, 1));
+        assertEquals(Set.of("id"), DictionaryPruning.columns(pred, noNulls));
+        assertTrue(DictionaryPruning.canDrop(pred, noNulls, store(Map.of("id", () -> ints(1)))));
+        assertTrue(
+            DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), noNulls.getColumns(), store(Map.of("id", () -> ints(1))))
+        );
+    }
+
     public void testProbeDoesNotReadARangeColumn() throws IOException {
         BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 100));
         FilterPredicate pred = FilterApi.and(
@@ -354,6 +392,24 @@ public class DictionaryPruningTests extends ESTestCase {
 
     private static RecordingStore store(Map<String, Supplier<DictionaryPage>> pages) {
         return new RecordingStore(pages);
+    }
+
+    /** Rejects nulls and keeps every other value. {@code NOT} of this is true for null rows. */
+    public static final class RejectNullAcceptValuesUdp extends UserDefinedPredicate<Integer> {
+        @Override
+        public boolean keep(Integer value) {
+            return value != null;
+        }
+
+        @Override
+        public boolean canDrop(org.apache.parquet.filter2.predicate.Statistics<Integer> statistics) {
+            return false;
+        }
+
+        @Override
+        public boolean inverseCanDrop(org.apache.parquet.filter2.predicate.Statistics<Integer> statistics) {
+            return false;
+        }
     }
 
     public static final class KeepNullUdp extends UserDefinedPredicate<Integer> {

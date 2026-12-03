@@ -82,7 +82,13 @@ final class DictionaryPruning {
 
     private static Decision walk(FilterPredicate predicate, BlockMetaData block, @Nullable DictionaryPageReadStore store) {
         FilterPredicate rewritten = LogicalInverseRewriter.rewrite(predicate);
-        return rewritten.accept(new Walker(block, store));
+        // Selection does not read. Probing then reads only that set: an OR whose other branch
+        // cannot prune is MIGHT and must not GET the equality column that columns() left out.
+        Decision selected = rewritten.accept(new Walker(block, null, null));
+        if (store == null || selected.kind != Kind.PROBE) {
+            return selected;
+        }
+        return rewritten.accept(new Walker(block, store, selected.columns));
     }
 
     /**
@@ -134,16 +140,20 @@ final class DictionaryPruning {
         /** {@code null} while selecting columns. Non-null while probing. */
         @Nullable
         private final DictionaryPageReadStore store;
+        /** Columns selected for this group. {@code null} while selecting; probing refuses anything else. */
+        @Nullable
+        private final Set<String> readable;
         private final Map<String, Dictionary> loaded = new HashMap<>();
         private final Set<String> failed = new HashSet<>();
 
-        Walker(BlockMetaData block, @Nullable DictionaryPageReadStore store) {
+        Walker(BlockMetaData block, @Nullable DictionaryPageReadStore store, @Nullable Set<String> readable) {
             this.columnsList = block.getColumns();
             this.columns = new HashMap<>();
             for (ColumnChunkMetaData column : columnsList) {
                 columns.put(column.getPath(), column);
             }
             this.store = store;
+            this.readable = readable;
         }
 
         private ColumnChunkMetaData column(Operators.Column<?> col) {
@@ -349,7 +359,15 @@ final class DictionaryPruning {
                 }
                 return acceptsNull ? Decision.MIGHT : Decision.DROP;
             }
-            if (predicate.acceptsNullValue() || probeable(meta) == false) {
+            if (probeable(meta) == false) {
+                return Decision.MIGHT;
+            }
+            // NOT(udp) is true for null rows when udp rejects nulls. DictionaryFilter drops that
+            // group anyway; keeping it is the only result that still returns those rows.
+            if (inverted && predicate.acceptsNullValue() == false && mayContainNull(meta)) {
+                return Decision.MIGHT;
+            }
+            if (predicate.acceptsNullValue()) {
                 return Decision.MIGHT;
             }
             if (inverted == false && miss(ud)) {
@@ -466,6 +484,9 @@ final class DictionaryPruning {
 
         private Dictionary dictionary(ColumnChunkMetaData meta) {
             String path = meta.getPath().toDotString();
+            if (readable != null && readable.contains(path) == false) {
+                return null;
+            }
             if (failed.contains(path)) {
                 return null;
             }

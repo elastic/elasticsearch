@@ -3435,6 +3435,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         boolean allowSyncDictionaryRead = predicateColumnPaths == null;
         int dictionarySkipped = 0;
         for (int i = 0; i < blocks.size(); i++) {
+            // Statistics or bloom already rejected the group, so the probe does not run. Count that
+            // before columns: a statistics miss is an empty set on the pushed path, and can still
+            // name a column on the legacy path (a plain range under AND). A group the probe itself
+            // drops is not counted. flags[i] is still true here.
+            if (flags[i] == false) {
+                dictionarySkipped++;
+                continue;
+            }
             Set<String> probeColumns = dictionaryColumns != null
                 ? dictionaryColumns.get(i)
                 : DictionaryPruning.columns(filterPredicate, blocks.get(i));
@@ -3443,11 +3451,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             boolean runProbe = probeColumns.isEmpty() == false && (preWarmed || allowSyncDictionaryRead);
             if (runProbe == false) {
                 dictionarySkipped++;
-                continue;
-            }
-            // Already rejected by statistics or bloom: do not probe, and do not count the group as
-            // skipped. "Skipped" means the dictionary level did not run on a group that survived.
-            if (flags[i] == false) {
                 continue;
             }
             try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(i))) {

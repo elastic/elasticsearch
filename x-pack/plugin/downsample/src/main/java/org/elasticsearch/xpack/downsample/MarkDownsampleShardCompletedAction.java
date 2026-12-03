@@ -150,7 +150,8 @@ public class MarkDownsampleShardCompletedAction extends ActionType<AcknowledgedR
 
         @Override
         protected ClusterBlockException checkBlock(Request request, ClusterState state) {
-            return state.blocks().globalBlockedException(projectResolver.getProjectId(), ClusterBlockLevel.METADATA_WRITE);
+            return state.blocks()
+                .indexBlockedException(projectResolver.getProjectId(), ClusterBlockLevel.METADATA_WRITE, request.targetIndex().getName());
         }
     }
 }

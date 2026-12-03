@@ -61,12 +61,12 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         accumulateVectorValidity(bufs, bufWriters, block, asList);
 
         // Offsets vector
-        bufs.add(dummyArrowBuf(offsetVectorByteSize(block, asList)));
+        bufs.add(sizeHandle(offsetVectorByteSize(block, asList)));
 
         bufWriters.add(out -> writeOffsets(out, block, asList));
 
         // Data vector
-        bufs.add(dummyArrowBuf(dataVectorByteSize(block)));
+        bufs.add(sizeHandle(dataVectorByteSize(block)));
 
         bufWriters.add(out -> writeData(out, block));
     }
@@ -192,10 +192,10 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             }
             accumulateVectorValidity(bufs, bufWriters, block, asList);
 
-            bufs.add(dummyArrowBuf(offsetVectorByteSize(block, asList)));
+            bufs.add(sizeHandle(offsetVectorByteSize(block, asList)));
             bufWriters.add(out -> pass(Pass.OFFSETS, out, block, asList));
 
-            bufs.add(dummyArrowBuf(dataSize(block, asList)));
+            bufs.add(sizeHandle(dataSize(block, asList)));
             bufWriters.add(out -> pass(Pass.DATA, out, block, asList));
         }
 

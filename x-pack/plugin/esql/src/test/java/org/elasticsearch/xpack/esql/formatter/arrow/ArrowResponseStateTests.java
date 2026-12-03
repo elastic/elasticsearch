@@ -7,7 +7,14 @@
 
 package org.elasticsearch.xpack.esql.formatter.arrow;
 
+import org.apache.arrow.memory.ArrowBuf;
 import org.elasticsearch.test.ESTestCase;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
 
 public class ArrowResponseStateTests extends ESTestCase {
 
@@ -57,5 +64,34 @@ public class ArrowResponseStateTests extends ESTestCase {
         state.close();
         assertNotSame(longs, state.longs(8));
         assertNotSame(cursor, state.cursor());
+    }
+
+    public void testSizeHandlesOnlyHaveASize() {
+        ArrowResponseState state = new ArrowResponseState();
+        ArrowBuf handle = state.sizeHandle(123);
+        assertEquals(123, handle.writerIndex());
+        assertEquals("no memory behind the handle", 0, handle.capacity());
+        assertNull("no allocator or reference counting", handle.getReferenceManager());
+    }
+
+    public void testSizeHandlesAreDistinctInAPageAndReusedByTheNext() {
+        ArrowResponseState state = new ArrowResponseState();
+        int count = between(1, 100);
+        List<ArrowBuf> page = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            page.add(state.sizeHandle(i));
+        }
+        Set<ArrowBuf> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
+        distinct.addAll(page);
+        assertEquals("handles of a page are all different", count, distinct.size());
+        for (int i = 0; i < count; i++) {
+            assertEquals(i, page.get(i).writerIndex());
+        }
+        state.startPage();
+        for (int i = 0; i < count; i++) {
+            ArrowBuf handle = state.sizeHandle(1000 + i);
+            assertSame(page.get(i), handle);
+            assertEquals(1000 + i, handle.writerIndex());
+        }
     }
 }

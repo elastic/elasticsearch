@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.esql.formatter.arrow;
 
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.core.Releasable;
+
+import java.util.Arrays;
 
 /**
  * State shared by all the {@link BlockArrowFormatter}s of one {@link ArrowResponse}, so that they don't each have to allocate
@@ -37,6 +40,8 @@ final class ArrowResponseState implements Releasable {
     private double[] doubles;
     private PagedBytesCursor cursor;
     private BytesRef chunk;
+    private ArrowBuf[] handles = new ArrowBuf[16];
+    private int usedHandles;
 
     /**
      * An array to copy longs into before writing them, of at most {@link #SCRATCH_VALUES} values (or fewer if
@@ -79,6 +84,31 @@ final class ArrowResponseState implements Releasable {
         return chunk;
     }
 
+    /**
+     * Starts the encoding of a page: the handles that {@link #sizeHandle} returned are available again.
+     */
+    void startPage() {
+        usedHandles = 0;
+    }
+
+    /**
+     * An {@link ArrowBuf} that only has a size, for Arrow to compute where buffers are in a record batch. It has no memory
+     * behind it: no allocator, no reference manager. Handles are reused from one page to the next, so they are only valid until
+     * {@link #startPage} is called again, and the handles of a page never outnumber its buffers.
+     */
+    ArrowBuf sizeHandle(long size) {
+        if (usedHandles == handles.length) {
+            handles = Arrays.copyOf(handles, handles.length * 2);
+        }
+        ArrowBuf handle = handles[usedHandles];
+        if (handle == null) {
+            handle = BlockArrowFormatter.dummyArrowBuf(0);
+            handles[usedHandles] = handle;
+        }
+        usedHandles++;
+        return handle.writerIndex(size);
+    }
+
     /** Same as {@link #longs} for doubles. */
     double[] doubles(int wanted) {
         int length = Math.min(wanted, SCRATCH_VALUES);
@@ -96,5 +126,7 @@ final class ArrowResponseState implements Releasable {
         doubles = null;
         cursor = null;
         chunk = null;
+        handles = new ArrowBuf[16];
+        usedHandles = 0;
     }
 }

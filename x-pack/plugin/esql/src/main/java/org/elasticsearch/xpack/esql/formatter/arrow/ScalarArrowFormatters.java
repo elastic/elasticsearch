@@ -68,7 +68,7 @@ final class ScalarArrowFormatters {
             accumulateVectorValidity(bufs, bufWriters, block, true);
 
             long byteSize = (long) Float.BYTES * block.getTotalValueCount();
-            bufs.add(dummyArrowBuf(byteSize));
+            bufs.add(sizeHandle(byteSize));
             bufWriters.add(out -> {
                 for (int position = 0; position < block.getPositionCount(); position++) {
                     if (block.isNull(position)) {
@@ -125,7 +125,7 @@ final class ScalarArrowFormatters {
             accumulateVectorValidity(bufs, bufWriters, block, flattened);
 
             long byteSize = (long) Double.BYTES * arrowValueCount(block, flattened);
-            bufs.add(dummyArrowBuf(byteSize));
+            bufs.add(sizeHandle(byteSize));
             bufWriters.add(out -> {
                 int positions = block.getPositionCount();
                 if (block.mayHaveMultivaluedFields() == false) {
@@ -200,7 +200,7 @@ final class ScalarArrowFormatters {
             accumulateVectorValidity(bufs, bufWriters, block, asList);
 
             long byteSize = (long) Integer.BYTES * arrowValueCount(block, asList);
-            bufs.add(dummyArrowBuf(byteSize));
+            bufs.add(sizeHandle(byteSize));
             bufWriters.add(out -> {
                 int positions = block.getPositionCount();
                 if (block.mayHaveMultivaluedFields() == false) {
@@ -286,7 +286,7 @@ final class ScalarArrowFormatters {
             accumulateVectorValidity(bufs, bufWriters, block, flattened);
 
             long byteSize = (long) Long.BYTES * arrowValueCount(block, flattened);
-            bufs.add(dummyArrowBuf(byteSize));
+            bufs.add(sizeHandle(byteSize));
             bufWriters.add(out -> {
                 int positions = block.getPositionCount();
                 if (block.mayHaveMultivaluedFields() == false) {
@@ -388,7 +388,7 @@ final class ScalarArrowFormatters {
             }
             accumulateVectorValidity(bufs, bufWriters, block, asList);
 
-            bufs.add(dummyArrowBuf(bitSetLength(arrowValueCount(block, asList))));
+            bufs.add(sizeHandle(bitSetLength(arrowValueCount(block, asList))));
             bufWriters.add(out -> {
                 int positions = block.getPositionCount();
                 BitPacker bits = new BitPacker(out);

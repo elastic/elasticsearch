@@ -289,6 +289,8 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             // - for strings, there's a validity buffer, an offsets buffer and a data buffer
             // See https://arrow.apache.org/docs/format/Columnar.html#recordbatch-message
 
+            response.state.startPage();
+
             // Field metadata
             List<ArrowFieldNode> nodes = new ArrayList<>(response.columns.size());
 
@@ -350,6 +352,11 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
                         "Inconsistent Arrow buffers: [" + bufs.size() + "] buffers and [" + bufWriters.size() + "] writers"
                     );
                 }
+
+                // Formatters must not create Arrow buffers that own memory, which Elasticsearch can't account for: they are all
+                // size-only handles.
+                assert bufs.stream().allMatch(buf -> buf.capacity() == 0 && buf.getReferenceManager() == null)
+                    : "Arrow buffers of a record batch must only have a size";
 
                 // Create the batch and serialize it
                 ArrowRecordBatch batch = new ArrowRecordBatch(

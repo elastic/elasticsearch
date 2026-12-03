@@ -170,9 +170,17 @@ abstract class BlockArrowFormatter {
         );
     }
 
+    /**
+     * The buffer of a validity bitmap that is left out because all values are valid. It never changes, so all columns of all
+     * responses share it.
+     */
+    private static final ArrowBuf EMPTY_BUFFER = dummyArrowBuf(0);
+
+    private static final BufWriter EMPTY_WRITER = out -> 0;
+
     protected static void addEmptyValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters) {
-        bufs.add(dummyArrowBuf(0));
-        bufWriters.add(out -> 0);
+        bufs.add(EMPTY_BUFFER);
+        bufWriters.add(EMPTY_WRITER);
     }
 
     protected static void addNonNullableListBuffers(
@@ -223,7 +231,18 @@ abstract class BlockArrowFormatter {
         return indexes;
     }
 
-    // Create a dummy ArrowBuf used for size accounting purposes.
+    /**
+     * A size-only {@link ArrowBuf} taken from the response, see {@link ArrowResponseState#sizeHandle}. Use this where the
+     * formatter has a state, and {@link #dummyArrowBuf} elsewhere.
+     */
+    protected final ArrowBuf sizeHandle(long size) {
+        return state.sizeHandle(size);
+    }
+
+    /**
+     * Creates a size-only {@link ArrowBuf}, used for size accounting purposes. It must never be given memory: formatters
+     * don't allocate Arrow buffers, as Elasticsearch does not account for the off-heap memory they take.
+     */
     protected static ArrowBuf dummyArrowBuf(long size) {
         return new ArrowBuf(null, null, 0, 0).writerIndex(size);
     }
@@ -237,7 +256,7 @@ abstract class BlockArrowFormatter {
         return asList ? block.getTotalValueCount() : block.getPositionCount();
     }
 
-    protected static void accumulateVectorValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block b, boolean asList) {
+    protected final void accumulateVectorValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block b, boolean asList) {
         // For list encoding, validities are output in the parent Arrow List buffer. The values themselves do not contain nulls.
         if (asList || b.mayHaveNulls() == false) {
             // Arrow IPC allows a compact form for "all true" validities using an empty buffer.
@@ -246,7 +265,7 @@ abstract class BlockArrowFormatter {
         }
 
         int valueCount = b.getPositionCount();
-        bufs.add(dummyArrowBuf(bitSetLength(valueCount)));
+        bufs.add(sizeHandle(bitSetLength(valueCount)));
         bufWriters.add(out -> {
             if (b.areAllValuesNull()) {
                 return writeAllFalseValidity(out, valueCount);
@@ -330,14 +349,14 @@ abstract class BlockArrowFormatter {
         return byteCount;
     }
 
-    protected static void addListOffsets(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block block) {
+    protected final void addListOffsets(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block block) {
         // Add validity buffer
         accumulateVectorValidity(bufs, bufWriters, block, false);
 
         // Add offsets buffer
         long bufferLen = (long) Integer.BYTES * (block.getPositionCount() + 1L);
 
-        bufs.add(dummyArrowBuf(bufferLen));
+        bufs.add(sizeHandle(bufferLen));
         bufWriters.add(out -> {
             int offset = 0;
             out.writeIntLE(offset);

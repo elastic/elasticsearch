@@ -7,8 +7,11 @@
 
 package org.elasticsearch.xpack.inference.external.http;
 
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
+
+import java.util.Arrays;
 
 import static org.elasticsearch.xpack.inference.Utils.mockClusterService;
 import static org.elasticsearch.xpack.inference.external.http.HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY;
@@ -60,16 +63,20 @@ public class HttpSettingsTests extends ESTestCase {
     }
 
     public void testConstructor_RejectsOutOfRangeProxyPort() {
-        var port = randomFrom(0, -1, 0xFFFF + 1);
-        var settings = Settings.builder().put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com").put(INFERENCE_PROXY_PORT_KEY, port).build();
+        for (var port : Arrays.asList(0, -1, 0xFFFF + 1)) {
+            var settings = Settings.builder()
+                .put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com")
+                .put(INFERENCE_PROXY_PORT_KEY, port)
+                .build();
 
-        var exception = expectThrows(IllegalArgumentException.class, () -> createHttpSettings(settings));
+            var exception = expectThrows(IllegalArgumentException.class, () -> createHttpSettings(settings));
 
-        assertThat(exception.getMessage(), containsString(INFERENCE_PROXY_PORT_KEY));
+            assertThat(exception.getMessage(), containsString(INFERENCE_PROXY_PORT_KEY));
+        }
     }
 
     public void testGetSettingsDefinitions_IncludesProxySettings() {
-        var keys = HttpSettings.getSettingsDefinitions().stream().map(setting -> setting.getKey()).toList();
+        var keys = HttpSettings.getSettingsDefinitions().stream().map(Setting::getKey).toList();
 
         assertThat(keys, hasItems(INFERENCE_PROXY_HOST_KEY, INFERENCE_PROXY_PORT_KEY));
         // the proxy scheme is not configurable, only http proxies are supported

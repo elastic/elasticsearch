@@ -1290,6 +1290,62 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
+     * An allocated cache region cannot be evicted until it is fetched. When the fetches are ordered by blob offset, the work of the
+     * regions waits in the ordered runner before the regions are allocated, so a blob with more regions than the cache has is warmed
+     * without failing with "no free region found": the regions that are done are evicted to make room for the next ones.
+     */
+    public void testOrderedWarmingOfBlobWithMoreRegionsThanTheCacheHas() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final int cacheRegions = 4;
+        final long generation = 1L;
+        final String blobName = BccBlob.blobNameFromGeneration(generation);
+
+        try (var fakeNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected Settings nodeSettings() {
+                return Settings.builder()
+                    .put(super.nodeSettings())
+                    .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), true)
+                    .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(cacheRegions * regionSizeInBytes))
+                    .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
+                    .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
+                    // ratio 0.0 → the ordered runner allows one region at a time
+                    .put(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING.getKey(), 0.0)
+                    .build();
+            }
+        }) {
+            final long blobSize = 3L * cacheRegions * regionSizeInBytes;
+            final byte[] data = new byte[Math.toIntExact(blobSize)];
+            random().nextBytes(data);
+            fakeNode.getShardContainer()
+                .writeBlobAtomic(OperationPurpose.INDICES, blobName, new ByteArrayInputStream(data), blobSize, true);
+            // Mark the blob as uploaded so the cache-blob-reader routes reads through the object store.
+            BlobStoreCacheDirectoryTestUtils.updateLatestUploadedBcc(
+                fakeNode.searchDirectory,
+                new PrimaryTermAndGeneration(primaryTerm, generation)
+            );
+
+            final var indexShard = mock(IndexShard.class);
+            when(indexShard.store()).thenReturn(fakeNode.searchStore);
+            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+
+            final PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
+            fakeNode.warmingService.warmBlobOffsets(
+                indexShard,
+                fakeNode.searchDirectory,
+                Map.of(
+                    new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, generation)),
+                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(blobSize, blobSize)
+                ),
+                warmFuture
+            );
+            // fails with "no free region found" if all the regions of the blob are allocated at once
+            safeGet(warmFuture);
+        }
+    }
+
+    /**
      * Verifies that the store ref acquired at the start of warmCache is released as soon as all warming tasks are
      * enqueued, not held until the tasks complete. This matters because a queued-but-not-yet-run task must not
      * prevent shard closure: after a search-recovery timeout the shard may need to close and re-assign while
@@ -3235,19 +3291,23 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
+    private static SharedBlobCacheWarmingService.WarmByteRangeFetch regionFetch(Type type, long blobOffset, long number) {
+        return new SharedBlobCacheWarmingService.WarmByteRangeFetch(type, blobOffset, number, regionListener -> {}, ActionListener.noop());
+    }
+
     /**
-     * The fetches of the byte range warming tasks wait in a central runner. Those of a region at the start of its blob go before the ones
-     * of a region deeper in a blob, whichever blob it is, and otherwise they keep their submission order, so files interleave. A fetch of
-     * a higher priority type goes first whatever its blob offset.
+     * The fetches of the regions of the byte range warming tasks wait in an ordered runner. The fetch of a region at the start of its blob
+     * goes before the fetch of a region deeper in a blob, whichever blob it is, and otherwise it keeps its submission order, so files
+     * interleave. The fetch of a higher priority type goes first whatever its blob offset.
      */
-    public void testWarmByteRangeFetchesAreOrderedByBlobOffsetThenSubmission() {
+    public void testWarmByteRangeRegionFetchesAreOrderedByBlobOffsetThenSubmission() {
         final var type = randomFrom(Type.SEARCH, Type.INDEXING_MERGE);
         final var fetches = List.of(
-            new SharedBlobCacheWarmingService.WarmByteRangeFetch(type, 4096, 1, () -> {}),
-            new SharedBlobCacheWarmingService.WarmByteRangeFetch(type, 0, 2, () -> {}),
-            new SharedBlobCacheWarmingService.WarmByteRangeFetch(type, 0, 3, () -> {}),
-            new SharedBlobCacheWarmingService.WarmByteRangeFetch(type, 1024, 4, () -> {}),
-            new SharedBlobCacheWarmingService.WarmByteRangeFetch(Type.INDEXING, Long.MAX_VALUE, 5, () -> {})
+            regionFetch(type, 4096, 1),
+            regionFetch(type, 0, 2),
+            regionFetch(type, 0, 3),
+            regionFetch(type, 1024, 4),
+            regionFetch(Type.INDEXING, Long.MAX_VALUE, 5)
         );
         final var queue = new PriorityQueue<>(shuffledList(fetches));
 

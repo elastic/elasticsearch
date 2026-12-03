@@ -45,6 +45,7 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -283,6 +284,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         Supplier<ByteBuffer> writeBufferSupplier,
         IntConsumer bytesCopiedConsumer,
         Executor fetchExecutor,
+        RegionFetchScheduler regionScheduler,
         boolean force,
         long timestampMillis,
         boolean awaitPendingFill,
@@ -293,6 +295,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         var endRegion = getEndingRegion(byteRange.end());
         try (RefCountingListener listeners = new RefCountingListener(listener)) {
             for (int region = startRegion; region <= endRegion; region++) {
+                final int regionToFetch = region;
                 long regionRangeStart = Math.max(getRegionStart(region), byteRange.start());
                 long regionRangeEnd = Math.min(getRegionEnd(region), byteRange.end());
                 var adjustedByteRange = cacheBlobReader.getRange(
@@ -300,58 +303,83 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                     Math.toIntExact(regionRangeEnd - regionRangeStart),
                     byteRange.end() - regionRangeStart
                 );
-                fetchRange(
-                    cacheKey,
-                    region,
-                    adjustedByteRange,
-                    // this is not really used
-                    byteRange.length(),
-                    new LazyRangeMissingHandler<>(
-                        () -> new SequentialRangeMissingHandler(
-                            initiator,
-                            cacheKey.fileName(),
-                            adjustedByteRange,
-                            cacheBlobReader,
-                            () -> writeBufferSupplier.get().clear(),
-                            bytesCopiedConsumer,
-                            threadPools
-                        )
+                regionScheduler.schedule(
+                    regionRangeStart,
+                    regionListener -> fetchRange(
+                        cacheKey,
+                        regionToFetch,
+                        adjustedByteRange,
+                        // this is not really used
+                        byteRange.length(),
+                        new LazyRangeMissingHandler<>(
+                            () -> new SequentialRangeMissingHandler(
+                                initiator,
+                                cacheKey.fileName(),
+                                adjustedByteRange,
+                                cacheBlobReader,
+                                () -> writeBufferSupplier.get().clear(),
+                                bytesCopiedConsumer,
+                                threadPools
+                            )
+                        ),
+                        fetchExecutor,
+                        force,
+                        timestampMillis,
+                        awaitPendingFill,
+                        regionListener
                     ),
-                    task -> fetchExecutor.execute(new RegionFetchTask(regionRangeStart, task)),
-                    force,
-                    timestampMillis,
-                    awaitPendingFill,
                     listeners.acquire().map(populated -> null)
                 );
             }
         }
     }
 
-    /// Every task that [#fetchRange] submits to its executor: a fetch of a part of a cache region, tagged with the offset in its blob of
-    /// that region, so that the executor can order the fetches by it. Executors that do not need the offset just run it.
-    static final class RegionFetchTask implements Runnable {
-        private final long blobOffset;
-        private final Runnable delegate;
+    /// Decides when the fetch of each region of a range starts. The fetch of a region allocates the region in the cache, which can no
+    /// longer be evicted until the region is fetched, and then fetches it. So the caller can order the regions, for example by their offset
+    /// in their blob, and bound how many of them are in flight, before any of them is allocated.
+    @FunctionalInterface
+    interface RegionFetchScheduler {
+        /// Starts the fetch of the region right away.
+        RegionFetchScheduler IMMEDIATE = (regionBlobOffset, regionFetch, listener) -> regionFetch.accept(listener);
 
-        RegionFetchTask(long blobOffset, Runnable delegate) {
-            this.blobOffset = blobOffset;
-            this.delegate = delegate;
-        }
+        /// @param regionBlobOffset the offset in its blob of the first byte of the range of the region
+        /// @param regionFetch allocates the region in the cache and fetches it, and completes the listener it is given once the region is
+        /// fetched
+        /// @param listener completed once the region is fetched; it is the one to give to {@code regionFetch}, or to fail if the fetch of
+        /// the region is never started
+        void schedule(long regionBlobOffset, Consumer<ActionListener<Boolean>> regionFetch, ActionListener<Boolean> listener);
+    }
 
-        /// The offset in its blob of the first byte of the range, of the region, that the task is for.
-        long blobOffset() {
-            return blobOffset;
-        }
-
-        @Override
-        public void run() {
-            delegate.run();
-        }
-
-        @Override
-        public String toString() {
-            return "RegionFetchTask{blobOffset=" + blobOffset + ", " + delegate + "}";
-        }
+    void fetchRange(
+        FileCacheKey cacheKey,
+        ByteRange byteRange,
+        CacheBlobReader cacheBlobReader,
+        Object initiator,
+        Supplier<ByteBuffer> writeBufferSupplier,
+        IntConsumer bytesCopiedConsumer,
+        Executor fetchExecutor,
+        RegionFetchScheduler regionScheduler,
+        boolean force,
+        long timestampMillis,
+        boolean awaitPendingFill,
+        ActionListener<Void> listener
+    ) {
+        fetchRange(
+            cacheKey,
+            byteRange,
+            cacheBlobReader,
+            initiator,
+            writeBufferSupplier,
+            bytesCopiedConsumer,
+            fetchExecutor,
+            regionScheduler,
+            force,
+            timestampMillis,
+            awaitPendingFill,
+            listener,
+            StatelessThreadPools.PREWARM_THREAD_POOL,
+            StatelessThreadPools.FILL_VIRTUAL_BATCHED_COMPOUND_COMMIT_CACHE_THREAD_POOL
+        );
     }
 
     void fetchRange(
@@ -375,12 +403,11 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
             writeBufferSupplier,
             bytesCopiedConsumer,
             fetchExecutor,
+            RegionFetchScheduler.IMMEDIATE,
             force,
             timestampMillis,
             awaitPendingFill,
-            listener,
-            StatelessThreadPools.PREWARM_THREAD_POOL,
-            StatelessThreadPools.FILL_VIRTUAL_BATCHED_COMPOUND_COMMIT_CACHE_THREAD_POOL
+            listener
         );
     }
 

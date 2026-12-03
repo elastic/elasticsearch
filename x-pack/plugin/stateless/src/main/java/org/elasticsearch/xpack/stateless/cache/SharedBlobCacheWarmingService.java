@@ -33,10 +33,8 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.PrioritizedThrottledAsyncTaskRunner;
-import org.elasticsearch.common.util.concurrent.PrioritizedThrottledTaskRunner;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -91,6 +89,7 @@ import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -458,7 +457,7 @@ public class SharedBlobCacheWarmingService {
     private final Executor readCommitsForSearchWarmingExecutor;
     private final ThrottledTaskRunner cfeThrottledTaskRunner;
     private final ThrottledTaskRunner warmByteRangeThrottledTaskRunner;
-    private final PrioritizedThrottledTaskRunner<WarmByteRangeFetch> orderedWarmByteRangeThrottledTaskRunner;
+    private final PrioritizedThrottledAsyncTaskRunner<WarmByteRangeFetch> orderedWarmByteRangeThrottledTaskRunner;
     private final AtomicLong warmByteRangeFetchNumber = new AtomicLong();
     private final LongCounter cacheWarmingPageAlignedBytesTotalMetric;
     private final LongCounter idLookupPrewarmReqsTotalMetric;
@@ -541,7 +540,7 @@ public class SharedBlobCacheWarmingService {
             warmByteRangeThrottleLimit,
             fetchExecutor
         );
-        this.orderedWarmByteRangeThrottledTaskRunner = new PrioritizedThrottledTaskRunner<>(
+        this.orderedWarmByteRangeThrottledTaskRunner = new PrioritizedThrottledAsyncTaskRunner<>(
             "warm-byte-range-ordered-prewarming-cache",
             warmByteRangeThrottleLimit,
             fetchExecutor
@@ -2225,6 +2224,24 @@ public class SharedBlobCacheWarmingService {
             }
 
             private void fetchRange(FileCacheKey cacheKey, CacheBlobReader cacheBlobReader, ActionListener<Void> l) {
+                final Executor fillExecutor;
+                final StatelessSharedBlobCacheService.RegionFetchScheduler regionScheduler;
+                if (orderFetchesByBlobOffset) {
+                    // The work of each region, which allocates the region in the cache and fetches it, waits in the ordered runner, so
+                    // the early regions of every file go before the later regions of the others. The runner also bounds how many regions
+                    // are allocated at a time, as an allocated region cannot be evicted until it is fetched: no per-file limit is needed.
+                    fillExecutor = fetchExecutor;
+                    regionScheduler = this::scheduleRegion;
+                } else {
+                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
+                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
+                    fillExecutor = new ThrottledTaskRunner(
+                        "warm-byte-range-per-file",
+                        warmByteRangePerFileConcurrency,
+                        warmByteRangeThrottledTaskRunner.asExecutor()
+                    ).asExecutor();
+                    regionScheduler = StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE;
+                }
                 cacheService.fetchRange(
                     cacheKey,
                     byteRangeToWarm,
@@ -2232,7 +2249,8 @@ public class SharedBlobCacheWarmingService {
                     WarmBlobByteRangeTask.this,
                     writeBuffer::get,
                     totalBytesCopied::addAndGet,
-                    newFetchExecutor(),
+                    fillExecutor,
+                    regionScheduler,
                     true,
                     timestampMillis,
                     awaitPendingFills,
@@ -2240,27 +2258,20 @@ public class SharedBlobCacheWarmingService {
                 );
             }
 
-            private Executor newFetchExecutor() {
-                if (orderFetchesByBlobOffset) {
-                    // The ordered runner orders the fetches by the offset in the blob of their region, so the early regions of every file
-                    // go before the later regions of the others: no per-file limit is needed.
-                    return fetch -> {
-                        // StatelessSharedBlobCacheService#fetchRange submits only RegionFetchTasks to its executor
-                        assert fetch instanceof StatelessSharedBlobCacheService.RegionFetchTask : fetch;
-                        final var regionFetch = (StatelessSharedBlobCacheService.RegionFetchTask) fetch;
-                        orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
-                            new WarmByteRangeFetch(type, regionFetch.blobOffset(), warmByteRangeFetchNumber.getAndIncrement(), fetch)
-                        );
-                    };
-                } else {
-                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
-                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
-                    return new ThrottledTaskRunner(
-                        "warm-byte-range-per-file",
-                        warmByteRangePerFileConcurrency,
-                        warmByteRangeThrottledTaskRunner.asExecutor()
-                    ).asExecutor();
-                }
+            private void scheduleRegion(
+                long regionBlobOffset,
+                Consumer<ActionListener<Boolean>> regionFetch,
+                ActionListener<Boolean> listener
+            ) {
+                orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
+                    new WarmByteRangeFetch(type, regionBlobOffset, warmByteRangeFetchNumber.getAndIncrement(), regionListener -> {
+                        if (isCancelled()) {
+                            regionListener.onResponse(false);
+                        } else {
+                            regionFetch.accept(regionListener);
+                        }
+                    }, listener)
+                );
             }
 
             @Override
@@ -2279,35 +2290,42 @@ public class SharedBlobCacheWarmingService {
         }
     }
 
-    /// A fetch in the ordered byte range warming runner, ordered by type priority, then blob offset of its region, then FIFO.
+    /// The fetch of a region in the ordered byte range warming runner, ordered by type priority, then blob offset of its region, then FIFO.
+    /// It holds its slot in the runner until its region is fetched.
     // package-private for tests
-    static final class WarmByteRangeFetch extends AbstractRunnable implements Comparable<WarmByteRangeFetch> {
+    static final class WarmByteRangeFetch implements ActionListener<Releasable>, Comparable<WarmByteRangeFetch> {
         private final Type type;
         private final long blobOffset;
         private final long number;
-        private final Runnable fetch;
+        private final Consumer<ActionListener<Boolean>> regionFetch;
+        private final ActionListener<Boolean> listener;
 
-        WarmByteRangeFetch(Type type, long blobOffset, long number, Runnable fetch) {
+        /// @param regionFetch allocates the region in the cache and fetches it, and completes the listener it is given when done
+        /// @param listener completed when the region is fetched, or if the fetch of the region could not be run
+        WarmByteRangeFetch(
+            Type type,
+            long blobOffset,
+            long number,
+            Consumer<ActionListener<Boolean>> regionFetch,
+            ActionListener<Boolean> listener
+        ) {
             this.type = type;
             this.blobOffset = blobOffset;
             this.number = number;
-            this.fetch = fetch;
+            this.regionFetch = regionFetch;
+            this.listener = listener;
         }
 
         @Override
-        protected void doRun() {
-            fetch.run();
-        }
-
-        @Override
-        public void onRejection(Exception e) {
-            logger.warn(() -> format("failed to execute task %s: rejected by the executor", this), e);
+        public void onResponse(Releasable releasable) {
+            regionFetch.accept(ActionListener.releaseAfter(listener, releasable));
         }
 
         @Override
         public void onFailure(Exception e) {
-            // the fetches do not throw, they report failures to their listeners
-            assert false : e;
+            // the fetch of the region could not be run, e.g. the executor rejected it, so the listener must still be completed
+            logger.warn(() -> format("failed to run %s", this), e);
+            listener.onFailure(e);
         }
 
         @Override

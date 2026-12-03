@@ -404,12 +404,18 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
     /**
      * A match outputs the labels it declares as columns beside a label container that leaves them out. Every label container
      * is named {@code _timeseries}, so the sample is keyed by the container and the labels beside it, not by the name alone:
-     * else every series of {@code on (cluster, pod)} would share one key.
+     * else every series of a cluster would share one key. A match naming every label of its result, as
+     * {@code on (cluster, pod)} does, carries no label container, and its label columns are the key.
      */
     public void testLimitRatioOverAMatchSamplesByTheLabelsBesideTheContainer() {
         assumeTrue("a match over raw operands requires the label container functions", containerFunctions());
-        var offset = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster, pod) network.eth0.rx))");
-        assertThat(samplingKeyNames(offset), equalTo(List.of(MetadataAttribute.TIMESERIES, "cluster", "pod")));
+        var offset = hashOffset(
+            "PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster) group_left () "
+                + "sum by (cluster) (network.eth0.rx)))"
+        );
+        assertThat(samplingKeyNames(offset), equalTo(List.of(MetadataAttribute.TIMESERIES, "cluster")));
+        offset = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster, pod) network.eth0.rx))");
+        assertThat(samplingKeyNames(offset), equalTo(List.of("cluster", "pod")));
     }
 
     private static List<String> samplingKeyNames(HashOffset offset) {

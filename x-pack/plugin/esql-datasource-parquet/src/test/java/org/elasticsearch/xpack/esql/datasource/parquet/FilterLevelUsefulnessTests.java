@@ -129,21 +129,21 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.notIn(FilterApi.intColumn(COL), values), block, false, false);
     }
 
-    // ----- comparisons: a gap or a missing statistic can still drop; a decided min/max cannot -----
+    // ----- comparisons: exact min/max decides; a missing statistic can still drop -----
 
-    public void testLtAmbiguousWithStatsIsDictUseful() {
+    public void testLtExactBoundIsNotDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, true, false);
+        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
-    public void testGtAmbiguousWithStatsIsDictUseful() {
+    public void testGtExactBoundIsNotDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, true, false);
+        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
-    public void testGtEqAmbiguousWithStatsIsDictUseful() {
+    public void testGtEqExactBoundIsNotDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.gtEq(FilterApi.intColumn(COL), 5), block, true, false);
+        assertUseful(FilterApi.gtEq(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
     public void testNotEqAmbiguousWithStatsIsNotDictUseful() {
@@ -204,18 +204,19 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(pred, block, false, false);
     }
 
-    public void testOrWithAmbiguousRangeProbesBothSides() {
+    public void testOrWithMatchingRangeDoesNotProbe() {
+        // min is stored and satisfies < 5, so the range keeps the OR. Bloom still follows the Eq.
         FilterPredicate pred = FilterApi.or(FilterApi.lt(FilterApi.intColumn(COL), 5), FilterApi.eq(FilterApi.intColumn(COL), 5));
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(pred, block, true, true);
+        assertUseful(pred, block, false, true);
     }
 
     public void testNotDelegatesToInnerLeaf() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
         // NOT(eq) rewrites to NotEq. Min/max already cover the only dictionary drop, so the page is not read.
-        // Bloom still follows the inner Eq. NOT(lt) is an ambiguous GtEq, so the dictionary is probed.
+        // Bloom still follows the inner Eq. NOT(lt) rewrites to GtEq, and max already satisfies it.
         assertUseful(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), block, false, true);
-        assertUseful(FilterApi.not(FilterApi.lt(FilterApi.intColumn(COL), 5)), block, true, false);
+        assertUseful(FilterApi.not(FilterApi.lt(FilterApi.intColumn(COL), 5)), block, false, false);
     }
 
     // ----- survivors / null predicate -----

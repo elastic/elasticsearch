@@ -40,10 +40,11 @@ import java.util.Set;
  * {@link DictionaryFilter} sees a constant for those leaves, and {@link #canDrop} wraps the
  * store so an unselected path returns null instead of a GET.
  *
- * <p>A range whose min/max is missing or still overlaps the literal is probed, including when
- * the dictionary is most of the column chunk. Footer min/max does not see a gap, and a large
- * dictionary can still prove a value is absent. A comparison min/max already decides, a plain
- * page, and a column hidden by an {@code OR} that might match are left unread.
+ * <p>A range is probed when footer min/max does not already decide it: the statistic is missing,
+ * or a truncated bound still overlaps the literal. An exact numeric extreme that satisfies the
+ * comparison is a stored value, so the group cannot be dropped. A bound that already contains
+ * every value is not probed either. A large dictionary is still probed for an equality. A plain
+ * page, and a column hidden by an {@code OR} that might match, are left unread.
  */
 final class DictionaryPruning {
 
@@ -301,17 +302,21 @@ final class DictionaryPruning {
                 }
                 return acceptsNull ? Decision.MIGHT : Decision.DROP;
             }
-            // Same answer as DictionaryFilter, including NOT(udp) on a group that still has nulls.
             if (readable(meta) == false || predicate.acceptsNullValue()) {
+                return Decision.MIGHT;
+            }
+            // DictionaryFilter drops NOT(udp) here: udp rejected nulls and kept every dictionary
+            // value, so the negation is false on the dictionary. Null rows still match it.
+            if (inverted && mayContainNull(meta)) {
                 return Decision.MIGHT;
             }
             return Decision.probe(meta.getPath().toDotString(), leaf);
         }
 
         /**
-         * Min/max that already misses drops without a read. Min/max that already covers every
-         * value cannot drop. Anything else, including a missing statistic and a dictionary that
-         * is most of the chunk, is probed: a gap can still eliminate the group.
+         * Statistics that miss drop without a read. An exact extreme that satisfies the comparison,
+         * or a bound that already contains every value, cannot drop. Anything still undecided is
+         * probed, including a missing statistic and a truncated bound that overlaps the literal.
          */
         private Decision range(FilterPredicate leaf, @Nullable ColumnChunkMetaData meta, @Nullable Object value, Bound bound) {
             if (meta == null) {
@@ -323,7 +328,7 @@ final class DictionaryPruning {
             if (miss(leaf)) {
                 return Decision.DROP;
             }
-            if (rangeCovers(meta, value, bound)) {
+            if (rangeCovers(meta, value, bound) || extremeMatches(meta, value, bound)) {
                 return Decision.MIGHT;
             }
             return Decision.probe(meta.getPath().toDotString(), leaf);
@@ -390,6 +395,35 @@ final class DictionaryPruning {
                 case LTE -> max <= 0;
                 case GT -> min > 0;
                 case GTE -> min >= 0;
+            };
+        }
+
+        /**
+         * Exact min/max is a value in the column, so the extreme that can satisfy {@code bound}
+         * keeps the group. Truncated binary bounds are not that value.
+         */
+        private static boolean extremeMatches(ColumnChunkMetaData meta, Object value, Bound bound) {
+            if (exactMinMax(meta) == false) {
+                return false;
+            }
+            Statistics<?> stats = minMax(meta);
+            if (stats == null) {
+                return false;
+            }
+            return switch (bound) {
+                case LT -> compareMin(stats, value) < 0;
+                case LTE -> compareMin(stats, value) <= 0;
+                case GT -> compareMax(stats, value) > 0;
+                case GTE -> compareMax(stats, value) >= 0;
+            };
+        }
+
+        /** Numeric and boolean bounds are stored values. Binary bounds may be a truncated prefix. */
+        private static boolean exactMinMax(ColumnChunkMetaData meta) {
+            return switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
+                case BOOLEAN, INT32, INT64, FLOAT, DOUBLE -> true;
+                case FIXED_LEN_BYTE_ARRAY -> float16(meta);
+                case BINARY, INT96 -> false;
             };
         }
 

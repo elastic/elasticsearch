@@ -13,6 +13,7 @@ import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.DictionaryPageReadStore;
+import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.filter2.dictionarylevel.DictionaryFilter;
@@ -24,6 +25,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
@@ -54,22 +56,23 @@ public class DictionaryPruningTests extends ESTestCase {
         .addDataEncoding(Encoding.PLAIN)
         .build();
 
-    public void testAndOfAmbiguousRangeEqAndInProbesTheRange() {
+    public void testAndOfExactRangeEqAndInSkipsTheRange() {
         BlockMetaData block = block(longCol("bytes", 0L, 20_000_000L), intCol("action", 0, 2), intCol("interface_id", 1, 3));
         FilterPredicate pred = FilterApi.and(
             FilterApi.gtEq(FilterApi.longColumn("bytes"), 10_485_760L),
             FilterApi.and(FilterApi.eq(FilterApi.intColumn("action"), 1), FilterApi.in(FilterApi.intColumn("interface_id"), Set.of(1, 9)))
         );
-        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("bytes", "action", "interface_id"));
+        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("action", "interface_id"));
     }
 
-    public void testOrOfAmbiguousRangeAndEqProbesBoth() {
+    public void testOrOfMatchingRangeAndEqSkipsTheLevel() {
+        // max is a stored value and it satisfies >= 10, so the range keeps the OR.
         BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 2));
         FilterPredicate pred = FilterApi.or(
             FilterApi.gtEq(FilterApi.intColumn("bytes"), 10),
             FilterApi.eq(FilterApi.intColumn("action"), 1)
         );
-        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("bytes", "action"));
+        assertTrue(DictionaryPruning.columns(pred, block).isEmpty());
     }
 
     public void testOrOfTwoEqualitiesProbesBoth() {
@@ -92,6 +95,23 @@ public class DictionaryPruningTests extends ESTestCase {
                 block
             ).isEmpty()
         );
+    }
+
+    public void testBinaryRangeProbesOverlapAndSkipsACoveringBound() {
+        BinaryStatistics overlap = new BinaryStatistics();
+        overlap.setMinMax(Binary.fromString("a"), Binary.fromString("z"));
+        overlap.setNumNulls(0);
+        BlockMetaData overlapBlock = block(chunk("name", PrimitiveType.PrimitiveTypeName.BINARY, overlap, PURE, 100L, 1L, 200L));
+        assertEquals(
+            Set.of("name"),
+            DictionaryPruning.columns(FilterApi.gtEq(FilterApi.binaryColumn("name"), Binary.fromString("m")), overlapBlock)
+        );
+
+        BinaryStatistics cover = new BinaryStatistics();
+        cover.setMinMax(Binary.fromString("m"), Binary.fromString("z"));
+        cover.setNumNulls(0);
+        BlockMetaData coverBlock = block(chunk("name", PrimitiveType.PrimitiveTypeName.BINARY, cover, PURE, 100L, 1L, 200L));
+        assertTrue(DictionaryPruning.columns(FilterApi.gtEq(FilterApi.binaryColumn("name"), Binary.fromString("a")), coverBlock).isEmpty());
     }
 
     public void testAmbiguousRangeWithMissingStatsIsProbed() {
@@ -221,16 +241,19 @@ public class DictionaryPruningTests extends ESTestCase {
         assertEquals(List.of("c"), present.reads);
     }
 
-    public void testNegatedUdpMatchesDictionaryFilter() throws IOException {
+    public void testNegatedUdpKeepsGroupsThatMayContainNulls() throws IOException {
         FilterPredicate pred = FilterApi.not(FilterApi.userDefined(FilterApi.intColumn("id"), RejectNullAcceptValuesUdp.class));
         IntStatistics withNulls = new IntStatistics();
         withNulls.setMinMax(1, 1);
         withNulls.setNumNulls(3);
         BlockMetaData nulls = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, withNulls, PURE, 100L, 1L, 200L));
-        assertEquals(Set.of("id"), DictionaryPruning.columns(pred, nulls));
-        assertEquals(
-            DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), nulls.getColumns(), store(Map.of("id", () -> ints(1)))),
-            DictionaryPruning.canDrop(pred, nulls, store(Map.of("id", () -> ints(1))))
+        assertTrue(DictionaryPruning.columns(pred, nulls).isEmpty());
+        RecordingStore nullReads = store(Map.of("id", () -> ints(1)));
+        assertFalse(DictionaryPruning.canDrop(pred, nulls, nullReads));
+        assertEquals(List.of(), nullReads.reads);
+        assertTrue(
+            "parquet-mr drops the null rows that match NOT(udp)",
+            DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), nulls.getColumns(), store(Map.of("id", () -> ints(1))))
         );
 
         BlockMetaData noNulls = block(intCol("id", 1, 1));
@@ -241,16 +264,17 @@ public class DictionaryPruningTests extends ESTestCase {
         );
     }
 
-    public void testAmbiguousRangeIsReadAndACoveringRangeIsNot() throws IOException {
+    public void testExactRangeIsNotReadAndACoveringRangeIsNot() throws IOException {
         BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 100));
         FilterPredicate ambiguous = FilterApi.and(
             FilterApi.gtEq(FilterApi.intColumn("bytes"), 10),
             FilterApi.eq(FilterApi.intColumn("action"), 9)
         );
         RecordingStore probed = store(Map.of("bytes", () -> ints(0, 100), "action", () -> ints(0, 1)));
-        assertThat(DictionaryPruning.columns(ambiguous, block), containsInAnyOrder("bytes", "action"));
+        // bytes max is stored and satisfies >= 10, so only the equality can drop the group.
+        assertEquals(Set.of("action"), DictionaryPruning.columns(ambiguous, block));
         assertTrue(DictionaryPruning.canDrop(ambiguous, block, probed));
-        assertEquals(List.of("bytes", "action"), probed.reads);
+        assertEquals(List.of("action"), probed.reads);
 
         FilterPredicate covering = FilterApi.and(
             FilterApi.gtEq(FilterApi.intColumn("bytes"), -1),

@@ -3077,9 +3077,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         boolean[] bloomUseful = null;
         List<Set<String>> dictionaryColumns = null;
         // Footer-only STATISTICS, then preload dictionary/bloom only where those levels can still
-        // drop a group. Dictionary pages are the columns DictionaryPruning selects: an ambiguous
-        // range and a large dictionary included, a decided min/max or an unprunable OR left out.
-        // The open path probes this same set.
+        // drop a group. Dictionary pages are the columns DictionaryPruning selects: a range whose
+        // bounds do not already decide the leaf, and a large dictionary. An exact bound that
+        // matches, a bound that contains every value, or an unprunable OR is left out. The open
+        // path probes this same set.
         // Legacy FilterPredicateCompat (predicateColumnPaths == null) skips this and preloads
         // nothing here (no predicate column names). withSkipFilterLevelUsefulness preloads every
         // predicate column. All-false masks still fetch ColumnIndex/OffsetIndex.
@@ -3382,8 +3383,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      *
      * <p>The DICTIONARY level reads only the columns in {@code dictionaryColumns} (or, when that
      * list is null, the columns {@link DictionaryPruning#columns} selects) and probes them with
-     * parquet-mr's {@code DictionaryFilter}. That set includes an ambiguous range and a large
-     * dictionary; preload fetched the same pages. On the pushed-expressions path a column that
+     * parquet-mr's {@code DictionaryFilter}. That set includes a large dictionary and a range
+     * whose min/max does not already decide the leaf. An exact numeric bound that already
+     * matches, and a bound that contains every value, are left unread. Preload fetched the same
+     * pages. On the pushed-expressions path a column that
      * was not pre-warmed is not read synchronously. The legacy path ({@code predicateColumnPaths}
      * null) still may: nothing was pre-warmed, and a synchronous read is how that path has always
      * applied the dictionary level.

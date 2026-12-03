@@ -1300,7 +1300,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         ) {
             try {
                 final long blobSize = 5 * regionSizeInBytes;
-                writeWarmedBlob(fakeNode, primaryTerm, generation, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, generation, blobSize);
                 final var warmFuture = startWarmingBccBlob(fakeNode, mockSearchShard(fakeNode), primaryTerm, generation, blobSize);
 
                 final var slotReleased = new CountDownLatch(1);
@@ -1345,7 +1345,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 }
             )
         ) {
-            writeWarmedBlob(fakeNode, primaryTerm, 1, blobSize);
+            writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
             final var warmFuture = startWarmingBccBlob(fakeNode, mockSearchShard(fakeNode), primaryTerm, 1, blobSize);
 
             final var slotReleased = new CountDownLatch(1);
@@ -1383,15 +1383,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             }
         }) {
             final long blobSize = 3L * cacheRegions * regionSizeInBytes;
-            final byte[] data = new byte[Math.toIntExact(blobSize)];
-            random().nextBytes(data);
-            fakeNode.getShardContainer()
-                .writeBlobAtomic(OperationPurpose.INDICES, blobName, new ByteArrayInputStream(data), blobSize, true);
-            // Mark the blob as uploaded so the cache-blob-reader routes reads through the object store.
-            BlobStoreCacheDirectoryTestUtils.updateLatestUploadedBcc(
-                fakeNode.searchDirectory,
-                new PrimaryTermAndGeneration(primaryTerm, generation)
-            );
+            writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, generation, blobSize);
 
             final var indexShard = mock(IndexShard.class);
             when(indexShard.store()).thenReturn(fakeNode.searchStore);
@@ -1488,7 +1480,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         };
     }
 
-    private static void writeWarmedBlob(FakeStatelessNode fakeNode, long primaryTerm, long generation, long blobSize) throws IOException {
+    private static void writeRandomBccBlobAndMarkUploaded(FakeStatelessNode fakeNode, long primaryTerm, long generation, long blobSize)
+        throws IOException {
         final byte[] data = new byte[Math.toIntExact(blobSize)];
         random().nextBytes(data);
         fakeNode.getShardContainer()
@@ -1562,8 +1555,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             )
         ) {
             try {
-                writeWarmedBlob(fakeNode, primaryTerm, 1, blobSize);
-                writeWarmedBlob(fakeNode, primaryTerm, 2, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
                 final var indexShard = mockSearchShard(fakeNode);
 
                 final var earlierFuture = startWarmingBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
@@ -1614,7 +1607,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             )
         ) {
             try {
-                writeWarmedBlob(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
                 // mocked because a real shard would need a full recovery in flight to accept a cancellation request
                 final var indexShard = mockSearchShard(fakeNode);
                 fakeNode.warmingService.shardsAwaitingRecoveryWarming.add(indexShard);

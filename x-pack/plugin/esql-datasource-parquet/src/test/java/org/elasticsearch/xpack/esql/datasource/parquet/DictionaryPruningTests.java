@@ -1,0 +1,392 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.parquet;
+
+import org.apache.parquet.bytes.BytesInput;
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.Encoding;
+import org.apache.parquet.column.EncodingStats;
+import org.apache.parquet.column.page.DictionaryPage;
+import org.apache.parquet.column.page.DictionaryPageReadStore;
+import org.apache.parquet.column.statistics.IntStatistics;
+import org.apache.parquet.column.statistics.LongStatistics;
+import org.apache.parquet.filter2.dictionarylevel.DictionaryFilter;
+import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.filter2.predicate.LogicalInverseRewriter;
+import org.apache.parquet.filter2.predicate.UserDefinedPredicate;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Types;
+import org.elasticsearch.test.ESTestCase;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+
+import static org.hamcrest.Matchers.containsInAnyOrder;
+
+/**
+ * Column selection and dictionary probing. Drop decisions for the leaves that are still probed
+ * are checked against parquet-mr's {@link DictionaryFilter}.
+ */
+public class DictionaryPruningTests extends ESTestCase {
+
+    private static final EncodingStats PURE = new EncodingStats.Builder().addDictEncoding(Encoding.PLAIN)
+        .addDataEncoding(Encoding.PLAIN_DICTIONARY)
+        .build();
+    private static final EncodingStats PLAIN_FALLBACK = new EncodingStats.Builder().addDictEncoding(Encoding.PLAIN)
+        .addDataEncoding(Encoding.PLAIN_DICTIONARY)
+        .addDataEncoding(Encoding.PLAIN)
+        .build();
+
+    public void testAndOfRangeEqAndInSkipsTheRangeColumn() {
+        BlockMetaData block = block(longCol("bytes", 0L, 20_000_000L), intCol("action", 0, 2), intCol("interface_id", 1, 3));
+        FilterPredicate pred = FilterApi.and(
+            FilterApi.gtEq(FilterApi.longColumn("bytes"), 10_485_760L),
+            FilterApi.and(FilterApi.eq(FilterApi.intColumn("action"), 1), FilterApi.in(FilterApi.intColumn("interface_id"), Set.of(1, 9)))
+        );
+        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("action", "interface_id"));
+    }
+
+    public void testOrWithRangeIsNotProbed() {
+        BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 2));
+        FilterPredicate pred = FilterApi.or(
+            FilterApi.gtEq(FilterApi.intColumn("bytes"), 10),
+            FilterApi.eq(FilterApi.intColumn("action"), 1)
+        );
+        assertTrue(DictionaryPruning.columns(pred, block).isEmpty());
+    }
+
+    public void testOrOfTwoEqualitiesProbesBoth() {
+        BlockMetaData block = block(intCol("action", 0, 2), intCol("interface_id", 1, 3));
+        FilterPredicate pred = FilterApi.or(
+            FilterApi.eq(FilterApi.intColumn("action"), 1),
+            FilterApi.eq(FilterApi.intColumn("interface_id"), 2)
+        );
+        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("action", "interface_id"));
+    }
+
+    public void testRangeOnlyAndNullEqSkipTheLevel() {
+        BlockMetaData block = block(intCol("bytes", 0, 100));
+        assertTrue(DictionaryPruning.columns(FilterApi.gt(FilterApi.intColumn("bytes"), 1), block).isEmpty());
+        assertTrue(DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("bytes"), (Integer) null), block).isEmpty());
+        assertTrue(
+            DictionaryPruning.columns(
+                FilterApi.and(FilterApi.gt(FilterApi.intColumn("bytes"), 1), FilterApi.lt(FilterApi.intColumn("bytes"), 50)),
+                block
+            ).isEmpty()
+        );
+    }
+
+    public void testPlainFallbackAndOversizedDictionaryAreSkipped() {
+        BlockMetaData fallback = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, intStats(0, 10), PLAIN_FALLBACK, 100L, 1L, 200L));
+        assertTrue(DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("id"), 5), fallback).isEmpty());
+
+        long dictBytes = DictionaryPruning.MIN_LARGE_DICTIONARY_BYTES * 2;
+        BlockMetaData huge = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, intStats(0, 10), PURE, dictBytes, 1L, dictBytes));
+        assertTrue("dictionary is half the chunk and above the floor", DictionaryPruning.dictionaryTooLarge(huge.getColumns().get(0)));
+        assertTrue(DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("id"), 5), huge).isEmpty());
+        assertTrue(DictionaryPruning.columns(FilterApi.in(FilterApi.intColumn("id"), Set.of(5)), huge).isEmpty());
+    }
+
+    public void testSmallDictionaryIsStillProbed() {
+        BlockMetaData block = block(intCol("id", 0, 10));
+        assertFalse(DictionaryPruning.dictionaryTooLarge(block.getColumns().get(0)));
+        assertEquals(Set.of("id"), DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("id"), 5), block));
+    }
+
+    public void testProbeMatchesDictionaryFilterOnEqualityAndSets() throws IOException {
+        BlockMetaData block = block(intCol("id", 0, 10));
+        FilterPredicate[] predicates = new FilterPredicate[] {
+            FilterApi.eq(FilterApi.intColumn("id"), 2),
+            FilterApi.eq(FilterApi.intColumn("id"), 9),
+            FilterApi.in(FilterApi.intColumn("id"), hashSet(9, 8)),
+            FilterApi.in(FilterApi.intColumn("id"), hashSet(2, 8)),
+            FilterApi.notEq(FilterApi.intColumn("id"), 1),
+            FilterApi.notIn(FilterApi.intColumn("id"), hashSet(1, 2, 3)),
+            FilterApi.notIn(FilterApi.intColumn("id"), hashSet(1)),
+            FilterApi.not(FilterApi.eq(FilterApi.intColumn("id"), 1)),
+            FilterApi.not(FilterApi.eq(FilterApi.intColumn("id"), 9)) };
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> ints(1, 2, 3));
+        for (FilterPredicate predicate : predicates) {
+            assertEquals(
+                predicate.toString(),
+                DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(predicate), block.getColumns(), store(pages)),
+                DictionaryPruning.canDrop(predicate, block, store(pages))
+            );
+        }
+    }
+
+    public void testNotEqOnEmptyDictionaryDoesNotDrop() throws IOException {
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, stats, PURE, 100L, 1L, 200L));
+        FilterPredicate predicate = FilterApi.notEq(FilterApi.intColumn("id"), 1);
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> ints());
+        assertFalse(DictionaryPruning.canDrop(predicate, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(predicate, block.getColumns(), store(pages)));
+    }
+
+    public void testInContainingNullOrNanDoesNotDrop() throws IOException {
+        BlockMetaData ints = block(intCol("id", 0, 10));
+        Set<Integer> withNull = new java.util.HashSet<>();
+        withNull.add(1);
+        withNull.add(null);
+        FilterPredicate inNull = FilterApi.in(FilterApi.intColumn("id"), withNull);
+        assertTrue(DictionaryPruning.columns(inNull, ints).isEmpty());
+        assertFalse(DictionaryPruning.canDrop(inNull, ints, store(Map.of("id", () -> ints(1)))));
+
+        BlockMetaData floats = block(floatCol("f", 0f, 1f));
+        Set<Float> withNan = Set.of(Float.NaN, 1f);
+        FilterPredicate inNan = FilterApi.in(FilterApi.floatColumn("f"), withNan);
+        assertTrue(DictionaryPruning.columns(inNan, floats).isEmpty());
+        assertFalse(DictionaryPruning.canDrop(inNan, floats, store(Map.of("f", () -> floats(1f)))));
+    }
+
+    public void testSignedZeroMatchesHashSetEquality() throws IOException {
+        // No min/max: statistics must not decide +0 versus -0. num nulls is 0 so NotEq can probe.
+        org.apache.parquet.column.statistics.FloatStatistics stats = new org.apache.parquet.column.statistics.FloatStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(chunk("f", PrimitiveType.PrimitiveTypeName.FLOAT, stats, PURE, 100L, 1L, 200L));
+        Map<String, Supplier<DictionaryPage>> negativeZero = Map.of("f", () -> floats(-0.0f));
+        FilterPredicate eqPos = FilterApi.eq(FilterApi.floatColumn("f"), +0.0f);
+        FilterPredicate eqNeg = FilterApi.eq(FilterApi.floatColumn("f"), -0.0f);
+        FilterPredicate notEqPos = FilterApi.notEq(FilterApi.floatColumn("f"), +0.0f);
+        for (FilterPredicate predicate : List.of(eqPos, eqNeg, notEqPos)) {
+            assertEquals(
+                predicate.toString(),
+                DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(predicate), block.getColumns(), store(negativeZero)),
+                DictionaryPruning.canDrop(predicate, block, store(negativeZero))
+            );
+        }
+        assertTrue("Eq(+0) is absent from a dictionary of -0", DictionaryPruning.canDrop(eqPos, block, store(negativeZero)));
+        assertFalse(DictionaryPruning.canDrop(notEqPos, block, store(negativeZero)));
+    }
+
+    public void testProbeDoesNotReadARangeColumn() throws IOException {
+        BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 100));
+        FilterPredicate pred = FilterApi.and(
+            FilterApi.gtEq(FilterApi.intColumn("bytes"), 10),
+            FilterApi.eq(FilterApi.intColumn("action"), 9)
+        );
+        RecordingStore store = store(Map.of("bytes", () -> ints(0, 100), "action", () -> ints(0, 1)));
+        assertTrue(DictionaryPruning.canDrop(pred, block, store));
+        assertEquals(List.of("action"), store.reads);
+    }
+
+    public void testOrOfNotEqWithUnsetNullCountDoesNotDrop() throws IOException {
+        IntStatistics actionStats = new IntStatistics();
+        actionStats.setMinMax(1, 1);
+        actionStats.setNumNulls(-1);
+        BlockMetaData block = block(
+            chunk("action", PrimitiveType.PrimitiveTypeName.INT32, actionStats, PURE, 100L, 1L, 200L),
+            intCol("id", 0, 10)
+        );
+        FilterPredicate pred = FilterApi.or(FilterApi.notEq(FilterApi.intColumn("action"), 1), FilterApi.eq(FilterApi.intColumn("id"), 9));
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("action", () -> ints(1), "id", () -> ints(1, 2, 3));
+        assertFalse(DictionaryPruning.canDrop(pred, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), block.getColumns(), store(pages)));
+    }
+
+    public void testOrOfPlainPageStatsMissDoesNotDrop() throws IOException {
+        BlockMetaData block = block(
+            chunk("bytes", PrimitiveType.PrimitiveTypeName.INT32, intStats(0, 5), PLAIN_FALLBACK, 100L, 1L, 200L),
+            intCol("id", 0, 10)
+        );
+        FilterPredicate pred = FilterApi.or(FilterApi.eq(FilterApi.intColumn("bytes"), 100), FilterApi.eq(FilterApi.intColumn("id"), 9));
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("bytes", () -> ints(0, 5), "id", () -> ints(1, 2, 3));
+        assertFalse(DictionaryPruning.canDrop(pred, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(pred, block.getColumns(), store(pages)));
+
+        FilterPredicate range = FilterApi.or(FilterApi.gtEq(FilterApi.intColumn("bytes"), 100), FilterApi.eq(FilterApi.intColumn("id"), 9));
+        assertFalse(DictionaryPruning.canDrop(range, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(range, block.getColumns(), store(pages)));
+    }
+
+    public void testBooleanAndInt96AreNotDropped() throws IOException {
+        org.apache.parquet.column.statistics.BooleanStatistics flags = new org.apache.parquet.column.statistics.BooleanStatistics();
+        flags.setMinMax(false, true);
+        flags.setNumNulls(0);
+        BlockMetaData bools = block(chunk("flag", PrimitiveType.PrimitiveTypeName.BOOLEAN, flags, PURE, 100L, 1L, 200L));
+        FilterPredicate eq = FilterApi.eq(FilterApi.booleanColumn("flag"), true);
+        assertTrue(DictionaryPruning.columns(eq, bools).isEmpty());
+        RecordingStore reads = store(Map.of("flag", () -> page(new byte[] { 1 }, 1)));
+        assertFalse(DictionaryPruning.canDrop(eq, bools, reads));
+        assertEquals(List.of(), reads.reads);
+        assertFalse(DictionaryFilter.canDrop(eq, bools.getColumns(), store(Map.of("flag", () -> page(new byte[] { 1 }, 1)))));
+
+        BlockMetaData timestamps = block(chunk("ts", PrimitiveType.PrimitiveTypeName.INT96, intStats(0, 1), PURE, 100L, 1L, 200L));
+        FilterPredicate eq96 = FilterApi.eq(
+            FilterApi.binaryColumn("ts"),
+            org.apache.parquet.io.api.Binary.fromConstantByteArray(new byte[12])
+        );
+        assertTrue(DictionaryPruning.columns(eq96, timestamps).isEmpty());
+        assertFalse(DictionaryPruning.canDrop(eq96, timestamps, store(Map.of("ts", () -> page(new byte[12], 1)))));
+        assertFalse(DictionaryFilter.canDrop(eq96, timestamps.getColumns(), store(Map.of("ts", () -> page(new byte[12], 1)))));
+    }
+
+    public void testOrOfUserDefinedThatKeepsNullsDoesNotDrop() throws IOException {
+        BlockMetaData block = block(intCol("action", 1, 1), intCol("id", 0, 10));
+        FilterPredicate pred = FilterApi.or(
+            FilterApi.userDefined(FilterApi.intColumn("action"), KeepNullUdp.class),
+            FilterApi.eq(FilterApi.intColumn("id"), 9)
+        );
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("action", () -> ints(1), "id", () -> ints(1, 2, 3));
+        assertFalse(DictionaryPruning.canDrop(pred, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(pred, block.getColumns(), store(pages)));
+    }
+
+    public void testOrDoesNotDropWhenOneSideMisses() throws IOException {
+        BlockMetaData block = block(intCol("action", 0, 2), intCol("interface_id", 1, 3));
+        FilterPredicate pred = FilterApi.or(
+            FilterApi.eq(FilterApi.intColumn("action"), 9),
+            FilterApi.eq(FilterApi.intColumn("interface_id"), 1)
+        );
+        RecordingStore store = store(Map.of("action", () -> ints(0, 1), "interface_id", () -> ints(1, 2)));
+        assertFalse(DictionaryPruning.canDrop(pred, block, store));
+        assertEquals(
+            DictionaryFilter.canDrop(pred, block.getColumns(), store(Map.of("action", () -> ints(0, 1), "interface_id", () -> ints(1, 2)))),
+            false
+        );
+    }
+
+    private static BlockMetaData block(ColumnChunkMetaData... columns) {
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100);
+        for (ColumnChunkMetaData column : columns) {
+            block.addColumn(column);
+        }
+        return block;
+    }
+
+    private static ColumnChunkMetaData intCol(String name, int min, int max) {
+        return chunk(name, PrimitiveType.PrimitiveTypeName.INT32, intStats(min, max), PURE, 100L, 1L, 200L);
+    }
+
+    private static ColumnChunkMetaData longCol(String name, long min, long max) {
+        LongStatistics stats = new LongStatistics();
+        stats.setMinMax(min, max);
+        stats.setNumNulls(0);
+        return chunk(name, PrimitiveType.PrimitiveTypeName.INT64, stats, PURE, 100L, 1L, 200L);
+    }
+
+    private static ColumnChunkMetaData floatCol(String name, float min, float max) {
+        org.apache.parquet.column.statistics.FloatStatistics stats = new org.apache.parquet.column.statistics.FloatStatistics();
+        stats.setMinMax(min, max);
+        stats.setNumNulls(0);
+        return chunk(name, PrimitiveType.PrimitiveTypeName.FLOAT, stats, PURE, 100L, 1L, 200L);
+    }
+
+    private static IntStatistics intStats(int min, int max) {
+        IntStatistics stats = new IntStatistics();
+        stats.setMinMax(min, max);
+        stats.setNumNulls(0);
+        return stats;
+    }
+
+    private static ColumnChunkMetaData chunk(
+        String name,
+        PrimitiveType.PrimitiveTypeName typeName,
+        org.apache.parquet.column.statistics.Statistics<?> stats,
+        EncodingStats encodingStats,
+        long firstDataPage,
+        long dictionaryOffset,
+        long totalSize
+    ) {
+        PrimitiveType type = Types.required(typeName).named(name);
+        return ColumnChunkMetaData.get(
+            ColumnPath.get(name),
+            type,
+            CompressionCodecName.UNCOMPRESSED,
+            encodingStats,
+            EnumSet.of(Encoding.PLAIN, Encoding.PLAIN_DICTIONARY),
+            stats,
+            firstDataPage,
+            dictionaryOffset,
+            100L,
+            totalSize,
+            totalSize
+        );
+    }
+
+    private static Set<Integer> hashSet(int... values) {
+        Set<Integer> set = new java.util.HashSet<>();
+        for (int value : values) {
+            set.add(value);
+        }
+        return set;
+    }
+
+    private static DictionaryPage ints(int... values) {
+        ByteBuffer buf = ByteBuffer.allocate(values.length * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int value : values) {
+            buf.putInt(value);
+        }
+        return page(buf.array(), values.length);
+    }
+
+    private static DictionaryPage floats(float... values) {
+        ByteBuffer buf = ByteBuffer.allocate(values.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (float value : values) {
+            buf.putFloat(value);
+        }
+        return page(buf.array(), values.length);
+    }
+
+    private static DictionaryPage page(byte[] raw, int count) {
+        return new DictionaryPage(BytesInput.from(raw), raw.length, count, Encoding.PLAIN);
+    }
+
+    private static RecordingStore store(Map<String, Supplier<DictionaryPage>> pages) {
+        return new RecordingStore(pages);
+    }
+
+    public static final class KeepNullUdp extends UserDefinedPredicate<Integer> {
+        @Override
+        public boolean keep(Integer value) {
+            return value == null;
+        }
+
+        @Override
+        public boolean canDrop(org.apache.parquet.filter2.predicate.Statistics<Integer> statistics) {
+            return true;
+        }
+
+        @Override
+        public boolean inverseCanDrop(org.apache.parquet.filter2.predicate.Statistics<Integer> statistics) {
+            return false;
+        }
+    }
+
+    private static final class RecordingStore implements DictionaryPageReadStore {
+        private final Map<String, Supplier<DictionaryPage>> pages;
+        private final List<String> reads = new java.util.ArrayList<>();
+
+        RecordingStore(Map<String, Supplier<DictionaryPage>> pages) {
+            this.pages = new HashMap<>(pages);
+        }
+
+        @Override
+        public DictionaryPage readDictionaryPage(ColumnDescriptor descriptor) {
+            String path = String.join(".", descriptor.getPath());
+            reads.add(path);
+            Supplier<DictionaryPage> page = pages.get(path);
+            return page == null ? null : page.get();
+        }
+    }
+}

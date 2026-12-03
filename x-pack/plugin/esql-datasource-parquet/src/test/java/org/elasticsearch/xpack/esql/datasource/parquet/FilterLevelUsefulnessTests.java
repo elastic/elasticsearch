@@ -156,26 +156,37 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 10), block, false, false);
     }
 
-    public void testLtWithMissingStatsIsDictUseful() {
+    public void testLtWithMissingStatsIsNotDictUseful() {
         BlockMetaData block = dictBlockMissingStats(true);
-        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, true, false);
+        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
-    public void testNotEqWithMissingStatsIsDictUseful() {
-        BlockMetaData block = dictBlockMissingStats(true);
+    public void testNotEqWithMissingNullCountIsNotDictUseful() {
+        // num_nulls < 0 is "unset". A fresh Statistics() stores 0, which is a known count.
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(-1);
+        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+        assertUseful(FilterApi.notEq(FilterApi.intColumn(COL), 5), block, false, false);
+    }
+
+    public void testNotEqWithZeroNullsAndNoMinMaxIsDictUseful() {
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, false);
         assertUseful(FilterApi.notEq(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
-    public void testGtWithMissingStatsIsDictUseful() {
+    public void testGtWithMissingStatsIsNotDictUseful() {
         BlockMetaData block = dictBlockMissingStats(true);
-        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, true, false);
+        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
     // ----- UserDefined -----
 
-    public void testUserDefinedAmbiguousIsDictUsefulNotBloom() {
+    public void testUserDefinedThatKeepsNullsIsNotDictUseful() {
+        // keep(null) is true, so a dictionary of non-null values cannot drop the group.
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.userDefined(FilterApi.intColumn(COL), NeverDropUdp.class), block, true, false);
+        assertUseful(FilterApi.userDefined(FilterApi.intColumn(COL), NeverDropUdp.class), block, false, false);
     }
 
     // ----- AND / OR / NOT -----
@@ -193,15 +204,18 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(pred, block, false, false);
     }
 
-    public void testOrIsUsefulIfAnyLeafIsUseful() {
+    public void testOrWithRangeBranchIsNotDictUseful() {
+        // The range might match, so the OR cannot be dropped from the equality dictionary.
         FilterPredicate pred = FilterApi.or(FilterApi.lt(FilterApi.intColumn(COL), 5), FilterApi.eq(FilterApi.intColumn(COL), 5));
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(pred, block, true, true);
+        assertUseful(pred, block, false, true);
     }
 
     public void testNotDelegatesToInnerLeaf() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), block, true, true);
+        // NOT(eq) rewrites to NotEq. Min/max already cover the only dictionary drop, so the page is not read.
+        // Bloom still follows the inner Eq.
+        assertUseful(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), block, false, true);
         assertUseful(FilterApi.not(FilterApi.lt(FilterApi.intColumn(COL), 5)), block, false, false);
     }
 

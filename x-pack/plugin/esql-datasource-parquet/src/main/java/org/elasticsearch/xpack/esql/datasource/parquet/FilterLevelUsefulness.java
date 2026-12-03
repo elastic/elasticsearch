@@ -15,6 +15,7 @@ import org.apache.parquet.filter2.statisticslevel.StatisticsFilter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
@@ -28,31 +29,24 @@ import java.util.Set;
  * levels could still drop the group. The open path uses this to skip preloading dictionary and
  * bloom pages that cannot change the survivor set.
  *
- * <p>The check is conservative: a group is useful if any leaf under AND/OR/NOT is useful.
- * Over-fetching is today's behaviour and cannot drop rows incorrectly. Skipping a useful level
- * only keeps extra row groups; the pushed predicate still filters rows.
+ * <p>The bloom bit is conservative: a group is useful if any leaf under AND/OR/NOT is useful.
+ * The dictionary bit is {@link DictionaryPruning#columns}: only columns that can prove the group
+ * false are fetched, and an {@code OR} with a branch that cannot be proved false is not
+ * dictionary-useful. Skipping a useful bloom only keeps extra row groups.
  *
- * <p>{@code Contains} is not pushed by ES|QL today and always returns {@code NONE}. Revisit the
- * leaf if a contains pushdown is added.
+ * <p>{@code Contains} is not pushed by ES|QL today and is never dictionary-useful. Bloom follows
+ * the leaf rules below.
  *
- * <p>Per leaf on a stats-survivor group:
+ * <p>Per leaf on a stats-survivor group, for bloom:
  * <ul>
- *   <li>MISS ({@link StatisticsFilter#canDrop}): the leaf cannot keep the group; neither level
- *       helps.</li>
+ *   <li>MISS ({@link StatisticsFilter#canDrop}): the leaf cannot keep the group; bloom does not
+ *       help.</li>
  *   <li>MATCH (same null-safe min/max rules as {@link TriviallyPassesChecker}): every row already
- *       satisfies the leaf, so neither level can drop the group.</li>
- *   <li>AMBIGUOUS or missing stats: dictionary is useful when
- *       {@link ParquetFormatReader#dictionaryFilterReadsDictionary} and the op is {@code Eq} /
- *       {@code In} / {@code NotIn} / {@code UserDefined}. Comparison and {@code NotEq} are useful
- *       only when min/max are missing. parquet-mr does not shorten row-group min/max in the footer
- *       by default (it does for page indexes), so the dictionary's min and max equal the footer's:
- *       an extra dictionary GET cannot drop more groups than STATISTICS. Writers that truncate
- *       footer stats would lose that extra pruning; those files still filter rows correctly, they
- *       just keep extra groups. This is the rule that lets the VPC shape skip the dictionary GET.
- *       Bloom is useful when the chunk records a bloom offset and length and the op is {@code Eq}
- *       / {@code In}. Null-valued {@code Eq}/{@code NotEq} and {@code In}/{@code NotIn} sets that
- *       contain null return {@code NONE}: parquet-mr's dictionary and bloom visitors answer
- *       {@code BLOCK_MIGHT_MATCH} without reading those pages.</li>
+ *       satisfies the leaf, so bloom cannot drop the group.</li>
+ *   <li>AMBIGUOUS or missing stats: bloom is useful when the chunk records a bloom offset and
+ *       length and the op is {@code Eq} / {@code In}. Null-valued {@code Eq}/{@code NotEq} and
+ *       {@code In}/{@code NotIn} sets that contain null are not useful: parquet-mr answers
+ *       might-match without reading the bloom.</li>
  * </ul>
  */
 final class FilterLevelUsefulness {
@@ -65,8 +59,10 @@ final class FilterLevelUsefulness {
      * Fills {@code dictUseful} and {@code bloomUseful} for each stats-survivor in {@code blocks}.
      * Indexes where {@code statsSurvivors[i]} is {@code false} stay {@code false} — MISS groups
      * do not pre-warm dictionary or bloom pages. A {@code null} predicate is a no-op. Arrays must
-     * be {@code blocks.size()} long. A {@code false} bit is the skip; {@code true} is today's
-     * preload for that group.
+     * be {@code blocks.size()} long. A {@code false} dictionary bit means that row group has no
+     * column {@link DictionaryPruning} would read. A {@code false} bloom bit skips bloom pages.
+     * When {@code dictionaryColumns} is non-null it is {@code blocks.size()} long and receives
+     * the column set for each group (empty when the dictionary level does not run).
      */
     static void fill(
         FilterPredicate predicate,
@@ -75,16 +71,34 @@ final class FilterLevelUsefulness {
         boolean[] dictUseful,
         boolean[] bloomUseful
     ) {
+        fill(predicate, blocks, statsSurvivors, dictUseful, bloomUseful, null);
+    }
+
+    static void fill(
+        FilterPredicate predicate,
+        List<BlockMetaData> blocks,
+        boolean[] statsSurvivors,
+        boolean[] dictUseful,
+        boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns
+    ) {
         if (predicate == null) {
             return;
         }
         for (int i = 0; i < blocks.size(); i++) {
             if (statsSurvivors[i] == false) {
+                if (dictionaryColumns != null) {
+                    dictionaryColumns.set(i, Set.of());
+                }
                 continue;
             }
             Usefulness usefulness = predicate.accept(new Visitor(blocks.get(i)));
-            dictUseful[i] = usefulness.dict;
+            Set<String> columns = DictionaryPruning.columns(predicate, blocks.get(i));
+            dictUseful[i] = columns.isEmpty() == false;
             bloomUseful[i] = usefulness.bloom;
+            if (dictionaryColumns != null) {
+                dictionaryColumns.set(i, columns);
+            }
         }
     }
 

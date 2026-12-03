@@ -932,6 +932,25 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A filter comparison of a constant vector against a {@code scalar()} read from the source filters on the joined scalar
+     * alone. The filter stays above the join: copied into the join's build side it would be copied again on every pass of
+     * the optimizer.
+     */
+    public void testFilterComparisonOfConstantVectorAgainstJoinedScalarPlans() {
+        assumeTrue("comparisons against scalar() require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "vector(5) < scalar(sum(network.eth0.tx))",
+            "vector(5) > scalar(sum(network.eth0.tx))",
+            "scalar(sum(network.eth0.tx)) >= vector(5)",
+            "abs(vector(5)) == scalar(sum(network.eth0.tx))",
+            "sum(vector(5) < scalar(sum(network.eth0.tx)))"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+        }
+    }
+
     private static void assertInstantConstFolded(LogicalPlan plan, List<Long> expectedSteps) {
         Row row = plan.collect(Row.class).getFirst();
         assertThat(((Literal) row.fields().getLast().child()).value(), equalTo(expectedSteps));

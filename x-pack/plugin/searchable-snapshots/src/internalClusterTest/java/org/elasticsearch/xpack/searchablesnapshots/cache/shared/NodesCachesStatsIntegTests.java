@@ -165,7 +165,8 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
                 .stream()
                 .map(
                     nodeStats -> format(
-                        "[node=[%s], nodeId=[%s], numRegions=[%d], writes=[%d], bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
+                        "[node=[%s], nodeId=[%s], numRegions=[%d], writes=[%d], "
+                            + "bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
                         nodeStats.getNode().getName(),
                         nodeStats.getNode().getId(),
                         nodeStats.getNumRegions(),

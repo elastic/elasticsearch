@@ -560,6 +560,7 @@ public class LocalExecutionPlanner {
         });
 
         final TimeValue statusInterval = configuration.pragmas().statusInterval();
+        addMatchInitialDriver(description, localPhysicalPlan, context, exchangeIdsByPlanNode, statusInterval);
         context.addDriverFactory(
             new DriverFactory(
                 new DriverSupplier(
@@ -579,6 +580,55 @@ public class LocalExecutionPlanner {
         );
 
         return new LocalExecutionPlan(context.driverFactories);
+    }
+
+    /**
+     * Hybrid STATS: feed the MATCH footer page into the existing INITIAL gather sink as one extra
+     * {@code LocalSource} driver. FINAL is unchanged. {@code documents_found} stays scanned rows
+     * because {@code LocalSourceOperator} does not count them.
+     */
+    private void addMatchInitialDriver(
+        String description,
+        PhysicalPlan localPhysicalPlan,
+        LocalExecutionPlannerContext context,
+        Map<String, String> exchangeIdsByPlanNode,
+        TimeValue statusInterval
+    ) {
+        Holder<ExternalSourceExec> matchSource = new Holder<>();
+        localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
+            if (e.matchInitialPage() != null) {
+                matchSource.set(e);
+            }
+        });
+        ExternalSourceExec source = matchSource.get();
+        if (source == null) {
+            return;
+        }
+        if ((localPhysicalPlan instanceof ExchangeSinkExec) == false || exchangeSinkSupplier == null) {
+            throw new IllegalStateException("hybrid MATCH stats page requires an exchange sink");
+        }
+        ExchangeSinkExec sink = (ExchangeSinkExec) localPhysicalPlan;
+        LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
+        PhysicalOperation matchOp = planLocal(local, context);
+        matchOp = matchOp.withSink(new ExchangeSinkOperatorFactory(exchangeSinkSupplier), matchOp.layout)
+            .tagPlanNode(sink.planId().toString());
+        context.addDriverFactory(
+            new DriverFactory(
+                new DriverSupplier(
+                    description,
+                    ClusterName.CLUSTER_NAME_SETTING.get(settings).value(),
+                    Node.NODE_NAME_SETTING.get(settings),
+                    context.bigArrays,
+                    context.blockFactory,
+                    context.shardContexts,
+                    matchOp,
+                    statusInterval,
+                    settings,
+                    exchangeIdsByPlanNode
+                ),
+                DriverParallelism.SINGLE
+            )
+        );
     }
 
     /**
@@ -2732,6 +2782,7 @@ public class LocalExecutionPlanner {
             new EqlRequests.EnclosingQuery(
                 // Bridge the enclosing ES|QL query's own contracts so an EQL source honors them like FROM does.
                 configuration.allowPartialResults(),
+                crossProjectEnabled,
                 QuerySettings.PROJECT_ROUTING.get(configuration.resolvedSettings()),
                 eqlSource.requestFilter()
             )

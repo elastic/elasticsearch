@@ -42,6 +42,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 /**
  * Integration test verifying COUNT(*) pushdown for local Parquet files.
@@ -328,30 +329,76 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 0L,
                 null
             );
+            assertFoldedAgg(
+                dataset,
+                "STATS c = COUNT(`@timestamp`)",
+                QueryBuilders.rangeQuery("@timestamp").gte(0).lt(4_102_444_800_000L).format("epoch_millis"),
+                null,
+                (long) totalRows,
+                0L,
+                null
+            );
         } finally {
             Files.deleteIfExists(parquetFile);
         }
     }
 
     /**
-     * Six 50-row files (one split each). Range {@code id >= 50 AND id <= 150} MISSes files 0-49 /
-     * 200-249 / 250-299, MATCHes 50-99 and 100-149, and straddles 150-199. Stage 1 reads every
-     * remaining split: MATCH files emit 100 rows, the edge residual emits the one in-range row
-     * ({@code documentsFound == 101}). Hybrid fold would skip MATCH files and emit only that
-     * edge row ({@code documentsFound == 1}) while COUNT stays 101 — this pin fails that
-     * follow-up until it is enabled on purpose.
+     * Issue #168379 hybrid: three timestamp files, request {@code range} fully contains the first
+     * two and straddles the third. MATCH files fold from footer stats; only the edge residual is
+     * scanned ({@code documentsFound == 10}).
      */
-    public void testStraddlingRangeFilterDoesNotHybridFold() throws Exception {
+    public void testCoveringTimestampRangeHybridFoldsMinMaxCount() throws Exception {
+        long start = Instant.parse("2000-01-01T00:00:00Z").toEpochMilli();
+        Path dir = createTempDir();
+        List<Path> files = writeTimestampParquetFiles(dir, 3, 50, start);
+        try {
+            String dataset = registerDataset("hybrid_ts", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
+            String stats = "STATS min = MIN(`@timestamp`), max = MAX(`@timestamp`), count = COUNT(*)";
+            QueryPragmas coordinatorOnly = coordinatorOnly();
+            long expectedMax = start + 109;
+            assertCoveringMinMaxCount(
+                dataset,
+                stats,
+                QueryBuilders.rangeQuery("@timestamp").gte(0).lt(start + 110).format("epoch_millis"),
+                null,
+                start,
+                expectedMax,
+                110L,
+                10L,
+                coordinatorOnly
+            );
+            assertFoldedAgg(
+                dataset,
+                "STATS c = COUNT(`@timestamp`)",
+                QueryBuilders.rangeQuery("@timestamp").gte(0).lt(start + 110).format("epoch_millis"),
+                null,
+                110L,
+                10L,
+                coordinatorOnly
+            );
+        } finally {
+            for (Path file : files) {
+                Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    /**
+     * Six 50-row files (one split each). Range {@code id >= 50 AND id <= 150} MISSes files 0-49 /
+     * 200-249 / 250-299, MATCHes 50-99 and 100-149, and straddles 150-199. Hybrid folds MATCH
+     * files from footer stats and scans only the edge residual ({@code documentsFound == 1})
+     * while COUNT stays 101. Also pins {@code COUNT(id)} / {@code MIN} / {@code MAX} alone.
+     */
+    public void testStraddlingRangeFilterHybridFoldsMatchFiles() throws Exception {
         Path dir = createTempDir();
         List<Path> files = writeParquetFiles(dir, 6, 50);
         try {
             String dataset = registerDataset("straddle_range", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
             String stats = "STATS mn = MIN(id), mx = MAX(id), c = COUNT(*)";
-            // Coordinator-only keeps MATCH + AMBIGUOUS splits in one assignment. Distributed
-            // MATCH-only nodes fold from metadata and would report documentsFound=1 (edge only).
-            QueryPragmas coordinatorOnly = new QueryPragmas(
-                Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
-            );
+            // Coordinator-only keeps MATCH + AMBIGUOUS splits in one assignment so hybrid,
+            // not a MATCH-only node fold, is what reports documentsFound=1.
+            QueryPragmas coordinatorOnly = coordinatorOnly();
             assertCoveringMinMaxCount(
                 dataset,
                 stats,
@@ -360,8 +407,165 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 50L,
                 150L,
                 101L,
-                101L,
+                1L,
                 coordinatorOnly
+            );
+            assertCoveringMinMaxCount(
+                dataset,
+                stats,
+                null,
+                "WHERE mv_in_range(id, 50::long, 150::long) | ",
+                50L,
+                150L,
+                101L,
+                1L,
+                coordinatorOnly
+            );
+            assertFoldedAgg(
+                dataset,
+                "STATS c = COUNT(*)",
+                QueryBuilders.rangeQuery("id").gte(50).lte(150),
+                null,
+                101L,
+                1L,
+                coordinatorOnly
+            );
+            assertFoldedAgg(
+                dataset,
+                "STATS c = COUNT(id)",
+                QueryBuilders.rangeQuery("id").gte(50).lte(150),
+                null,
+                101L,
+                1L,
+                coordinatorOnly
+            );
+            assertFoldedAgg(dataset, "STATS mn = MIN(id)", QueryBuilders.rangeQuery("id").gte(50).lte(150), null, 50L, 1L, coordinatorOnly);
+            assertFoldedAgg(
+                dataset,
+                "STATS mx = MAX(id)",
+                QueryBuilders.rangeQuery("id").gte(50).lte(150),
+                null,
+                150L,
+                1L,
+                coordinatorOnly
+            );
+        } finally {
+            for (Path file : files) {
+                Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    /**
+     * Mixed MATCH+AMBIGUOUS plus per-agg {@code COUNT(*) WHERE} beside an unfiltered {@code COUNT(*)}.
+     * A lone {@code COUNT(*) WHERE} rewrites to a covering filter and can fold; the pair keeps the
+     * agg filter, so hybrid must refuse the MATCH page and scan remaining splits.
+     * {@code documentsFound} is the 101 rows that pass the range, not the hybrid edge residual of 1.
+     */
+    public void testStraddlePlusCountWhereScansRemainingSplits() throws Exception {
+        Path dir = createTempDir();
+        List<Path> files = writeParquetFiles(dir, 6, 50);
+        try {
+            String dataset = registerDataset("straddle_count_where", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
+            var request = syncEsqlQueryRequest(
+                "FROM " + dataset + " | WHERE mv_in_range(id, 50::long, 150::long)" + " | STATS c = COUNT(*) WHERE id < 100, t = COUNT(*)"
+            );
+            request.profile(true);
+            request.pragmas(coordinatorOnly());
+            request.acceptedPragmaRisks(true);
+            try (var response = run(request)) {
+                List<List<Object>> rows = getValuesList(response);
+                assertThat(rows.size(), equalTo(1));
+                assertThat(((Number) rows.get(0).get(0)).longValue(), equalTo(50L));
+                assertThat(((Number) rows.get(0).get(1)).longValue(), equalTo(101L));
+                assertThat(
+                    "COUNT(*) WHERE must scan remaining splits, not the hybrid MATCH residual",
+                    response.documentsFound(),
+                    equalTo(101L)
+                );
+                assertPushdownBypassed(response);
+            }
+        } finally {
+            for (Path file : files) {
+                Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    public void testCoveringRangePlusCountWhereBypassesPushdown() throws Exception {
+        int totalRows = 300;
+        Path parquetFile = writeParquetFile(totalRows, 100);
+        try {
+            String dataset = registerDataset("covering_count_where", StoragePath.fileUri(parquetFile), Map.of());
+            var request = syncEsqlQueryRequest(
+                "FROM " + dataset + " | WHERE mv_in_range(id, -1::long, 1000::long) | STATS c = COUNT(*) WHERE id < 10"
+            );
+            request.profile(true);
+            try (var response = run(request)) {
+                List<List<Object>> rows = getValuesList(response);
+                assertThat(rows.size(), equalTo(1));
+                assertThat(((Number) rows.get(0).get(0)).longValue(), equalTo(10L));
+                assertThat(response.documentsFound(), greaterThan(0L));
+                assertPushdownBypassed(response);
+            }
+        } finally {
+            Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    public void testLimitBeforeStatsScans() throws Exception {
+        int totalRows = 300;
+        Path parquetFile = writeParquetFile(totalRows, 100);
+        try {
+            String dataset = registerDataset("limit_before_stats", StoragePath.fileUri(parquetFile), Map.of());
+            var request = syncEsqlQueryRequest("FROM " + dataset + " | LIMIT 50 | STATS c = COUNT(*)");
+            request.profile(true);
+            try (var response = run(request)) {
+                List<List<Object>> rows = getValuesList(response);
+                assertThat(((Number) rows.get(0).get(0)).longValue(), equalTo(50L));
+                assertPushdownBypassed(response);
+            }
+        } finally {
+            Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    public void testLimitAfterCoveringStatsStillFolds() throws Exception {
+        int totalRows = 300;
+        Path parquetFile = writeParquetFile(totalRows, 100);
+        try {
+            String dataset = registerDataset("limit_after_stats", StoragePath.fileUri(parquetFile), Map.of());
+            var request = syncEsqlQueryRequest(
+                "FROM " + dataset + " | WHERE mv_in_range(id, -1::long, 1000::long) | STATS c = COUNT(*) | LIMIT 1"
+            );
+            request.profile(true);
+            try (var response = run(request)) {
+                List<List<Object>> rows = getValuesList(response);
+                assertThat(rows.size(), equalTo(1));
+                assertThat(((Number) rows.get(0).get(0)).longValue(), equalTo((long) totalRows));
+                assertThat(response.documentsFound(), equalTo(0L));
+                assertPushdownFired(response);
+            }
+        } finally {
+            Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    public void testNarrowRangePrunesToOneFileAndScans() throws Exception {
+        Path dir = createTempDir();
+        List<Path> files = writeParquetFiles(dir, 6, 50);
+        try {
+            String dataset = registerDataset("narrow_range", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
+            assertCoveringMinMaxCount(
+                dataset,
+                "STATS mn = MIN(id), mx = MAX(id), c = COUNT(*)",
+                QueryBuilders.rangeQuery("id").gte(60).lte(80),
+                null,
+                60L,
+                80L,
+                21L,
+                21L,
+                coordinatorOnly()
             );
         } finally {
             for (Path file : files) {
@@ -440,10 +644,42 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
             assertThat(asNumber(rows.get(0).get(1)), equalTo(asNumber(expectedMax)));
             assertThat(((Number) rows.get(0).get(2)).longValue(), equalTo(expectedCount));
             assertThat(
-                "documentsFound pins scanned rows after MISS (0 means full MATCH fold; hybrid would under-count)",
+                "documentsFound pins scanned rows after MISS (0 = full MATCH fold; mixed hybrid = edge residual only)",
                 response.documentsFound(),
                 equalTo(expectedDocumentsFound)
             );
+            if (expectedDocumentsFound == 0L) {
+                assertPushdownFired(response);
+            } else {
+                assertPushdownBypassed(response);
+            }
+        }
+    }
+
+    private void assertFoldedAgg(
+        String dataset,
+        String statsClause,
+        QueryBuilder requestFilter,
+        String wherePrefix,
+        Object expectedValue,
+        long expectedDocumentsFound,
+        QueryPragmas pragmas
+    ) {
+        String prefix = wherePrefix == null ? "" : wherePrefix;
+        var request = syncEsqlQueryRequest("FROM " + dataset + " | " + prefix + statsClause);
+        request.profile(true);
+        if (requestFilter != null) {
+            request.filter(requestFilter);
+        }
+        if (pragmas != null) {
+            request.pragmas(pragmas);
+            request.acceptedPragmaRisks(true);
+        }
+        try (var response = run(request)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(1));
+            assertThat(asNumber(rows.get(0).get(0)), equalTo(asNumber(expectedValue)));
+            assertThat(response.documentsFound(), equalTo(expectedDocumentsFound));
             if (expectedDocumentsFound == 0L) {
                 assertPushdownFired(response);
             } else {
@@ -526,6 +762,10 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
         }
     }
 
+    private static QueryPragmas coordinatorOnly() {
+        return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build());
+    }
+
     private Path writeParquetFile(int rowCount, int rowGroupSize) throws IOException {
         return writeParquetFile(createTempDir().resolve("pushdown_test.parquet"), 0, rowCount, rowGroupSize);
     }
@@ -574,6 +814,18 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
     }
 
     private Path writeTimestampParquetFile(int rowCount, long startMillis) throws IOException {
+        return writeTimestampParquetFile(createTempDir().resolve("timestamp_pushdown.parquet"), rowCount, startMillis);
+    }
+
+    private List<Path> writeTimestampParquetFiles(Path dir, int fileCount, int rowsPerFile, long startMillis) throws IOException {
+        List<Path> files = new java.util.ArrayList<>(fileCount);
+        for (int f = 0; f < fileCount; f++) {
+            files.add(writeTimestampParquetFile(dir.resolve("ts" + f + ".parquet"), rowsPerFile, startMillis + (long) f * rowsPerFile));
+        }
+        return files;
+    }
+
+    private Path writeTimestampParquetFile(Path target, int rowCount, long startMillis) throws IOException {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
             .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MILLIS))
@@ -595,9 +847,8 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 writer.write(g);
             }
         }
-        Path tempFile = createTempDir().resolve("timestamp_pushdown.parquet");
-        Files.write(tempFile, baos.toByteArray());
-        return tempFile;
+        Files.write(target, baos.toByteArray());
+        return target;
     }
 
     /**

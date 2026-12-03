@@ -165,17 +165,19 @@ public class EsqlFlags {
     );
 
     /**
-     * Cap on how far back {@code METRICS_INFO} and {@code TS_INFO} scan data. When specified, the time range of
-     * these commands is narrowed to the most recent part of the requested range: {@code [max(t1, t2 - cap), t2]} for a
+     * Cap on how far back {@code METRICS_INFO} and {@code TS_INFO} scan data. The time range of these commands is narrowed
+     * to the most recent part of the requested range: {@code [max(t1, t2 - cap), t2]} for a
      * requested range {@code [t1, t2]}, and {@code [now - cap, now]} when no range is requested. The requested range is the one
      * of the request filter and of a {@code WHERE} on {@code @timestamp} ahead of the command, or what both allow if the
      * request has both. A requested range with no upper bound ends now, and the cap of one that ends later than now is
-     * counted back from now.
-     * A warning is returned if the time range is narrowed. Defaults to uncapped.
+     * counted back from now. The cap only moves the start of the range: a range with no upper bound also reads what is
+     * later than now.
+     * A warning is returned if the time range is narrowed. Defaults to one day, as these commands read every time series in
+     * their time range, which is slow over a wide range. {@code -1} removes the cap.
      */
     public static final Setting<TimeValue> ESQL_METRICS_INFO_MAX_TIME_RANGE = Setting.timeSetting(
         "esql.query.metrics_info_max_time_range",
-        TimeValue.MINUS_ONE,
+        TimeValue.timeValueDays(1),
         TimeValue.MINUS_ONE,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic

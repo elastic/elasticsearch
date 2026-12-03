@@ -526,18 +526,19 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final TestClusterNodes.TestClusterNode randomMaster = testClusterNodes.randomMasterNode()
             .orElseThrow(() -> new AssertionError("expected to find at least one active master node"));
         assertTrue(SnapshotsInProgress.get(randomMaster.clusterService().state()).isEmpty());
-        if (deleteSnapshotListener.isSuccess()) {
+        final Exception failure = deleteSnapshotListener.isSuccess() ? null : safeAwaitFailure(deleteSnapshotListener);
+        if (failure == null || ExceptionsHelper.unwrap(failure, SnapshotMissingException.class) != null) {
             // Only a delete which the client saw succeed is guaranteed to have removed the snapshot. A master failover can legitimately
             // fail an in-flight delete (e.g. if the cluster state update that starts the repository write is rejected by the new term),
-            // and then it is up to the client to retry, so the snapshot may still be in the repository.
+            // and then it is up to the client to retry, so the snapshot may still be in the repository. The exception is a delete that
+            // reports the snapshot as missing: the old master may have deleted it before the connection dropped, so the retry against
+            // the new master finds nothing to delete, and the snapshot must really be gone.
             final Repository repository = randomMaster.repositoriesService().repository(repoName);
             assertThat(getRepositoryData(repository).getSnapshotIds(), empty());
-        } else {
-            final Exception failure = safeAwaitFailure(deleteSnapshotListener);
-            if (unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e)).isEmpty()) {
+        } else if (unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e))
+            .isEmpty()) {
                 throw new AssertionError("unexpected failure deleting snapshot", failure);
             }
-        }
     }
 
     public void testConcurrentSnapshotCreateAndDelete() {

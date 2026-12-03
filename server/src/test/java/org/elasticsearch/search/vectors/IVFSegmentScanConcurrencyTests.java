@@ -110,7 +110,7 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     assertEquals(alone, search.inParts(randomIntBetween(1, 8)));
                     IVFSegmentScan planned = search.plannedThenInParts(randomIntBetween(1, 8));
                     assertEquals(alone, result(planned));
-                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueries().isEmpty());
+                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueryCache().isEmpty());
                 }
             }
         }
@@ -185,7 +185,7 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     assertEquals(alone, search.inParts(randomIntBetween(2, 8)));
                     IVFSegmentScan planned = search.plannedThenInParts(randomIntBetween(1, 8));
                     assertEquals(alone, result(planned));
-                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueries().isEmpty());
+                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueryCache().isEmpty());
                 }
             }
         }

@@ -521,7 +521,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (scan == null) {
             IVFSegmentScan.searchFrom(plan.rest(), plan, visitor, knnCollector, 0, 0);
         } else {
-            visitor.shareQuantizedQueries(scan.quantizedQueries());
+            visitor.useQuantizedQueryCache(scan.quantizedQueryCache());
             scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
         }
     }
@@ -895,8 +895,11 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         /** returns the number of documents in the posting list */
         int resetPostingsScorer(PostingMetadata metadata) throws IOException;
 
-        /** Uses, and adds to, the other parts' query quantizations by centroid. Formats that don't quantize per centroid ignore it. */
-        default void shareQuantizedQueries(Map<Integer, QueryQuantizerResult> shared) {}
+        /**
+         * Quantizes the query through {@code cache} instead of the visitor's own: one that the parts of a segment's search share,
+         * so that each centroid's is computed once. Formats that don't quantize per centroid ignore it.
+         */
+        default void useQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {}
 
         /** returns the number of scored documents */
         int visit(KnnCollector collector) throws IOException;

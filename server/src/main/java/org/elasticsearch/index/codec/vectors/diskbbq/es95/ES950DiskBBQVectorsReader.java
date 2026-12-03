@@ -492,8 +492,8 @@ public class ES950DiskBBQVectorsReader extends IVFVectorsReader<ES950DiskBBQVect
         }
 
         /** Caches quantizations in the segment's shared map, which never evicts: no array another part reads is reused. */
-        void share(Map<Integer, QueryQuantizerResult> shared) {
-            this.cache = shared;
+        void useCache(Map<Integer, QueryQuantizerResult> cache) {
+            this.cache = cache;
         }
 
         void quantizeQueryIfNecessary() throws IOException {
@@ -689,8 +689,8 @@ public class ES950DiskBBQVectorsReader extends IVFVectorsReader<ES950DiskBBQVect
         }
 
         @Override
-        public void shareQuantizedQueries(Map<Integer, QueryQuantizerResult> shared) {
-            queryQuantizer.share(shared);
+        public void useQuantizedQueryCache(Map<Integer, QueryQuantizerResult> cache) {
+            queryQuantizer.useCache(cache);
         }
 
         @Override

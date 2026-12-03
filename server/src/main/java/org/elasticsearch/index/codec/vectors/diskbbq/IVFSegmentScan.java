@@ -51,7 +51,7 @@ public final class IVFSegmentScan {
     private static final Plan NOTHING_TO_SEARCH = new Plan(new PostingMetadata[0], null, 0, 0, 0f, null);
 
     private final int parts;
-    private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueries = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache = new ConcurrentHashMap<>();
     private final AtomicReference<Plan> plan = new AtomicReference<>();
 
     private final AtomicReference<Taken> taken = new AtomicReference<>(new Taken(0, 0));
@@ -71,8 +71,8 @@ public final class IVFSegmentScan {
     }
 
     /** The query quantized per centroid, shared so that each centroid's is computed once. */
-    public ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueries() {
-        return quantizedQueries;
+    public ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache() {
+        return quantizedQueryCache;
     }
 
     /**

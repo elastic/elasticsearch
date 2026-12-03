@@ -19,6 +19,10 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.BufferedMurmur3Hasher;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfFillingBatchBuilder;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -32,6 +36,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.escf.EscfFillingBatchBuilder.NOT_REGISTERED;
+import static org.elasticsearch.escf.EscfFillingBatchBuilder.ROOT;
+
 /**
  * Columnar counterpart to {@link MetricDocumentBuilder}: writes OTel metric data-point groups directly into
  * an ESCF batch without going through an intermediate XContent representation.
@@ -42,7 +49,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>{@link #buildMetricRows} writes one row per data-point group of a resource group. Resource and scope fields
  * are shared by every row of their group, so they are written once per resource and scope group via fills
- * instead of being re-encoded for every row.
+ * (see {@link EscfFillingBatchBuilder#prepareFill}) instead of being re-encoded for every row.
  *
  * <p>{@link #buildMetricRows} writes each group <b>optimistically</b> and returns {@code false} the moment it
  * encounters something that can't be expressed as ESCF columns — unsupported attributes — rather than
@@ -54,8 +61,9 @@ import java.util.concurrent.TimeUnit;
  * guards this contract by comparing {@code _id}, {@code _tsid}, and {@code _source} for each document across
  * the two paths.
  */
-public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
+public final class OTLPMetricBatchBuilder implements Releasable {
 
+    private final EscfFillingBatchBuilder builder;
     private final MappingHints defaultMappingHints;
     private final BufferedMurmur3Hasher hasher = new BufferedMurmur3Hasher(0);
 
@@ -87,22 +95,22 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
 
     /** Creates a builder using {@code recycler} to back column byte buffers for high-throughput paths. */
     public OTLPMetricBatchBuilder(Recycler<BytesRef> recycler, MappingHints defaultMappingHints) {
-        super(recycler);
+        this.builder = new EscfFillingBatchBuilder(recycler);
         this.defaultMappingHints = defaultMappingHints;
 
-        resourceParentCol = objectField("resource", ROOT);
-        resourceAttributesParentCol = objectField("attributes", resourceParentCol);
-        int dataStreamParentCol = objectField("data_stream", ROOT);
-        scopeParentCol = objectField("scope", ROOT);
-        scopeAttributesParentCol = objectField("attributes", scopeParentCol);
-        attributesParentCol = objectField("attributes", ROOT);
-        metricsParentCol = objectField("metrics", ROOT);
+        resourceParentCol = builder.objectField("resource", ROOT);
+        resourceAttributesParentCol = builder.objectField("attributes", resourceParentCol);
+        int dataStreamParentCol = builder.objectField("data_stream", ROOT);
+        scopeParentCol = builder.objectField("scope", ROOT);
+        scopeAttributesParentCol = builder.objectField("attributes", scopeParentCol);
+        attributesParentCol = builder.objectField("attributes", ROOT);
+        metricsParentCol = builder.objectField("metrics", ROOT);
 
-        timestampCol = leafField("@timestamp", ROOT);
-        dataStreamTypeCol = leafField("type", dataStreamParentCol);
-        dataStreamDatasetCol = leafField("dataset", dataStreamParentCol);
-        dataStreamNamespaceCol = leafField("namespace", dataStreamParentCol);
-        metricNamesHashCol = leafField(MetricDocumentBuilder.METRIC_NAMES_HASH_FIELD, ROOT);
+        timestampCol = builder.leafField("@timestamp", ROOT);
+        dataStreamTypeCol = builder.leafField("type", dataStreamParentCol);
+        dataStreamDatasetCol = builder.leafField("dataset", dataStreamParentCol);
+        dataStreamNamespaceCol = builder.leafField("namespace", dataStreamParentCol);
+        metricNamesHashCol = builder.leafField(MetricDocumentBuilder.METRIC_NAMES_HASH_FIELD, ROOT);
     }
 
     /**
@@ -126,7 +134,7 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
     /**
      * Writes every data-point group of {@code resourceGroup} as one row each and commits them. The resource and scope
      * fields, shared by all rows of the resource group and of each scope group respectively, are written once per
-     * group via fills (see {@link #prepareFill}) rather than once per row.
+     * group via fills (see {@link EscfFillingBatchBuilder#prepareFill}) rather than once per row.
      *
      * <p>{@code rowConsumer} sees each row as soon as it is committed, so on a {@code false} return it has already
      * seen rows of a batch that must now be discarded.
@@ -137,9 +145,9 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
      */
     public boolean buildMetricRows(DataPointGroupingContext.ResourceGroup resourceGroup, MetricRowConsumer rowConsumer) {
         try {
-            int resourceFillFrom = prepareFill();
+            int resourceFillFrom = builder.prepareFill();
             for (DataPointGroupingContext.ScopeGroup scopeGroup : resourceGroup.scopes()) {
-                int scopeFillFrom = prepareFill();
+                int scopeFillFrom = builder.prepareFill();
                 for (var dataPointGroups : scopeGroup.dataPointGroups().values()) {
                     for (var dataPointGroup : dataPointGroups.values()) {
                         int expectedSize = dataPointGroup.dataPoints().size();
@@ -158,14 +166,60 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
         }
     }
 
+    /**
+     * Finalizes the batch, see {@link EscfFillingBatchBuilder#build()}. The returned batch owns the column buffers and must be
+     * closed to release them; closing this builder afterwards does not affect it.
+     */
+    public EscfBatch build() {
+        return builder.build();
+    }
+
+    /** Returns the number of rows committed so far. */
+    public int docCount() {
+        return builder.docCount();
+    }
+
+    /** Releases the column buffers unless {@link #build()} has handed them over to a batch. */
+    @Override
+    public void close() {
+        builder.close();
+    }
+
+    // -------------------------------------------------------------------------
+    // Metric values, written by DataPoint#writeColumnarValue into the row being written
+    // -------------------------------------------------------------------------
+
     /** Returns the column of the scalar metric {@code metricName} within the {@code metrics} object. */
     public int getMetricLeafField(String metricName) {
-        return leafField(metricName, metricsParentCol);
+        return builder.leafField(metricName, metricsParentCol);
     }
 
     /** Returns the sub-schema for the structured metric {@code metricName} within the {@code metrics} object. */
     public <T> T getMetricSubSchema(String metricName, SourceSchema.SubSchemaFactory<T> factory) {
-        return getSubSchema(metricsParentCol, metricName, factory);
+        return builder.getSubSchema(metricsParentCol, metricName, factory);
+    }
+
+    /** Writes a long metric value at {@code colIdx}, see {@link EscfFillingBatchBuilder#longField}. */
+    public void longField(int colIdx, long value) {
+        builder.longField(colIdx, value);
+    }
+
+    /** Writes a double metric value at {@code colIdx}, see {@link EscfFillingBatchBuilder#doubleField}. */
+    public void doubleField(int colIdx, double value) {
+        builder.doubleField(colIdx, value);
+    }
+
+    /** Opens an array metric value at {@code colIdx}, see {@link EscfFillingBatchBuilder#beginArray}. */
+    public EscfColumnBuilder beginArray(int colIdx) {
+        return builder.beginArray(colIdx);
+    }
+
+    /**
+     * Commits a row written only through the metric value writers above, for tests that check how a single metric value
+     * is encoded. {@link #buildMetricRows} commits the rows it writes itself.
+     */
+    public int commitRow() {
+        return builder.commitRow();
     }
 
     private void writeRow(
@@ -175,9 +229,9 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
     ) {
         List<DataPoint> dataPoints = dataPointGroup.dataPoints();
 
-        longField(timestampCol, TimeUnit.NANOSECONDS.toMillis(dataPointGroup.getTimestampUnixNano()));
+        builder.longField(timestampCol, TimeUnit.NANOSECONDS.toMillis(dataPointGroup.getTimestampUnixNano()));
         if (dataPointGroup.getStartTimestampUnixNano() != 0) {
-            longField(startTimestampCol(), TimeUnit.NANOSECONDS.toMillis(dataPointGroup.getStartTimestampUnixNano()));
+            builder.longField(startTimestampCol(), TimeUnit.NANOSECONDS.toMillis(dataPointGroup.getStartTimestampUnixNano()));
         }
 
         writeDataStream(dataPointGroup.targetIndex());
@@ -186,15 +240,15 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
 
         String unit = dataPointGroup.unit();
         if (Strings.hasLength(unit)) {
-            stringField(unitCol(), unit);
+            builder.stringField(unitCol(), unit);
         }
         String temporality = MetricDocumentBuilder.temporalityToString(dataPointGroup.temporality());
         if (Strings.hasLength(temporality)) {
-            stringField(temporalityCol(), temporality);
+            builder.stringField(temporalityCol(), temporality);
         }
         String metricNamesHash = dataPointGroup.getMetricNamesHash(hasher);
         if (Strings.hasLength(metricNamesHash)) {
-            stringField(metricNamesHashCol, metricNamesHash);
+            builder.stringField(metricNamesHashCol, metricNamesHash);
         }
 
         // metrics object
@@ -218,10 +272,10 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
             }
         }
         if (docCount > 0) {
-            longField(docCountCol(), docCount);
+            builder.longField(docCountCol(), docCount);
         }
 
-        commitRow();
+        builder.commitRow();
     }
 
     // -------------------------------------------------------------------------
@@ -234,7 +288,7 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
             fillString(resourceSchemaUrlCol(), schemaUrl, fillFrom);
         }
         if (resource.getDroppedAttributesCount() > 0) {
-            fillLong(resourceDroppedAttributesCountCol(), resource.getDroppedAttributesCount(), fillFrom);
+            builder.fillLong(resourceDroppedAttributesCountCol(), resource.getDroppedAttributesCount(), fillFrom);
         }
         fillAttributes(resourceAttributesParentCol, resource.getAttributesList(), fillFrom);
     }
@@ -253,7 +307,7 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
             fillString(scopeVersionCol(), version, fillFrom);
         }
         if (scope.getDroppedAttributesCount() > 0) {
-            fillLong(scopeDroppedAttributesCountCol(), scope.getDroppedAttributesCount(), fillFrom);
+            builder.fillLong(scopeDroppedAttributesCountCol(), scope.getDroppedAttributesCount(), fillFrom);
         }
         fillAttributes(scopeAttributesParentCol, scope.getAttributesList(), fillFrom);
     }
@@ -263,13 +317,13 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
             return;
         }
         if (Strings.hasLength(targetIndex.type())) {
-            stringField(dataStreamTypeCol, targetIndex.type());
+            builder.stringField(dataStreamTypeCol, targetIndex.type());
         }
         if (Strings.hasLength(targetIndex.dataset())) {
-            stringField(dataStreamDatasetCol, targetIndex.dataset());
+            builder.stringField(dataStreamDatasetCol, targetIndex.dataset());
         }
         if (Strings.hasLength(targetIndex.namespace())) {
-            stringField(dataStreamNamespaceCol, targetIndex.namespace());
+            builder.stringField(dataStreamNamespaceCol, targetIndex.namespace());
         }
     }
 
@@ -290,21 +344,21 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
         if (value.getValueCase() == AnyValue.ValueCase.VALUE_NOT_SET) {
             return;
         }
-        int col = leafField(key, parentIdx);
+        int col = builder.leafField(key, parentIdx);
         // A repeated key can't be represented in a column; keep the first value and drop the rest.
         // The OpenTelemetry specification by default does not allow duplicate keys,
         // however it leaves the door open for SDKs to opt-in into allowing duplicate keys for e.g. performance reasons.
         // Backends in this case are free to do what they want, we took the "drop" approach here
         // See https://opentelemetry.io/docs/specs/otel/common/#attribute-collections
-        if (hasValue(col)) {
+        if (builder.hasValue(col)) {
             return;
         }
         switch (value.getValueCase()) {
             case STRING_VALUE -> stringField(col, value.getStringValueBytes());
-            case BOOL_VALUE -> booleanField(col, value.getBoolValue());
-            case INT_VALUE -> longField(col, value.getIntValue());
-            case DOUBLE_VALUE -> doubleField(col, value.getDoubleValue());
-            case ARRAY_VALUE -> arrayField(col, packArray(value.getArrayValue().getValuesList()));
+            case BOOL_VALUE -> builder.booleanField(col, value.getBoolValue());
+            case INT_VALUE -> builder.longField(col, value.getIntValue());
+            case DOUBLE_VALUE -> builder.doubleField(col, value.getDoubleValue());
+            case ARRAY_VALUE -> builder.arrayField(col, packArray(value.getArrayValue().getValuesList()));
             case BYTES_VALUE, KVLIST_VALUE -> throw RowIneligibleException.INSTANCE;
             case VALUE_NOT_SET -> throw new AssertionError("an unset value is dropped before a column is resolved");
         }
@@ -312,7 +366,7 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
 
     /**
      * Writes {@code attributes} into the object at {@code parentIdx} of every row committed since {@code fillFrom}
-     * (see {@link #prepareFill}).
+     * (see {@link EscfFillingBatchBuilder#prepareFill}).
      */
     private void fillAttributes(int parentIdx, List<KeyValue> attributes, int fillFrom) {
         for (int i = 0; i < attributes.size(); i++) {
@@ -331,16 +385,16 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
         if (value.getValueCase() == AnyValue.ValueCase.VALUE_NOT_SET) {
             return;
         }
-        int col = leafField(key, parentIdx);
-        if (isFilled(col, fillFrom)) {
+        int col = builder.leafField(key, parentIdx);
+        if (builder.isFilled(col, fillFrom)) {
             return;
         }
         switch (value.getValueCase()) {
             case STRING_VALUE -> fillString(col, value.getStringValueBytes(), fillFrom);
-            case BOOL_VALUE -> fillBoolean(col, value.getBoolValue(), fillFrom);
-            case INT_VALUE -> fillLong(col, value.getIntValue(), fillFrom);
-            case DOUBLE_VALUE -> fillDouble(col, value.getDoubleValue(), fillFrom);
-            case ARRAY_VALUE -> fillArray(col, packArray(value.getArrayValue().getValuesList()), fillFrom);
+            case BOOL_VALUE -> builder.fillBoolean(col, value.getBoolValue(), fillFrom);
+            case INT_VALUE -> builder.fillLong(col, value.getIntValue(), fillFrom);
+            case DOUBLE_VALUE -> builder.fillDouble(col, value.getDoubleValue(), fillFrom);
+            case ARRAY_VALUE -> builder.fillArray(col, packArray(value.getArrayValue().getValuesList()), fillFrom);
             case BYTES_VALUE, KVLIST_VALUE -> throw RowIneligibleException.INSTANCE;
             case VALUE_NOT_SET -> throw new AssertionError("an unset value is dropped before a column is resolved");
         }
@@ -389,20 +443,32 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
         return new XContentString.UTF8Bytes(bytes, 0, bytes.length);
     }
 
+    /** Writes a protobuf string value at {@code colIdx} of the current row. */
+    private void stringField(int colIdx, ByteString value) {
+        byte[] bytes = value.toByteArray();
+        builder.stringField(colIdx, bytes, 0, bytes.length);
+    }
+
+    /** Writes a protobuf string value at {@code colIdx} for every row committed since {@code fillFrom}. */
+    private void fillString(int colIdx, ByteString value, int fillFrom) {
+        byte[] bytes = value.toByteArray();
+        builder.fillString(colIdx, bytes, 0, bytes.length, fillFrom);
+    }
+
     // -------------------------------------------------------------------------
     // Lazily registered columns
     // -------------------------------------------------------------------------
 
     private int startTimestampCol() {
-        return startTimestampCol = lazyLeafField(startTimestampCol, "start_timestamp", ROOT);
+        return startTimestampCol = builder.lazyLeafField(startTimestampCol, "start_timestamp", ROOT);
     }
 
     private int resourceSchemaUrlCol() {
-        return resourceSchemaUrlCol = lazyLeafField(resourceSchemaUrlCol, "schema_url", resourceParentCol);
+        return resourceSchemaUrlCol = builder.lazyLeafField(resourceSchemaUrlCol, "schema_url", resourceParentCol);
     }
 
     private int resourceDroppedAttributesCountCol() {
-        return resourceDroppedAttributesCountCol = lazyLeafField(
+        return resourceDroppedAttributesCountCol = builder.lazyLeafField(
             resourceDroppedAttributesCountCol,
             "dropped_attributes_count",
             resourceParentCol
@@ -410,31 +476,35 @@ public final class OTLPMetricBatchBuilder extends AbstractOTLPBatchBuilder {
     }
 
     private int scopeSchemaUrlCol() {
-        return scopeSchemaUrlCol = lazyLeafField(scopeSchemaUrlCol, "schema_url", scopeParentCol);
+        return scopeSchemaUrlCol = builder.lazyLeafField(scopeSchemaUrlCol, "schema_url", scopeParentCol);
     }
 
     private int scopeNameCol() {
-        return scopeNameCol = lazyLeafField(scopeNameCol, "name", scopeParentCol);
+        return scopeNameCol = builder.lazyLeafField(scopeNameCol, "name", scopeParentCol);
     }
 
     private int scopeVersionCol() {
-        return scopeVersionCol = lazyLeafField(scopeVersionCol, "version", scopeParentCol);
+        return scopeVersionCol = builder.lazyLeafField(scopeVersionCol, "version", scopeParentCol);
     }
 
     private int scopeDroppedAttributesCountCol() {
-        return scopeDroppedAttributesCountCol = lazyLeafField(scopeDroppedAttributesCountCol, "dropped_attributes_count", scopeParentCol);
+        return scopeDroppedAttributesCountCol = builder.lazyLeafField(
+            scopeDroppedAttributesCountCol,
+            "dropped_attributes_count",
+            scopeParentCol
+        );
     }
 
     private int unitCol() {
-        return unitCol = lazyLeafField(unitCol, OTelTsdbDocumentBuilder.UNIT_FIELD, ROOT);
+        return unitCol = builder.lazyLeafField(unitCol, OTelTsdbDocumentBuilder.UNIT_FIELD, ROOT);
     }
 
     private int temporalityCol() {
-        return temporalityCol = lazyLeafField(temporalityCol, OTelTsdbDocumentBuilder.TEMPORALITY_FIELD, ROOT);
+        return temporalityCol = builder.lazyLeafField(temporalityCol, OTelTsdbDocumentBuilder.TEMPORALITY_FIELD, ROOT);
     }
 
     private int docCountCol() {
-        return docCountCol = lazyLeafField(docCountCol, "_doc_count", ROOT);
+        return docCountCol = builder.lazyLeafField(docCountCol, "_doc_count", ROOT);
     }
 
     private static boolean hasLength(ByteString value) {

@@ -243,7 +243,7 @@ public class TumblingWindow implements Executable {
     private void doCheckMissingEvents(List<Sequence> batchToCheck, MultiSearchResponse p, ActionListener<Payload> listener, Runnable next) {
         MultiSearchResponse.Item[] responses = p.getResponses();
         for (MultiSearchResponse.Item response : responses) {
-            addShardFailures(shardFailures, response.getResponse());
+            addShardFailures(shardFailures, client.searchFailures(response.getResponse()));
         }
         int nextResponse = 0;
         for (Sequence sequence : batchToCheck) {
@@ -389,7 +389,7 @@ public class TumblingWindow implements Executable {
      * Execute the base query.
      */
     private void baseCriterion(int baseStage, SearchResponse r, ActionListener<Payload> listener) {
-        addShardFailures(shardFailures, r);
+        addShardFailures(shardFailures, client.searchFailures(r));
         SequenceCriterion base = criteria.get(baseStage);
         SearchHits hits = r.getHits();
 

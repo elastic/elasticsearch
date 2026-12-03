@@ -192,6 +192,7 @@ public class PromqlGoldenTests extends GoldenTestCase {
     // to the outer aggregate (columns-only identity out of by(dst)). Uses the flat-dimension k8s index so the source label
     // being read is materialized as a supported column - a passthrough dimension is unsupported in this static analyzer.
     public void testSumByDerivedLabel() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
         assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
         assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
         builder("""

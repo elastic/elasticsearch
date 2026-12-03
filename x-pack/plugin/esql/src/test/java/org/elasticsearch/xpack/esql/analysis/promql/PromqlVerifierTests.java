@@ -1191,6 +1191,7 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testRelabelDestinationCollidingWithReservedColumnRejectedOverLabelContainers() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
         // The relabeled table holds its destination as a column beside the label container and the keys derived from it, so
         // a destination of one of those names is rejected wherever the relabel sits, under a `by(...)` too.
         tsdb.minimumTransportVersion(TransportVersion.current());
@@ -1220,6 +1221,7 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testRelabelPrefixedDestinationNamingHeldLabelRejectedOverLabelContainers() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
         // A `labels.`-prefixed destination names the label of its bare form. Where that label is one the operand holds, a
         // relabel that reaches the output would show it under the written name, so the query has to name the label itself.
         tsdb.minimumTransportVersion(TransportVersion.current());
@@ -1459,7 +1461,8 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testRelabelOverCountValuesMustAddNewLabel() {
-        tsdb.error(
+        // With the label container functions a relabel may overwrite a label; a node without them keeps the rule.
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(count_values(\"v\", network.connections), \"v\", \"$1\", \"v\", \"(.*)\")",
             containsString(
                 "[label_replace] used as a top-level expression over [count_values] must add a new label, "
@@ -1575,7 +1578,8 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testRelabelOverRawSeriesUnderAbsentRejected() {
-        tsdb.error(
+        // With the label container functions a relabel sits anywhere; a node without them keeps the placement rule.
+        mixedTsdb.error(
             ABSENT_RANGE + "absent(label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString(
                 "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "

@@ -41,7 +41,7 @@ A filter on a column inside the file can skip folders too, when the dataset sets
 
 Pruning applies when the partition filter comes before any `LIMIT`, `SORT`, or `STATS` in the query. If one of those commands sits between `FROM` and the `WHERE` on a partition column, pruning is silently skipped and every partition is read. Try to put partition filters first.
 
-For details on partition detection modes, refer to [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection). AWS log folders use a delivery date; for VPC Flow Logs, CloudTrail, and Application Load Balancer examples, refer to [](esql-data-federation-aws-logs.md).
+For details on partition detection modes, refer to [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection). AWS log folders use a delivery date; for VPC Flow Logs, CloudTrail, and Application Load Balancer examples, refer to [](esql-data-federation-aws-logs.md). For which globs and filters shrink the listing itself, refer to [Filters that narrow the listing](#filters-that-narrow-the-listing).
 
 ### Filter and limit pushdown
 
@@ -66,20 +66,67 @@ The general query performance advice in [optimize {{esql}} query performance](es
 - **Inferred schemas** are invalidated when the underlying file changes.
   - {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` Additionally, a schema is reused for at most 20 minutes by default.
 - {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` **Footers of columnar files**, such as Parquet footers, are kept while queries keep reading them, and dropped 5 minutes after the last read by default. Footer entries are keyed by the object's version, so a file overwritten in place is read with its new footer. Objects without a version aren't footer-cached.
+- {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` **Column statistics for text files**, meaning CSV, TSV and NDJSON, are collected as a file is read, and let some aggregates be answered without reading the file again. Refer to [column statistics for text files](#column-statistics-for-text-files).
 
-The data in your files is not cached. Every query reads the rows it needs from object storage, so running the same query again or refreshing a dashboard reads the data again.
+Row data itself is not cached. Unless cached statistics answer a query directly, every query reads the rows it needs from object storage, so running the same query again or refreshing a dashboard reads the data again.
 
 To change cache sizes and TTLs, refer to [caching settings](esql-data-federation-cluster-settings.md#caching).
 
+#### Column statistics for text files
+```{applies_to}
+stack: preview 9.6+
+serverless: preview
+```
+
+As a CSV, TSV or NDJSON file is read, {{es}} records how many rows it has, and for each column the query itself uses, how many values and nulls that column has and its minimum and maximum. Only those columns are measured by default, so warming a file with `COUNT(*)` leaves a later `MIN` over one of its columns still reading it.
+
+Ungrouped `COUNT(*)`, which the row count alone answers, and ungrouped `COUNT`, `MIN` or `MAX` over a plain column are what these statistics answer directly. A query is answered from them, instead of reading its files, only where they answer every aggregate it asks for and settle whatever it filters on; otherwise its files are read, as for a query that groups, an aggregate wrapping the column such as `MIN(ABS(id))`, another aggregate such as `SUM(id)`, or a column whose statistics are incomplete. [Partition pruning](#partition-pruning) drops files by path before any of this, whatever the format.
+
+By default a minimum or maximum wider than 1 KB isn't stored, and a column whose bound is withheld keeps its counts. The limit applies to each end on its own, so a `MIN` is still answered where only the maximum was too wide, while one `STATS` asking for both reads the file for both. A comparison filter on that column can no longer skip a file on that column's bounds, although another condition that rules the file out in an `AND`, or matches every row in an `OR`, still can. When several workers read one large file, each measures only the rows it reads, so a bound can be withheld even where the file's overall minimum or maximum would have fitted.
+
+{applies_to}`serverless: unavailable` You can configure this width limit with [`esql.external.cache.stats.max_extremum_size`](esql-data-federation-cluster-settings.md#esql-external-cache-stats-max-extremum-size).
+
 ### File discovery limits
 
-A dataset's resource path can use [glob patterns](esql-data-federation-patterns.md) to match many files. These cluster settings bound file discovery:
+A dataset's resource path can use [glob patterns](esql-data-federation-patterns.md) to match many files. Listing cost (objects visited in storage) is independent of the file cap (files the query keeps). A query can stay under the cap and still list the whole dataset.
 
-- {applies_to}`stack: preview 9.6+` `esql.external.max_listed_objects` (default 10,000,000): the maximum number of objects visited while listing a glob, including keys that do not match the pattern and keys dropped by exclusion. Applied independently to each glob listing. A comma-separated resource of N globs therefore does N listings; a rewrite-empty fallback can list the same glob again. The kept-files cap (`esql.external.max_discovered_files`) is shared across that list.
-- `esql.external.max_discovered_files` (default derived from node heap, minimum 25,000, maximum 10,000,000): the maximum number of files a single dataset keeps after listing filters (`_file.*`).
+These cluster settings bound file discovery:
+
+- {applies_to}`stack: preview 9.6+` `esql.external.max_listed_objects` (default 10,000,000): the maximum number of objects visited while listing a glob, including keys that do not match the pattern and keys dropped by exclusion. Applied independently to each glob listing. A comma-separated resource of N globs therefore does N listings; a rewrite-empty fallback can list the same glob again. A `_file.*` LIKE does not shrink this count. The kept-files cap (`esql.external.max_discovered_files`) is shared across that list.
+- `esql.external.max_discovered_files` (default derived from node heap, minimum 25,000, maximum 10,000,000): the maximum number of files a single dataset keeps after listing filters. The cap counts files that survive partition value filters, case-sensitive `_file.*` LIKE, and closed-range folder filters, not every listed key.
 - `esql.external.max_glob_expansion` (default 100): the maximum number of concrete paths a brace pattern (`{a,b,c}`) expands to. Past this cap, the engine falls back to listing the storage instead of failing.
+- {applies_to}`stack: preview 9.7+` `esql.external.max_directory_listings` (default 3,000): the ceiling on directory listings issued during one partition-pruning walk. Comma-separated resources share this ceiling.
 
-If your dataset exceeds these limits, narrow the resource path or adjust the settings. Refer to [cluster settings](esql-data-federation-cluster-settings.md) for details. For how these caps meet a wide AWS log bucket, refer to [](esql-data-federation-aws-logs.md#scale).
+If your dataset exceeds these limits, write a [walkable resource](esql-data-federation-patterns.md#write-the-resource-for-a-partitioned-dataset) and add partition filters, or adjust the settings. Refer to [cluster settings](esql-data-federation-cluster-settings.md) for details. For how these caps meet a wide AWS log bucket, refer to [](esql-data-federation-aws-logs.md#scale).
+
+#### Filters that narrow the listing
+
+The following table separates listing cost from the kept-file cap. Prefer a `key=*` Hive resource: the same filter that is only cap-safe on a bare `*` also skips folders on `key=*`.
+
+| Glob or filter | Listing cost | Files counted toward `max_discovered_files` |
+|---|---|---|
+| `key=*` Hive path (`.../year=*/month=*/day=*/hour=*/*.parquet`) or a leading `**` | Matching folders when the walk completes. If the walk hits [`esql.external.max_directory_listings`](esql-data-federation-cluster-settings.md#esql-external-max-directory-listings), it can fall back to the prefix. Integer and boolean values match by type, so `6` and `06` are both kept. | Files kept after listing filters. |
+| Some `key=` segments, not leading (`data/*/month=*/...`) | Whole prefix. No folder walk. | Integer and boolean `==`/`IN` drop before the cap. |
+| Bare `*` (`vpc/*/*/*/*/*.parquet`) | Every object. Not a walk. | {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Integer and boolean `==`/`IN` drop before the cap. The same filter on `key=*` also skips folders. |
+| Fixed-depth template (`AWSLogs/{account}/vpcflowlogs/{region}/{yyyy}/{MM}/{dd}`) | Matching folders when [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection) is `template`. A numeric `{account}` stays `*` and still walks. | Files kept after listing filters. |
+| `==`, `IN`, or a single range on a partition key | Matching folders on a walkable glob. | Files kept after listing filters. |
+| `==`, `IN`, or a range on `@timestamp` | Matching folders only when [`partition_spec`](esql-data-federation-partition-spec.md) binds `@timestamp` to the path. Without that spec, a file-column filter does not skip folders. | Files kept after listing filters. |
+| OR of `==`/`IN` on partition columns {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Matching folders. | Files kept after listing filters. |
+| OR of ranges on a partition key {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Outer bounds of the ranges, including hours between them. | Files kept after listing filters. |
+| OR of two `@timestamp` windows with a temporal [`partition_spec`](esql-data-federation-partition-spec.md) {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Folders that overlap either window, not the gap. | Files kept after listing filters. |
+| Wraparound (`hour >= 22 OR hour <= 1`) | No listing narrowing. The OR has no combined upper and lower bound, so Elasticsearch lists the superset. | Can still trip the cap. |
+| Case-sensitive `_file.name` / `_file.path` LIKE | Does not shrink `max_listed_objects`. | Yes, before the cap. |
+| [`FORK`](/reference/query-languages/esql/commands/fork.md) branches and [`FROM` subqueries](esql-from-subquery.md) | Repeated references to the same dataset path share one listing at resolution. Narrows only on filters identical in every branch. Subqueries over different datasets list separately. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` An empty bounded sample stays bounded. | Shared cap on that listing. A wide shared filter can still trip it. |
+| Comma-separated resources | N globs = N listings. {applies_to}`stack: preview 9.7+` They share one directory-listing ceiling. | Shared kept-files cap. |
+
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When a listing hits `max_discovered_files` or `max_listed_objects`, the error names partition keys that had no filter. Why a folder walk stopped is included only when a walk ran.
+
+:::{note}
+:applies_to: { "stack": "preview =9.6" }
+On 9.6, an OR of partition equalities does not narrow the listing. Rewrite it as `IN`: `WHERE region == "eu-west-1" OR region == "us-east-1"` becomes `WHERE region IN ("eu-west-1", "us-east-1")`. 9.7 does not need this for `==`/`IN` or for range windows.
+:::
+
+Declaring a type or format for a partition column is not supported. Every query infers partition types from the folders it lists.
 
 ## Query across datasets and indices
 
@@ -214,11 +261,14 @@ Unexpected nulls in query results
     Complex Parquet types MAP, nested LIST, and VARIANT also return null, because they are not currently supported.
 
 Slow queries
-:   Add [`KEEP`](/reference/query-languages/esql/commands/keep.md) to select only the columns you need, add a [`WHERE`](/reference/query-languages/esql/commands/where.md) filter, and add a [`LIMIT`](/reference/query-languages/esql/commands/limit.md). For Parquet datasets, these push down to the reader and can significantly reduce the amount of data read from storage. Check the number of files your dataset's resource path resolves to. Large file counts increase query planning time.
+:   Add [`KEEP`](/reference/query-languages/esql/commands/keep.md) to select only the columns you need, add a [`WHERE`](/reference/query-languages/esql/commands/where.md) filter, and add a [`LIMIT`](/reference/query-languages/esql/commands/limit.md). For Parquet datasets, these push down to the reader and can significantly reduce the amount of data read from storage. Check the number of files your dataset's resource path resolves to. Large file counts increase query planning time. Refer to [Write the resource for a partitioned dataset](esql-data-federation-patterns.md#write-the-resource-for-a-partitioned-dataset) and [Filters that narrow the listing](#filters-that-narrow-the-listing).
 
     {applies_to}`elasticsearch: preview` If you expect an increase in federated query load, increase [Minimum Search VCUs](docs-content://deploy-manage/deploy/elastic-cloud/project-settings.md#minimum-search-vcus) in your project settings to pre-scale the Search tier ahead of it.
 
     {applies_to}`stack: preview 9.6+, experimental =9.5` {applies_to}`serverless: preview` To end a long query against a dataset and get the rows produced so far, run it as an [async query](/reference/query-languages/esql/esql-rest.md#esql-rest-async-query) and stop it with the async stop API. The response returns those rows with `is_partial: true`. If the query already finished, the response has `is_partial: false`.
+
+`Glob pattern discovered too many files` or `Glob pattern listed too many objects`
+:   Narrow the resource to `key=*` Hive folders or a fixed-depth template with [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection) set to `template`, and filter every partition key you can. Put those filters before `LIMIT`, `SORT`, or `STATS`. A wraparound such as `hour >= 22 OR hour <= 1` does not narrow the listing. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` The error names partition keys that had no filter. Why a folder walk stopped is included only when a walk ran. Refer to [Filters that narrow the listing](#filters-that-narrow-the-listing).
 
 503 error when creating a data source with credentials
 :   {{es}} encrypts credentials before storing them. If the cluster state encryption key is not available, the request returns `503 SERVICE_UNAVAILABLE`. Refer to [credential encryption](esql-data-federation-security.md#credential-encryption) for details.
@@ -255,6 +305,7 @@ Access denied or connection errors
 Use the following resources to tune queries and dataset behavior:
 
 - To register a dataset over VPC Flow Logs, CloudTrail, or ALB logs, refer to [](esql-data-federation-aws-logs.md).
+- To write a `key=*` Hive resource or a fixed-depth template, refer to [Write the resource for a partitioned dataset](esql-data-federation-patterns.md#write-the-resource-for-a-partitioned-dataset).
 - To adjust caching TTLs, file-discovery limits, or request concurrency, refer to [cluster settings](esql-data-federation-cluster-settings.md).
 - To control column types or rename columns, [declare the dataset schema explicitly](esql-data-federation-schema.md#declare-a-schema-explicitly).
 - For general {{esql}} tuning advice that also applies to datasets, refer to [optimize {{esql}} query performance](esql-query-performance.md).

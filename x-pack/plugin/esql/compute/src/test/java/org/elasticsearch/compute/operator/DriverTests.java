@@ -1549,10 +1549,17 @@ public class DriverTests extends ESTestCase {
             new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
         );
         ThreadPool threadPool = threadPool();
+        CountDownLatch firstRunReturned = new CountDownLatch(1);
         DriverExecutor rejectingWakeups = new DriverExecutor() {
             @Override
             public void execute(Runnable task) {
-                threadPool.executor("esql").execute(task);
+                threadPool.executor("esql").execute(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        firstRunReturned.countDown();
+                    }
+                });
             }
 
             @Override
@@ -1563,7 +1570,8 @@ public class DriverTests extends ESTestCase {
         try {
             PlainActionFuture<Void> future = new PlainActionFuture<>();
             Driver.start(threadPool.getThreadContext(), rejectingWakeups, driver, between(1, 1000), future);
-            assertBusy(() -> assertThat(driver.status().status(), equalTo(DriverStatus.Status.ASYNC)));
+            safeAwait(firstRunReturned);
+            assertThat(driver.status().status(), equalTo(DriverStatus.Status.ASYNC));
             blocked.onResponse(null);
             EsRejectedExecutionException failure = expectThrows(
                 EsRejectedExecutionException.class,
@@ -1745,10 +1753,60 @@ public class DriverTests extends ESTestCase {
         }
     }
 
+    /** What an operator that is not an external source read is part of the bytes read, but not of the external ones. */
+    public void testExternalBytesReadLeavesOutOtherOperators() {
+        DriverContext driverContext = driverContext();
+        UsageSourceOperator source = new UsageSourceOperator(driverContext, new UsageStatus(0, 0, 0), false) {
+            @Override
+            public Status status() {
+                return new IndexUsageStatus(40);
+            }
+        };
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(failingOperator(new IllegalStateException("boom"))),
+            new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            expectThrows(IllegalStateException.class, () -> future.actionGet(30, TimeUnit.SECONDS));
+            QueryLoad load = new QueryLoad();
+            for (DriverCompletionInfo info : List.of(
+                DriverCompletionInfo.excludingProfiles(List.of(driver), 0, load, false),
+                DriverCompletionInfo.includingProfiles(
+                    List.of(driver),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    new PlanTimeProfile(),
+                    0,
+                    load,
+                    false,
+                    null,
+                    null
+                )
+            )) {
+                assertThat(info.bytesRead(), equalTo(40L));
+                assertThat(info.externalBytesRead(), equalTo(0L));
+            }
+        } finally {
+            driver.close();
+            terminate(threadPool);
+        }
+    }
+
     private static void assertFinishedWithUsage(Driver driver, long bytesRead, long readNanos, long readCpuNanos) {
         assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
-        DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), 0, new QueryLoad(), false);
-        assertThat(info.bytesRead(), equalTo(bytesRead));
+        long planningBytesRead = between(0, 100);
+        DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), planningBytesRead, new QueryLoad(), false);
+        assertThat(info.bytesRead(), equalTo(bytesRead + planningBytesRead));
+        // Only what the external source read: the planner's reads are not part of it.
+        assertThat(info.externalBytesRead(), equalTo(bytesRead));
         assertThat(info.readNanos(), equalTo(readNanos));
         assertThat(info.readCpuNanos(), equalTo(readCpuNanos));
     }
@@ -1768,10 +1826,41 @@ public class DriverTests extends ESTestCase {
     }
 
     /** What an external source operator reports: bytes read and the time spent reading. */
-    private record UsageStatus(long bytesRead, long readNanos, long readCpuNanos) implements Operator.Status {
+    private record UsageStatus(long bytesRead, long readNanos, long readCpuNanos)
+        implements
+            Operator.Status,
+            CapturingExternalSourceStatus {
+        @Override
+        public Map<String, List<Map<String, Object>>> capturedSourceMetadata() {
+            return Map.of();
+        }
+
         @Override
         public String getWriteableName() {
             return "usage_status";
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return TransportVersion.current();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) {
+            throw new UnsupportedOperationException("not serialized in this test");
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder.startObject().field("bytes_read", bytesRead).endObject();
+        }
+    }
+
+    /** What an operator that reads an index reports: bytes read, from a status that is not an external source's. */
+    private record IndexUsageStatus(long bytesRead) implements Operator.Status {
+        @Override
+        public String getWriteableName() {
+            return "index_usage_status";
         }
 
         @Override

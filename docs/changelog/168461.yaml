@@ -1,5 +1,6 @@
 area: ES|QL
-issues: []
+issues:
+ - 168572
 pr: 168461
 summary: Fix `NullPointerException` in `AND`/`OR` scoring when a side has no score
 type: bug

@@ -1331,7 +1331,8 @@ public class SnapshotResiliencyTestHelper {
                 final ClusterState oldState = this.clusterService.state();
                 stop();
                 nodes.remove(node.getName());
-
+                // Cluster scheduleSoon throughout: this instance is already removed,
+                // so node-level scheduleSoon (onNode) would drop the task.
                 final Runnable startRunnable = new Runnable() {
                     @Override
                     public void run() {
@@ -1352,7 +1353,6 @@ public class SnapshotResiliencyTestHelper {
                         }
                     }
                 };
-                // Cluster scheduleSoon: this instance is already removed, so node-level scheduleSoon (onNode) would drop the task.
                 TestClusterNodes.this.scheduleSoon(startRunnable);
             }
 

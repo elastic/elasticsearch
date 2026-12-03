@@ -163,6 +163,18 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
         }
     }
 
+    /**
+     * A single position is the case where the reader returns a constant vector, so run it deterministically for every
+     * narrow class and not only when the random length happens to be one.
+     */
+    public void testSinglePosition() throws IOException {
+        assertIntVector(new int[] { -7 }, blockFactory.newIntArrayVector(new byte[] { -7 }, 1), IntByteArrayVector.class);
+        assertIntVector(new int[] { 300 }, blockFactory.newIntArrayVector(new short[] { 300 }, 1), IntShortArrayVector.class);
+        assertLongVector(new long[] { -7 }, blockFactory.newLongArrayVector(new byte[] { -7 }, 1), LongByteArrayVector.class);
+        assertLongVector(new long[] { 300 }, blockFactory.newLongArrayVector(new short[] { 300 }, 1), LongShortArrayVector.class);
+        assertLongVector(new long[] { 70_000 }, blockFactory.newLongArrayVector(new int[] { 70_000 }, 1), LongIntArrayVector.class);
+    }
+
     public void testEmpty() {
         try (IntVector vector = blockFactory.newIntArrayVector(new byte[0], 0)) {
             assertThat(vector.getPositionCount(), equalTo(0));
@@ -258,8 +270,9 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
             }
             try (IntVector roundTripped = roundTripInt(vector)) {
                 assertThat(roundTripped, equalTo(vector));
-                // Nothing narrow travels over the wire, so the reader gets a plain vector.
-                assertThat(roundTripped, instanceOf(IntArrayVector.class));
+                // Nothing narrow travels over the wire, so the reader gets a plain vector. The reader's fixed builder
+                // turns a single value into a constant vector.
+                assertThat(roundTripped, instanceOf(expected.length == 1 ? ConstantIntVector.class : IntArrayVector.class));
             }
         }
     }
@@ -310,7 +323,8 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
             }
             try (LongVector roundTripped = roundTripLong(vector)) {
                 assertThat(roundTripped, equalTo(vector));
-                assertThat(roundTripped, instanceOf(LongArrayVector.class));
+                // The reader's fixed builder turns a single value into a constant vector.
+                assertThat(roundTripped, instanceOf(expected.length == 1 ? ConstantLongVector.class : LongArrayVector.class));
             }
         }
     }

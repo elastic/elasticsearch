@@ -382,7 +382,7 @@ public final class IntoMappingCheck {
         return parses && isExplicitlyTrue(field.params().get("ignore_malformed"));
     }
 
-    /** A boolean field with no index, doc values or stored field has nothing to parse a value for, and leaves it in {@code _source}. */
+    /** A boolean field with no index, doc values or store has nothing to parse a scalar for, and leaves it in {@code _source}. */
     private static boolean keepsValuesWithoutParsing(MappedField field) {
         return FAMILIES.get(field.type()) == Family.BOOLEAN
             && isExplicitlyFalse(field.params().get("index"))
@@ -395,7 +395,7 @@ public final class IntoMappingCheck {
      * malformed values accepts a value it cannot parse, so such a pair is left to the destination.
      */
     static Compatibility compatibility(DataType type, MappedField field) {
-        if (keepsValuesWithoutParsing(field)) {
+        if (keepsValuesWithoutParsing(field) && IntoValueKind.of(type) != IntoValueKind.SOURCE) {
             return Compatibility.OK;
         }
         Compatibility compatibility = compatibilityIfMalformedValuesFail(type, field);

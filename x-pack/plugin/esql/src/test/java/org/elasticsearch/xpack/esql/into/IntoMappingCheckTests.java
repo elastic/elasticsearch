@@ -199,7 +199,33 @@ public class IntoMappingCheckTests extends ESTestCase {
     public void testBooleanFieldWithoutIndexDocValuesAndStoreTakesAnyValue() {
         IntoDestinationMapping mapping = mapping("""
             {"properties": {"b": {"type": "boolean", "index": false, "doc_values": false}}}""");
-        assertThat(failures(mapping, column("b", LONG), column("b", SOURCE)), empty());
+        assertThat(failures(mapping, column("b", LONG)), empty());
+    }
+
+    // The boolean mapper leaves the object unread, which the document parser cannot take
+    public void testObjectIntoBooleanFieldWithoutIndexDocValuesAndStoreIsRejected() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"b": {"type": "boolean", "index": false, "doc_values": false}}}""");
+        assertThat(
+            failures(mapping, column("b", SOURCE)),
+            contains("INTO cannot write column [b] of type [_source] to field [b] of type [boolean] in [dest]")
+        );
+    }
+
+    public void testPrefixPropertiesOfAStrictColumnarIndexSetTheDynamicOfTheirColumns() {
+        Settings columnar = Settings.builder().put("index.mode", "columnar").build();
+        IntoDestinationMapping lenientPrefix = mapping("""
+            {"dynamic": "strict", "properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "true"}}}""", columnar);
+        assertThat(failures(lenientPrefix, column("a.y", LONG)), empty());
+        IntoDestinationMapping disabledPrefix = mapping("""
+            {"dynamic": "strict", "properties": {}, "prefix_properties": {"a": {"enabled": false}}}""", columnar);
+        assertThat(failures(disabledPrefix, column("a.y", LONG)), empty());
+        IntoDestinationMapping strictPrefix = mapping("""
+            {"properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "strict"}}}""", columnar);
+        assertThat(
+            failures(strictPrefix, column("a.y", LONG)),
+            contains("INTO cannot write column [a.y]: [dest] does not map it and its mapping is [dynamic: strict]")
+        );
     }
 
     public void testUnsignedLongTakesNumericStringsWhateverTheIndexCoercion() {

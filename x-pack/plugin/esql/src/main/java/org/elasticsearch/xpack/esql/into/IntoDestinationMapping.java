@@ -19,6 +19,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -44,6 +45,7 @@ public final class IntoDestinationMapping {
     private static final String ROOT = "";
     private static final String PROPERTIES = "properties";
     private static final String RUNTIME = "runtime";
+    private static final String PREFIX_PROPERTIES = "prefix_properties";
     private static final String TYPE = "type";
     private static final String PASSTHROUGH = "passthrough";
     private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", PASSTHROUGH);
@@ -121,6 +123,9 @@ public final class IntoDestinationMapping {
         Walk walk = new Walk(defaults);
         // A strict columnar index does not nest a dotted name in objects unless the mapping says so, and that default is not in the mapping
         walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true, strictColumnar == false), false);
+        if (root.get(PREFIX_PROPERTIES) instanceof Map<?, ?> prefixes) {
+            walk.prefixes(prefixes);
+        }
         if (root.get(RUNTIME) instanceof Map<?, ?> runtime) {
             runtime.forEach((name, definition) -> {
                 walk.runtimeFields.add(name.toString());
@@ -202,8 +207,11 @@ public final class IntoDestinationMapping {
     private static IntoDestinationMapping fromExisting(ProjectMetadata project, IndexAbstraction abstraction) {
         Index writtenIndex = abstraction.getWriteIndex();
         IndexAbstraction written = writtenIndex == null ? null : project.getIndicesLookup().get(writtenIndex.getName());
-        // The data stream is the destination itself, or the one that an alias of it writes to
-        DataStream stream = abstraction instanceof DataStream self ? self : written == null ? null : written.getParentDataStream();
+        // The data stream is the destination itself, or the one that an alias of it writes to. A backing index written directly
+        // does not trigger the rollover of its data stream.
+        DataStream stream = abstraction instanceof DataStream self ? self
+            : abstraction.getType() == IndexAbstraction.Type.ALIAS && written != null ? written.getParentDataStream()
+            : null;
         if (stream != null && stream.rolloverOnWrite()) {
             // The first write rolls the stream over, to a new backing index created from the current template, whose mapping is not
             // worth re-deriving here: the destination refuses what it cannot take at runtime.
@@ -247,6 +255,38 @@ public final class IntoDestinationMapping {
 
         Walk(Map<String, Object> defaults) {
             this.defaults = defaults;
+        }
+
+        /**
+         * A strict columnar index keeps the {@code dynamic} and {@code enabled} of its objects in {@code prefix_properties}, keyed by
+         * the path of the object, instead of in {@code properties}. Each prefix inherits from the one that encloses it.
+         */
+        void prefixes(Map<?, ?> prefixes) {
+            prefixes.entrySet().stream().sorted(Comparator.comparingInt(entry -> entry.getKey().toString().length())).forEach(entry -> {
+                String prefix = entry.getKey().toString();
+                if (entry.getValue() instanceof Map<?, ?> facets) {
+                    ObjectInfo enclosing = enclosing(prefix);
+                    Object dynamic = facets.get("dynamic");
+                    objects.put(
+                        prefix,
+                        new ObjectInfo(
+                            dynamic == null ? enclosing.dynamic() : Dynamic.parse(dynamic),
+                            enclosing.enabled() && isExplicitlyFalse(facets.get("enabled")) == false,
+                            enclosing.subobjects()
+                        )
+                    );
+                }
+            });
+        }
+
+        private ObjectInfo enclosing(String path) {
+            for (String parent = parentOf(path); parent != null; parent = parentOf(parent)) {
+                ObjectInfo info = objects.get(parent);
+                if (info != null) {
+                    return info;
+                }
+            }
+            throw new IllegalStateException("the root object is always mapped");
         }
 
         @SuppressWarnings("unchecked")

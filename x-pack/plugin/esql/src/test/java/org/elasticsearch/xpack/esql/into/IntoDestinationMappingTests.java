@@ -109,6 +109,21 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(IntoDestinationMapping.resolve(builder.build(), "logs-alias"), nullValue());
     }
 
+    // Writing to a backing index does not trigger the lazy rollover of its data stream
+    public void testBackingIndexOfADataStreamDueToRollOverResolves() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        IndexMetadata backing = index(BACKING_INDEX, "{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}").build();
+        builder.put(backing, false);
+        builder.put(
+            DataStream.builder(
+                "logs-ds",
+                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+            ).build()
+        );
+
+        assertThat(IntoDestinationMapping.resolve(builder.build(), BACKING_INDEX).field("@timestamp").type(), equalTo("date"));
+    }
+
     public void testNoMatchDoesNotResolve() {
         ProjectMetadata project = project(index("plain", "{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
 

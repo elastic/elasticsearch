@@ -948,7 +948,6 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
 
         // Same allocation and primary term as before: reapplying it (via a no-op-but-distinct state, so shardB's
         // routing isn't disturbed) makes evictOrResendFailure decide to resend shardA's failure again.
-        runInParallel();
         Thread resendThread = new Thread(() -> applyState(ClusterState.builder(state).stateUUID(UUIDs.randomBase64UUID()).build()));
         resendThread.start();
         safeAwait(resendStarted);

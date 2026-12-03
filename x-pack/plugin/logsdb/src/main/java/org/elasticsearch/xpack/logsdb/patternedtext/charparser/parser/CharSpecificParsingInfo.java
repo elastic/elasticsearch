@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser;
 
-import java.util.function.ToIntFunction;
+import org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler.BitmaskGenerator;
 
 /**
  * An immutable class that holds information about a specific character-related parsing details (e.g., a subToken delimiter character).
@@ -28,12 +28,12 @@ public final class CharSpecificParsingInfo {
 
     /**
      * Provides a way to generate a sub-token bitmask based on a substring for each location within a token.
-     * This array contains instances of {@link ToIntFunction} for each subToken index, specific to the delimiter represented by the
+     * This array contains instances of {@link BitmaskGenerator} for each subToken index, specific to the delimiter represented by the
      * current instance. The index in the array corresponds to the index of the sub-token within the parsed token.
      * For example, the generator function at index 2 is used to generate the bitmask of all valid sub-tokens that are the third sub-token
      * in the parsed token, based on the substring found between the second and third occurrence of the delimiter character.
      */
-    public final ToIntFunction<SubstringView>[] bitmaskGeneratorPerPosition;
+    public final BitmaskGenerator[] bitmaskGeneratorPerPosition;
 
     /**
      * This array indicates what multi-token bitmask is valid when the character represented by the current instance is found at each
@@ -47,7 +47,7 @@ public final class CharSpecificParsingInfo {
     public CharSpecificParsingInfo(
         char character,
         int[] tokenBitmaskPerDelimiterPosition,
-        ToIntFunction<SubstringView>[] bitmaskGeneratorPerPosition,
+        BitmaskGenerator[] bitmaskGeneratorPerPosition,
         int[] multiTokenBitmaskPerDelimiterPartPosition
     ) {
         this.character = character;

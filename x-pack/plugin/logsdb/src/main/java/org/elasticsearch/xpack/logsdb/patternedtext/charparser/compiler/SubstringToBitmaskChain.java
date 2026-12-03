@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler;
 
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler.SubstringToBitmaskFunctionFactory.ConstantGenerator;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubstringToIntegerMap;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubstringView;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.constraints.AndStringConstraint;
@@ -19,9 +21,9 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.constraint
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.constraints.StringSetConstraint;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.constraints.StringToIntMapConstraint;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.ToIntFunction;
 
 /**
  * A chain of {@code ToIntFunction<SubstringView>} that can be applied in sequence to produce a bitmask for a given substring.
@@ -34,7 +36,7 @@ import java.util.function.ToIntFunction;
  * may be composite constraints (AND/OR), in which case a single function may represent multiple inner evaluations. Technically, however,
  * this is only the case for AND constraints, as OR constraints are decomposed into multiple functions in the chain.
  */
-public class SubstringToBitmaskChain implements ToIntFunction<SubstringView> {
+public class SubstringToBitmaskChain implements BitmaskGenerator {
     /**
      * Any string evaluation that matches a map/set pattern can be combined into a single map evaluation for efficiency.
      */
@@ -43,22 +45,34 @@ public class SubstringToBitmaskChain implements ToIntFunction<SubstringView> {
     /**
      * A chain of functions to apply in sequence to produce the combined bitmask.
      */
-    private final ToIntFunction<SubstringView>[] chain;
+    private final BitmaskGenerator[] chain;
 
     /**
      * A bitmask that matches all strings.
      */
     private final int anyStringBitmask;
 
-    @SuppressWarnings("unchecked")
-    private SubstringToBitmaskChain(
-        List<ToIntFunction<SubstringView>> chainList,
-        SubstringToIntegerMap substringToBitmaskMap,
-        int anyStringBitmask
-    ) {
-        this.chain = chainList.toArray(ToIntFunction[]::new);
+    private SubstringToBitmaskChain(List<BitmaskGenerator> chainList, SubstringToIntegerMap substringToBitmaskMap, int anyStringBitmask) {
+        this.chain = chainList.toArray(BitmaskGenerator[]::new);
         this.substringToBitmaskMap = substringToBitmaskMap;
         this.anyStringBitmask = anyStringBitmask;
+    }
+
+    @Override
+    public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        builder.startObject().field("k", "chain");
+        builder.field("map");
+        if (substringToBitmaskMap == null) {
+            builder.nullValue();
+        } else {
+            substringToBitmaskMap.entriesToXContent(builder);
+        }
+        builder.startArray("chain");
+        for (BitmaskGenerator generator : chain) {
+            generator.toXContent(builder, params);
+        }
+        builder.endArray();
+        return builder.field("any", anyStringBitmask).endObject();
     }
 
     @Override
@@ -73,7 +87,7 @@ public class SubstringToBitmaskChain implements ToIntFunction<SubstringView> {
     }
 
     public static class Builder {
-        private final List<ToIntFunction<SubstringView>> chainList;
+        private final List<BitmaskGenerator> chainList;
         private final SubstringToIntegerMap.Builder substringToBitmaskMapBuilder;
         private int anyStringBitmask;
 
@@ -120,7 +134,7 @@ public class SubstringToBitmaskChain implements ToIntFunction<SubstringView> {
          * Build the SubstringToBitmaskChain instance. Try to optimize the result by avoiding unnecessary chaining.
          * @return the built SubstringToBitmaskChain instance
          */
-        public ToIntFunction<SubstringView> build() {
+        public BitmaskGenerator build() {
             SubstringToIntegerMap map = substringToBitmaskMapBuilder.isEmpty() ? null : substringToBitmaskMapBuilder.build();
             if (chainList.isEmpty() && anyStringBitmask == 0) {
                 return map;
@@ -129,7 +143,7 @@ public class SubstringToBitmaskChain implements ToIntFunction<SubstringView> {
                 return chainList.getFirst();
             }
             if (map == null && chainList.isEmpty()) {
-                return input -> anyStringBitmask;
+                return new ConstantGenerator(anyStringBitmask);
             }
             return new SubstringToBitmaskChain(chainList, map, anyStringBitmask);
         }

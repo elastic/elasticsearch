@@ -7,10 +7,14 @@
 
 package org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser;
 
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.logsdb.patternedtext.charparser.compiler.BitmaskGenerator;
+
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.ToIntFunction;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -19,7 +23,7 @@ import java.util.stream.Collectors;
  *   failing fast on hashcode mismatch) and/or through making the map sparse (e.g. using a trie or a perfect hash function if the set of
  *   keys is known to be static and unchanging).
  */
-public final class SubstringToIntegerMap implements ToIntFunction<SubstringView> {
+public final class SubstringToIntegerMap implements BitmaskGenerator {
 
     private final Map<SubstringView, Integer> map;
 
@@ -36,6 +40,22 @@ public final class SubstringToIntegerMap implements ToIntFunction<SubstringView>
 
     public boolean isEmpty() {
         return map.isEmpty();
+    }
+
+    @Override
+    public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        builder.startObject().field("k", "map").field("m");
+        entriesToXContent(builder);
+        return builder.endObject();
+    }
+
+    /**
+     * Writes the entries as a bare object from substring to value, sorted by key so that the output is stable.
+     */
+    public XContentBuilder entriesToXContent(XContentBuilder builder) throws IOException {
+        TreeMap<String, Integer> sorted = new TreeMap<>();
+        map.forEach((key, value) -> sorted.put(key.toString(), value));
+        return builder.map(sorted);
     }
 
     /**

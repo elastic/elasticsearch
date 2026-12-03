@@ -320,6 +320,24 @@ public final class BitmaskRegistry<T extends ParsingType> {
     }
 
     /**
+     * NOTE: not an optimized API
+     * A copy of the table behind {@link #getHigherLevelBitmaskByPosition(int, int)}: the first dimension is the position, the second
+     * the type bit index. Used to export the compiled schema as data.
+     *
+     * @return a copy of the table, or null if no registered type has higher level bitmasks
+     */
+    public int[][] getHigherLevelBitmaskTable() {
+        if (higherLevelBitmaskByPosition == null) {
+            return null;
+        }
+        int[][] copy = new int[higherLevelBitmaskByPosition.length][];
+        for (int position = 0; position < copy.length; position++) {
+            copy[position] = higherLevelBitmaskByPosition[position].clone();
+        }
+        return copy;
+    }
+
+    /**
      * An annotation to indicate optimized APIs.
      * This annotation is retained only at compile time.
      */

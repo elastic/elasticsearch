@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.CharSpecif
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.MultiTokenType;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubTokenType;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubstringToIntegerMap;
-import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubstringView;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.TimestampFormat;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.TokenType;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.MultiTokenFormat;
@@ -36,7 +35,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.function.ToIntFunction;
 
 import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.CharCodes.ALPHABETIC_CHAR_CODE;
 import static org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.CharCodes.DIGIT_CHAR_CODE;
@@ -439,7 +437,7 @@ public class SchemaCompiler {
                 }
                 ArrayList<SubstringToBitmaskChain.Builder> subTokenBitmaskGeneratorPerSubTokenIndexList =
                     delimiterCharToBitmaskGeneratorPerSubTokenIndex.get(delimiter);
-                ToIntFunction<SubstringView>[] subTokenBitmaskGeneratorPerSubTokenIndices = turnChainBuilderListToFunctionArray(
+                BitmaskGenerator[] subTokenBitmaskGeneratorPerSubTokenIndices = turnChainBuilderListToFunctionArray(
                     subTokenBitmaskGeneratorPerSubTokenIndexList,
                     maxSubTokensPerToken
                 );
@@ -469,7 +467,7 @@ public class SchemaCompiler {
                 // sub-token finalization it consults this array, so an all-zero default narrows the token bitmask to zero (no token format
                 // uses this boundary as an interior sub-token delimiter). A format that DOES (e.g. "[8744][33]") overrides it below.
                 int[] specialTokenBitmaskPerSubTokenIndex = new int[maxSubTokensPerToken];
-                ToIntFunction<SubstringView>[] specialSubTokenBitmaskGeneratorPerSubTokenIndices = null;
+                BitmaskGenerator[] specialSubTokenBitmaskGeneratorPerSubTokenIndices = null;
                 ArrayList<Integer> boundaryTokenBitmaskPerSubTokenIndexArray = delimiterCharToTokenBitmaskPerSubTokenIndex.get(
                     tokenBoundaryCharacter
                 );
@@ -499,7 +497,7 @@ public class SchemaCompiler {
         }
 
         int[] tokenBitmaskPerSubTokenIndex = tokenBitmaskForLastSubToken.stream().mapToInt(Integer::intValue).toArray();
-        ToIntFunction<SubstringView>[] subTokenBitmaskGeneratorForLastIndex = turnChainBuilderListToFunctionArray(
+        BitmaskGenerator[] subTokenBitmaskGeneratorForLastIndex = turnChainBuilderListToFunctionArray(
             bitmaskGeneratorForLastSubToken,
             maxSubTokensPerToken
         );
@@ -546,7 +544,7 @@ public class SchemaCompiler {
                 int[] specialTokenBitmaskPerSubTokenIndex = tokenBitmaskPerSubTokenIndexArray.stream()
                     .mapToInt(Integer::intValue)
                     .toArray();
-                ToIntFunction<SubstringView>[] specialSubTokenBitmaskGeneratorPerSubTokenIndices = turnChainBuilderListToFunctionArray(
+                BitmaskGenerator[] specialSubTokenBitmaskGeneratorPerSubTokenIndices = turnChainBuilderListToFunctionArray(
                     delimiterCharToBitmaskGeneratorPerSubTokenIndex.get(specialDelimiter),
                     maxSubTokensPerToken
                 );
@@ -797,13 +795,12 @@ public class SchemaCompiler {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static ToIntFunction<SubstringView>[] turnChainBuilderListToFunctionArray(
+    private static BitmaskGenerator[] turnChainBuilderListToFunctionArray(
         ArrayList<SubstringToBitmaskChain.Builder> buildersList,
         int maxSubTokensPerToken
     ) {
         if (buildersList != null) {
-            ArrayList<ToIntFunction<SubstringView>> tmpList = new ArrayList<>();
+            ArrayList<BitmaskGenerator> tmpList = new ArrayList<>();
             fillListUpToIndex(tmpList, maxSubTokensPerToken - 1, () -> null);
             for (int i = 0; i < buildersList.size(); i++) {
                 SubstringToBitmaskChain.Builder chainBuilder = buildersList.get(i);
@@ -811,7 +808,7 @@ public class SchemaCompiler {
                     tmpList.set(i, chainBuilder.build());
                 }
             }
-            return tmpList.toArray(ToIntFunction[]::new);
+            return tmpList.toArray(BitmaskGenerator[]::new);
         }
         return null;
     }

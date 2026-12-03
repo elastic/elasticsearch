@@ -157,4 +157,33 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         List<List<Object>> values = (List<List<Object>>) response.get("values");
         assertThat(values, equalTo(expectedRows));
     }
+
+    /**
+     * Two series of one match group on a "one" side fail the query only at a step where the other side has a series, as in
+     * Prometheus: where the other side has none the step has no result. Every cluster has three pods on the one side here,
+     * and no series has cluster {@code nope}. Where both sides have series the failure stays, also for a match group that
+     * no series of the other side is in.
+     */
+    public void testDuplicateOnTheOneSideFailsOnlyBesideASeriesOfTheOtherSide() throws IOException {
+        String range = "PROMQL index=k8s step=10m start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" result=(";
+        String instant = "PROMQL index=k8s time=\"2024-05-10T00:20:00Z\" result=(";
+        String none = "max by (cluster) (last_over_time(network.eth0.tx{cluster=\"nope\"}[5m]))";
+        String pods = "max by (cluster, pod) (last_over_time(network.eth0.rx[5m]))";
+        for (String query : List.of(
+            none + " / on (cluster) " + pods,
+            none + " / on (cluster) group_left () " + pods,
+            pods + " / on (cluster) group_right () " + none
+        )) {
+            assertRows(range + query + ") | KEEP result", List.of());
+            assertRows(instant + query + ") | KEEP result", List.of());
+        }
+        for (String query : List.of(
+            "max by (cluster) (last_over_time(network.eth0.tx[5m])) / on (cluster) " + pods,
+            "max by (cluster) (last_over_time(network.eth0.tx{cluster=\"qa\"}[5m])) / on (cluster) "
+                + "max by (cluster, pod) (last_over_time(network.eth0.rx{cluster=\"prod\"}[5m]))"
+        )) {
+            assertPromqlError(range + query + ")", "found a duplicate row");
+            assertPromqlError(instant + query + ")", "found a duplicate row");
+        }
+    }
 }

@@ -522,7 +522,12 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         PromqlCommand cmd = context.cmd();
         List<NamedExpression> key = joinKey(context, input, keyLabels);
         List<Alias> nullFills = defined(key);
-        LogicalPlan plan = nullFills.isEmpty() ? input.plan() : new Eval(cmd.source(), input.plan(), nullFills);
+        // A row without a value is no series of the vector at its step: it neither matches nor repeats a key, and a key the
+        // other side repeats does not fail beside it.
+        LogicalPlan plan = new Filter(cmd.source(), input.plan(), new IsNotNull(cmd.source(), input.valueColumn()));
+        if (nullFills.isEmpty() == false) {
+            plan = new Eval(cmd.source(), plan, nullFills);
+        }
         if (key.isEmpty()) {
             return new Input(plan, List.of(input.step()));
         }

@@ -1821,7 +1821,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                     // removed, so the retry count (frozen, not bumped -- this isn't a local retry) stays visible to
                     // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
                     // allocation next. Does not block a future createShard for it.
-                    logger.debug("{} clearing creating-shard ticket: recovery failure strategy [{}]", key, finalStrategy);
+                    logger.debug(
+                        "{} replacing creating-shard ticket with AttemptConcluded: recovery failure strategy [{}]",
+                        key,
+                        finalStrategy
+                    );
                     pendingAllocationStates.replace(
                         key,
                         inFlightTicket,

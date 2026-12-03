@@ -10,7 +10,6 @@ steps:
               - debian-11
               - debian-12
               - debian-13
-              - opensuse-leap-15
               - oraclelinux-7
               - oraclelinux-8
               - oraclelinux-9

@@ -149,6 +149,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
             2,
             3,
             4,
+            0,
             5,
             6,
             cpuNanos,

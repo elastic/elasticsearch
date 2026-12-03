@@ -454,11 +454,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             failures.add(fail(p, "range vector results are not supported at this time [{}]", p.sourceText()));
         }
 
-        // With the label container functions binary operators match on their operands' label containers, which lifts the
-        // limits below on operands that keep their labels in one. A query that reads a metric no index maps or holds a
-        // constant vector is not translated that way yet, and keeps those limits.
-        boolean matchesOnContainers = containerFunctions && readsUnmappedMetric(p) == false && holdsConstantVector(p) == false;
-
         // Validate entire plan
         // UNION set operators that form a contiguous chain from the root (e.g. `(a or b) or c`) are all
         // considered "top-level": they are flattened into a single UnionAll during translation.
@@ -600,7 +595,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             && (containsVectorMatch(binaryOperator.left()) || containsVectorMatch(binaryOperator.right()));
                         if (binaryOperator.match() != VectorMatch.NONE && scalarOperand) {
                             failures.add(fail(lp, "vector matching only allowed between instant vectors [{}]", lp.sourceText()));
-                        } else if (matchesOnContainers) {
+                        } else if (containerFunctions) {
                             // Operands match on their label containers, opaque or not.
                         } else if ((binaryOperator.match() != VectorMatch.NONE || joinComposed)
                             && (hasConcreteLabels(binaryOperator.left()) == false || hasConcreteLabels(binaryOperator.right()) == false)) {
@@ -660,7 +655,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
-                        && matchesOnContainers == false
+                        && containerFunctions == false
                         && (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right()))) {
                         // TODO: Support WITHOUT-grouped operands in binary expressions.
                         // https://github.com/elastic/elasticsearch/issues/145308
@@ -1107,24 +1102,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     private static boolean hasConcreteLabels(LogicalPlan plan) {
         return plan.output().stream().noneMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
-    }
-
-    /**
-     * Whether {@code plan} reads a metric no index maps. Its selector stays unresolved, and so does whatever reads it: a join
-     * renames its build side in place, which rebuilds those attributes as ones the analyzer no longer binds.
-     */
-    private static boolean readsUnmappedMetric(LogicalPlan plan) {
-        return plan.anyMatch(
-            node -> node instanceof Selector selector && selector.series() != null && selector.series().resolved() == false
-        );
-    }
-
-    /**
-     * Whether {@code plan} holds a constant vector, as {@code vector(1)}: one element without labels, which matches a vector
-     * with labels on nothing. Beside one it folds into that operand's aggregate as a scalar does and answers every series.
-     */
-    private static boolean holdsConstantVector(LogicalPlan plan) {
-        return plan.anyMatch(VectorConversionFunction.class::isInstance);
     }
 
     /**

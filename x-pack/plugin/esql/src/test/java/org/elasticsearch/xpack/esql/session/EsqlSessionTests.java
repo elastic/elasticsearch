@@ -1761,23 +1761,18 @@ public class EsqlSessionTests extends ESTestCase {
     public void testClosedDatasetRefusalFlagsTheQueryAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT)
-            .putCustom(
-                DatasetMetadata.TYPE,
-                new DatasetMetadata(Map.of("logs", new Dataset("logs", new DataSourceReference("s3_main"), "*", null, Map.of())))
-            )
-            .build();
         ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
-            project,
+            PROJECT,
             executionInfo
         );
 
-        Exception refusal = new DatasetClosedException("logs");
+        Exception refusal = new DatasetClosedException("sales");
         listener.onFailure(refusal);
 
         assertTrue(executionInfo.externalSource());
-        assertThat(executionInfo.datasets(), contains("logs"));
+        // only the refused dataset, not the others in the project
+        assertThat(executionInfo.datasets(), contains("sales"));
         assertThat(executionInfo.dataSources(), contains("s3_main"));
         assertThat(failure.get(), sameInstance(refusal));
     }

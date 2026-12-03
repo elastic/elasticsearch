@@ -112,7 +112,8 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     record LatestRevision(String docId, Map<String, Object> revision) {}
 
     @Override
-    protected void doExecute(Task task, RecallAction.Request request, ActionListener<RecallAction.Response> listener) {
+    protected void doExecute(Task task, RecallAction.Request request, ActionListener<RecallAction.Response> responseListener) {
+        ActionListener<RecallAction.Response> listener = SessionMemoryFields.dependencyFailureListener(responseListener);
         long startedAt = threadPool.rawRelativeTimeInMillis();
         resolveAiIndices(request, listener.delegateFailureAndWrap((l, aiIndices) -> {
             List<String> indices = new ArrayList<>();

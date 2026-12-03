@@ -55,7 +55,8 @@ public class TransportRememberAction extends HandledTransportAction<RememberActi
     }
 
     @Override
-    protected void doExecute(Task task, RememberAction.Request request, ActionListener<RememberAction.Response> listener) {
+    protected void doExecute(Task task, RememberAction.Request request, ActionListener<RememberAction.Response> responseListener) {
+        ActionListener<RememberAction.Response> listener = SessionMemoryFields.dependencyFailureListener(responseListener);
         String id = request.id();
         if (id == null) {
             write(request, UUID.randomUUID().toString(), MemoryItemResult.CREATED, listener);

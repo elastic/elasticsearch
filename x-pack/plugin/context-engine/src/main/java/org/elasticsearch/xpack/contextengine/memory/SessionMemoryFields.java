@@ -7,11 +7,15 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.ParseField;
 
 /**
@@ -64,6 +68,29 @@ public final class SessionMemoryFields {
         return QueryBuilders.boolQuery()
             .filter(QueryBuilders.termQuery(SPACE.getPreferredName(), space))
             .filter(QueryBuilders.termQuery(USER_ID.getPreferredName(), userId));
+    }
+
+    /**
+     * The plugin reads and writes with its own identity, so a 401 or 403 never means that the caller is not authenticated or not
+     * allowed. It comes from something the request depends on, such as an inference endpoint that rejects its credentials. Reporting
+     * it as it is would tell the client, and a browser behind it, to authenticate again.
+     */
+    static <T> ActionListener<T> dependencyFailureListener(ActionListener<T> listener) {
+        return listener.delegateResponse((l, e) -> {
+            RestStatus status = ExceptionsHelper.status(e);
+            if (status == RestStatus.UNAUTHORIZED || status == RestStatus.FORBIDDEN) {
+                l.onFailure(
+                    new ElasticsearchStatusException(
+                        "A service this request depends on rejected it: {}",
+                        RestStatus.FAILED_DEPENDENCY,
+                        e,
+                        e.getMessage()
+                    )
+                );
+            } else {
+                l.onFailure(e);
+            }
+        });
     }
 
     static String failureMessage(BulkItemResponse.Failure failure) {

@@ -114,7 +114,7 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
      *  Non-zero means the source was actually slow at STOP / cancel time, not just slow on paper. */
     static final AtomicInteger trickleBytesServed = new AtomicInteger();
     /** When non-null, the first trickle read parks here so a test can cancel or trip the breaker before
-     *  natural EOF. Null in this class: STOP/cancel tests rely on the timed trickle window. */
+     *  natural EOF. Null in the tests that rely on the timed trickle window. */
     static volatile CountDownLatch trickleHold;
     /** When non-null, {@link SlowFileObject#exists()} / {@link SlowFileStorageProvider#exists} wait here so a test can
      *  issue STOP during planning, before any compute or exchange exists. */
@@ -706,6 +706,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             new QueryPragmas(Settings.builder().put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1).build())
         );
 
+        // Keeps the query from finishing on its own while the test waits for the driver below.
+        trickleHold = new CountDownLatch(1);
         ActionFuture<EsqlQueryResponse> queryFuture = client().execute(EsqlQueryAction.INSTANCE, request);
         try {
             assertTrue("storage fixture must receive the EXTERNAL read request", requestArrived.await(30, TimeUnit.SECONDS));
@@ -728,6 +730,10 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(esqlTaskId).setReason("test cancel");
             cancel.setWaitForCompletion(true);
             ActionFuture<?> cancelFuture = client().admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel);
+            // A read held past the storage progress window fails once it resumes, so the driver must be cancelled first.
+            assertBusy(() -> assertTrue(driverTask(esqlTaskId).cancelled()));
+            // The cancel waits for the reader, which is parked on the hold.
+            trickleHold.countDown();
             cancelFuture.actionGet(60, TimeUnit.SECONDS);
 
             Exception thrown = expectThrows(Exception.class, () -> {
@@ -760,6 +766,7 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             );
             assertThat(lastMeteredMetrics.get(QueryMetricsListener.DRIVER_NANOS), greaterThan(0L));
         } finally {
+            trickleHold.countDown();
             releaseHandler.countDown();
         }
     }
@@ -943,6 +950,11 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
 
     /** The driver time that the one driver of {@code queryTask} has published so far. */
     private long publishedDriverNanos(TaskId queryTask) {
+        return as(driverTask(queryTask).status(), DriverStatus.class).driverNanos();
+    }
+
+    /** The task of the one driver of {@code queryTask}. */
+    private TaskInfo driverTask(TaskId queryTask) {
         List<TaskInfo> drivers = client().admin()
             .cluster()
             .prepareListTasks()
@@ -951,7 +963,7 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             .setDetailed(true)
             .get()
             .getTasks();
-        return as(singleValue("the driver tasks of the query", drivers).status(), DriverStatus.class).driverNanos();
+        return singleValue("the driver tasks of the query", drivers);
     }
 
     /** Returns true if the cluster's task registry currently lists the given task id. Used by the async tests to

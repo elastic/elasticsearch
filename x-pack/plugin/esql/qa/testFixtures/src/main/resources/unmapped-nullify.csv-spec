@@ -2052,3 +2052,18 @@ FROM partial_mapping_sample_data
 c:long | unmapped_message:keyword
 7      | null
 ;
+
+// #165752: a bare grouping named like an aliased grouping reads an input field, which is nullified.
+nullifyStatsBareGroupingNamedLikeAnAliasedGrouping
+required_capability: optional_fields_nullify_tech_preview
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(message), unmapped_message
+;
+warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:63
+
+c:long | unmapped_message:null
+7      | null
+;

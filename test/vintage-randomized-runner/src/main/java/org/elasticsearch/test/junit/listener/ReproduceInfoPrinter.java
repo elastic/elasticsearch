@@ -79,8 +79,10 @@ public class ReproduceInfoPrinter extends RunListener {
         }
         b.append(failure.getDescription().getClassName());
 
-        final String methodName = IterationSeeds.withoutSeed(failure.getDescription().getMethodName());
-        if (methodName != null) {
+        final String rawMethodName = IterationSeeds.withoutSeed(failure.getDescription().getMethodName());
+        if (rawMethodName != null) {
+            // The name is printed in double quotes, and the parameters of the test may have quotes
+            final String methodName = escapeInDoubleQuotes(rawMethodName, IS_WINDOWS);
             // fallback to system property filter when tests contain "."
             if (methodName.contains(".") || isBwcTest) {
                 b.append("\" -Dtests.method=\"");
@@ -103,6 +105,19 @@ public class ReproduceInfoPrinter extends RunListener {
             );
         }
         return b.toString();
+    }
+
+    // visible for testing
+    static String escapeInDoubleQuotes(String value, boolean windows) {
+        StringBuilder escaped = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || (windows == false && (c == '\\' || c == '$' || c == '`'))) {
+                escaped.append('\\');
+            }
+            escaped.append(c);
+        }
+        return escaped.toString();
     }
 
     private static boolean isRestApiCompatibilityTest() {

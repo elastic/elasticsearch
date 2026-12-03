@@ -174,7 +174,38 @@ public class DatasetResolverTests extends ESTestCase {
 
         IndexViewOrigins origins = new IndexViewOrigins(Map.of("log*", Set.of(List.of("logs_view"))));
         replaceDatasets(resolver, plan, project(false), true, origins);
-        assertEquals("the lookup still runs: the closed state is applied to its answer", 1, localCalls.get());
+        assertEquals("nothing a wildcard could reach is open, so there is nothing to look up", 0, localCalls.get());
+        // no warning: ESTestCase fails the test on a warning it was not told to expect
+    }
+
+    /** A dataset closed on its own is as unreadable as one of a closed data source, so the view warning leaves it out as well. */
+    public void testStoppedViewWildcardDoesNotWarnAboutAClosedDataset() {
+        AtomicInteger localCalls = new AtomicInteger();
+        DatasetResolver resolver = resolver(crossProjectEnabled(false), localCalls);
+
+        LinkedHashMap<String, LogicalPlan> branches = new LinkedHashMap<>();
+        branches.put("main", relationOf("other"));
+        branches.put("logs_view", relationOf("log*"));
+        BranchPlan plan = new BranchPlan(Source.EMPTY, branches, Map.of("logs_view", BranchIdentity.view("logs_view")), List.of());
+
+        DataSource parent = new DataSource("s3_parent", "test", null, Map.<String, DataSourceSetting>of());
+        Dataset closed = new Dataset(
+            DATASET_NAME,
+            new DataSourceReference("s3_parent"),
+            "s3://logs/*.parquet",
+            null,
+            Map.of(),
+            null,
+            false
+        );
+        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("s3_parent", parent)))
+            .datasets(Map.of(DATASET_NAME, closed))
+            .build();
+
+        IndexViewOrigins origins = new IndexViewOrigins(Map.of("log*", Set.of(List.of("logs_view"))));
+        replaceDatasets(resolver, plan, project, true, origins);
+        assertEquals("nothing a wildcard could reach is open, so there is nothing to look up", 0, localCalls.get());
         // no warning: ESTestCase fails the test on a warning it was not told to expect
     }
 
@@ -310,6 +341,43 @@ public class DatasetResolverTests extends ESTestCase {
     }
 
     /**
+     * A wildcard skips closed datasets, so one that only reaches closed datasets reads no external data: it needs no Enterprise
+     * license, makes no lookup, and the plan is left for the index resolution as it is.
+     */
+    public void testWildcardReachingOnlyClosedDatasetsNeedsNoLicenseAndNoLookup() {
+        AtomicInteger localCalls = new AtomicInteger();
+        DatasetResolver resolver = resolverWithBasicLicense(crossProjectEnabled(false), localCalls);
+
+        UnresolvedRelation relation = relationOf("log*");
+        assertSame(relation, replaceDatasets(resolver, relation, project(false), true));
+        assertEquals("nothing to look up", 0, localCalls.get());
+    }
+
+    /** A closed dataset named exactly still goes on to the rewrite, which refuses it, and it is not a use of federation. */
+    public void testNamedClosedDatasetIsStillRefusedAndIsNotCountedAsUse() {
+        AtomicInteger localCalls = new AtomicInteger();
+        AtomicInteger usage = new AtomicInteger();
+        DatasetResolver resolver = resolverCountingUsage(localCalls, usage, Set.of(DATASET_NAME));
+
+        expectThrows(DatasetClosedException.class, () -> replaceDatasets(resolver, relationOf(DATASET_NAME), project(false), false));
+        assertEquals("the closed dataset is looked up so that it can be refused", 1, localCalls.get());
+        assertEquals("a refused closed dataset is not a use of federation", 0, usage.get());
+    }
+
+    /** A wildcard that reaches an open dataset and a closed one still resolves, and counts as one use of federation. */
+    public void testWildcardReachingAnOpenAndAClosedDatasetIsResolvedAndCounted() {
+        AtomicInteger localCalls = new AtomicInteger();
+        AtomicInteger usage = new AtomicInteger();
+        DatasetResolver resolver = resolverCountingUsage(localCalls, usage, Set.of("logs_open", "logs_closed"));
+
+        LogicalPlan rewritten = replaceDatasets(resolver, relationOf("logs_*"), projectWithOneOpenAndOneClosedDataset(), true);
+
+        assertThat(rewritten, instanceOf(UnresolvedExternalRelation.class));
+        assertEquals(1, localCalls.get());
+        assertEquals("counted once, for the open dataset", 1, usage.get());
+    }
+
+    /**
      * The dataset response completes on another thread, so the resolver must carry the dispatching query's planning CPU
      * metering over to it: the rewrite, and the listener it completes inline, run inside that query's measurement.
      */
@@ -407,6 +475,23 @@ public class DatasetResolverTests extends ESTestCase {
         );
     }
 
+    /** An Enterprise resolver that counts the calls that record federation usage. */
+    private DatasetResolver resolverCountingUsage(AtomicInteger localCalls, AtomicInteger usage, Set<String> authorizedDatasets) {
+        return new DatasetResolver(
+            localActionClient(localCalls, authorizedDatasets),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            crossProjectEnabled(false),
+            true,
+            new FederationLicense(DatasetResolverTests::enterpriseLicenseState) {
+                @Override
+                public boolean isAllowed() {
+                    usage.incrementAndGet();
+                    return super.isAllowed();
+                }
+            }
+        );
+    }
+
     private DatasetResolver resolverWithBasicLicense(CrossProjectModeDecider decider, AtomicInteger localCalls) {
         return new DatasetResolver(
             localActionClient(localCalls),
@@ -473,6 +558,18 @@ public class DatasetResolverTests extends ESTestCase {
 
     private static ProjectMetadata project() {
         return project(true);
+    }
+
+    /** A dataset of an open data source, and one of a closed data source. */
+    private static ProjectMetadata projectWithOneOpenAndOneClosedDataset() {
+        DataSource open = new DataSource("s3_open", "test", null, Map.<String, DataSourceSetting>of());
+        DataSource closed = new DataSource("s3_closed", "test", null, Map.<String, DataSourceSetting>of(), false);
+        Dataset openDataset = new Dataset("logs_open", new DataSourceReference("s3_open"), "s3://a/*.parquet", null, Map.of());
+        Dataset closedDataset = new Dataset("logs_closed", new DataSourceReference("s3_closed"), "s3://b/*.parquet", null, Map.of());
+        return ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("s3_open", open, "s3_closed", closed)))
+            .datasets(Map.of("logs_open", openDataset, "logs_closed", closedDataset))
+            .build();
     }
 
     private static ProjectMetadata project(boolean dataSourceOpen) {

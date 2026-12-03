@@ -1069,12 +1069,8 @@ public abstract class FullTextFunction extends Function
         return plan.anyMatch(p -> p instanceof UnionAll);
     }
 
-    /**
-     * Whether {@code plan} reaches a {@code UnionAll} or a {@code Highlight} that a filter above it may be pushed into. A filter is
-     * never pushed into the subquery of an {@link IndependentSubqueryJoin}, so one there doesn't count.
-     */
     private static boolean hasFilterPushdownTarget(LogicalPlan plan) {
-        return IndependentSubqueryJoin.anyMatchInMainScope(plan, p -> p instanceof UnionAll || p instanceof Highlight);
+        return plan.anyMatch(p -> p instanceof UnionAll || p instanceof Highlight);
     }
 
     /**

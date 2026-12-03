@@ -213,17 +213,24 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
-     * A filter is never pushed into the subquery, so a {@code UnionAll} there doesn't put off the check until after optimization.
+     * The rows come from the left side of the join: a {@code LIMIT} in the subquery limits only the subquery.
      */
-    public void testFullTextFunctionAfterLimitWithUnionAllInSubquery() {
-        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+    public void testMMRLimitedInput() {
+        analyzer().query("""
+            FROM test
+            | LIMIT 10
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
+            | MMR ON dense_embedding LIMIT 10
+            """);
         analyzer().error("""
             FROM test
-            | LIMIT 5
             | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
-            | WHERE MATCH(first_name, "x")
-            """, containsString("[MATCH] function cannot be used after LIMIT"));
+            | LEFT OUTER JOIN (FROM languages | LIMIT 10) ON language_code
+            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
     }
 
     public void testRemoteIndicesAreRejected() {

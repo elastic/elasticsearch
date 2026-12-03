@@ -572,27 +572,36 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
      * The subquery runs as a query of its own, so its remote index doesn't send the rows of the main query to a remote cluster.
      */
     public void testRemoteIndexInSubqueryDoesNotMakeLookupJoinRemote() {
-        LogicalPlan plan = analyzer().addEmployees().addEmployees("remote:employees").addLanguagesLookup().query("""
+        assertLookupJoinExecutesOn("""
             FROM employees
             | WHERE emp_no IN (FROM remote:employees | KEEP emp_no)
             | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
-            """);
-        LookupJoin join = as(singleValue(plan.collect(LookupJoin.class::isInstance)), LookupJoin.class);
-        assertThat(join.executesOn(), equalTo(ExecuteLocation.ANY));
+            """, ExecuteLocation.ANY);
     }
 
     /**
-     * A filter is never pushed into the subquery, so a {@code UnionAll} there doesn't put off the check until after optimization.
+     * A remote index in the query a LOOKUP JOIN reads its rows from still makes the join remote, in the subquery as in the main
+     * query.
      */
-    public void testFullTextFunctionAfterLimitWithUnionAllInSubquery() {
-        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        errorInSubquery("""
+    public void testLookupJoinOnRemoteRowsIsRemote() {
+        assertLookupJoinExecutesOn("""
             FROM employees
-            | LIMIT 5
-            | WHERE emp_no IN (FROM employees, (FROM employees) | KEEP emp_no)
-            | WHERE MATCH(first_name, "x")
-            """, containsString("[MATCH] function cannot be used after LIMIT"));
+            | WHERE emp_no IN (FROM remote:employees | EVAL language_code = languages
+              | LOOKUP JOIN languages_lookup ON language_code | KEEP emp_no)
+            """, ExecuteLocation.REMOTE);
+        assertLookupJoinExecutesOn("""
+            FROM remote:employees
+            | WHERE emp_no IN (FROM employees | KEEP emp_no)
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            """, ExecuteLocation.REMOTE);
+    }
+
+    private void assertLookupJoinExecutesOn(String query, ExecuteLocation expected) {
+        LogicalPlan plan = analyzer().addEmployees().addEmployees("remote:employees").addLanguagesLookup().query(query);
+        LookupJoin join = as(singleValue(plan.collect(LookupJoin.class::isInstance)), LookupJoin.class);
+        assertThat(join.executesOn(), equalTo(expected));
     }
 
     @Override

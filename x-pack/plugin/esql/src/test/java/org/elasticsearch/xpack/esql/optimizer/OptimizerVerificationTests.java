@@ -494,16 +494,51 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
 
     /**
      * The subquery runs on its own, so its {@code LOOKUP JOIN _coordinator:} doesn't take the rows of the main query to the
-     * coordinator, and a full-text filter that stays above the IN subquery can still be pushed to the shards.
+     * coordinator, and a full-text filter that stays above the IN subquery can still be pushed to the shards. A filter in the
+     * subquery stays after that join.
      */
     public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
         assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         String lookup = "FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code";
-        optimize(fullTextAnalyzer().addLanguagesLookup().query("""
+        LogicalPlan plan = optimize(fullTextAnalyzer().addLanguagesLookup().query("""
             FROM test
             | WHERE id IN (%s | KEEP id)
             | WHERE match(title, "Meditation")
             """.formatted(lookup)));
+        Join join = as(singleValue(plan.collect(p -> p.getClass() == Join.class)), Join.class);
+        assertThat(join.executesOn(), equalTo(ExecuteLocation.COORDINATOR));
+
+        var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
+            FROM test
+            | WHERE id IN (%s | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
+            """.formatted(lookup)));
+        assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
+    }
+
+    /**
+     * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
+     * plan the filter has been pushed down in: it can't move past the LIMIT, but it moves past the MV_EXPAND of another field.
+     */
+    public void testFullTextAfterLimitWithUnionAllInInSubquery() {
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        String in = "WHERE id IN (FROM test, (FROM test) | KEEP id)";
+        String match = "WHERE match(title, \"Meditation\")";
+        var err = error(fullTextAnalyzer().query("FROM test | LIMIT 5 | " + in + " | " + match));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+        optimize(fullTextAnalyzer().query("FROM test | " + in + " | MV_EXPAND tags | " + match));
+    }
+
+    public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
+        assumeTrue("requires JOIN on subqueries", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        var err = error(analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | LIMIT 5
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
+            | WHERE MATCH(first_name, "x")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
     }
 
     public void testFullTextInStatsFilterAfterFork() {

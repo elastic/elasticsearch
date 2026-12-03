@@ -12,11 +12,13 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.junit.Before;
@@ -25,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
@@ -210,6 +213,18 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | LEFT OUTER JOIN (FROM languages) ON language_code
             | WHERE MATCH(first_name, "x")
             """, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {
+        for (String join : List.of("LEFT OUTER", "INNER")) {
+            Limit limit = as(analyzer().query("""
+                FROM test
+                | EVAL language_code = languages
+                | %s JOIN (FROM languages | SORT language_code | LIMIT 5) ON language_code
+                """.formatted(join)), Limit.class);
+            assertThat(join, as(limit.limit(), Literal.class).value(), equalTo(1000));
+            assertWarnings("No limit defined, adding default limit of [1000]");
+        }
     }
 
     public void testRemoteIndicesAreRejected() {

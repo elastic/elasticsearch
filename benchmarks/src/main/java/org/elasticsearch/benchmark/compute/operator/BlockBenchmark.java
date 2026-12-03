@@ -12,6 +12,7 @@ package org.elasticsearch.benchmark.compute.operator;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
@@ -42,6 +43,10 @@ import java.util.Random;
 import java.util.stream.IntStream;
 
 public class BlockBenchmark {
+    static {
+        BenchmarkLogging.configure();
+    }
+
     /**
      * All data type/block kind combinations to be loaded before the benchmark.
      * It is important to be exhaustive here so that all implementers of {@link IntBlock#getInt(int)} are actually loaded when we benchmark

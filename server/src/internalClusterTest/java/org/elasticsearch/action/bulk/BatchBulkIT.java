@@ -30,6 +30,7 @@ import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -677,6 +678,110 @@ public class BatchBulkIT extends ESIntegTestCase {
                         assertNotNull(hit.getId(), field);
                         assertThat(hit.getId(), field.getValues().size(), equalTo(1));
                         assertEquals(hit.getId(), expected.doubleValue(), ((Number) field.getValue()).doubleValue(), 1e-9);
+                    }
+                }
+            }
+        );
+    }
+
+    public void testColumnarFieldOnlyInDocsOfOtherShard() {
+        final String index = "test-columnar-field-on-other-shard";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 2)
+                        .put("index.number_of_replicas", 1)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                )
+                .setMapping("""
+                    {"dynamic":"strict","properties":{"host":{"type":"keyword"},"trusted":{"type":"boolean"}}}""")
+        );
+        ensureGreen(index);
+
+        final String coordinatingNode = findCoordinatingNode();
+
+        // Only the documents of shard 0 have the boolean field. The bulk has one schema for the two shards, so the batch of shard 1
+        // has a column for the field, without a value in it.
+        final IndexRouting indexRouting = IndexRouting.fromIndexMetadata(
+            clusterService().state().metadata().getProject().getIndexSafe(resolveIndex(index))
+        );
+        final int minDocsPerShard = randomIntBetween(1, 20);
+        final int[] docsPerShard = new int[2];
+        final Map<String, Boolean> sent = new LinkedHashMap<>();
+        final BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; docsPerShard[0] < minDocsPerShard || docsPerShard[1] < minDocsPerShard; i++) {
+            final String id = "doc-" + i;
+            final int shard = indexRouting.getShard(id, null);
+            docsPerShard[shard]++;
+            final IndexRequest indexRequest = new IndexRequest(index).id(id).opType(DocWriteRequest.OpType.CREATE);
+            if (shard == 0) {
+                sent.put(id, randomBoolean());
+                indexRequest.source(XContentType.JSON, "host", "host-" + (i % 5), "trusted", sent.get(id));
+            } else {
+                sent.put(id, null);
+                indexRequest.source(XContentType.JSON, "host", "host-" + (i % 5));
+            }
+            bulkRequest.add(indexRequest);
+        }
+        final int numDocs = sent.size();
+
+        final Logger batchLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Level origLevel = batchLogger.getLevel();
+        Loggers.setLevel(batchLogger, Level.TRACE);
+        try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
+            for (int shard = 0; shard < 2; shard++) {
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "batch indexed on primary of shard " + shard,
+                        ShardBatchIndexer.class.getName(),
+                        Level.TRACE,
+                        "batch indexed [" + docsPerShard[shard] + "] operations on primary shard [[" + index + "][" + shard + "]]"
+                    )
+                );
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "batch indexed on replica of shard " + shard,
+                        ShardBatchIndexer.class.getName(),
+                        Level.TRACE,
+                        "batch indexed [" + docsPerShard[shard] + "] operations on replica shard [[" + index + "][" + shard + "]]"
+                    )
+                );
+            }
+            // Also covers the replicas, which map the batch again.
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no batch mapping fallback",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed*"
+                )
+            );
+
+            BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+            assertNoFailures(bulkResponse);
+            assertThat(bulkResponse.getItems().length, equalTo(numDocs));
+
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(batchLogger, origLevel);
+        }
+
+        refresh(index);
+
+        assertResponse(
+            prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(numDocs).addDocValueField("trusted"),
+            searchResponse -> {
+                assertNoFailures(searchResponse);
+                assertThat(searchResponse.getHits().getHits().length, equalTo(numDocs));
+                for (SearchHit hit : searchResponse.getHits().getHits()) {
+                    final Boolean expected = sent.get(hit.getId());
+                    final var field = hit.field("trusted");
+                    if (expected == null) {
+                        assertTrue(hit.getId(), field == null || field.getValues().isEmpty());
+                    } else {
+                        assertNotNull(hit.getId(), field);
+                        assertThat(hit.getId(), field.getValues(), equalTo(List.of(expected)));
                     }
                 }
             }
@@ -3593,6 +3698,89 @@ public class BatchBulkIT extends ESIntegTestCase {
                 Map<String, Object> source = hits[i].getSourceAsMap();
                 assertThat("host mismatch at doc " + i, source.get("host"), equalTo("host-" + (i % 4)));
                 assertThat("value mismatch at doc " + i, source.get("value"), equalTo(i));
+            }
+        });
+    }
+
+    /**
+     * Items of a pre-built batch that fail before they are routed (here, an {@code index} operation on a data stream, which only
+     * accepts {@code create}) leave rows in the batch that no item holds. Those rows are dropped, only the items that failed are
+     * reported as failed, and the rows of the other items reach their shards unchanged.
+     */
+    public void testPreBuiltBatchWithItemsThatFailBeforeRouting() throws Exception {
+        String dataStream = "logs-prebuilt-dropped-rows";
+        putBatchDataStreamTemplate(dataStream, 3);
+        assertAcked(
+            client().execute(
+                CreateDataStreamAction.INSTANCE,
+                new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, dataStream)
+            )
+        );
+        ensureGreen(dataStream);
+
+        String coordinatingNode = findCoordinatingNode();
+        int numDocs = randomIntBetween(10, 30);
+        Instant baseTime = Instant.parse("2025-01-15T10:00:00.000Z");
+
+        SourceBatch batch;
+        try (EscfEncoder encoder = new EscfEncoder()) {
+            for (int i = 0; i < numDocs; i++) {
+                XContentBuilder doc = JsonXContent.contentBuilder();
+                doc.startObject();
+                doc.field("@timestamp", baseTime.plusSeconds(i).toString());
+                doc.field("host", "host-" + (i % 4));
+                doc.field("value", (long) i);
+                doc.endObject();
+                encoder.parseToScratch(BytesReference.bytes(doc), XContentType.JSON);
+                encoder.commitScratchTo(0);
+            }
+            batch = encoder.buildPartition(0);
+        }
+
+        // Every third item is an index operation, which a data stream rejects before the item is routed.
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < numDocs; i++) {
+            IndexRequest ir = new IndexRequest(dataStream).opType(
+                i % 3 == 0 ? DocWriteRequest.OpType.INDEX : DocWriteRequest.OpType.CREATE
+            );
+            ir.indexSource().setSourceRow(batch, i, XContentType.JSON);
+            bulkRequest.add(ir);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of(dataStream, batch));
+
+        BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+
+        assertTrue(bulkResponse.hasFailures());
+        int expectedDocs = 0;
+        for (int i = 0; i < numDocs; i++) {
+            BulkItemResponse item = bulkResponse.getItems()[i];
+            if (i % 3 == 0) {
+                assertTrue("item " + i + " must fail", item.isFailed());
+                assertThat(item.getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+                assertThat(
+                    item.getFailureMessage(),
+                    containsString("only write ops with an op_type of create are allowed in data streams")
+                );
+            } else {
+                assertFalse("item " + i + " must succeed: " + item.getFailureMessage(), item.isFailed());
+                expectedDocs++;
+            }
+        }
+
+        refresh(dataStream);
+        int finalExpectedDocs = expectedDocs;
+        assertResponse(prepareSearch(dataStream).setTrackTotalHits(true).setSize(numDocs).addSort("value", SortOrder.ASC), response -> {
+            assertNoFailures(response);
+            assertThat(response.getHits().getTotalHits().value(), equalTo((long) finalExpectedDocs));
+            SearchHit[] hits = response.getHits().getHits();
+            int hit = 0;
+            for (int i = 0; i < numDocs; i++) {
+                if (i % 3 == 0) {
+                    continue;
+                }
+                Map<String, Object> source = hits[hit++].getSourceAsMap();
+                assertThat("value mismatch at doc " + i, source.get("value"), equalTo(i));
+                assertThat("host mismatch at doc " + i, source.get("host"), equalTo("host-" + (i % 4)));
             }
         });
     }

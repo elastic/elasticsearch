@@ -89,17 +89,20 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *       when the response is released.</li>
  * </ul>
  *
- * <p>{@code complete} is true only when the stream ended with a normal completion signal; any error, including
+ * <p>{@code complete} is true only when the stream ended with a normal completion signal and, for a stream that is read back from
+ * the storage, {@link EsqlStreamQueryAction.ResultStream#complete()} says that the whole result was delivered; any error, including
  * one raised after the success footer was published, makes it false, and so does ending at a limit.
- * {@code next_offset} is the number of rows written to the response, which is the first row that was not sent.
- * It counts rows written, not rows the client received.</p>
+ * {@code next_offset} is the position in the whole result of the first row that was not sent: the row the response started at,
+ * see {@link EsqlStreamQueryAction.ResultStream#firstRow()}, plus the number of rows written to it. For a running query, which
+ * starts at 0, that is the number of rows written. It counts rows written, not rows the client received.</p>
  *
  * <p>{@code max_rows} and {@code max_bytes} (see {@link StreamOptions}) end the response early. Bytes are counted
  * for the columns line and every row line, not the last line, and the first row is always written. The limits are
  * checked after each row. A response ends at a limit only when the result is known to have more rows: either the
  * limit falls inside a page, or the next signal after a page that filled it is another page. If that signal is the
- * end of the result instead, the response ends normally with {@code complete: true}, so a result that is exactly as
- * large as the limit is reported as complete.</p>
+ * end of the result instead, the response ends normally with {@code complete: true} (or what
+ * {@link EsqlStreamQueryAction.ResultStream#complete()} says), so a result that is exactly as large as the limit is reported as
+ * complete.</p>
  *
  * <p>The HTTP response is not sent until the publisher delivers the first page, the success footer or the
  * error. So a {@code 200} response never ends in an error without at least one row line before it.</p>
@@ -186,6 +189,18 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private final AtomicReference<Page> inFlightPage = new AtomicReference<>();
     private final AtomicLong rowsWritten = new AtomicLong();
     private final AtomicLong bytesWritten = new AtomicLong();
+    /**
+     * Whether this is the read of a stored stream, as {@code GET /_query/stream/{id}} does, and not the response of a running query,
+     * as {@code POST /_query/stream} is. Only the first line depends on it: a stored read always shows the id of the stream it reads,
+     * while a running query shows an id only when it stores its result.
+     */
+    private volatile boolean storedRead;
+    /** See {@link EsqlStreamQueryAction.ResultStream#firstRow()}. */
+    private volatile long firstRow;
+    /** See {@link EsqlStreamQueryAction.ResultStream#complete()}. Not read when a limit or an error ends the response. */
+    private volatile BooleanSupplier complete = () -> true;
+    /** See {@link EsqlStreamQueryAction.ResultStream#limitFooter()}. {@code null} to build the line here. */
+    private volatile Supplier<PageStreamPublisher.StreamFooter> limitFooter;
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
     private volatile String streamId;
@@ -197,6 +212,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private boolean responseSent = false;
 
     private volatile PageStreamPublisher.StreamFooter preHeaderFailureFooter;
+
+    /**
+     * A listener for the read of a stored stream. It has no writer, so it stores nothing, and it records no stream metrics, which
+     * count {@code POST /_query/stream} only.
+     *
+     * @param firstRow the row the response starts at. It is passed here and not only with the stream, so that a failure before the
+     *                 stream starts still reports it as {@code next_offset}
+     */
+    EsqlStreamResponseListener(RestChannel channel, ThreadContext threadContext, StreamOptions options, long firstRow) {
+        this(channel, threadContext, null, null, null, null, options, null, StreamMetrics.NOOP);
+        this.firstRow = firstRow;
+        this.storedRead = true;
+    }
 
     EsqlStreamResponseListener(
         RestChannel channel,
@@ -299,10 +327,17 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * no completion info, {@code _clusters} or profile, and {@code complete} is false. The warnings come from the query's
      * captured context, so the line is the same whichever thread ends the response. If the store failed ({@code failure} is not
      * null), the line is an error footer instead.
+     * <p>
+     * A stream that is read back from the storage supplies this line itself, see
+     * {@link EsqlStreamQueryAction.ResultStream#limitFooter()}.
      */
     private ChunkedRestResponseBodyPart limitFooterPart(Exception failure) {
         if (failure != null) {
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
+        }
+        Supplier<PageStreamPublisher.StreamFooter> supplied = limitFooter;
+        if (supplied != null) {
+            return new NdjsonFooterBodyPart(supplied.get(), false);
         }
         long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
         PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
@@ -427,12 +462,23 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void initializeStream(EsqlStreamQueryAction.ResultStream resultStream) {
+        // a different row would give a next_offset that makes the client read rows again, or skip some
+        assert firstRow == resultStream.firstRow()
+            : "the stream starts at row [" + resultStream.firstRow() + "] but the listener was created for row [" + firstRow + "]";
         this.publisher = resultStream.publisher();
         this.columns = resultStream.columns();
         this.nullColumns = resultStream.nullColumns();
         this.zoneId = resultStream.zoneId();
         this.isPartial = resultStream.isPartial();
         this.completedWarnings = resultStream.completedWarnings();
+        this.firstRow = resultStream.firstRow();
+        this.complete = resultStream.complete();
+        this.limitFooter = resultStream.limitFooter();
+        if (storedRead) {
+            assert resultStream.streamId() != null : "the read of a stored stream needs the id of the stream";
+            // a running query writes its id only when it stores its result, and gets it from the writer below
+            this.streamId = resultStream.streamId().encoded();
+        }
         assert zoneId != null : "ResultStream must carry the resolved query time zone";
         this.contextRestorer = threadContext.newRestorableContext(false);
         if (client != null && options.store() != StreamOptions.Store.NONE) {
@@ -444,7 +490,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 this::onStoreFailure
             );
             streamId = writer.createStarted(
-                resultStream.taskId(),
+                resultStream.streamId(),
                 Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
                 zoneId,
                 List.copyOf(columns),
@@ -723,7 +769,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 Exception failure = storeFailure;
                 decideTermination(failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
                 ChunkedRestResponseBodyPart footerPart = failure == null
-                    ? new NdjsonFooterBodyPart(footer, true)
+                    ? new NdjsonFooterBodyPart(footer, complete.getAsBoolean())
                     : new NdjsonFooterBodyPart(footerWithError(footer, failure), false);
                 if (responseSent == false) {
                     responseSent = true;
@@ -959,7 +1005,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                         b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
                         b.array("warnings", footer.warnings().toArray(String[]::new));
                         b.field("complete", complete);
-                        b.field("next_offset", rowsWritten.get());
+                        b.field("next_offset", firstRow + rowsWritten.get());
                         if (footer.completionInfo() != null) {
                             DriverCompletionInfo ci = footer.completionInfo();
                             b.field("documents_found", ci.documentsFound());

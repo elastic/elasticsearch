@@ -20,6 +20,7 @@ import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.query.support.AutoPrefilteringScope;
 import org.elasticsearch.search.internal.MaxClauseCountQueryVisitor;
 import org.elasticsearch.xcontent.ObjectParser;
@@ -29,6 +30,8 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -337,10 +340,22 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
         for (QueryBuilder query : clauses) {
             try (AutoPrefilteringScope autoPrefilteringScope = context.autoPrefilteringScope()) {
                 autoPrefilteringScope.push(collectPrefilters(query), context.nestedScope().getObjectMapper());
-                Query luceneQuery = query.toQuery(context, queryVisitor);
+                Query luceneQuery = effectiveClause(context, query, occurs).toQuery(context, queryVisitor);
                 booleanQueryBuilder.add(new BooleanClause(luceneQuery, occurs));
             }
         }
+    }
+
+    /**
+     * The builder used to create the Lucene query for a clause. Only the Lucene query is affected: the clauses of this builder, the
+     * prefilters passed to sibling queries and the result of {@link #rewrite} keep the original builder.
+     */
+    private QueryBuilder effectiveClause(SearchExecutionContext context, QueryBuilder clause, Occur occurs) {
+        // A term filter only needs the workaround when there is a sibling required clause that could be needlessly evaluated.
+        if (occurs == Occur.FILTER && mustClauses.size() + filterClauses.size() > 1) {
+            return termFilterAsSingleValueTerms(context, clause);
+        }
+        return clause;
     }
 
     private void addDeduplicatedBooleanClauses(
@@ -361,10 +376,22 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
             MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader())
         );
         Set<Query> deduplicate = new HashSet<>();
+        // A single-value terms query charges the circuit breaker when it is built, so each distinct one is built only once.
+        Map<QueryBuilder, Query> builtSubstitutes = new HashMap<>();
         for (QueryBuilder query : clauses) {
             try (AutoPrefilteringScope autoPrefilteringScope = context.autoPrefilteringScope()) {
                 autoPrefilteringScope.push(collectPrefilters(query), context.nestedScope().getObjectMapper());
-                Query luceneQuery = query.toQuery(context, clauseVisitor);
+                QueryBuilder effective = effectiveClause(context, query, occurs);
+                Query luceneQuery;
+                if (effective == query) {
+                    luceneQuery = query.toQuery(context, clauseVisitor);
+                } else {
+                    luceneQuery = builtSubstitutes.get(effective);
+                    if (luceneQuery == null) {
+                        luceneQuery = effective.toQuery(context, clauseVisitor);
+                        builtSubstitutes.put(effective, luceneQuery);
+                    }
+                }
                 if (deduplicate.add(luceneQuery)) {
                     queryVisitor.merge(clauseVisitor);
                 }
@@ -465,6 +492,25 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
         for (QueryBuilder clause : clauses) {
             InnerHitContextBuilder.extractInnerHits(clause, innerHits);
         }
+    }
+
+    /**
+     * Rewrites a {@code term} filter on a {@code keyword} field into a single-value {@code terms} query.
+     * <p>
+     * Lucene 10 defers the terms dictionary lookup of a {@code TermQuery}, so a term that matches nothing in a segment no longer
+     * lets a conjunction skip that segment, and an expensive sibling clause (for example a leading-wildcard {@code query_string})
+     * is evaluated against the whole segment anyway. A {@code TermInSetQuery} looks its term up eagerly and reports that the
+     * segment has no matches, which restores the skip. Only filter clauses are rewritten because a {@code TermQuery} contributes
+     * a score in scoring contexts but a {@code TermInSetQuery} is constant score.
+     */
+    private static QueryBuilder termFilterAsSingleValueTerms(QueryRewriteContext queryRewriteContext, QueryBuilder builder) {
+        if (builder instanceof TermQueryBuilder termQuery
+            && termQuery.caseInsensitive() == false
+            && queryRewriteContext.getFieldType(termQuery.fieldName()) instanceof KeywordFieldMapper.KeywordFieldType) {
+            return new TermsQueryBuilder(termQuery.fieldName(), Collections.singletonList(termQuery.value())).boost(termQuery.boost())
+                .queryName(termQuery.queryName());
+        }
+        return builder;
     }
 
     private static boolean rewriteClauses(

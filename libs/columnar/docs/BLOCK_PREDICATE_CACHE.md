@@ -147,3 +147,26 @@ applies to segments opened after it is changed, and a segment keeps the cache it
 
 Real circuit-breaker accounting would need the segment to be given a breaker, which means plumbing from the shard
 layer that the codec has no seam for today.
+
+## Numeric columns, measured
+
+A numeric range query returns the column's own two-phase iterator, with every document that has a value as a candidate and
+the range check in `matches`, so the same wrapper serves it, for the single-valued fast path and the scan of a
+multi-valued column. A numeric scan costs about 1 ns a document, and the column already has a skip index, so it was not
+a given that a cache would pay. 1M documents, 256-document blocks, cache off against on:
+
+| Column | Warm run | Cold run |
+| --- | --- | --- |
+| runs inside or outside the range | 0.76 to 0.018 ms and 0.82 to 0.033 ms (about 25 to 40 times) | +0.08 to +0.09 ms |
+| noise, 0.1% in range | 0.78 to 0.23 ms (about 3 times) | +0.07 ms |
+| noise, 10% in range | no change: every block is mixed, so the entry is left unwrapped | +0.10 ms |
+| sorted by the value | 0.03 to 0.011 to 0.02 ms | +0.08 to +0.12 ms |
+
+- On a sorted column the skip index finds the range outright, so the cache has nothing to add and still costs a
+  little to fill. Nothing tells the two cases apart yet, and the cost there is small in absolute terms but large against
+  a scan that takes 0.03 ms.
+- Behind a leading window the picture is mixed. Where the range is made of runs and rare (0.1%) a warm run is 4 to 8
+  times faster, and where it is common (10%) there is little to gain.
+- A cold run pays for recording, about 20 ns a block, which is 5% to 10% of a scan of a million documents that has no
+  skip index to lean on. Reading the consecutive blocks that are not yet decided with one call to the wrapped iterator,
+  and counting only the ones not yet decided, took about 30% off that, and is what a column with a skip index needs most.

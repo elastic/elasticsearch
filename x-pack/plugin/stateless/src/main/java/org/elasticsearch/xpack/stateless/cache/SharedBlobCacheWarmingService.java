@@ -421,11 +421,12 @@ public class SharedBlobCacheWarmingService {
     );
 
     /**
-     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmBlobByteRangeTask} to fetch byte ranges into the cache, relative to
-     * the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed first and to the
-     * ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}). The resulting throttle
-     * limit is rounded down and capped to a minimum of 1, so even with a value of 0 we still allow one in-flight fetch. Throttling these
-     * fetches prevents the byte-range warming path from saturating the prewarm thread pool and starving other prewarming work.
+     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmBlobByteRangeTask} to fetch byte ranges into the cache, relative
+     * to the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed first
+     * and to the ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}).
+     * The resulting throttle limit is rounded down and capped to a minimum of 1, so even with a value of 0 we still allow
+     * one in-flight fetch. Throttling these fetches prevents the byte-range warming path from saturating the prewarm thread pool
+     * and starving other prewarming work.
      */
     public static final Setting<Double> WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING = Setting.doubleSetting(
         "stateless.blob_cache_warming.warm_byte_range_throttle_ratio",

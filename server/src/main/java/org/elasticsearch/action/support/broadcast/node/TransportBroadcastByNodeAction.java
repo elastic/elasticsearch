@@ -113,7 +113,8 @@ public abstract class TransportBroadcastByNodeAction<
         boolean canTripCircuitBreaker
     ) {
         // We use a DIRECT executor and fork manually in doExecute because we need to retain the request
-        // for longer than the ref counting in TransportAction.doExecuteForking allows.
+        // for longer than TransportAction.handleExecution allows when running on the node-local path with
+        // a non-DIRECT executor.
         super(actionName, canTripCircuitBreaker, transportService, actionFilters, request, EsExecutors.DIRECT_EXECUTOR_SERVICE);
 
         this.clusterService = clusterService;

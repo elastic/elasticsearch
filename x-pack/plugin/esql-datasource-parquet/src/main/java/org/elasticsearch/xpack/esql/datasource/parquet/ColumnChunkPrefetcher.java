@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
@@ -778,11 +779,36 @@ final class ColumnChunkPrefetcher {
     }
 
     /**
+     * Finds the newest chunk that covers the requested range. Two-phase reads can combine
+     * overlapping Phase 1 and Phase 2 chunks, so the nearest entry is not always the covering one.
+     */
+    @Nullable
+    static PrefetchedChunk findCoveringChunk(NavigableMap<Long, PrefetchedChunk> chunks, long position, int requestedLength) {
+        Map.Entry<Long, PrefetchedChunk> entry = chunks.floorEntry(position);
+        while (entry != null) {
+            if (entry.getValue().covers(position, requestedLength)) {
+                return entry.getValue();
+            }
+            entry = chunks.lowerEntry(entry.getKey());
+        }
+        return null;
+    }
+
+    /**
      * A prefetched chunk of column data at a specific file position.
      */
     record PrefetchedChunk(long offset, long length, ByteBuffer data) {
         boolean covers(long position, int requestedLength) {
             return position >= offset && position + requestedLength <= offset + length;
+        }
+
+        ByteBuffer slice(long position, int requestedLength) {
+            int offsetInChunk = Math.toIntExact(position - offset);
+            ByteBuffer slice = data.duplicate();
+            int start = slice.position() + offsetInChunk;
+            slice.position(start);
+            slice.limit(start + requestedLength);
+            return slice.slice();
         }
     }
 }

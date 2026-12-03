@@ -154,7 +154,7 @@ final class CoalescedRangeReader {
                         for (MergedBuffer merged : mergedRanges) {
                             sliceConstituents(merged.data(), merged.range(), slices);
                         }
-                        result = Map.copyOf(slices);
+                        result = Collections.unmodifiableMap(slices);
                         ranges = result;
                     }
                 }

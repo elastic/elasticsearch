@@ -1068,11 +1068,9 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
             ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
             assertTrue(chunk.covers(pageOffset, pageSize));
             int offsetInChunk = Math.toIntExact(pageOffset - chunk.offset());
-            assertEquals((byte) (pageOffset & 0xFF), chunk.data().get(chunk.data().position() + offsetInChunk));
-            assertEquals(
-                (byte) ((pageOffset + pageSize - 1) & 0xFF),
-                chunk.data().get(chunk.data().position() + offsetInChunk + pageSize - 1)
-            );
+            assertEquals(0, chunk.data().position());
+            assertEquals((byte) (pageOffset & 0xFF), chunk.data().get(offsetInChunk));
+            assertEquals((byte) ((pageOffset + pageSize - 1) & 0xFF), chunk.data().get(offsetInChunk + pageSize - 1));
         }
     }
 
@@ -1130,6 +1128,31 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         assertFalse(chunk.covers(199, 50));
         assertFalse(chunk.covers(250, 51));
         assertFalse(chunk.covers(300, 1));
+    }
+
+    public void testFindCoveringChunkLooksPastShorterOverlap() {
+        ColumnChunkPrefetcher.PrefetchedChunk outer = new ColumnChunkPrefetcher.PrefetchedChunk(100, 300, ByteBuffer.allocate(300));
+        ColumnChunkPrefetcher.PrefetchedChunk inner = new ColumnChunkPrefetcher.PrefetchedChunk(200, 100, ByteBuffer.allocate(100));
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks = new TreeMap<>(Map.of(100L, outer, 200L, inner));
+
+        assertSame(inner, ColumnChunkPrefetcher.findCoveringChunk(chunks, 250, 50));
+        assertSame(outer, ColumnChunkPrefetcher.findCoveringChunk(chunks, 300, 50));
+        assertNull(ColumnChunkPrefetcher.findCoveringChunk(chunks, 400, 1));
+    }
+
+    public void testPrefetchedChunkSliceUsesBufferPosition() {
+        ByteBuffer data = ByteBuffer.allocate(110);
+        for (int i = 0; i < data.capacity(); i++) {
+            data.put(i, (byte) i);
+        }
+        data.position(10);
+        ColumnChunkPrefetcher.PrefetchedChunk chunk = new ColumnChunkPrefetcher.PrefetchedChunk(200, 100, data);
+
+        ByteBuffer slice = chunk.slice(250, 2);
+        assertEquals(0, slice.position());
+        assertEquals(2, slice.remaining());
+        assertEquals((byte) 60, slice.get(0));
+        assertEquals((byte) 61, slice.get(1));
     }
 
     public void testFetchSyncEmptyRanges() {

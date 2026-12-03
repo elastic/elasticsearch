@@ -493,11 +493,6 @@ tests:
   - :x-pack:plugin:esql:compute:test
   method: testSourcesFinishedUnregistersSink
   issue: https://github.com/elastic/elasticsearch/issues/165591
-- class: org.elasticsearch.index.codec.postings.ES812PostingsFormatTests
-  tasks:
-  - :server:test
-  method: testDocsOnly
-  issue: https://github.com/elastic/elasticsearch/issues/165819
 - class: org.elasticsearch.xpack.vectortile.feature.FeatureFactoryTests
   tasks:
   - :x-pack:plugin:vector-tile:test

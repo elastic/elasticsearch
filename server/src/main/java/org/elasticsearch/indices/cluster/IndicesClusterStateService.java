@@ -561,18 +561,21 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             for (final var entry : pendingAllocationStates.entrySet()) {
                 final ShardAllocationId key = entry.getKey();
                 final ShardRouting currentRouting = localRoutingNode.getByShardId(key.shardId());
+                Runnable resendAction = null;
                 switch (entry.getValue()) {
                     case PendingAllocationState.InFlight ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
                     case PendingAllocationState.AwaitingRecoveryRetry ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
                     case PendingAllocationState.AttemptConcluded ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
-                    case PendingAllocationState.FailureReported ticket -> evictOrResendFailure(
+                    case PendingAllocationState.FailureReported ticket -> resendAction = evictOrResendFailure(
                         key,
                         ticket,
                         currentRouting,
                         state,
-                        masterNode,
-                        resendActions
+                        masterNode
                     );
+                }
+                if (resendAction != null) {
+                    resendActions.add(resendAction);
                 }
             }
         }
@@ -619,20 +622,22 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
     }
 
-    private void evictOrResendFailure(
+    /// Evicts a stale [PendingAllocationState.FailureReported] ticket, or decides a resend to master is needed
+    /// and returns it as a [Runnable] to dispatch.
+    @Nullable
+    private Runnable evictOrResendFailure(
         ShardAllocationId key,
         PendingAllocationState.FailureReported ticket,
         @Nullable ShardRouting currentRouting,
         ClusterState state,
-        DiscoveryNode masterNode,
-        List<Runnable> resendActions
+        DiscoveryNode masterNode
     ) {
         assert Thread.holdsLock(this);
         assert Thread.holdsLock(pendingAllocationStates);
         if (currentRouting == null || currentRouting.allocationId().getId().equals(key.allocationId()) == false) {
             logger.debug("{} evicting stale {} ticket: allocation no longer current", key, ticket);
             pendingAllocationStates.remove(key, ticket);
-            return;
+            return null;
         }
         final Optional<IndexMetadata> indexMetadata = state.metadata().findIndex(key.shardId().getIndex());
         Optional<Long> currentPrimaryTerm = indexMetadata.map(metadata -> metadata.primaryTerm(key.shardId().id()));
@@ -646,6 +651,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 indexMetadata.isEmpty() ? "index deleted" : "master already bumped primary term"
             );
             pendingAllocationStates.remove(key, ticket);
+            return null;
         } else if (masterNode != null) {
             // Every FailureReported entry has already been reported to master (as a shard-failed request for FAIL_SEND, or via the
             // cancellation response for FAIL_SILENT_AND_BLOCK). If a cluster state still assigns this allocation, so master has not acted
@@ -658,11 +664,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             final Exception resendFailure = ticket.failureType() == ShardFailureType.RECOVERY_CANCELLED
                 ? new RecoveryCancelledException(key.shardId(), null, state.nodes().getLocalNode())
                 : null;
-            resendActions.add(() -> {
+            return () -> {
                 logger.trace("[{}] re-sending failed shard [{}], reason [{}]", key.shardId(), ticket.routing(), message);
                 shardStateAction.localShardFailed(ticket.routing(), message, resendFailure, ActionListener.noop(), state);
-            });
+            };
         }
+        return null;
     }
 
     @Nullable

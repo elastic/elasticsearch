@@ -172,6 +172,10 @@ public final class RuleUtils {
             }
             if (shouldCollect) {
                 collectRefsBuilder.put(a.toAttribute(), Literal.of(ctx.foldCtx(), c));
+            } else {
+                // The alias gives its column values of its own from here up: a constant that an alias of the same id holds
+                // below, in one branch of a merge or on one side of a join, is no longer that column's value.
+                collectRefsBuilder.remove(a.toAttribute());
             }
         });
     }

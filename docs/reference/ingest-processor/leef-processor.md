@@ -15,7 +15,9 @@ A LEEF record has a header of pipe-separated fields, followed by `key=value` att
 LEEF:Version|Vendor|Product|Version|EventID|[DelimiterCharacter|]key=value<delimiter>key=value
 ```
 
-LEEF 1.0 separates the attributes with tabs. LEEF 2.0 adds the `DelimiterCharacter` field, which holds the delimiter as a single character or as its hex value with an `x` or `0x` prefix, for example `^`, `x5E` or `0x5E`. When the field is empty or missing, the processor uses a tab. When a record contains no delimiter at all but has spaces, the processor splits the attributes on spaces.
+LEEF 1.0 separates the attributes with tabs. LEEF 2.0 adds the `DelimiterCharacter` field, which holds the delimiter as a single character or as its hex value with an `x` or `0x` prefix, for example `^`, `x5E` or `0x5E`. When the field is empty or missing, the processor uses a tab. When a LEEF 1.0 record contains no tab but has spaces, the processor splits the attributes on spaces.
+
+A new attribute starts only where the delimiter is followed by `key=`, so values can contain the delimiter, including repeated delimiters. Attribute values are kept as sent, without unescaping. If a key repeats, the first value is used.
 
 Text in front of the record, for example a syslog header, is ignored. To keep it, extract it first, for example with a [`grok` processor](/reference/ingest-processor/grok-processor.md).
 
@@ -55,7 +57,7 @@ The header fields and the predefined LEEF attributes are written to ECS fields a
 | `usrName`                                                  | `user.name`                                                            |
 | `url`                                                      | `url.original`                                                         |
 
-`source.ip` and `destination.ip` are only set when `src` or `dst` is an IP address. A value that can't be converted, for example a port that isn't a number, stays in the attributes.
+`source.ip` and `destination.ip` are only set when `src` or `dst` is an IP address. MAC addresses in colon, hyphen or dotted notation are written as upper-case octets separated by hyphens, for example `00-1A-2B-3C-4D-5E`. A value that can't be converted, for example a port that isn't a number or a MAC field that doesn't hold a MAC address, stays in the attributes.
 
 `devTime` is parsed as an epoch in seconds (10 digits) or milliseconds (13 digits), or with the Java date pattern in `devTimeFormat`. `calLanguage` and `calCountryOrRegion` select the locale for month and day names. If the pattern has no year, the current year is used.
 

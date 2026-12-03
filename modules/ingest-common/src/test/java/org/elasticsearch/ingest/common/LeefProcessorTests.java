@@ -75,6 +75,9 @@ public class LeefProcessorTests extends ESTestCase {
     public void testParseHeadersLeef2WithoutDelimiterField() {
         List<String> headers = LeefParser.parseHeaders("LEEF:2.0|V|P|1|E|cat=VPN\tsrc=192.0.2.90");
         assertThat(headers, equalTo(List.of("2.0", "V", "P", "1", "E", "cat=VPN\tsrc=192.0.2.90")));
+        // the attributes are taken as sent, without the header unescaping
+        headers = LeefParser.parseHeaders("LEEF:2.0|V|P|1|E|fname=\\\\server\\share\tpath=a\\|b");
+        assertThat(headers, equalTo(List.of("2.0", "V", "P", "1", "E", "fname=\\\\server\\share\tpath=a\\|b")));
     }
 
     public void testParseHeadersSkipsPrefix() {
@@ -86,6 +89,9 @@ public class LeefProcessorTests extends ESTestCase {
         Exception e = expectThrows(IllegalArgumentException.class, () -> LeefParser.parseHeaders("this is not a LEEF record"));
         assertThat(e.getMessage(), equalTo(LeefParser.INVALID_LEEF_FORMAT));
         e = expectThrows(IllegalArgumentException.class, () -> LeefParser.parseHeaders("LEEF:1.0|Vendor"));
+        assertThat(e.getMessage(), equalTo(LeefParser.INCOMPLETE_LEEF_HEADER));
+        // the EventID is mandatory
+        e = expectThrows(IllegalArgumentException.class, () -> LeefParser.parseHeaders("LEEF:1.0|V|P|1"));
         assertThat(e.getMessage(), equalTo(LeefParser.INCOMPLETE_LEEF_HEADER));
         e = expectThrows(IllegalArgumentException.class, () -> LeefParser.parseHeaders("LEEF:|V|P|1|E|k=v"));
         assertThat(e.getMessage(), equalTo(LeefParser.INCOMPLETE_LEEF_HEADER));
@@ -121,6 +127,33 @@ public class LeefProcessorTests extends ESTestCase {
         // a multi-character delimiter
         assertThat(LeefParser.parseAttributes("a=1||b=2", "||", true), equalTo(Map.of("a", "1", "b", "2")));
         assertThat(LeefParser.parseAttributes("", "\t", true), equalTo(Map.of()));
+        // repeated delimiters inside a value are kept, trailing ones are dropped
+        assertThat(LeefParser.parseAttributes("msg=one^^two^cat=test", "^", true), equalTo(Map.of("msg", "one^^two", "cat", "test")));
+        assertThat(LeefParser.parseAttributes("a=1^^", "^", true), equalTo(Map.of("a", "1")));
+    }
+
+    public void testSpaceFallbackOnlyForLeef1() {
+        IngestDocument document = execute("LEEF:2.0|V|P|1|E|^|msg=blocked request src=192.0.2.1", "UTC");
+        assertThat(field(document, "source.ip"), nullValue());
+        assertThat(field(document, "leef.attributes"), equalTo(Map.of("msg", "blocked request src=192.0.2.1")));
+        document = execute("LEEF:1.0|V|P|1|E|msg=blocked  request src=192.0.2.1", "UTC");
+        assertThat(field(document, "source.ip"), equalTo("192.0.2.1"));
+        assertThat(field(document, "leef.attributes"), equalTo(Map.of("msg", "blocked  request")));
+    }
+
+    public void testToMac() {
+        assertThat(LeefParser.toMac("00:1a:2b:3c:4d:5e"), equalTo("00-1A-2B-3C-4D-5E"));
+        assertThat(LeefParser.toMac("00-1A-2B-3C-4D-5E"), equalTo("00-1A-2B-3C-4D-5E"));
+        assertThat(LeefParser.toMac("001a.2b3c.4d5e"), equalTo("00-1A-2B-3C-4D-5E"));
+        assertThat(LeefParser.toMac("001A2B3C4D5E"), equalTo("00-1A-2B-3C-4D-5E"));
+        assertThat(LeefParser.toMac("00:1a:2b:ff:fe:3c:4d:5e"), equalTo("00-1A-2B-FF-FE-3C-4D-5E"));
+        for (String invalid : List.of("unknown", "00:1a:2b:3c:4d", "00:1a:2b:3c:4d:zz", "")) {
+            assertThat(LeefParser.toMac(invalid), nullValue());
+        }
+        IngestDocument document = execute("LEEF:1.0|V|P|1|E|srcMAC=001a.2b3c.4d5e\tdstMAC=unknown", "UTC");
+        assertThat(field(document, "source.mac"), equalTo("00-1A-2B-3C-4D-5E"));
+        assertThat(field(document, "destination.mac"), nullValue());
+        assertThat(field(document, "leef.attributes"), equalTo(Map.of("dstMAC", "unknown")));
     }
 
     public void testLeef1WithSyslogHeaderAndEpochMillis() {

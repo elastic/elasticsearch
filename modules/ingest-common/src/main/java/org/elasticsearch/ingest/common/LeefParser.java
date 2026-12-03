@@ -73,9 +73,7 @@ final class LeefParser {
         putIfNotEmpty(event.root, "observer.vendor", headers.get(1));
         putIfNotEmpty(event.root, "observer.product", headers.get(2));
         putIfNotEmpty(event.root, "observer.version", headers.get(3));
-        if (headers.size() > 4) {
-            putIfNotEmpty(event.root, "event.code", headers.get(4));
-        }
+        putIfNotEmpty(event.root, "event.code", headers.get(4));
 
         String delimiter = TAB;
         if (headers.size() > 5) {
@@ -85,8 +83,8 @@ final class LeefParser {
                 delimiter = parseDelimiter(rawDelimiter);
             }
         }
-        if (payload.contains(delimiter) == false && payload.indexOf(' ') >= 0) {
-            // a record without the declared delimiter: senders commonly separate the attributes with spaces instead
+        if (version.startsWith("2") == false && payload.contains(delimiter) == false && payload.indexOf(' ') >= 0) {
+            // a LEEF 1.0 record without tabs: senders commonly separate the attributes with spaces instead
             delimiter = " ";
         }
 
@@ -113,6 +111,7 @@ final class LeefParser {
         StringBuilder buffer = new StringBuilder();
         int expected = 5;
         int i = start + "LEEF:".length();
+        int fieldStart = i;
         int length = message.length();
         for (; i < length; i++) {
             char curr = message.charAt(i);
@@ -130,6 +129,7 @@ final class LeefParser {
                     i++;
                     break;
                 }
+                fieldStart = i + 1;
             } else {
                 buffer.append(curr);
             }
@@ -138,13 +138,14 @@ final class LeefParser {
         if (fields.size() < expected && buffer.isEmpty() == false) {
             fields.add(buffer.toString());
         }
-        if (fields.size() < 4 || fields.getFirst().isEmpty() || Character.isDigit(fields.getFirst().charAt(0)) == false) {
+        if (fields.size() < 5 || fields.getFirst().isEmpty() || Character.isDigit(fields.getFirst().charAt(0)) == false) {
             throw new IllegalArgumentException(INCOMPLETE_LEEF_HEADER);
         }
         if (expected == 6 && fields.size() > 5 && fields.get(5).indexOf('=') > 0) {
-            // a LEEF 2.0 record without the delimiter field: the sixth field already holds the attributes
-            String attributes = fields.removeLast();
-            payload = payload.isEmpty() ? attributes : attributes + "|" + payload;
+            // a LEEF 2.0 record without the delimiter field: the attributes start at the sixth field. Take them from the raw
+            // message, because the header loop has already unescaped them.
+            fields.removeLast();
+            payload = message.substring(fieldStart);
         }
         fields.add(payload);
         return fields;
@@ -195,6 +196,8 @@ final class LeefParser {
         String key = null;
         StringBuilder value = null;
         int from = 0;
+        // repeated delimiters inside a value are kept; they are dropped if no further value text follows
+        int pending = 0;
         while (from <= payload.length()) {
             int to = payload.indexOf(delimiter, from);
             if (to < 0) {
@@ -203,6 +206,7 @@ final class LeefParser {
             String token = payload.substring(from, to);
             from = to + delimiter.length();
             if (token.isEmpty()) {
+                pending++;
                 continue;
             }
             int eq = token.indexOf('=');
@@ -211,8 +215,9 @@ final class LeefParser {
                 key = token.substring(0, eq);
                 value = new StringBuilder(token.substring(eq + 1));
             } else if (key != null) {
-                value.append(delimiter).append(token);
+                value.append(delimiter.repeat(pending + 1)).append(token);
             }
+            pending = 0;
         }
         putAttribute(attributes, key, value, ignoreEmptyValues);
         return attributes;
@@ -310,10 +315,39 @@ final class LeefParser {
     }
 
     private static void mapMac(Map<String, String> attributes, Map<String, Object> root, String key, String target) {
-        String value = attributes.remove(key);
+        String value = attributes.get(key);
         if (value != null) {
-            root.put(target, value.replace(':', '-').replace('.', '-').toUpperCase(Locale.ROOT));
+            String mac = toMac(value);
+            if (mac != null) {
+                root.put(target, mac);
+                attributes.remove(key);
+            }
         }
+    }
+
+    /**
+     * Normalizes a MAC address in colon, hyphen or dotted notation, or as a bare hex string, to the ECS format: upper-case
+     * octets separated by hyphens. Returns {@code null} if the value is not a 48- or 64-bit MAC address.
+     */
+    // visible for testing
+    static String toMac(String value) {
+        String hex = value.trim().replace(":", "").replace("-", "").replace(".", "").toUpperCase(Locale.ROOT);
+        if (hex.length() != 12 && hex.length() != 16) {
+            return null;
+        }
+        for (int i = 0; i < hex.length(); i++) {
+            if (Character.digit(hex.charAt(i), 16) < 0) {
+                return null;
+            }
+        }
+        StringBuilder mac = new StringBuilder(hex.length() * 3 / 2);
+        for (int i = 0; i < hex.length(); i += 2) {
+            if (i > 0) {
+                mac.append('-');
+            }
+            mac.append(hex, i, i + 2);
+        }
+        return mac.toString();
     }
 
     private static void moveString(Map<String, String> attributes, Map<String, Object> root, String key, String target) {

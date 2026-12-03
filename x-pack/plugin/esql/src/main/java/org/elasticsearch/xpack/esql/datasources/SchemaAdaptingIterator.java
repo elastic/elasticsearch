@@ -32,8 +32,9 @@ import java.util.function.Consumer;
  * Wraps a format reader's page iterator and runs each page through a {@link ColumnMapping}
  * so the file's local-schema pages emerge in the query's output shape. {@link ColumnMapping}
  * owns the null-filling and casting; this iterator drives the loop and (when configured)
- * appends a synthetic {@code _rowPosition} block in the trailing slot so deferred extraction
- * continues to work after schema reconciliation.
+ * appends a synthetic {@code _rowPosition} block after the mapped columns so deferred extraction
+ * continues to work after schema reconciliation, followed by any trailing blocks the read carries
+ * as they are (see {@link #trailingBlocks}).
  *
  * <h2>{@link BlockFactory} threading contract</h2>
  * This iterator runs on the producer side of {@link AsyncExternalSourceBuffer} (the generic /
@@ -132,6 +133,12 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
      */
     @Nullable
     private String[] pendingAbsentColumnNames;
+    /**
+     * Blocks at the end of the delegate's page that are no column of the file, carried after the mapped columns and the
+     * row position as they are: the element columns of the read's {@code NestedRead}s. Positioned by the file's rows like
+     * every column, so a dropped row is dropped from them too. {@code 0} for a read without any.
+     */
+    private final int trailingBlocks;
 
     private SkipWarnings castWarnings() {
         if (castWarnings == null) {
@@ -199,6 +206,33 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         @Nullable Consumer<String> informationalWarningSink,
         @Nullable ColumnarRowDropHelper dropHelper
     ) {
+        this(
+            delegate,
+            outputSchema,
+            mapping,
+            blockFactory,
+            rowPositionInputIndex,
+            perFileColumnTypes,
+            informationalWarningSink,
+            dropHelper,
+            0
+        );
+    }
+
+    SchemaAdaptingIterator(
+        CloseableIterator<Page> delegate,
+        List<Attribute> outputSchema,
+        ColumnMapping mapping,
+        BlockFactory blockFactory,
+        int rowPositionInputIndex,
+        @Nullable DataType[] perFileColumnTypes,
+        @Nullable Consumer<String> informationalWarningSink,
+        @Nullable ColumnarRowDropHelper dropHelper,
+        int trailingBlocks
+    ) {
+        if (trailingBlocks < 0) {
+            throw new IllegalArgumentException("negative trailing block count [" + trailingBlocks + "]");
+        }
         if (outputSchema.size() != mapping.width()) {
             throw new IllegalArgumentException(
                 "output schema size ["
@@ -216,6 +250,7 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         this.perFileColumnTypes = perFileColumnTypes;
         this.informationalWarningSink = informationalWarningSink;
         this.dropHelper = dropHelper;
+        this.trailingBlocks = trailingBlocks;
         this.outputColumnNames = outputSchema.stream().map(Attribute::name).toArray(String[]::new);
         this.expectedElementTypes = outputSchema.stream()
             .map(a -> DeclaredTypeCoercions.elementTypeFor(a.dataType()))
@@ -284,11 +319,11 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
     }
 
     private Page adaptPage(Page filePage) {
-        // Fast path: identity mapping with no row-position channel to append — the file page is
+        // Fast path: identity mapping with no row-position channel or trailing blocks to append — the file page is
         // already in the correct shape. Validate types in-place and return without mapPage's
         // per-block incRef/alloc overhead (O(columns) atomics saved per page on wide schemas).
         // emitAbsentColumnWarningsOnce is inside the guard so filePage is released if it throws.
-        if (mapping.isIdentity() && rowPositionInputIndex < 0) {
+        if (mapping.isIdentity() && carriedBlocks() == 0) {
             try {
                 validateOutputTypes(filePage);
                 // Emit only after validation: if the page has wrong types the query fails hard;
@@ -301,9 +336,14 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
             return filePage;
         }
         // Non-identity path: filePage is always released in the outer finally. schemaAdapted is
-        // tracked separately in the drop-filter path (schemaReleased) and the rowPos path
+        // tracked separately in the drop-filter path (schemaReleased) and the carried-block path
         // (schemaAdaptedReleased) to avoid a double-release when it is decomposed before new Page() throws.
         try {
+            if (filePage.getBlockCount() < trailingBlocks) {
+                throw new IllegalStateException(
+                    "reader emitted [" + filePage.getBlockCount() + "] blocks but the read carries [" + trailingBlocks + "] trailing blocks"
+                );
+            }
             // Emit before mapPage: both share the per-source informational budget, and a page of distinct cast
             // failures could otherwise spend it all and leave only the overflow marker where the absent-column
             // notice should be. The cost is one extra notice on a query that then fails validation.
@@ -322,22 +362,20 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
             if (dropHelper != null) {
                 int dropped = dropHelper.failedCount();
                 if (dropped > 0) {
-                    // Drop-filter path: build a combined block array (schema + optional row-position),
-                    // filter out failed rows, and return the filtered page. The row-position block is
-                    // included here so its count stays consistent with the filtered schema blocks.
+                    // Drop-filter path: build a combined block array (schema + carried blocks),
+                    // filter out failed rows, and return the filtered page. The carried blocks are
+                    // included here so their counts stay consistent with the filtered schema blocks.
                     int schemaWidth = schemaAdapted.getBlockCount();
-                    boolean hasRowPos = rowPositionInputIndex >= 0;
-                    int totalWidth = hasRowPos ? schemaWidth + 1 : schemaWidth;
-                    Block[] filtered = new Block[totalWidth];
+                    Block[] filtered = new Block[schemaWidth + carriedBlocks()];
                     boolean schemaReleased = false;
                     try {
                         for (int i = 0; i < schemaWidth; i++) {
                             filtered[i] = schemaAdapted.getBlock(i);
                             filtered[i].incRef();
                         }
-                        if (hasRowPos) {
-                            filtered[schemaWidth] = filePage.getBlock(rowPositionInputIndex);
-                            filtered[schemaWidth].incRef();
+                        for (int c = 0; c < carriedBlocks(); c++) {
+                            filtered[schemaWidth + c] = carriedBlock(filePage, c);
+                            filtered[schemaWidth + c].incRef();
                         }
                         schemaAdapted.releaseBlocks();
                         schemaReleased = true;
@@ -359,27 +397,29 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
                 // cannot trip the budget (error count is unchanged), so checkBudget is elided.
                 dropHelper.addToTotals(originalPositions, 0);
             }
-            if (rowPositionInputIndex < 0) {
+            if (carriedBlocks() == 0) {
                 return schemaAdapted;
             }
             int width = schemaAdapted.getBlockCount();
-            Block[] withRowPos = new Block[width + 1];
+            Block[] withCarried = new Block[width + carriedBlocks()];
             boolean schemaAdaptedReleased = false;
             try {
                 for (int i = 0; i < width; i++) {
                     Block b = schemaAdapted.getBlock(i);
                     b.incRef();
-                    withRowPos[i] = b;
+                    withCarried[i] = b;
                 }
-                Block rowPos = filePage.getBlock(rowPositionInputIndex);
-                rowPos.incRef();
-                withRowPos[width] = rowPos;
+                for (int c = 0; c < carriedBlocks(); c++) {
+                    Block carried = carriedBlock(filePage, c);
+                    carried.incRef();
+                    withCarried[width + c] = carried;
+                }
                 int positions = schemaAdapted.getPositionCount();
                 schemaAdapted.releaseBlocks();
                 schemaAdaptedReleased = true;
-                return new Page(positions, withRowPos);
+                return new Page(positions, withCarried);
             } catch (Throwable e) {
-                Releasables.closeExpectNoException(withRowPos);
+                Releasables.closeExpectNoException(withCarried);
                 if (schemaAdaptedReleased == false) {
                     schemaAdapted.releaseBlocks();
                 }
@@ -394,6 +434,22 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         } finally {
             filePage.releaseBlocks();
         }
+    }
+
+    /** The blocks of the delegate's page carried after the mapped columns: the row position, if any, then the trailing blocks. */
+    private int carriedBlocks() {
+        return (rowPositionInputIndex >= 0 ? 1 : 0) + trailingBlocks;
+    }
+
+    /** Carried block {@code c} of {@code filePage}, in output order; see {@link #carriedBlocks()}. */
+    private Block carriedBlock(Page filePage, int c) {
+        if (rowPositionInputIndex >= 0) {
+            if (c == 0) {
+                return filePage.getBlock(rowPositionInputIndex);
+            }
+            c--;
+        }
+        return filePage.getBlock(filePage.getBlockCount() - trailingBlocks + c);
     }
 
     private void emitAbsentColumnWarningsOnce() {

@@ -1091,6 +1091,132 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         }
     }
 
+    /** Trailing blocks follow the mapped columns as they are, even for an identity mapping, whose fast path they bypass. */
+    public void testTrailingBlocksFollowAnIdentityMapping() {
+        List<Attribute> schema = List.of(attr("id", DataType.LONG));
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, null);
+        Page inputPage = new Page(
+            blockFactory.newLongArrayVector(new long[] { 1, 2 }, 2).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 3, 0 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 10, 11 }, 2).asBlock()
+        );
+        try (SchemaAdaptingIterator iter = trailing(inputPage, schema, mapping, -1, null, null, 2)) {
+            Page result = iter.next();
+            try {
+                assertThat(result.getBlockCount(), equalTo(3));
+                assertThat(((LongBlock) result.getBlock(0)).getLong(1), equalTo(2L));
+                assertThat(((IntBlock) result.getBlock(1)).getInt(0), equalTo(3));
+                assertThat(((LongBlock) result.getBlock(2)).getLong(1), equalTo(11L));
+            } finally {
+                result.releaseBlocks();
+            }
+        }
+    }
+
+    /**
+     * Beside a row position, the trailing blocks come after it: the mapped columns, the row position, then the trailing
+     * blocks, whatever slot the row position held on the way in.
+     */
+    public void testTrailingBlocksFollowTheRowPosition() {
+        List<Attribute> schema = List.of(attr("a", DataType.INTEGER), attr("missing", DataType.LONG));
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, null);
+        Page inputPage = new Page(
+            blockFactory.newIntArrayVector(new int[] { 5, 6 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 100, 101 }, 2).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 2, 1 }, 2).asBlock()
+        );
+        try (SchemaAdaptingIterator iter = trailing(inputPage, schema, mapping, 1, null, null, 1)) {
+            Page result = iter.next();
+            try {
+                assertThat(result.getBlockCount(), equalTo(4));
+                assertThat(((IntBlock) result.getBlock(0)).getInt(1), equalTo(6));
+                assertTrue(result.getBlock(1).isNull(1));
+                assertThat(((LongBlock) result.getBlock(2)).getLong(1), equalTo(101L));
+                assertThat(((IntBlock) result.getBlock(3)).getInt(1), equalTo(1));
+            } finally {
+                result.releaseBlocks();
+            }
+        }
+    }
+
+    /**
+     * Under {@code skip_row}, a dropped row leaves the row position and the trailing blocks with the columns, each in its
+     * own slot, and the budget counts the file's rows: the trailing blocks are columns of those rows, not rows of their
+     * own.
+     */
+    public void testSkipRowDropsTheRowFromTheRowPositionAndTheTrailingBlocks() {
+        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
+        long goodMillis = 1_711_800_000_000L;
+        long year3000Millis = 32_503_680_000_000L;
+        Page inputPage = new Page(
+            blockFactory.newLongArrayVector(new long[] { goodMillis, year3000Millis, goodMillis }, 3).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 0, 1, 2 }, 3).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 2, 3, 0 }, 3).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 20, 30, 40 }, 3).asBlock()
+        );
+        SharedErrorBudget budget = SharedErrorBudget.forPolicy(new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 10L, 1.0, false), "test.parquet");
+        try (
+            SchemaAdaptingIterator iter = trailing(
+                inputPage,
+                schema,
+                mapping,
+                1,
+                new DataType[] { DataType.DATETIME },
+                ColumnarRowDropHelper.forSharedBudgetOwner(budget),
+                2
+            )
+        ) {
+            Page result = iter.next();
+            try {
+                assertThat(result.getPositionCount(), equalTo(2));
+                assertThat(result.getBlockCount(), equalTo(4));
+                assertThat(((LongBlock) result.getBlock(1)).getLong(1), equalTo(2L));
+                assertThat(((IntBlock) result.getBlock(2)).getInt(0), equalTo(2));
+                assertThat(((IntBlock) result.getBlock(2)).getInt(1), equalTo(0));
+                assertThat(((LongBlock) result.getBlock(3)).getLong(1), equalTo(40L));
+            } finally {
+                result.releaseBlocks();
+            }
+        }
+        assertThat(budget.errorCount(), equalTo(1L));
+        assertThat(budget.rowCount(), equalTo(3L));
+    }
+
+    /** A page narrower than the trailing blocks it should carry is refused, and released. */
+    public void testPageWithoutItsTrailingBlocksRefused() {
+        List<Attribute> schema = List.of(attr("id", DataType.LONG));
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, null);
+        Block only = blockFactory.newLongArrayVector(new long[] { 1 }, 1).asBlock();
+        try (SchemaAdaptingIterator iter = trailing(new Page(only), schema, mapping, -1, null, null, 2)) {
+            IllegalStateException e = expectThrows(IllegalStateException.class, iter::next);
+            assertThat(e.getMessage(), containsString("reader emitted [1] blocks but the read carries [2] trailing blocks"));
+            assertTrue(only.isReleased());
+        }
+    }
+
+    private SchemaAdaptingIterator trailing(
+        Page page,
+        List<Attribute> schema,
+        ColumnMapping mapping,
+        int rowPositionInputIndex,
+        DataType[] perFileTypes,
+        ColumnarRowDropHelper dropHelper,
+        int trailingBlocks
+    ) {
+        return new SchemaAdaptingIterator(
+            singlePageIterator(page),
+            schema,
+            mapping,
+            blockFactory,
+            rowPositionInputIndex,
+            perFileTypes,
+            warning -> {},
+            dropHelper,
+            trailingBlocks
+        );
+    }
+
     @SuppressWarnings("AssertWithSideEffects")
     private static boolean assertionsEnabled() {
         boolean enabled = false;

@@ -7,15 +7,20 @@
 
 package org.elasticsearch.xpack.contextengine.memory;
 
+import org.apache.lucene.search.join.ScoreMode;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.MultiSearchRequest;
+import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.search.SearchHit;
@@ -31,15 +36,19 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.contextengine.ContextEnginePlugin;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.elasticsearch.xpack.contextengine.ContextEnginePlugin.CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME;
 import static org.elasticsearch.xpack.contextengine.ContextEnginePlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME;
@@ -56,29 +65,25 @@ import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.s
 import static org.elasticsearch.xpack.core.ClientHelper.CONTEXT_ENGINE_ORIGIN;
 
 /**
- * Recalls session memories and session events with the searches Kibana's session memory and session events services run. Entries that
- * name an AI index are accepted and return nothing, because Kibana searches AI indices.
+ * Recalls from session memory, session events and AI indices with one search: the candidates of all requested stores are fused, reranked
+ * together, and returned most relevant first.
  */
 public class TransportRecallAction extends HandledTransportAction<RecallAction.Request, RecallAction.Response> {
 
     static final int SIZE = 100;
-    static final int OVERFETCH_FACTOR = 2;
-    static final int MAX_SEARCH_SIZE = 1000;
+    static final int MAX_AI_INDICES = 1000;
     static final List<String> SEARCHABLE_EVENT_TYPES = List.of(SaveEventAction.TYPE_USER, SaveEventAction.TYPE_ASSISTANT);
-    static final List<String> EVENT_SOURCE_FIELDS = List.of(
-        SaveEventAction.EVENT_ID,
-        "session_id",
-        SaveEventAction.EVENT_TURN_ID,
-        "user_id",
-        "ai_index_id",
-        SaveEventAction.EVENT_TYPE,
-        "content",
-        SaveEventAction.EVENT_AT
-    );
+
+    /** The AI index registry that Kibana writes. */
+    static final String AI_INDEX_REGISTRY = ".contextengine-ai-indices";
+    static final String AI_INDEX_SEMANTIC_CONTENT_FIELD = "content.semantic";
+    static final String SESSION_BACKING_INDEX_PREFIX = ".ds-.context-engine-session-";
+    private static final Pattern BACKING_INDEX_PATTERN = Pattern.compile("^\\.ds-(.+)-\\d{4}\\.\\d{2}\\.\\d{2}-\\d+$");
 
     private final Client client;
     private final ThreadPool threadPool;
     private final NamedXContentRegistry xContentRegistry;
+    private final String rerankInferenceId;
 
     @Inject
     public TransportRecallAction(
@@ -86,119 +91,135 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
         ActionFilters actionFilters,
         Client client,
         ThreadPool threadPool,
-        NamedXContentRegistry xContentRegistry
+        NamedXContentRegistry xContentRegistry,
+        ClusterService clusterService
     ) {
         super(RecallAction.NAME, transportService, actionFilters, RecallAction.Request::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.client = new OriginSettingClient(client, CONTEXT_ENGINE_ORIGIN);
         this.threadPool = threadPool;
         this.xContentRegistry = xContentRegistry;
+        this.rerankInferenceId = ContextEnginePlugin.RECALL_RERANK_INFERENCE_ID.exists(clusterService.getSettings())
+            ? ContextEnginePlugin.RECALL_RERANK_INFERENCE_ID.get(clusterService.getSettings())
+            : null;
     }
+
+    /** An AI index and where its documents are stored. */
+    record AiIndex(String id, boolean dataStream, String dest) {}
+
+    /** One hit of the reranked search, with the store it came from. */
+    record Hit(String index, String docId, Map<String, Object> source) {}
+
+    record LatestRevision(String docId, Map<String, Object> revision) {}
 
     @Override
     protected void doExecute(Task task, RecallAction.Request request, ActionListener<RecallAction.Response> listener) {
         long startedAt = threadPool.rawRelativeTimeInMillis();
-        Set<String> sessionIds = new LinkedHashSet<>(request.sessionIds());
-        recallMemories(
-            request,
-            sessionIds,
-            listener.delegateFailureAndWrap((l, memories) -> recallEvents(request, sessionIds, l.map(events -> {
-                List<RecallAction.Result> results = new ArrayList<>(memories);
-                results.addAll(events);
-                return new RecallAction.Response(took(startedAt), results);
-            })))
-        );
-    }
-
-    private void recallMemories(RecallAction.Request request, Set<String> sessionIds, ActionListener<List<RecallAction.Result>> listener) {
-        if (request.include().contains(RecallAction.SESSION_MEMORY) == false) {
-            listener.onResponse(List.of());
-            return;
-        }
-        int fetchSize = Math.min(SIZE * OVERFETCH_FACTOR, MAX_SEARCH_SIZE);
-        SearchRequest rankedRequest;
-        try {
-            rankedRequest = new SearchRequest(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME).indicesOptions(
-                IndicesOptions.lenientExpandOpen()
-            )
-                .allowPartialSearchResults(false)
-                .source(rankedSource(request, sessionIds, fetchSize, List.of(ID.getPreferredName()), List.of()));
-        } catch (IOException e) {
-            listener.onFailure(e);
-            return;
-        }
-        client.search(rankedRequest, listener.delegateFailureAndWrap((l, response) -> {
-            List<RankedHit> rankedHits = new ArrayList<>();
-            Set<String> candidateIds = new LinkedHashSet<>();
-            for (SearchHit hit : response.getHits().getHits()) {
-                if (hit.getSourceAsMap().get(ID.getPreferredName()) instanceof String id && id.isEmpty() == false) {
-                    rankedHits.add(new RankedHit(hit.getId(), id));
-                    candidateIds.add(id);
-                }
+        resolveAiIndices(request, listener.delegateFailureAndWrap((l, aiIndices) -> {
+            List<String> indices = new ArrayList<>();
+            boolean memory = request.include().contains(RecallAction.SESSION_MEMORY);
+            boolean events = request.include().contains(RecallAction.SESSION_EVENTS);
+            if (memory) {
+                indices.add(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
             }
-            if (candidateIds.isEmpty()) {
-                l.onResponse(List.of());
+            if (events) {
+                indices.add(CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME);
+            }
+            aiIndices.forEach(aiIndex -> indices.add(aiIndex.dest()));
+            if (indices.isEmpty()) {
+                l.onResponse(new RecallAction.Response(took(startedAt), List.of()));
                 return;
             }
-            findLatestRevisions(request, candidateIds, l.map(latestById -> toResults(rankedHits, latestById, sessionIds)));
-        }));
-    }
-
-    private void recallEvents(RecallAction.Request request, Set<String> sessionIds, ActionListener<List<RecallAction.Result>> listener) {
-        if (request.include().contains(RecallAction.SESSION_EVENTS) == false) {
-            listener.onResponse(List.of());
-            return;
-        }
-        SearchRequest rankedRequest;
-        try {
-            rankedRequest = new SearchRequest(CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME).indicesOptions(
+            Set<String> sessionIds = new LinkedHashSet<>(request.sessionIds());
+            SearchRequest searchRequest = new SearchRequest(indices.toArray(String[]::new)).indicesOptions(
                 IndicesOptions.lenientExpandOpen()
-            ).allowPartialSearchResults(false).source(rankedSource(request, sessionIds, SIZE, EVENT_SOURCE_FIELDS, SEARCHABLE_EVENT_TYPES));
-        } catch (IOException e) {
-            listener.onFailure(e);
-            return;
-        }
-        client.search(rankedRequest, listener.map(response -> {
-            List<Map<String, Object>> hits = new ArrayList<>();
-            for (SearchHit hit : response.getHits().getHits()) {
-                hits.add(hit.getSourceAsMap());
-            }
-            return toEventResults(hits);
+            ).allowPartialSearchResults(false).source(rerankedSource(request, sessionIds, memory, events, aiIndices.isEmpty() == false));
+            client.search(searchRequest, l.delegateFailureAndWrap((l2, response) -> {
+                List<Hit> hits = new ArrayList<>();
+                for (SearchHit hit : response.getHits().getHits()) {
+                    hits.add(new Hit(hit.getIndex(), hit.getId(), hit.getSourceAsMap()));
+                }
+                findLatestRevisions(
+                    request,
+                    hits,
+                    aiIndices,
+                    l2.map(latest -> new RecallAction.Response(took(startedAt), toResults(hits, aiIndices, latest, sessionIds)))
+                );
+            }));
         }));
     }
 
     /**
-     * A hybrid search over the lexical and the semantic content field, written as JSON because the RRF retriever lives in another plugin.
+     * Looks up the AI indices named in the request in the registry of the space. An AI index whose destination is an index pattern is
+     * left out, and so is a second AI index with the same destination.
      */
-    SearchSourceBuilder rankedSource(
+    private void resolveAiIndices(RecallAction.Request request, ActionListener<List<AiIndex>> listener) {
+        boolean all = false;
+        Set<String> ids = new LinkedHashSet<>();
+        for (String entry : request.include()) {
+            if (entry.startsWith(RecallAction.AI_INDEX_PREFIX)) {
+                String id = entry.substring(RecallAction.AI_INDEX_PREFIX.length());
+                all |= "*".equals(id);
+                ids.add(id);
+            }
+        }
+        if (ids.isEmpty()) {
+            listener.onResponse(List.of());
+            return;
+        }
+        BoolQueryBuilder query = QueryBuilders.boolQuery().filter(QueryBuilders.termQuery(SPACE.getPreferredName(), request.space()));
+        if (all == false) {
+            query.filter(QueryBuilders.termsQuery(ID.getPreferredName(), ids));
+        }
+        SearchRequest registryRequest = new SearchRequest(AI_INDEX_REGISTRY).indicesOptions(IndicesOptions.lenientExpandOpen())
+            .source(new SearchSourceBuilder().query(query).size(MAX_AI_INDICES).sort(ID.getPreferredName(), SortOrder.ASC));
+        client.search(registryRequest, listener.map(response -> {
+            Map<String, AiIndex> byDest = new LinkedHashMap<>();
+            for (SearchHit hit : response.getHits().getHits()) {
+                Map<String, Object> record = hit.getSourceAsMap();
+                if (record.get("dest") instanceof Map<?, ?> dest
+                    && dest.get("value") instanceof String value
+                    && record.get(ID.getPreferredName()) instanceof String id
+                    && value.contains("*") == false
+                    && value.contains(",") == false) {
+                    byDest.putIfAbsent(value, new AiIndex(id, "data_stream".equals(dest.get("type")), value));
+                }
+            }
+            return List.copyOf(byDest.values());
+        }));
+    }
+
+    /**
+     * One search over every requested store. The lexical and the two semantic matches are fused with RRF, and the fused candidates are
+     * reranked against the query. Written as JSON because the retrievers live in other plugins.
+     */
+    SearchSourceBuilder rerankedSource(
         RecallAction.Request request,
         Set<String> sessionIds,
-        int fetchSize,
-        List<String> sourceFields,
-        List<String> eventTypes
+        boolean memory,
+        boolean events,
+        boolean aiIndices
     ) throws IOException {
         XContentBuilder builder = XContentFactory.jsonBuilder();
         builder.startObject();
-        builder.field("size", fetchSize);
-        builder.field("_source", sourceFields);
+        builder.field("size", SIZE);
+        builder.startObject("retriever").startObject("text_similarity_reranker");
         builder.startObject("retriever").startObject("rrf");
         builder.startArray("retrievers");
-        for (String field : List.of(CONTENT.getPreferredName(), SEMANTIC_CONTENT_FIELD)) {
+        for (String field : List.of(CONTENT.getPreferredName(), SEMANTIC_CONTENT_FIELD, AI_INDEX_SEMANTIC_CONTENT_FIELD)) {
             builder.startObject().startObject("standard").startObject("query").startObject("match");
             builder.field(field, request.query());
             builder.endObject().endObject().endObject().endObject();
         }
         builder.endArray();
-        builder.startArray("filter");
-        builder.startObject().startObject("term").field(SPACE.getPreferredName(), request.space()).endObject().endObject();
-        builder.startObject().startObject("term").field(USER_ID.getPreferredName(), request.userId()).endObject().endObject();
-        if (eventTypes.isEmpty() == false) {
-            builder.startObject().startObject("terms").field(SaveEventAction.EVENT_TYPE, eventTypes).endObject().endObject();
+        builder.startArray("filter").value(storeFilter(request, sessionIds, memory, events, aiIndices)).endArray();
+        builder.field("rank_window_size", SIZE);
+        builder.endObject().endObject();
+        builder.field("field", CONTENT.getPreferredName());
+        builder.field("inference_text", request.query());
+        if (rerankInferenceId != null) {
+            builder.field("inference_id", rerankInferenceId);
         }
-        if (sessionIds.isEmpty() == false) {
-            builder.startObject().startObject("terms").field(SESSION_ID.getPreferredName(), sessionIds).endObject().endObject();
-        }
-        builder.endArray();
-        builder.field("rank_window_size", fetchSize);
+        builder.field("rank_window_size", SIZE);
         builder.endObject().endObject();
         builder.endObject();
         try (
@@ -210,100 +231,257 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     }
 
     /**
-     * Finds the latest revision of each candidate. The session filter is left out on purpose, so a newer revision or tombstone written
+     * Each store has its own filter, told apart by index name. Session memory and session events are filtered on the space, the user
+     * and the sessions. AI index documents are filtered the way Kibana filters them: visible in the space, owned by the user or by
+     * nobody, active, and not expired.
+     */
+    static BoolQueryBuilder storeFilter(
+        RecallAction.Request request,
+        Set<String> sessionIds,
+        boolean memory,
+        boolean events,
+        boolean aiIndices
+    ) {
+        BoolQueryBuilder stores = QueryBuilders.boolQuery().minimumShouldMatch(1);
+        if (memory) {
+            stores.should(sessionFilter(request, sessionIds, CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME));
+        }
+        if (events) {
+            stores.should(
+                sessionFilter(request, sessionIds, CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME).filter(
+                    QueryBuilders.termsQuery(SaveEventAction.EVENT_TYPE, SEARCHABLE_EVENT_TYPES)
+                )
+            );
+        }
+        if (aiIndices) {
+            String privileges = "permissions.kibana.privileges";
+            stores.should(
+                QueryBuilders.boolQuery()
+                    .mustNot(QueryBuilders.prefixQuery("_index", SESSION_BACKING_INDEX_PREFIX))
+                    .filter(
+                        QueryBuilders.boolQuery()
+                            .minimumShouldMatch(1)
+                            .should(
+                                QueryBuilders.boolQuery()
+                                    .mustNot(
+                                        QueryBuilders.nestedQuery(privileges, QueryBuilders.matchAllQuery(), ScoreMode.None)
+                                            .ignoreUnmapped(true)
+                                    )
+                            )
+                            .should(
+                                QueryBuilders.nestedQuery(
+                                    privileges,
+                                    QueryBuilders.termsQuery(privileges + ".space", request.space(), "*"),
+                                    ScoreMode.None
+                                ).ignoreUnmapped(true)
+                            )
+                    )
+                    .filter(
+                        QueryBuilders.boolQuery()
+                            .minimumShouldMatch(1)
+                            .should(QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery(USER_ID.getPreferredName())))
+                            .should(QueryBuilders.termQuery(USER_ID.getPreferredName(), request.userId()))
+                    )
+                    .filter(
+                        QueryBuilders.boolQuery()
+                            .minimumShouldMatch(1)
+                            .should(QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery("governance.lifecycle.status")))
+                            .should(QueryBuilders.termQuery("governance.lifecycle.status", "active"))
+                    )
+                    .filter(
+                        QueryBuilders.boolQuery()
+                            .minimumShouldMatch(1)
+                            .should(QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery("expires_at")))
+                            .should(QueryBuilders.rangeQuery("expires_at").gt("now"))
+                    )
+            );
+        }
+        return stores;
+    }
+
+    private static BoolQueryBuilder sessionFilter(RecallAction.Request request, Set<String> sessionIds, String dataStream) {
+        BoolQueryBuilder filter = scopeFilter(request.space(), request.userId()).filter(
+            QueryBuilders.prefixQuery("_index", ".ds-" + dataStream)
+        );
+        if (sessionIds.isEmpty() == false) {
+            filter.filter(QueryBuilders.termsQuery(SESSION_ID.getPreferredName(), sessionIds));
+        }
+        return filter;
+    }
+
+    /**
+     * Finds the latest revision of every memory and of every document of an AI index that is a data stream, where each write is a new
+     * revision. The key is the store, then the id. The session filter is left out on purpose, so a newer revision or tombstone written
      * under another session still supersedes an older revision from the requested session.
      */
     private void findLatestRevisions(
         RecallAction.Request request,
-        Set<String> candidateIds,
-        ActionListener<Map<String, LatestRevision>> listener
+        List<Hit> hits,
+        List<AiIndex> aiIndices,
+        ActionListener<Map<String, Map<String, LatestRevision>>> listener
     ) {
-        SearchRequest searchRequest = new SearchRequest(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME).indicesOptions(
-            IndicesOptions.lenientExpandOpen()
-        )
-            .allowPartialSearchResults(false)
-            .source(
-                new SearchSourceBuilder().query(
-                    scopeFilter(request.space(), request.userId()).filter(QueryBuilders.termsQuery(ID.getPreferredName(), candidateIds))
-                ).collapse(new CollapseBuilder(ID.getPreferredName())).sort(TIMESTAMP_FIELD, SortOrder.DESC).size(candidateIds.size())
-            );
-        client.search(searchRequest, listener.map(response -> {
-            Map<String, LatestRevision> latestById = new HashMap<>();
-            for (SearchHit hit : response.getHits().getHits()) {
-                Map<String, Object> revision = hit.getSourceAsMap();
-                latestById.put((String) revision.get(ID.getPreferredName()), new LatestRevision(hit.getId(), revision));
+        Map<String, Set<String>> idsByStore = new LinkedHashMap<>();
+        for (Hit hit : hits) {
+            String store = revisionedStore(hit.index(), aiIndices);
+            String id = documentId(hit);
+            if (store != null && id != null) {
+                idsByStore.computeIfAbsent(store, key -> new LinkedHashSet<>()).add(id);
             }
-            return latestById;
+        }
+        if (idsByStore.isEmpty()) {
+            listener.onResponse(Map.of());
+            return;
+        }
+        List<String> stores = List.copyOf(idsByStore.keySet());
+        MultiSearchRequest multiSearchRequest = new MultiSearchRequest();
+        for (String store : stores) {
+            Set<String> ids = idsByStore.get(store);
+            BoolQueryBuilder query = CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME.equals(store)
+                ? scopeFilter(request.space(), request.userId())
+                : QueryBuilders.boolQuery();
+            multiSearchRequest.add(
+                new SearchRequest(store).indicesOptions(IndicesOptions.lenientExpandOpen())
+                    .allowPartialSearchResults(false)
+                    .source(
+                        new SearchSourceBuilder().query(query.filter(QueryBuilders.termsQuery(ID.getPreferredName(), ids)))
+                            .collapse(new CollapseBuilder(ID.getPreferredName()))
+                            .sort(TIMESTAMP_FIELD, SortOrder.DESC)
+                            .size(ids.size())
+                    )
+            );
+        }
+        client.multiSearch(multiSearchRequest, listener.map(response -> {
+            Map<String, Map<String, LatestRevision>> latest = new HashMap<>();
+            MultiSearchResponse.Item[] items = response.getResponses();
+            for (int i = 0; i < items.length; i++) {
+                if (items[i].isFailure()) {
+                    throw items[i].getFailure();
+                }
+                Map<String, LatestRevision> latestById = new HashMap<>();
+                for (SearchHit hit : items[i].getResponse().getHits().getHits()) {
+                    Map<String, Object> revision = hit.getSourceAsMap();
+                    latestById.put((String) revision.get(ID.getPreferredName()), new LatestRevision(hit.getId(), revision));
+                }
+                latest.put(stores.get(i), latestById);
+            }
+            return latest;
         }));
     }
 
+    /** The data stream a hit has revisions in, or null when the store keeps one document per id. */
+    static String revisionedStore(String index, List<AiIndex> aiIndices) {
+        if (index.startsWith(".ds-" + CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME)) {
+            return CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME;
+        }
+        AiIndex aiIndex = aiIndexOf(index, aiIndices);
+        return aiIndex != null && aiIndex.dataStream() ? aiIndex.dest() : null;
+    }
+
+    static AiIndex aiIndexOf(String index, List<AiIndex> aiIndices) {
+        Matcher backingIndex = BACKING_INDEX_PATTERN.matcher(index);
+        String dataStream = backingIndex.matches() ? backingIndex.group(1) : null;
+        for (AiIndex aiIndex : aiIndices) {
+            if (aiIndex.dataStream() ? aiIndex.dest().equals(dataStream) : aiIndex.dest().equals(index)) {
+                return aiIndex;
+            }
+        }
+        return null;
+    }
+
+    private static String documentId(Hit hit) {
+        return text(hit.source(), ID.getPreferredName());
+    }
+
     /**
-     * Keeps a ranked hit only when it is the latest revision of its memory, that revision is not a tombstone, and it is still in a
-     * requested session. Rank order is preserved.
+     * Turns the reranked hits into results, in rank order. A memory or a data stream AI index document is kept only when the hit is its
+     * latest revision. A forgotten memory, a memory that moved out of the requested sessions, a resent copy of an event, and a hit
+     * without content are dropped.
      */
-    static List<RecallAction.Result> toResults(List<RankedHit> rankedHits, Map<String, LatestRevision> latestById, Set<String> sessionIds) {
+    static List<RecallAction.Result> toResults(
+        List<Hit> hits,
+        List<AiIndex> aiIndices,
+        Map<String, Map<String, LatestRevision>> latest,
+        Set<String> sessionIds
+    ) {
         List<RecallAction.Result> results = new ArrayList<>();
-        Set<String> seenIds = new HashSet<>();
-        for (RankedHit hit : rankedHits) {
-            if (results.size() == SIZE) {
-                break;
-            }
-            LatestRevision latest = latestById.get(hit.id());
-            if (seenIds.contains(hit.id()) || latest == null || latest.docId().equals(hit.docId()) == false) {
+        Set<String> seen = new HashSet<>();
+        for (Hit hit : hits) {
+            Map<String, Object> source = hit.source();
+            String content = text(source, CONTENT.getPreferredName());
+            if (content == null) {
                 continue;
             }
-            Map<String, Object> revision = latest.revision();
-            String sessionId = (String) revision.get(SESSION_ID.getPreferredName());
-            if (revision.get(DELETED_AT_FIELD) != null || (sessionIds.isEmpty() == false && sessionIds.contains(sessionId) == false)) {
-                continue;
+            if (hit.index().startsWith(".ds-" + CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME)) {
+                String id = documentId(hit);
+                LatestRevision revision = id == null
+                    ? null
+                    : latest.getOrDefault(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME, Map.of()).get(id);
+                if (revision == null || revision.docId().equals(hit.docId()) == false || source.get(DELETED_AT_FIELD) != null) {
+                    continue;
+                }
+                String sessionId = (String) source.get(SESSION_ID.getPreferredName());
+                if (sessionIds.isEmpty() == false && sessionIds.contains(sessionId) == false) {
+                    continue;
+                }
+                results.add(
+                    new RecallAction.Result(
+                        id,
+                        sessionId,
+                        RecallAction.SESSION_MEMORY,
+                        (String) source.get(TIMESTAMP_FIELD),
+                        null,
+                        content,
+                        attributes(source)
+                    )
+                );
+            } else if (hit.index().startsWith(".ds-" + CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME)) {
+                String id = documentId(hit);
+                String sessionId = text(source, SESSION_ID.getPreferredName());
+                String role = text(source, SaveEventAction.EVENT_TYPE);
+                String eventAt = text(source, SaveEventAction.EVENT_AT);
+                if (id == null
+                    || sessionId == null
+                    || role == null
+                    || eventAt == null
+                    || SEARCHABLE_EVENT_TYPES.contains(role) == false
+                    || seen.add(sessionId + "\u0000" + id) == false) {
+                    continue;
+                }
+                results.add(new RecallAction.Result(id, sessionId, RecallAction.SESSION_EVENTS, eventAt, role, content, null));
+            } else {
+                AiIndex aiIndex = aiIndexOf(hit.index(), aiIndices);
+                if (aiIndex == null) {
+                    continue;
+                }
+                String id = documentId(hit);
+                if (aiIndex.dataStream()) {
+                    LatestRevision revision = id == null ? null : latest.getOrDefault(aiIndex.dest(), Map.of()).get(id);
+                    if (id != null && (revision == null || revision.docId().equals(hit.docId()) == false)) {
+                        continue;
+                    }
+                }
+                String date = text(source, "updated_at");
+                results.add(
+                    new RecallAction.Result(
+                        id == null ? hit.docId() : id,
+                        null,
+                        RecallAction.AI_INDEX_PREFIX + aiIndex.id(),
+                        date == null ? text(source, TIMESTAMP_FIELD) : date,
+                        null,
+                        content,
+                        attributes(source)
+                    )
+                );
             }
-            seenIds.add(hit.id());
-            @SuppressWarnings("unchecked")
-            Map<String, String> attributes = (Map<String, String>) revision.get(ATTRIBUTES.getPreferredName());
-            results.add(
-                new RecallAction.Result(
-                    hit.id(),
-                    sessionId,
-                    RecallAction.SESSION_MEMORY,
-                    (String) revision.get(TIMESTAMP_FIELD),
-                    (String) revision.get(CONTENT.getPreferredName()),
-                    attributes == null || attributes.isEmpty() ? null : attributes
-                )
-            );
         }
         return results;
     }
 
-    /**
-     * Keeps the user and assistant events that have every field recall returns, in rank order, and drops resent copies of an event of the
-     * same session.
-     */
-    static List<RecallAction.Result> toEventResults(List<Map<String, Object>> hits) {
-        List<RecallAction.Result> results = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (Map<String, Object> event : hits) {
-            if (results.size() == SIZE) {
-                break;
-            }
-            String role = text(event, SaveEventAction.EVENT_TYPE);
-            String id = text(event, SaveEventAction.EVENT_ID);
-            String sessionId = text(event, SESSION_ID.getPreferredName());
-            String content = text(event, CONTENT.getPreferredName());
-            String eventAt = text(event, SaveEventAction.EVENT_AT);
-            if (role == null
-                || SEARCHABLE_EVENT_TYPES.contains(role) == false
-                || id == null
-                || sessionId == null
-                || content == null
-                || eventAt == null
-                || text(event, SaveEventAction.EVENT_TURN_ID) == null
-                || text(event, USER_ID.getPreferredName()) == null
-                || seen.add(sessionId + "\u0000" + id) == false) {
-                continue;
-            }
-            results.add(new RecallAction.Result(id, sessionId, RecallAction.SESSION_EVENTS, eventAt, role, content, null));
-        }
-        return results;
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> attributes(Map<String, Object> source) {
+        return source.get(ATTRIBUTES.getPreferredName()) instanceof Map<?, ?> attributes && attributes.isEmpty() == false
+            ? (Map<String, Object>) attributes
+            : null;
     }
 
     private static String text(Map<String, Object> source, String field) {
@@ -313,8 +491,4 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     private long took(long startedAt) {
         return Math.max(0, threadPool.rawRelativeTimeInMillis() - startedAt);
     }
-
-    record RankedHit(String docId, String id) {}
-
-    record LatestRevision(String docId, Map<String, Object> revision) {}
 }

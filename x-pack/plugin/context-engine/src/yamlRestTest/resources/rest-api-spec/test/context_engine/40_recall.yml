@@ -14,12 +14,40 @@ setup:
             }
           }
 
+  # Scores a candidate by one over the length of its content, so the shortest content ranks first.
+  - do:
+      inference.put:
+        task_type: rerank
+        inference_id: context-engine-test-rerank
+        body: >
+          {
+            "service": "test_reranking_service",
+            "service_settings": {
+              "model_id": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+              "use_text_length": true
+            }
+          }
+
 ---
 teardown:
   - do:
       inference.delete:
         inference_id: context-engine-test-inference
         force: true
+        ignore: 404
+
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-rerank
+        force: true
+        ignore: 404
+
+  - do:
+      cluster.delete_component_template:
+        name: ai-index@custom
         ignore: 404
 
 ---
@@ -53,7 +81,7 @@ teardown:
           space: "default"
           user_id: "recall-user-1"
           query: "Why was checkout latency up?"
-          include: [ "session_memory", "ai_index:ops-memory" ]
+          include: [ "session_memory" ]
 
   - gte: { took: 0 }
   - length: { results: 1 }
@@ -266,14 +294,16 @@ teardown:
 
   - gte: { took: 0 }
   - length: { results: 2 }
+  # The shorter content ranks first with the test reranker.
+  - match: { results.0.id: "evt-001" }
   - match: { results.0.session_id: "session-1" }
   - match: { results.0.source: "session_events" }
-  - is_true: results.0.id
-  - is_true: results.0.date
-  - is_true: results.0.role
-  - is_true: results.0.content
+  - match: { results.0.date: "2026-11-16T09:58:00.000Z" }
+  - match: { results.0.role: "user" }
+  - match: { results.0.content: "When does the billing export job run?" }
   - is_false: results.0.attributes
-  - match: { results.1.source: "session_events" }
+  - match: { results.1.id: "evt-004" }
+  - match: { results.1.role: "assistant" }
 
   - do:
       context_engine.recall:
@@ -306,21 +336,102 @@ teardown:
   - length: { results: 0 }
 
 ---
-"Recall returns session memories before session events":
+"Recall reranks session memory, session events and AI indices together":
+  - requires:
+      test_runner_features: [ headers ]
+
+  - do:
+      cluster.put_component_template:
+        name: ai-index@custom
+        body:
+          template:
+            settings:
+              index.semantic_text.default_inference_id: context-engine-test-inference
+
+  - do:
+      indices.create:
+        index: ai-index-idx-recall-ops
+
+  - do:
+      indices.create_data_stream:
+        name: ai-index-ds-recall-notes
+
+  - do:
+      headers: { X-elastic-product-origin: kibana }
+      indices.create:
+        index: .contextengine-ai-indices
+        ignore: 400
+        body:
+          mappings:
+            properties:
+              id: { type: keyword }
+              space: { type: keyword }
+              dest:
+                properties:
+                  type: { type: keyword }
+                  value: { type: keyword }
+
+  - do:
+      headers: { X-elastic-product-origin: kibana }
+      bulk:
+        index: .contextengine-ai-indices
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "ops", space: "recall-space", dest: { type: "index", value: "ai-index-idx-recall-ops" } }
+          - { index: { } }
+          - { id: "notes", space: "recall-space", dest: { type: "data_stream", value: "ai-index-ds-recall-notes" } }
+          - { index: { } }
+          - { id: "pattern", space: "recall-space", dest: { type: "index", value: "ai-index-idx-recall-*" } }
+          - { index: { } }
+          - { id: "ops", space: "another-space", dest: { type: "index", value: "ai-index-idx-recall-ops" } }
+
+  - match: { errors: false }
+
+  - do:
+      bulk:
+        index: ai-index-idx-recall-ops
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "ki-1", content: "Deploy freeze runbook", updated_at: "2026-11-15T00:00:00.000Z", attributes: { team: "ops" } }
+          - { index: { } }
+          - { id: "ki-expired", content: "Deploy freeze 2025", expires_at: "2026-01-01T00:00:00.000Z" }
+          - { index: { } }
+          - { id: "ki-archived", content: "Deploy freeze draft", governance: { lifecycle: { status: "archived" } } }
+          - { index: { } }
+          - { id: "ki-other-user", content: "Deploy freeze notes", user_id: "someone-else" }
+
+  - match: { errors: false }
+
+  - do:
+      bulk:
+        index: ai-index-ds-recall-notes
+        refresh: true
+        body:
+          - { create: { } }
+          - { "@timestamp": "2026-11-15T00:00:00.000Z", id: "note-1", content: "The deploy freeze is one week long. It starts on Friday." }
+          - { create: { } }
+          - { "@timestamp": "2026-11-16T00:00:00.000Z", id: "note-1", content: "The deploy freeze is one week long. It starts on Thursday." }
+
+  - match: { errors: false }
+
   - do:
       context_engine.remember:
         refresh: true
         body:
-          space: "default"
+          space: "recall-space"
           user_id: "recall-user-7"
           session_id: "session-1"
           content: "The deploy freeze starts on Friday."
+
+  - set: { id: memory_id }
 
   - do:
       context_engine.save_event:
         refresh: true
         body:
-          space: "default"
+          space: "recall-space"
           user_id: "recall-user-7"
           session_id: "session-1"
           events:
@@ -328,35 +439,65 @@ teardown:
               type: "user"
               turn_id: "turn-1"
               event_at: "2026-11-16T09:58:00.000Z"
-              content: "When does the deploy freeze start?"
+              content: "Deploy freeze date?"
 
   - do:
       context_engine.recall:
         body:
-          space: "default"
+          space: "recall-space"
           user_id: "recall-user-7"
           query: "deploy freeze"
-          include: [ "session_events", "session_memory" ]
+          include: [ "session_events", "session_memory", "ai_index:ops", "ai_index:notes", "ai_index:pattern" ]
 
-  - length: { results: 2 }
-  - match: { results.0.source: "session_memory" }
-  - match: { results.1.source: "session_events" }
-  - match: { results.1.id: "evt-001" }
-  - match: { results.1.role: "user" }
-  - match: { results.1.date: "2026-11-16T09:58:00.000Z" }
-  - match: { results.1.content: "When does the deploy freeze start?" }
+  # Ordered by the test reranker, shortest content first, whatever the store.
+  - length: { results: 4 }
+  - match: { results.0.id: "evt-001" }
+  - match: { results.0.source: "session_events" }
+  - match: { results.0.role: "user" }
+  - match: { results.1.id: "ki-1" }
+  - match: { results.1.source: "ai_index:ops" }
+  - match: { results.1.date: "2026-11-15T00:00:00.000Z" }
+  - match: { results.1.content: "Deploy freeze runbook" }
+  - match: { results.1.attributes: { team: "ops" } }
+  - is_false: results.1.session_id
+  - match: { results.2.id: $memory_id }
+  - match: { results.2.source: "session_memory" }
+  - match: { results.2.session_id: "session-1" }
+  - match: { results.3.id: "note-1" }
+  - match: { results.3.source: "ai_index:notes" }
+  - match: { results.3.content: "The deploy freeze is one week long. It starts on Thursday." }
 
----
-"Recall returns nothing for AI index entries":
   - do:
       context_engine.recall:
         body:
-          space: "default"
-          user_id: "recall-user-8"
-          query: "billing export job"
-          include: [ "ai_index:*", "ai_index:ops-memory" ]
+          space: "recall-space"
+          user_id: "recall-user-7"
+          query: "deploy freeze"
+          include: [ "ai_index:*" ]
 
-  - gte: { took: 0 }
+  - length: { results: 2 }
+  - match: { results.0.source: "ai_index:ops" }
+  - match: { results.1.source: "ai_index:notes" }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "recall-space"
+          user_id: "recall-user-7"
+          query: "deploy freeze"
+          include: [ "ai_index:ops" ]
+
+  - length: { results: 1 }
+  - match: { results.0.id: "ki-1" }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "recall-space"
+          user_id: "recall-user-7"
+          query: "deploy freeze"
+          include: [ "ai_index:no-such-ai-index" ]
+
   - length: { results: 0 }
 
 ---

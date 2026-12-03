@@ -48,9 +48,10 @@ public class RecallActionResponseTests extends AbstractBWCWireSerializationTestC
     private static RecallAction.Result randomResult() {
         return new RecallAction.Result(
             randomAlphaOfLengthBetween(1, 10),
-            randomAlphaOfLengthBetween(1, 10),
-            RecallAction.SESSION_MEMORY,
-            "2026-11-16T10:02:11.000Z",
+            randomBoolean() ? randomAlphaOfLengthBetween(1, 10) : null,
+            randomFrom(RecallAction.SESSION_MEMORY, RecallAction.SESSION_EVENTS, "ai_index:ops-memory"),
+            randomBoolean() ? "2026-11-16T10:02:11.000Z" : null,
+            randomBoolean() ? "user" : null,
             randomAlphaOfLengthBetween(1, 50),
             randomBoolean() ? Map.of(randomAlphaOfLengthBetween(1, 10), randomAlphaOfLengthBetween(1, 10)) : null
         );
@@ -61,19 +62,22 @@ public class RecallActionResponseTests extends AbstractBWCWireSerializationTestC
             42,
             List.of(
                 new RecallAction.Result(
-                    "m-1",
-                    "s-1",
-                    "session_memory",
+                    "ki-1",
+                    null,
+                    "ai_index:ops-memory",
                     "2026-11-16T10:02:11.000Z",
-                    "content",
-                    Map.of("incident", "INC-4211")
+                    null,
+                    "runbook",
+                    Map.of("team", "ops")
                 ),
+                new RecallAction.Result("m-1", "s-1", "session_memory", "2026-11-16T10:02:11.000Z", null, "content", null),
                 new RecallAction.Result("e-1", "s-2", "session_events", "2026-11-16T10:03:00.000Z", "user", "other", null)
             )
         );
         assertThat(Strings.toString(response), equalTo("""
-            {"took":42,"results":[{"id":"m-1","session_id":"s-1","source":"session_memory","date":"2026-11-16T10:02:11.000Z",\
-            "content":"content","attributes":{"incident":"INC-4211"}},{"id":"e-1","session_id":"s-2","source":"session_events",\
-            "date":"2026-11-16T10:03:00.000Z","role":"user","content":"other"}]}"""));
+            {"took":42,"results":[{"id":"ki-1","source":"ai_index:ops-memory","date":"2026-11-16T10:02:11.000Z","content":"runbook",\
+            "attributes":{"team":"ops"}},{"id":"m-1","session_id":"s-1","source":"session_memory","date":"2026-11-16T10:02:11.000Z",\
+            "content":"content"},{"id":"e-1","session_id":"s-2","source":"session_events","date":"2026-11-16T10:03:00.000Z",\
+            "role":"user","content":"other"}]}"""));
     }
 }

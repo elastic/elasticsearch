@@ -41,8 +41,8 @@ import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.U
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.isBlank;
 
 /**
- * Searches session memory and session events for context relevant to a query. Session memories come first, and each store's results
- * are most relevant first.
+ * Searches session memory, session events and AI indices for context relevant to a query, reranks the candidates of all requested
+ * stores together, and returns them most relevant first.
  */
 public class RecallAction {
 
@@ -222,53 +222,56 @@ public class RecallAction {
     }
 
     /**
-     * One recalled session memory or session event. {@code source} names the store it came from. Only a session event has a role, and
-     * only a session memory has attributes.
+     * One recalled item. {@code source} names the store it came from. A session memory and a session event have a session, only a
+     * session event has a role, and a date can be missing only on an AI index document.
      */
     public record Result(
         String id,
-        String sessionId,
+        @Nullable String sessionId,
         String source,
-        String date,
+        @Nullable String date,
         @Nullable String role,
         String content,
-        @Nullable Map<String, String> attributes
+        @Nullable Map<String, Object> attributes
     ) implements Writeable, ToXContentObject {
-
-        public Result(String id, String sessionId, String source, String date, String content, @Nullable Map<String, String> attributes) {
-            this(id, sessionId, source, date, null, content, attributes);
-        }
 
         public Result(StreamInput in) throws IOException {
             this(
                 in.readString(),
-                in.readString(),
-                in.readString(),
-                in.readString(),
                 in.readOptionalString(),
                 in.readString(),
-                in.readOptional(i -> i.readMap(StreamInput::readString))
+                in.readOptionalString(),
+                in.readOptionalString(),
+                in.readString(),
+                in.readBoolean() ? in.readGenericMap() : null
             );
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeString(id);
-            out.writeString(sessionId);
+            out.writeOptionalString(sessionId);
             out.writeString(source);
-            out.writeString(date);
+            out.writeOptionalString(date);
             out.writeOptionalString(role);
             out.writeString(content);
-            out.writeOptional((o, map) -> o.writeMap(map, StreamOutput::writeString), attributes);
+            out.writeBoolean(attributes != null);
+            if (attributes != null) {
+                out.writeGenericMap(attributes);
+            }
         }
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
             builder.field(ID.getPreferredName(), id);
-            builder.field(SESSION_ID.getPreferredName(), sessionId);
+            if (sessionId != null) {
+                builder.field(SESSION_ID.getPreferredName(), sessionId);
+            }
             builder.field(SOURCE.getPreferredName(), source);
-            builder.field(DATE.getPreferredName(), date);
+            if (date != null) {
+                builder.field(DATE.getPreferredName(), date);
+            }
             if (role != null) {
                 builder.field(ROLE.getPreferredName(), role);
             }

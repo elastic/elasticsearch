@@ -32,7 +32,7 @@ dependencies {
 
 restResources {
   restApi {
-    include '_common', 'cluster', 'context_engine', 'indices', 'index', 'inference', 'search'
+    include '_common', 'bulk', 'cluster', 'context_engine', 'indices', 'index', 'inference', 'search'
   }
 }
 

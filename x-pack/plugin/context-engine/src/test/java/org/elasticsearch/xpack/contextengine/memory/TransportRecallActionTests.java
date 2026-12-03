@@ -8,10 +8,10 @@
 package org.elasticsearch.xpack.contextengine.memory;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.contextengine.memory.TransportRecallAction.AiIndex;
+import org.elasticsearch.xpack.contextengine.memory.TransportRecallAction.Hit;
 import org.elasticsearch.xpack.contextengine.memory.TransportRecallAction.LatestRevision;
-import org.elasticsearch.xpack.contextengine.memory.TransportRecallAction.RankedHit;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,143 +20,125 @@ import java.util.Set;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 
 public class TransportRecallActionTests extends ESTestCase {
 
-    public void testKeepsRankOrderAndMapsTheLatestRevision() {
-        List<RankedHit> ranked = List.of(new RankedHit("doc-b", "b"), new RankedHit("doc-a", "a"));
-        Map<String, LatestRevision> latest = Map.of(
-            "a",
-            new LatestRevision("doc-a", revision("a", "s-1", Map.of("incident", "INC-4211"))),
-            "b",
-            new LatestRevision("doc-b", revision("b", "s-2", Map.of()))
+    private static final String MEMORY_INDEX = ".ds-.context-engine-session-memory-2026.11.16-000001";
+    private static final String EVENTS_INDEX = ".ds-.context-engine-session-events-2026.11.16-000001";
+    private static final String MEMORY_STORE = ".context-engine-session-memory";
+    private static final List<AiIndex> AI_INDICES = List.of(
+        new AiIndex("ops", false, "ai-index-idx-ops"),
+        new AiIndex("notes", true, "ai-index-ds-notes")
+    );
+
+    public void testKeepsTheRerankedOrderAcrossStores() {
+        Map<String, Object> ki = new HashMap<>(Map.of("id", "ki-1", "content", "Runbook", "updated_at", "2026-11-15T00:00:00.000Z"));
+        ki.put("attributes", Map.of("team", "ops"));
+        List<Hit> hits = List.of(
+            new Hit("ai-index-idx-ops", "doc-ki", ki),
+            new Hit(EVENTS_INDEX, "doc-e", event("e1", "s-1", "user", "When does it run?")),
+            new Hit(MEMORY_INDEX, "doc-m", memory("m1", "s-1", Map.of("incident", "INC-4211")))
         );
-        List<RecallAction.Result> results = TransportRecallAction.toResults(ranked, latest, Set.of());
+        List<RecallAction.Result> results = TransportRecallAction.toResults(
+            hits,
+            AI_INDICES,
+            Map.of(MEMORY_STORE, Map.of("m1", new LatestRevision("doc-m", Map.of()))),
+            Set.of()
+        );
         assertThat(
             results,
             contains(
-                new RecallAction.Result("b", "s-2", "session_memory", "2026-11-16T10:00:00.000Z", "content of b", null),
+                new RecallAction.Result("ki-1", null, "ai_index:ops", "2026-11-15T00:00:00.000Z", null, "Runbook", Map.of("team", "ops")),
+                new RecallAction.Result("e1", "s-1", "session_events", "2026-11-16T09:58:00.000Z", "user", "When does it run?", null),
                 new RecallAction.Result(
-                    "a",
+                    "m1",
                     "s-1",
                     "session_memory",
                     "2026-11-16T10:00:00.000Z",
-                    "content of a",
+                    null,
+                    "content of m1",
                     Map.of("incident", "INC-4211")
                 )
             )
         );
+    }
+
+    public void testDropsAMemoryWhenTheHitIsNotItsLatestRevision() {
+        List<Hit> hits = List.of(new Hit(MEMORY_INDEX, "doc-old", memory("m1", "s-1", Map.of())));
+        Map<String, Map<String, LatestRevision>> latest = Map.of(MEMORY_STORE, Map.of("m1", new LatestRevision("doc-new", Map.of())));
+        assertThat(TransportRecallAction.toResults(hits, AI_INDICES, latest, Set.of()), empty());
+        assertThat(TransportRecallAction.toResults(hits, AI_INDICES, Map.of(), Set.of()), empty());
+    }
+
+    public void testDropsAMemoryThatMovedOutOfTheRequestedSessions() {
+        List<Hit> hits = List.of(
+            new Hit(MEMORY_INDEX, "doc-a", memory("a", "s-2", Map.of())),
+            new Hit(MEMORY_INDEX, "doc-b", memory("b", "s-1", Map.of()))
+        );
+        Map<String, Map<String, LatestRevision>> latest = Map.of(
+            MEMORY_STORE,
+            Map.of("a", new LatestRevision("doc-a", Map.of()), "b", new LatestRevision("doc-b", Map.of()))
+        );
+        List<RecallAction.Result> results = TransportRecallAction.toResults(hits, AI_INDICES, latest, Set.of("s-1"));
+        assertThat(results.stream().map(RecallAction.Result::id).toList(), contains("b"));
         assertThat(results.get(0).attributes(), nullValue());
     }
 
-    public void testDropsAMemoryWhenOnlyAnOlderRevisionMatched() {
-        List<RankedHit> ranked = List.of(new RankedHit("doc-old", "a"));
-        Map<String, LatestRevision> latest = Map.of("a", new LatestRevision("doc-new", revision("a", "s-1", Map.of())));
-        assertThat(TransportRecallAction.toResults(ranked, latest, Set.of()), empty());
-    }
-
-    public void testRanksAMemoryByItsLatestRevisionWhenBothMatched() {
-        List<RankedHit> ranked = List.of(new RankedHit("doc-old", "a"), new RankedHit("doc-b", "b"), new RankedHit("doc-new", "a"));
-        Map<String, LatestRevision> latest = Map.of(
-            "a",
-            new LatestRevision("doc-new", revision("a", "s-1", Map.of())),
-            "b",
-            new LatestRevision("doc-b", revision("b", "s-1", Map.of()))
+    public void testDropsResentAndUnsearchableEvents() {
+        List<Hit> hits = List.of(
+            new Hit(EVENTS_INDEX, "doc-1", event("e1", "s-1", "user", "When does it run?")),
+            new Hit(EVENTS_INDEX, "doc-2", event("e1", "s-1", "user", "When does it run?")),
+            new Hit(EVENTS_INDEX, "doc-3", event("e1", "s-2", "assistant", "At midnight.")),
+            new Hit(EVENTS_INDEX, "doc-4", event("e2", "s-1", "tool", "ignored")),
+            new Hit(EVENTS_INDEX, "doc-5", event("e3", "s-1", "user", " "))
         );
+        List<RecallAction.Result> results = TransportRecallAction.toResults(hits, AI_INDICES, Map.of(), Set.of());
         assertThat(
-            TransportRecallAction.toResults(ranked, latest, Set.of()).stream().map(RecallAction.Result::id).toList(),
-            contains("b", "a")
+            results.stream().map(result -> result.sessionId() + "/" + result.id() + "/" + result.role()).toList(),
+            contains("s-1/e1/user", "s-2/e1/assistant")
         );
     }
 
-    public void testDropsTombstonesMovedSessionsAndMissingRevisions() {
-        Map<String, Object> tombstone = revision("forgotten", "s-1", Map.of());
-        tombstone.remove("content");
-        tombstone.put("deleted_at", "2026-11-16T11:00:00.000Z");
-        List<RankedHit> ranked = List.of(
-            new RankedHit("doc-forgotten", "forgotten"),
-            new RankedHit("doc-moved", "moved"),
-            new RankedHit("doc-missing", "missing"),
-            new RankedHit("doc-kept", "kept")
-        );
-        Map<String, LatestRevision> latest = Map.of(
-            "forgotten",
-            new LatestRevision("doc-forgotten", tombstone),
-            "moved",
-            new LatestRevision("doc-moved", revision("moved", "s-2", Map.of())),
-            "kept",
-            new LatestRevision("doc-kept", revision("kept", "s-1", Map.of()))
-        );
-        assertThat(
-            TransportRecallAction.toResults(ranked, latest, Set.of("s-1")).stream().map(RecallAction.Result::id).toList(),
-            contains("kept")
-        );
-    }
-
-    public void testTrimsToSize() {
-        List<RankedHit> ranked = new ArrayList<>();
-        Map<String, LatestRevision> latest = new HashMap<>();
-        for (int i = 0; i < TransportRecallAction.SIZE + 10; i++) {
-            ranked.add(new RankedHit("doc-" + i, "m-" + i));
-            latest.put("m-" + i, new LatestRevision("doc-" + i, revision("m-" + i, "s-1", Map.of())));
-        }
-        List<RecallAction.Result> results = TransportRecallAction.toResults(ranked, latest, Set.of());
-        assertThat(results, hasSize(TransportRecallAction.SIZE));
-        assertThat(results.get(TransportRecallAction.SIZE - 1).id(), equalTo("m-" + (TransportRecallAction.SIZE - 1)));
-    }
-
-    public void testEventResultsKeepRankOrderAndDropResentAndUnsearchableEvents() {
-        List<RecallAction.Result> results = TransportRecallAction.toEventResults(
-            List.of(
-                event("e2", "s-1", "assistant", "It runs at midnight."),
-                event("e1", "s-1", "user", "When does it run?"),
-                event("e1", "s-1", "user", "When does it run?"),
-                event("e1", "s-2", "user", "Did it fail?"),
-                event("e3", "s-1", "tool", "ignored"),
-                event("e4", "s-1", "user", " ")
-            )
+    public void testKeepsOnlyTheLatestRevisionOfADataStreamAiIndexDocument() {
+        String backingIndex = ".ds-ai-index-ds-notes-2026.11.16-000001";
+        Map<String, Object> revision = new HashMap<>(Map.of("id", "ki-1", "content", "Note", "@timestamp", "2026-11-16T10:00:00.000Z"));
+        List<Hit> hits = List.of(new Hit(backingIndex, "doc-old", revision), new Hit(backingIndex, "doc-new", revision));
+        List<RecallAction.Result> results = TransportRecallAction.toResults(
+            hits,
+            AI_INDICES,
+            Map.of("ai-index-ds-notes", Map.of("ki-1", new LatestRevision("doc-new", Map.of()))),
+            Set.of()
         );
         assertThat(
             results,
-            contains(
-                new RecallAction.Result(
-                    "e2",
-                    "s-1",
-                    "session_events",
-                    "2026-11-16T09:58:00.000Z",
-                    "assistant",
-                    "It runs at midnight.",
-                    null
-                ),
-                new RecallAction.Result("e1", "s-1", "session_events", "2026-11-16T09:58:00.000Z", "user", "When does it run?", null),
-                new RecallAction.Result("e1", "s-2", "session_events", "2026-11-16T09:58:00.000Z", "user", "Did it fail?", null)
-            )
+            contains(new RecallAction.Result("ki-1", null, "ai_index:notes", "2026-11-16T10:00:00.000Z", null, "Note", null))
         );
     }
 
-    public void testEventResultsAreTrimmedToSize() {
-        List<Map<String, Object>> hits = new ArrayList<>();
-        for (int i = 0; i < TransportRecallAction.SIZE + 10; i++) {
-            hits.add(event("e" + i, "s-1", "user", "content"));
-        }
-        assertThat(TransportRecallAction.toEventResults(hits), hasSize(TransportRecallAction.SIZE));
+    public void testAiIndexDocumentFallsBackToTheDocumentIdAndSkipsUnknownIndices() {
+        List<Hit> hits = List.of(
+            new Hit("ai-index-idx-ops", "doc-1", new HashMap<>(Map.of("content", "No id field"))),
+            new Hit("some-other-index", "doc-2", new HashMap<>(Map.of("id", "x", "content", "Not an AI index")))
+        );
+        List<RecallAction.Result> results = TransportRecallAction.toResults(hits, AI_INDICES, Map.of(), Set.of());
+        assertThat(results, contains(new RecallAction.Result("doc-1", null, "ai_index:ops", null, null, "No id field", null)));
     }
 
-    private static Map<String, Object> event(String id, String sessionId, String type, String content) {
-        Map<String, Object> event = new HashMap<>();
-        event.put("id", id);
-        event.put("session_id", sessionId);
-        event.put("turn_id", "turn-1");
-        event.put("user_id", "u_1");
-        event.put("type", type);
-        event.put("content", content);
-        event.put("event_at", "2026-11-16T09:58:00.000Z");
-        return event;
+    public void testResolvesAnAiIndexFromItsIndexOrBackingIndex() {
+        assertThat(TransportRecallAction.aiIndexOf("ai-index-idx-ops", AI_INDICES).id(), equalTo("ops"));
+        assertThat(TransportRecallAction.aiIndexOf(".ds-ai-index-ds-notes-2026.11.16-000002", AI_INDICES).id(), equalTo("notes"));
+        assertThat(TransportRecallAction.aiIndexOf(".ds-ai-index-idx-ops-2026.11.16-000002", AI_INDICES), nullValue());
+        assertThat(TransportRecallAction.revisionedStore(MEMORY_INDEX, AI_INDICES), equalTo(MEMORY_STORE));
+        assertThat(TransportRecallAction.revisionedStore("ai-index-idx-ops", AI_INDICES), nullValue());
+        assertThat(
+            TransportRecallAction.revisionedStore(".ds-ai-index-ds-notes-2026.11.16-000002", AI_INDICES),
+            equalTo("ai-index-ds-notes")
+        );
+        assertThat(TransportRecallAction.revisionedStore(EVENTS_INDEX, AI_INDICES), nullValue());
     }
 
-    private static Map<String, Object> revision(String id, String sessionId, Map<String, String> attributes) {
+    private static Map<String, Object> memory(String id, String sessionId, Map<String, String> attributes) {
         Map<String, Object> revision = new HashMap<>();
         revision.put("@timestamp", "2026-11-16T10:00:00.000Z");
         revision.put("id", id);
@@ -164,5 +146,15 @@ public class TransportRecallActionTests extends ESTestCase {
         revision.put("content", "content of " + id);
         revision.put("attributes", attributes);
         return revision;
+    }
+
+    private static Map<String, Object> event(String id, String sessionId, String type, String content) {
+        Map<String, Object> event = new HashMap<>();
+        event.put("id", id);
+        event.put("session_id", sessionId);
+        event.put("type", type);
+        event.put("content", content);
+        event.put("event_at", "2026-11-16T09:58:00.000Z");
+        return event;
     }
 }

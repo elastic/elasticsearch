@@ -2,7 +2,7 @@
   "context_engine.recall": {
     "documentation": {
       "url": null,
-      "description": "Searches Context Engine session memory and session events. Designed for indirect use by Kibana, direct use is not supported."
+      "description": "Searches Context Engine session memory, session events and AI indices, and reranks the results. Designed for indirect use by Kibana, direct use is not supported."
     },
     "stability": "experimental",
     "visibility": "private",

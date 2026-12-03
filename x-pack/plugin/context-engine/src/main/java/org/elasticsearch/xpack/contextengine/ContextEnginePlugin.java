@@ -94,6 +94,14 @@ public class ContextEnginePlugin extends Plugin implements ActionPlugin, SystemI
         Setting.Property.NodeScope
     );
 
+    /**
+     * Overrides the inference endpoint that reranks recall candidates. When unset, the default of the reranking retriever applies.
+     */
+    public static final Setting<String> RECALL_RERANK_INFERENCE_ID = Setting.simpleString(
+        "xpack.context_engine.recall.rerank_inference_id",
+        Setting.Property.NodeScope
+    );
+
     private static final String SEMANTIC_TEXT_DEFAULT_INFERENCE_ID_SETTING = "index.semantic_text.default_inference_id";
 
     /** Substitution key for the stack version in each Context Engine data stream template. */
@@ -151,7 +159,7 @@ public class ContextEnginePlugin extends Plugin implements ActionPlugin, SystemI
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(AiIndexTemplateRegistry.AI_INDEX_REGISTRY_ENABLED, MEMORY_INFERENCE_ID);
+        return List.of(AiIndexTemplateRegistry.AI_INDEX_REGISTRY_ENABLED, MEMORY_INFERENCE_ID, RECALL_RERANK_INFERENCE_ID);
     }
 
     @Override

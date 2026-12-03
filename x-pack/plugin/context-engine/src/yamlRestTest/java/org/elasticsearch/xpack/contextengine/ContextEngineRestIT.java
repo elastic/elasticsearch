@@ -31,6 +31,7 @@ public class ContextEngineRestIT extends ESClientYamlSuiteTestCase {
         .module("rank-rrf")
         .plugin("inference-service-test")
         .setting("xpack.context_engine.memory.inference_id", "context-engine-test-inference")
+        .setting("xpack.context_engine.recall.rerank_inference_id", "context-engine-test-rerank")
         .setting("xpack.security.enabled", "true")
         .setting("xpack.license.self_generated.type", "trial")
         .user(USER, PASSWORD)

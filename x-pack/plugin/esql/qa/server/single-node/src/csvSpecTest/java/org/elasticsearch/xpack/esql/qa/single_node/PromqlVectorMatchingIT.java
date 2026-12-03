@@ -102,6 +102,29 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         );
     }
 
+    /**
+     * A filter comparison with {@code group_left} or {@code group_right} between aggregates keeps the many side's series
+     * that pass, with the left operand's value. The rows are Prometheus' own.
+     */
+    public void testComparisonWithGroupModifierBetweenAggregates() throws IOException {
+        String range = "PROMQL index=k8s step=10m start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" result=(";
+        String qaAtTenPast = ") | WHERE cluster == \"qa\" AND step == \"2024-05-10T00:10:00.000Z\" | KEEP result, cluster, pod | SORT pod";
+        assertRows(
+            range
+                + "max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) < on (cluster) group_left () "
+                + "max by (cluster) (last_over_time(network.eth0.rx[5m]))"
+                + qaAtTenPast,
+            List.of(List.of(506.0, "qa", "one"), List.of(500.0, "qa", "three"))
+        );
+        assertRows(
+            range
+                + "max by (cluster) (last_over_time(network.eth0.rx[5m])) > on (cluster) group_right () "
+                + "max by (cluster, pod) (last_over_time(network.eth0.tx[5m]))"
+                + qaAtTenPast,
+            List.of(List.of(818.0, "qa", "one"), List.of(818.0, "qa", "three"))
+        );
+    }
+
     public void testGroupModifierHappyPaths() throws IOException {
         assertRows(
             "PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx) / on (cluster) group_left (pod) "
@@ -164,6 +187,22 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         );
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) sum by (cluster) (network.eth0.rx))",
+            "input must not have duplicates"
+        );
+    }
+
+    /**
+     * {@code group_left} copies the one side's labels over the many side's: two many side series left with one label set
+     * fail the query before it compares, as in Prometheus, between aggregates too.
+     */
+    public void testGroupLeftLabelCollisionBetweenAggregatesFails() throws IOException {
+        assumeTrue(
+            "PromQL label container functions are required",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left (pod) "
+                + "sum by (cluster, pod) (network.eth0.rx{pod=\"one\"}) * 100)",
             "input must not have duplicates"
         );
     }

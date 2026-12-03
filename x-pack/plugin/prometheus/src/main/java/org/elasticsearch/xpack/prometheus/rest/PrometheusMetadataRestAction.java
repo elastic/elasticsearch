@@ -73,7 +73,9 @@ public class PrometheusMetadataRestAction extends BaseRestHandler {
         return channel -> client.execute(
             PrometheusQueryTransportAction.TYPE,
             queryRequest,
-            PrometheusQueryResponse.esqlResponseListener(PrometheusMetadataResponseListener.create(channel, limit, limitPerMetric))
+            PrometheusQueryResponse.esqlResponseListener(
+                PrometheusMetadataResponseListener.create(channel, limit, limitPerMetric, client.threadPool().getThreadContext())
+            )
         );
     }
 }

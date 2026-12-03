@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.execution.assembler.Executable;
 import org.elasticsearch.xpack.eql.execution.assembler.SampleCriterion;
 import org.elasticsearch.xpack.eql.execution.assembler.SampleQueryRequest;
+import org.elasticsearch.xpack.eql.execution.search.FetchedHits;
 import org.elasticsearch.xpack.eql.execution.search.HitReference;
 import org.elasticsearch.xpack.eql.execution.search.Limit;
 import org.elasticsearch.xpack.eql.execution.search.QueryClient;
@@ -156,7 +157,7 @@ public class SampleIterator implements Executable {
 
     private void queryForCompositeAggPage(ActionListener<Payload> listener, final SampleQueryRequest request) {
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
-            addShardFailures(shardFailures, r);
+            addShardFailures(shardFailures, client.searchFailures(r));
             // either the fields values or the fields themselves are missing
             // or the filter applied on the eql query matches no documents
             if (r.hasAggregations() == false) {
@@ -227,7 +228,7 @@ public class SampleIterator implements Executable {
         int initialSize = samples.size();
         client.multiQuery(searches, listener.delegateFailureAndWrap((delegate, r) -> {
             for (MultiSearchResponse.Item item : r) {
-                addShardFailures(shardFailures, item.getResponse());
+                addShardFailures(shardFailures, client.searchFailures(item.getResponse()));
             }
             List<List<SearchHit>> sample = new ArrayList<>(maxCriteria);
             MultiSearchResponse.Item[] response = r.getResponses();
@@ -298,13 +299,14 @@ public class SampleIterator implements Executable {
         }
 
         // get results through search (to keep using PIT)
-        client.fetchHits(
-            hits(samples),
-            ActionListeners.map(
-                listener,
-                listOfHits -> new SamplePayload(samples, listOfHits, false, timeTook(), List.copyOf(shardFailures.values()))
-            )
-        );
+        client.fetchHits(hits(samples), ActionListeners.map(listener, listOfHits -> samplesFromFetch(samples, listOfHits)));
+    }
+
+    Payload samplesFromFetch(List<Sample> samples, List<List<SearchHit>> listOfHits) {
+        List<Sample> kept = new ArrayList<>();
+        List<List<SearchHit>> keptHits = new ArrayList<>();
+        List<ShardSearchFailure> drops = FetchedHits.dropIncomplete(samples, Sample::hits, listOfHits, kept, keptHits);
+        return new SamplePayload(kept, keptHits, false, timeTook(), FetchedHits.reportDrops(shardFailures.values(), drops));
     }
 
     Iterable<List<HitReference>> hits(List<Sample> samples) {
@@ -346,7 +348,7 @@ public class SampleIterator implements Executable {
      */
     static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey) {
         if (hits.size() < hitsCount) {
-            return null;
+            return List.of();
         }
         List<List<SearchHit>> result = new ArrayList<>(maxSamplesPerKey);
         match(0, hits, result, new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey);

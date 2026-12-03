@@ -74,7 +74,7 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
     public void testRawQueryShouldNotBeBucketed() throws Exception {
         setUpCluster();
 
-        assertThat(timeBucketMillis("FROM " + INDEX + " | KEEP @timestamp"), equalTo(0L));
+        assertThat(timeBucketMillis("FROM " + INDEX + " | EVAL c = 1 | KEEP @timestamp, c"), equalTo(0L));
     }
 
     public void testHourBucketShouldBeOneHour() throws Exception {
@@ -93,6 +93,27 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
             timeBucketMillis("FROM " + INDEX + " | STATS c = COUNT(*) BY @timestamp = BUCKET(@timestamp, 24 hours)"),
             equalTo(TimeValue.timeValueDays(1).millis())
         );
+    }
+
+    /** A bare {@code EVAL ... DATE_TRUNC} without {@code STATS} still rewrites the time column, so the rows are bucketed. */
+    public void testDateTruncEvalWithoutStatsShouldBeBucketed() throws Exception {
+        setUpCluster();
+
+        assertThat(
+            timeBucketMillis("FROM " + INDEX + " | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, c"),
+            equalTo(TimeValue.timeValueMinutes(15).millis())
+        );
+    }
+
+    public void testBucketThatDoesNotDivideTheBucketSpanShouldBeRejected() throws Exception {
+        setUpCluster();
+
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> timeBucketMillis("FROM " + INDEX + " | STATS c = COUNT(*) BY @timestamp = BUCKET(@timestamp, 48 hours)")
+        );
+
+        assertThat(e.getMessage(), containsString("must be a divisor of the job bucket_span [1d]"));
     }
 
     public void testCalendarMonthBucketShouldBeRejected() throws Exception {
@@ -130,15 +151,16 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
 
     private long timeBucketMillis(String esqlQuery) {
         Job.Builder jobBuilder = new Job.Builder("esql-describe-interval-job");
-        jobBuilder.setAnalysisConfig(
-            new AnalysisConfig.Builder(Collections.singletonList(new Detector.Builder("count", null).build())).setBucketSpan(
-                TimeValue.timeValueHours(1)
-            )
+        // A bucketed time column means aggregated rows, so the job must set a summary count field.
+        AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(
+            Collections.singletonList(new Detector.Builder("count", null).build())
         );
+        analysisConfig.setBucketSpan(TimeValue.timeValueDays(1));
+        analysisConfig.setSummaryCountFieldName("c");
+        jobBuilder.setAnalysisConfig(analysisConfig);
         jobBuilder.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
         Job job = jobBuilder.build(new Date());
         DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-describe-interval-datafeed", job.getId()).setEsqlQuery(esqlQuery)
-            .setGroupingInterval(TimeValue.timeValueHours(1))
             .setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
             .build();
 
@@ -148,6 +170,7 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
             datafeed,
             job,
             new DatafeedTimingStatsReporter(new DatafeedTimingStats(job.getId()), (stats, refreshPolicy, listener) -> {}),
+            null,
             factory
         );
         return factory.actionGet().timeBucketMillis();

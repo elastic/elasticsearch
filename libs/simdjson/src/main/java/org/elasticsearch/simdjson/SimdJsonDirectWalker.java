@@ -9,6 +9,7 @@
 
 package org.elasticsearch.simdjson;
 
+import org.elasticsearch.simdjson.JsonParsingException.Reason;
 import org.elasticsearch.simdjson.internal.fieldnames.FieldNameHash;
 import org.elasticsearch.simdjson.internal.fieldnames.FieldNameLookup;
 import org.elasticsearch.simdjson.internal.fieldnames.FieldNamePredictor;
@@ -22,6 +23,7 @@ import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
+import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.contains;
 import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.isStructuralOrWhitespace;
 
 /**
@@ -139,7 +141,10 @@ public final class SimdJsonDirectWalker {
 
         int idx = bitIndexes.getAndAdvance();
         if (buffer[idx] != '{') {
-            throw new JsonParsingException("Expected document to start with '{' but got '" + (char) buffer[idx] + "'");
+            if (startsWithByteOrderMark(buffer, idx)) {
+                throw new JsonParsingException(Reason.BYTE_ORDER_MARK, "Document starts with a byte order mark");
+            }
+            throwUnexpectedByte(buffer[idx], "Expected document to start with '{' but got '" + (char) buffer[idx] + "'");
         }
 
         if (buffer[bitIndexes.peek()] == '}') {
@@ -155,9 +160,16 @@ public final class SimdJsonDirectWalker {
         freezeAfterFirstDoc();
     }
 
+    private static boolean startsWithByteOrderMark(byte[] buffer, int idx) {
+        return idx + 2 < buffer.length && buffer[idx] == (byte) 0xEF && buffer[idx + 1] == (byte) 0xBB && buffer[idx + 2] == (byte) 0xBF;
+    }
+
     private static void checkNoTrailingContent(byte[] buffer, BitIndexes bitIndexes) {
         if (bitIndexes.isEnd() == false) {
-            throw new JsonParsingException("Unexpected content after end of document: '" + (char) buffer[bitIndexes.peek()] + "'");
+            throwUnexpectedByte(
+                buffer[bitIndexes.peek()],
+                "Unexpected content after end of document: '" + (char) buffer[bitIndexes.peek()] + "'"
+            );
         }
     }
 
@@ -182,8 +194,13 @@ public final class SimdJsonDirectWalker {
     /** Called for non-empty objects and arrays only: empty ones do not count towards {@link #maxDepth}. */
     private void enterContainer() {
         if (++currentDepth > maxDepth) {
-            throw new JsonParsingException("Document exceeds maximum nesting depth of " + maxDepth);
+            throw new JsonParsingException(Reason.MAX_DEPTH_EXCEEDED, "Document exceeds maximum nesting depth of " + maxDepth);
         }
+    }
+
+    /** Rejects the unexpected byte {@code b}, which starts a comment if it is a {@code '/'}. */
+    private static void throwUnexpectedByte(byte b, String message) {
+        throw new JsonParsingException(b == '/' ? Reason.COMMENT : Reason.MALFORMED, message);
     }
 
     private void walkObject(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
@@ -194,14 +211,14 @@ public final class SimdJsonDirectWalker {
                 // already handled the empty object "{}", so the token must be a field name.
                 int keyIdx = bi.getAndAdvance();
                 if (buffer[keyIdx] != '"') {
-                    throw new JsonParsingException("Expected field name but got '" + (char) buffer[keyIdx] + "'");
+                    throwUnexpectedByte(buffer[keyIdx], "Expected field name but got '" + (char) buffer[keyIdx] + "'");
                 }
 
                 String fieldName = resolveFieldName(buffer, keyIdx);
 
                 int colonIdx = bi.getAndAdvance();
                 if (buffer[colonIdx] != ':') {
-                    throw new JsonParsingException("Missing colon after key in object");
+                    throwUnexpectedByte(buffer[colonIdx], "Missing colon after key in object");
                 }
 
                 int valIdx = bi.getAndAdvance();
@@ -239,7 +256,7 @@ public final class SimdJsonDirectWalker {
                     case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
                         handleNumber(buffer, valIdx, fieldName, handler);
                     }
-                    default -> throw new JsonParsingException("Unexpected value byte: " + (char) valByte);
+                    default -> throwUnexpectedByte(valByte, "Unexpected value byte: " + (char) valByte);
                 }
 
                 int sep = bi.getAndAdvance();
@@ -247,7 +264,7 @@ public final class SimdJsonDirectWalker {
                     return;
                 }
                 if (buffer[sep] != ',') {
-                    throw new JsonParsingException("Expected ',' or '}' but got '" + (char) buffer[sep] + "'");
+                    throwUnexpectedByte(buffer[sep], "Expected ',' or '}' but got '" + (char) buffer[sep] + "'");
                 }
             }
         } finally {
@@ -299,13 +316,13 @@ public final class SimdJsonDirectWalker {
                     case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
                         handleArrayNumber(buffer, idx, handler);
                     }
-                    default -> throw new JsonParsingException("Unexpected byte in array: " + (char) b);
+                    default -> throwUnexpectedByte(b, "Unexpected byte in array: " + (char) b);
                 }
 
                 int sep = bi.getAndAdvance();
                 if (buffer[sep] == ']') return;
                 if (buffer[sep] != ',') {
-                    throw new JsonParsingException("Expected ',' or ']' in array but got '" + (char) buffer[sep] + "'");
+                    throwUnexpectedByte(buffer[sep], "Expected ',' or ']' in array but got '" + (char) buffer[sep] + "'");
                 }
             }
         } finally {
@@ -324,12 +341,12 @@ public final class SimdJsonDirectWalker {
                 // As in walkObject: the empty object was handled by the caller, so '}' here is a trailing comma.
                 int keyIdx = bi.getAndAdvance();
                 if (buffer[keyIdx] != '"') {
-                    throw new JsonParsingException("Expected field name in nested object");
+                    throwUnexpectedByte(buffer[keyIdx], "Expected field name in nested object");
                 }
 
                 int keyStart = keyIdx + 1;
                 int keyLen = scalarStringLength(buffer, keyStart);
-                boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
+                boolean keyEscaped = contains(buffer, keyStart, keyLen, (byte) '\\');
                 String fieldName;
                 if (keyEscaped) {
                     int parsed = stringParser.parseFieldName(buffer, keyIdx, ensureStringBuf(keyLen));
@@ -340,7 +357,7 @@ public final class SimdJsonDirectWalker {
 
                 int colonIdx = bi.getAndAdvance();
                 if (buffer[colonIdx] != ':') {
-                    throw new JsonParsingException("Missing colon in nested object");
+                    throwUnexpectedByte(buffer[colonIdx], "Missing colon in nested object");
                 }
 
                 int valIdx = bi.getAndAdvance();
@@ -378,13 +395,13 @@ public final class SimdJsonDirectWalker {
                     case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
                         handleNumber(buffer, valIdx, fieldName, handler);
                     }
-                    default -> throw new JsonParsingException("Unexpected byte in nested value: " + (char) valByte);
+                    default -> throwUnexpectedByte(valByte, "Unexpected byte in nested value: " + (char) valByte);
                 }
 
                 int sep = bi.getAndAdvance();
                 if (buffer[sep] == '}') return;
                 if (buffer[sep] != ',') {
-                    throw new JsonParsingException("Expected ',' or '}' in nested object");
+                    throwUnexpectedByte(buffer[sep], "Expected ',' or '}' in nested object");
                 }
             }
         } finally {
@@ -536,13 +553,20 @@ public final class SimdJsonDirectWalker {
      */
     private void checkTerminator(byte[] buffer, int idx, byte terminator) {
         if (isStructuralOrWhitespace(terminator) == false) {
-            throwInvalidNumber(buffer, idx, "Unexpected character after number");
+            throwInvalidNumber(buffer, idx, terminator == '/' ? Reason.COMMENT : Reason.MALFORMED, "Unexpected character after number");
         }
     }
 
     private void throwInvalidNumber(byte[] buffer, int idx, String reason) {
+        throwInvalidNumber(buffer, idx, Reason.MALFORMED, reason);
+    }
+
+    private void throwInvalidNumber(byte[] buffer, int idx, Reason reason, String message) {
         LineAndColumn loc = computeLineAndColumn(buffer, idx);
-        throw new JsonParsingException("[" + loc.line() + ":" + loc.column() + "] Invalid numeric value at " + idx + ": " + reason);
+        throw new JsonParsingException(
+            reason,
+            "[" + loc.line() + ":" + loc.column() + "] Invalid numeric value at " + idx + ": " + message
+        );
     }
 
     private record LineAndColumn(int line, int column) {}
@@ -1091,13 +1115,6 @@ public final class SimdJsonDirectWalker {
         return i - start;
     }
 
-    private static boolean containsBackslash(byte[] buffer, int off, int len) {
-        for (int i = off; i < off + len; i++) {
-            if (buffer[i] == '\\') return true;
-        }
-        return false;
-    }
-
     /**
      * A scratch buffer for unescaping values whose consumer copies the bytes out before the next call.
      */
@@ -1113,33 +1130,29 @@ public final class SimdJsonDirectWalker {
     // ------------------------------------------------------------------
 
     private static void validateTrue(byte[] buffer, int idx) {
-        if (buffer[idx] != 't'
-            || buffer[idx + 1] != 'r'
-            || buffer[idx + 2] != 'u'
-            || buffer[idx + 3] != 'e'
-            || !isStructuralOrWhitespace(buffer[idx + 4])) {
+        if (buffer[idx] != 't' || buffer[idx + 1] != 'r' || buffer[idx + 2] != 'u' || buffer[idx + 3] != 'e') {
             throw new JsonParsingException("Invalid value at " + idx + ". Expected 'true'.");
         }
+        checkAtomTerminator(buffer[idx + 4], idx, "true");
     }
 
     private static void validateFalse(byte[] buffer, int idx) {
-        if (buffer[idx] != 'f'
-            || buffer[idx + 1] != 'a'
-            || buffer[idx + 2] != 'l'
-            || buffer[idx + 3] != 's'
-            || buffer[idx + 4] != 'e'
-            || !isStructuralOrWhitespace(buffer[idx + 5])) {
+        if (buffer[idx] != 'f' || buffer[idx + 1] != 'a' || buffer[idx + 2] != 'l' || buffer[idx + 3] != 's' || buffer[idx + 4] != 'e') {
             throw new JsonParsingException("Invalid value at " + idx + ". Expected 'false'.");
         }
+        checkAtomTerminator(buffer[idx + 5], idx, "false");
     }
 
     private static void validateNull(byte[] buffer, int idx) {
-        if (buffer[idx] != 'n'
-            || buffer[idx + 1] != 'u'
-            || buffer[idx + 2] != 'l'
-            || buffer[idx + 3] != 'l'
-            || !isStructuralOrWhitespace(buffer[idx + 4])) {
+        if (buffer[idx] != 'n' || buffer[idx + 1] != 'u' || buffer[idx + 2] != 'l' || buffer[idx + 3] != 'l') {
             throw new JsonParsingException("Invalid value at " + idx + ". Expected 'null'.");
+        }
+        checkAtomTerminator(buffer[idx + 4], idx, "null");
+    }
+
+    private static void checkAtomTerminator(byte terminator, int idx, String atom) {
+        if (isStructuralOrWhitespace(terminator) == false) {
+            throwUnexpectedByte(terminator, "Invalid value at " + idx + ". Expected '" + atom + "'.");
         }
     }
 }

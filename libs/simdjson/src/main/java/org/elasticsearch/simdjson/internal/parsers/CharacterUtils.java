@@ -303,6 +303,15 @@ public final class CharacterUtils {
         return STRUCTURAL_OR_WHITESPACE[b];
     }
 
+    public static boolean contains(byte[] buffer, int off, int len, byte b) {
+        for (int i = off; i < off + len; i++) {
+            if (buffer[i] == b) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static final byte[] ESCAPE_MAP = new byte[] {
         0x00,
         0x00,

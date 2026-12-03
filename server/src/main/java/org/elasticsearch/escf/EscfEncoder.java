@@ -60,7 +60,8 @@ import java.util.Set;
  * <ol>
  *   <li>JSON, no larger than {@link JsonDocumentParser#maxDocumentBytes()}, and
  *       {@link #isSimdEnabled()}: this thread's {@link JsonDocumentParser} (native SIMD stage 1 +
- *       fused stage 2/walk). Falls back to Jackson on any failure during the walk. String values the walk
+ *       fused stage 2/walk). Falls back to Jackson when the walk fails on something Jackson may accept, such as
+ *       a comment, and throws on anything else. String values the walk
  *       stages without reading are checked when {@link #commitScratchTo} copies them, which throws if one
  *       is malformed.</li>
  *   <li>Otherwise: Jackson stream parser.</li>
@@ -248,8 +249,10 @@ public final class EscfEncoder implements SourceBatchEncoder {
 
     /**
      * Attempts to parse a single document using the direct walker (SIMD stage 1 + fused walk).
-     * Returns true if successful, false if the document is ineligible or parsing failed
-     * (in which case the caller falls back to Jackson).
+     * Returns true if successful, false if the document is ineligible or the walk failed on something the
+     * JSON parser may accept (in which case the caller falls back to Jackson).
+     *
+     * @throws JsonParsingException if the walk failed on something the JSON parser rejects too
      */
     private boolean tryDirectWalkSingle(BytesReference source, XContentType xContentType, LeafSink sink) {
         if (docParser == null || xContentType.canonical() != XContentType.JSON || source.length() > docParser.maxDocumentBytes()) {
@@ -292,6 +295,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
             // It may also have reported leaves to the sink, which the Jackson pass reports again.
             sink.reset();
             arrayAccumulators.clear();
+            if (jacksonMayAccept(e.reason()) == false) {
+                throw e;
+            }
             logger.debug(() -> "Direct walk failed, falling back to Jackson: " + e.getMessage());
             return false;
         } catch (RuntimeException e) {
@@ -300,6 +306,17 @@ public final class EscfEncoder implements SourceBatchEncoder {
             logger.warn("Unexpected direct walk failure, falling back to Jackson", e);
             return false;
         }
+    }
+
+    /**
+     * Whether the JSON parser may accept a document the direct walk rejects for {@code reason}: it allows comments and skips a
+     * byte order mark, its nesting limit is higher, and a handler declines a value for the JSON parser to parse it instead.
+     */
+    private static boolean jacksonMayAccept(JsonParsingException.Reason reason) {
+        return switch (reason) {
+            case COMMENT, BYTE_ORDER_MARK, MAX_DEPTH_EXCEEDED, HANDLER_DECLINED -> true;
+            case MALFORMED -> false;
+        };
     }
 
     /**

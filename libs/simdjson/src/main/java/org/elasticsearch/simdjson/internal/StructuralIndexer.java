@@ -12,7 +12,9 @@ package org.elasticsearch.simdjson.internal;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.simdjson.JsonParsingException;
+import org.elasticsearch.simdjson.JsonParsingException.Reason;
 import org.elasticsearch.simdjson.internal.parsers.BitIndexes;
+import org.elasticsearch.simdjson.internal.parsers.CharacterUtils;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
@@ -91,7 +93,9 @@ public final class StructuralIndexer implements AutoCloseable {
             MemorySegment.ofArray(outCount)
         );
         if (err != 0) {
-            throw new JsonParsingException("Native simdjson stage 1 failed: " + readErrorMessage(err));
+            // A '"' inside a comment can unbalance the strings stage 1 tracks, so any '/' may be a comment behind the failure.
+            Reason reason = CharacterUtils.contains(buffer, offset, len, (byte) '/') ? Reason.COMMENT : Reason.MALFORMED;
+            throw new JsonParsingException(reason, "Native simdjson stage 1 failed: " + readErrorMessage(err));
         }
         int count = outCount[0];
         bitIndexes.setWriteIdx(count);

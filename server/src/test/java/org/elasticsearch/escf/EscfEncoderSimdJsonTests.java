@@ -340,12 +340,8 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
         }
     }
 
-    /**
-     * Top-level array: the direct walker requires a root object, so SIMD falls back to Jackson.
-     * {@link EscfEncoder} also requires an object root on the Jackson path — both encoders reject
-     * the document the same way.
-     */
-    public void testTopLevelArrayFallsBackToJackson() throws IOException {
+    /** The direct walker and the Jackson path both require a root object. */
+    public void testTopLevelArrayIsRejected() throws IOException {
         BytesReference source = new BytesArray("[1,2]");
         Recycler<BytesRef> recycler = newRecycler();
 
@@ -359,6 +355,32 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
                 jacksonEncoder.addDocument(source, XContentType.JSON, 0);
             }
         });
+    }
+
+    public void testCommentsAreRetriedWithJackson() throws IOException {
+        assertSameOutputAllSourceShapes("""
+            {"a":1 /* c */, "b":[1, /* c */ 2], "o":{"k":"v"} // c
+            }""");
+    }
+
+    public void testCommentWithAQuoteIsRetriedWithJackson() throws IOException {
+        assertSameOutputAllSourceShapes("""
+            {"a":1 /* "quoted */}""");
+    }
+
+    public void testByteOrderMarkIsRetriedWithJackson() throws IOException {
+        assertSameOutputAllSourceShapes("\uFEFF{\"a\":1}");
+    }
+
+    public void testMalformedDocumentIsNotRetriedWithJackson() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            JsonParsingException e = expectThrows(
+                JsonParsingException.class,
+                () -> encoder.parseToScratch(new BytesArray("{\"a\":tru}"), XContentType.JSON, LeafSink.NO_OP)
+            );
+            assertEquals(JsonParsingException.Reason.MALFORMED, e.reason());
+        }
     }
 
     /**
@@ -607,22 +629,46 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
         }
     }
 
+    public void testMalformedStringInAMixedArray() throws IOException {
+        assertMalformedStringFailsTheWalk("""
+            {"m":[1,"bad\\qescape"]}""");
+    }
+
+    public void testMalformedStringInANestedArray() throws IOException {
+        assertMalformedStringFailsTheWalk("""
+            {"n":[["ok"],["bad\\qescape"]]}""");
+    }
+
+    public void testMalformedStringInAnArrayInAnObjectInAnArray() throws IOException {
+        assertMalformedStringFailsTheWalk("""
+            {"k":[{"a":["bad\\qescape"]}]}""");
+    }
+
+    public void testMalformedStringInAnObjectInAnArray() throws IOException {
+        assertMalformedStringFailsTheWalk("""
+            {"k":[{"s":"bad\\qescape"}]}""");
+    }
+
+    public void testMalformedStringInANestedObjectInAnArray() throws IOException {
+        assertMalformedStringFailsTheWalk("""
+            {"k":[{"o":{"s":"bad\\qescape"}}]}""");
+    }
+
     /**
      * Arrays that are packed, and objects in arrays that are serialized, while the document is walked copy their strings there,
-     * so a malformed one fails the walk, and the encoder falls back to Jackson, which rejects the document too.
+     * so a malformed one fails the walk. Jackson rejects the document too, so the encoder does not retry it with Jackson.
      */
-    public void testMalformedStringCopiedDuringTheWalkFailsTheParse() throws IOException {
-        String json = randomFrom("""
-            {"m":[1,"bad\\qescape"]}""", """
-            {"n":[["ok"],["bad\\qescape"]]}""", """
-            {"k":[{"a":["bad\\qescape"]}]}""", """
-            {"k":[{"s":"bad\\qescape"}]}""", """
-            {"k":[{"o":{"s":"bad\\qescape"}}]}""");
+    private void assertMalformedStringFailsTheWalk(String json) throws IOException {
+        assumeTrue("strings are copied during the walk only on the simdjson path", EscfEncoder.isSimdEnabled());
         try (
             EscfEncoder simdEncoder = new EscfEncoder(newRecycler(), true);
             EscfEncoder jacksonEncoder = new EscfEncoder(newRecycler(), false)
         ) {
-            expectThrows(Exception.class, () -> simdEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP));
+            JsonParsingException e = expectThrows(
+                JsonParsingException.class,
+                () -> simdEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP)
+            );
+            assertEquals(JsonParsingException.Reason.MALFORMED, e.reason());
             expectThrows(Exception.class, () -> jacksonEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP));
         }
     }

@@ -421,6 +421,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
                 // The walker hands over the double, not the text, and rounding this double to float may not give the float the
                 // text rounds to. Parse the document with the JSON parser instead, which parses the text straight to float.
                 throw new JsonParsingException(
+                    JsonParsingException.Reason.HANDLER_DECLINED,
                     "array element [" + value + "] of [" + arrayFieldName + "] needs its text to round to float"
                 );
             }

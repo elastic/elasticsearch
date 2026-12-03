@@ -9,6 +9,7 @@
 
 package org.elasticsearch.simdjson;
 
+import org.elasticsearch.simdjson.JsonParsingException.Reason;
 import org.elasticsearch.simdjson.internal.fieldnames.FrozenFieldNameTable;
 import org.elasticsearch.simdjson.internal.parsers.BitIndexes;
 
@@ -149,7 +150,7 @@ public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
      */
     private void assertDepthLimit(String path) {
         walkJson(nestedDocument(path.substring(0, MAX_DEPTH - 1), "1"));
-        expectThrows(JsonParsingException.class, () -> walkJson(nestedDocument(path.substring(0, MAX_DEPTH), "1")));
+        assertRejectedFor(Reason.MAX_DEPTH_EXCEEDED, nestedDocument(path.substring(0, MAX_DEPTH), "1"));
     }
 
     /** A root object holding the containers of {@code path} ({@code '['} an array, otherwise an object) around {@code innermost}. */
@@ -163,6 +164,84 @@ public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
             sb.append(path.charAt(i) == '[' ? ']' : '}');
         }
         return sb.append('}').toString();
+    }
+
+    // ---- Why a document is rejected ----
+
+    public void testCommentBeforeTheRootObject() {
+        assertRejectedFor(Reason.COMMENT, "/*c*/{\"a\":1}");
+    }
+
+    public void testCommentAfterTheRootObject() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\":1}//c");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":1} /*c*/");
+    }
+
+    public void testCommentInPlaceOfAFieldName() {
+        assertRejectedFor(Reason.COMMENT, "{/*c*/\"a\":1}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[{/*c*/\"b\":1}]}");
+    }
+
+    public void testCommentBeforeAColon() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\"/*c*/:1}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[{\"b\"/*c*/:1}]}");
+    }
+
+    public void testCommentInPlaceOfAValue() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\":/*c*/1}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[1,/*c*/2]}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[{\"b\":/*c*/1}]}");
+    }
+
+    public void testCommentInPlaceOfASeparator() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\":\"s\"/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":1 // c\n}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[\"s\" /*c*/]}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[{\"b\":\"s\" /*c*/}]}");
+    }
+
+    public void testCommentRightAfterANumber() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\":1/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":-1.5/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":1e5/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":123456789012345678901234567890/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[1/*c*/,2]}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[2.5/*c*/]}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[{\"b\":1/*c*/}]}");
+    }
+
+    public void testCommentRightAfterALiteral() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\":true/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":false/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":null/*c*/}");
+        assertRejectedFor(Reason.COMMENT, "{\"a\":[true/*c*/]}");
+    }
+
+    public void testCommentWithAQuoteThatFailsStageOne() {
+        assertRejectedFor(Reason.COMMENT, "{\"a\":1 /* \" */}");
+    }
+
+    public void testByteOrderMark() {
+        assertRejectedFor(Reason.BYTE_ORDER_MARK, "\uFEFF{\"a\":1}");
+    }
+
+    public void testMalformedDocuments() {
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":x}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":tru}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":t/*c*/}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":01}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":1.}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\" 1}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":1 \"b\":2}");
+        assertRejectedFor(Reason.MALFORMED, "[1]");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":1} x");
+        assertRejectedFor(Reason.MALFORMED, "{\"\\q\":1}");
+        assertRejectedFor(Reason.MALFORMED, "{\"a\":\"x}");
+    }
+
+    private void assertRejectedFor(Reason reason, String json) {
+        JsonParsingException e = expectThrows(JsonParsingException.class, () -> walkJson(json));
+        assertEquals(json + ": " + e.getMessage(), reason, e.reason());
     }
 
     // ---- Arrays ----

@@ -9,13 +9,42 @@
 
 package org.elasticsearch.simdjson;
 
+/**
+ * A document that could not be parsed, with the {@link Reason} why, so that a caller can tell a document no JSON parser
+ * accepts from one a more lenient parser might.
+ */
 public class JsonParsingException extends RuntimeException {
 
+    public enum Reason {
+        /** The document is not valid JSON. */
+        MALFORMED,
+        /** The document may contain a comment where JSON allows none. */
+        COMMENT,
+        /** The document starts with a UTF-8 byte order mark. */
+        BYTE_ORDER_MARK,
+        /** Objects and arrays are nested deeper than the parser allows. */
+        MAX_DEPTH_EXCEEDED,
+        /** The document handler could not take a value of the document. */
+        HANDLER_DECLINED
+    }
+
+    private final Reason reason;
+
     public JsonParsingException(String message) {
-        super(message);
+        this(Reason.MALFORMED, message);
     }
 
     public JsonParsingException(String message, Throwable throwable) {
         super(message, throwable);
+        this.reason = Reason.MALFORMED;
+    }
+
+    public JsonParsingException(Reason reason, String message) {
+        super(message);
+        this.reason = reason;
+    }
+
+    public Reason reason() {
+        return reason;
     }
 }

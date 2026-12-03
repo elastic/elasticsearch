@@ -1092,11 +1092,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * Verifies that the per-file {@link org.elasticsearch.common.util.concurrent.ThrottledTaskRunner} inside
-     * {@link SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask} ensures fair interleaving of
-     * page reads across concurrently warmed files.
+     * Verifies that {@link SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask} ensures fair interleaving of
+     * page reads across concurrently warmed files, both with and without warming the early regions first.
      * <p>
-     * Without the per-file runner, all pages of the first file would flood the central queue before any page of
+     * Without warming the early regions first, the per-file {@link org.elasticsearch.common.util.concurrent.ThrottledTaskRunner}
+     * provides the fairness: without it, all pages of the first file would flood the central queue before any page of
      * the second file could enter, causing the second file's early regions to miss the warming timeout. With the
      * per-file runner (limit 1), the central queue interleaves pages from both files so each file gets its early
      * regions cached promptly.
@@ -1243,20 +1243,26 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             assertThat("expected reads from blob A", readOrder.contains(blobNameA), is(true));
             assertThat("expected reads from blob B", readOrder.contains(blobNameB), is(true));
 
-            // With the per-file runner, reads from the two files interleave: each file's first region must be read
-            // before the other file's last region. Without the per-file runner the central queue drains all of A's
-            // pages before any of B's, so firstB >= lastA and these assertions would fail.
+            // With the per-file runner, or with the ordered runner when warming the early regions first, reads from the two files
+            // interleave: each file's first region must be read before the other file's last region. Without them the central queue
+            // drains all of A's pages before any of B's, so firstB >= lastA and these assertions would fail.
             int firstA = readOrder.indexOf(blobNameA);
             int firstB = readOrder.indexOf(blobNameB);
             int lastA = readOrder.lastIndexOf(blobNameA);
             int lastB = readOrder.lastIndexOf(blobNameB);
             assertThat(
-                "per-file runner must interleave: first read of B before last read of A; readOrder=" + readOrder,
+                "reads must interleave (earlyRegionsFirst="
+                    + earlyRegionsFirst
+                    + "): first read of B before last read of A; readOrder="
+                    + readOrder,
                 firstB,
                 lessThan(lastA)
             );
             assertThat(
-                "per-file runner must interleave: first read of A before last read of B; readOrder=" + readOrder,
+                "reads must interleave (earlyRegionsFirst="
+                    + earlyRegionsFirst
+                    + "): first read of A before last read of B; readOrder="
+                    + readOrder,
                 firstA,
                 lessThan(lastB)
             );

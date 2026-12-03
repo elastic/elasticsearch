@@ -404,6 +404,8 @@ public class SharedBlobCacheWarmingService {
     /// others, instead of warming the blobs one after the other, so that a recovery that times out has the start of every blob in the
     /// cache. While enabled, the limits of the warming that apply to a single blob, like
     /// [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING], may not apply. Applies to the tasks created after a change of the setting.
+    /// Each mode has its own runner, both sized by [#WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING], so while tasks created before and after a
+    /// change of the setting overlap, up to twice that limit of byte-range fetches can be in flight.
     public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING = Setting.boolSetting(
         SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".early_regions_first.enabled",
         false,
@@ -419,10 +421,11 @@ public class SharedBlobCacheWarmingService {
     );
 
     /**
-     * Sizes the throttled task runner used by {@link AbstractWarmer.WarmBlobByteRangeTask} to fetch byte ranges into the cache, relative to
-     * the size of the prewarm thread pool. The resulting throttle limit is rounded down and capped to a minimum of 1, so even with a value
-     * of 0 we still allow one in-flight fetch. Throttling these fetches prevents the byte-range warming path from saturating the prewarm
-     * thread pool and starving other prewarming work.
+     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmBlobByteRangeTask} to fetch byte ranges into the cache, relative to
+     * the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed first and to the
+     * ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}). The resulting throttle
+     * limit is rounded down and capped to a minimum of 1, so even with a value of 0 we still allow one in-flight fetch. Throttling these
+     * fetches prevents the byte-range warming path from saturating the prewarm thread pool and starving other prewarming work.
      */
     public static final Setting<Double> WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING = Setting.doubleSetting(
         "stateless.blob_cache_warming.warm_byte_range_throttle_ratio",
@@ -436,6 +439,9 @@ public class SharedBlobCacheWarmingService {
      * {@link #warmByteRangeThrottledTaskRunner}. Keeping this at 1 ensures that later-starting files get their
      * early pages cached before the warming timeout, because no single file can monopolise the central queue.
      * Raise this value if the per-file serialisation becomes a throughput bottleneck.
+     * <p>
+     * Ignored while {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING} is enabled: the ordered runner then bounds how many
+     * regions are fetched at a time, so no per-file limit is needed.
      */
     public static final Setting<Integer> WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING = Setting.intSetting(
         "stateless.blob_cache_warming.warm_byte_range_per_file_concurrency",

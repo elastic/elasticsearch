@@ -68,8 +68,7 @@ public class ServerLuceneForkTests extends ESTestCase {
             11,
             0,
             0,
-            "Remove SizedSource, getSizedSource, getUngroupedSource and Disjunction#groupByWidth, "
-                + "IntervalBuilder#analyzeTextWithWidth, "
+            "Remove SizedSource, getSizedSource and Disjunction#groupByWidth, IntervalBuilder#analyzeTextWithWidth, "
                 + "DisjunctionWidthGroupingTests, and the width tests in IntervalBuilderTests and IntervalQueryBuilderTests."
         ),
         permanent("org.elasticsearch.lucene.comparators.XNumericComparator", "Elasticsearch-specific sort skipping behaviour"),

@@ -1388,11 +1388,10 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
-     * Lucene splits a disjunction in a {@code not_contained_by} filter into one exclusion per alternative, and keeps an
-     * interval that any of them does not exclude. Grouping alternatives by width would turn this into a single
-     * exclusion, so the filter is built without grouping.
+     * A {@code not_contained_by} filter over a group of fixed-width alternatives is a single exclusion, as in Lucene 11
+     * and as Lucene already does for single-term alternatives: an interval contained by any alternative is excluded.
      */
-    public void testNotContainedByFilterIsNotGrouped() throws IOException {
+    public void testNotContainedByGroupExcludesAnyAlternative() throws IOException {
         String json = Strings.format("""
             {
               "intervals": {
@@ -1415,72 +1414,20 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         IntervalsSource source = builder.getSourceProvider().getSource(context, textFieldType(context));
         IntervalsSource expected = Intervals.notContainedBy(
             Intervals.term("red"),
-            Intervals.or(Intervals.phrase("red", "apple"), Intervals.phrase("green", "pear"))
+            Intervals.or(Intervals.or(false, Intervals.phrase("red", "apple"), Intervals.phrase("green", "pear")))
         );
         assertEquals(expected, source);
 
         try (Directory directory = newDirectory()) {
             try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
-                Document doc = new Document();
-                doc.add(new TextField(TEXT_FIELD_NAME, "red apple", Field.Store.NO));
-                iw.addDocument(doc);
-                try (IndexReader reader = iw.getReader()) {
-                    // "red" is not contained by "green pear", which is how Lucene evaluates this filter
-                    assertEquals(1, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                for (String text : List.of("red apple", "red wine", "red green pear")) {
+                    Document doc = new Document();
+                    doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
+                    iw.addDocument(doc);
                 }
-            }
-        }
-    }
-
-    /**
-     * Everything nested in a {@code not_contained_by} filter is built without grouping, including the sources of other
-     * filters, as Lucene splits their disjunctions into the exclusions too.
-     */
-    public void testFilterNestedInNotContainedByIsNotGrouped() throws IOException {
-        String json = Strings.format("""
-            {
-              "intervals": {
-                "%s": {
-                  "match": {
-                    "query": "red apple", "max_gaps": 0, "ordered": true,
-                    "filter": {
-                      "not_contained_by": {
-                        "match": {
-                          "query": "red apple", "max_gaps": 0, "ordered": true,
-                          "filter": {
-                            "contained_by": {
-                              "any_of": { "intervals": [
-                                { "match": { "query": "red apple", "max_gaps": 0, "ordered": true } },
-                                { "match": { "query": "green pear", "max_gaps": 0, "ordered": true } } ] }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }""", TEXT_FIELD_NAME);
-        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
-        SearchExecutionContext context = createSearchExecutionContext();
-        IntervalsSource source = builder.getSourceProvider().getSource(context, textFieldType(context));
-        IntervalsSource expected = Intervals.notContainedBy(
-            Intervals.phrase("red", "apple"),
-            Intervals.containedBy(
-                Intervals.phrase("red", "apple"),
-                Intervals.or(Intervals.phrase("red", "apple"), Intervals.phrase("green", "pear"))
-            )
-        );
-        assertEquals(expected, source);
-
-        try (Directory directory = newDirectory()) {
-            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
-                Document doc = new Document();
-                doc.add(new TextField(TEXT_FIELD_NAME, "red apple", Field.Store.NO));
-                iw.addDocument(doc);
                 try (IndexReader reader = iw.getReader()) {
-                    // "red apple" is not contained by a "red apple" that is contained by "green pear"
-                    assertEquals(1, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                    // the "red" in "red apple" is excluded
+                    assertEquals(2, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
                 }
             }
         }

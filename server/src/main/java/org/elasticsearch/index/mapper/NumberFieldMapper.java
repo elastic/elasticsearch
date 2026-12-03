@@ -392,18 +392,21 @@ public class NumberFieldMapper extends FieldMapper {
                 assert indexed.get() : "[index_terms] requires [index] to be true";
                 return IndexType.terms(indexed.get(), docValuesParameters.get().enabled());
             }
-            // No doc-values skipper for an updatable field: Lucene's updateNumericDocValue rejects a field that carries a
-            // doc-values skip index. Binary doc values can't carry one either; the ColumNAR codec keeps a skip index of its own.
-            if (indexed.get() == false
-                && docValuesParameters.get().enabled()
-                && docValuesParameters.get().updatable() == false
-                && diskFormat != DocValuesDiskFormat.BINARY) {
-                if (useTimeSeriesDocValuesSkippers(indexSettings, dimension.get())) {
-                    return IndexType.skippers();
+            if (indexed.get() == false && docValuesParameters.get().enabled()) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    // Binary doc values can't carry a doc values skipper; the ColumNAR codec keeps a skip index of its own.
+                    return IndexType.columnSkipIndex();
                 }
-                if (indexSettings.useDocValuesSkipper()
-                    && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.STANDARD_INDEXES_USE_SKIPPERS)) {
-                    return IndexType.skippers();
+                // No doc-values skipper for an updatable field: Lucene's updateNumericDocValue rejects a field that carries a
+                // doc-values skip index.
+                if (docValuesParameters.get().updatable() == false) {
+                    if (useTimeSeriesDocValuesSkippers(indexSettings, dimension.get())) {
+                        return IndexType.skippers();
+                    }
+                    if (indexSettings.useDocValuesSkipper()
+                        && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.STANDARD_INDEXES_USE_SKIPPERS)) {
+                        return IndexType.skippers();
+                    }
                 }
             }
             return IndexType.points(indexed.get(), docValuesParameters.get().enabled());

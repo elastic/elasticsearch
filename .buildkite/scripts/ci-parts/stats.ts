@@ -1,4 +1,4 @@
-import type { ExecutionRow, ItemRow, JobItemSum, TaskRow } from "./durations.ts";
+import type { ExecutionRow, ItemRow, JobItemSum, LeaseRow, TaskRow } from "./durations.ts";
 
 // Queries the CI stats cluster (gradle-tasks and gradle-tests indices, fed from the Develocity build scans of every
 // CI job) for the durations the CI part planner balances.
@@ -189,5 +189,45 @@ export const jobItemSums = async (client: SearchClient, jobs: JobSelection, task
   return buckets.flatMap((b) => {
     const ms = numberAt(b, "ms", "value");
     return ms === null ? [] : [{ task: b.key.t, jobId: b.key.j, ms }];
+  });
+};
+
+/**
+ * Only the suite entries of top-level test classes: some jobs also report nested suites (groups of parameterized
+ * tests, for one) under their class, and those run inside the class's own time.
+ */
+export const TOP_LEVEL_SUITE = {
+  script: {
+    script:
+      "doc['name.keyword'].size() > 0 && doc['className.keyword'].size() > 0 && " +
+      "doc['name.keyword'].value == doc['className.keyword'].value",
+  },
+};
+
+/**
+ * The summed duration of each given test task's classes, the builds it ran in, and its distinct classes. Builds, not
+ * jobs: a split task runs in several jobs of one build, and the planner wants the lease time of the whole task.
+ */
+export const leaseRows = async (client: SearchClient, jobs: JobSelection, tasks: string[]): Promise<LeaseRow[]> => {
+  if (tasks.length === 0) {
+    return [];
+  }
+  const buckets = await compositeSearch(
+    client,
+    "gradle-tests",
+    [...jobFilter(jobs), { term: { suite: true } }, { terms: { "task.keyword": tasks } }, TOP_LEVEL_SUITE],
+    { t: "task.keyword" },
+    {
+      ms: { sum: { field: "duration" } },
+      // exact up to the threshold (the most Elasticsearch allows): a 14-day window holds thousands of builds
+      builds: { cardinality: { field: "build.values.Build ID.keyword", precision_threshold: 40000 } },
+      classes: { cardinality: { field: "className.keyword", precision_threshold: 40000 } },
+    }
+  );
+  return buckets.flatMap((b) => {
+    const ms = numberAt(b, "ms", "value");
+    const builds = numberAt(b, "builds", "value");
+    const classes = numberAt(b, "classes", "value");
+    return ms === null || builds === null || classes === null ? [] : [{ task: b.key.t, ms, builds, classes }];
   });
 };

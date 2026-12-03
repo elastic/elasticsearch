@@ -1246,6 +1246,128 @@ bytes:double | step:datetime              | cluster:keyword
 [972.0]      | [2024-05-10T01:00:00.000Z] | qa
 ;
 
+// At 00:10 the max network.cost by cluster is prod 10.5, qa 11.875, staging 12.5; at 00:20 prod 11.125, qa 7.5, staging 10.5.
+// Each operand filters its own aggregate before the two pair up, so a cluster stays only where its cost is above 11.
+// Rows from Prometheus; max is the same whether a prod pod with two regions is one series, as in this index, or two.
+comparison_filtering_both_operands_of_arithmetic
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=((max by (cluster) (network.eth0.tx) > 0) + (max by (cluster) (network.cost) > 11))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+919.875       | 2024-05-10T00:10:00.000Z | qa
+484.5         | 2024-05-10T00:10:00.000Z | staging
+1025.125      | 2024-05-10T00:20:00.000Z | prod
+;
+
+// The filter stays below the aggregate of the right operand alone: the left operand keeps every cluster.
+// Rows from Prometheus; max is the same whether a prod pod with two regions is one series, as in this index, or two.
+comparison_filtering_below_one_aggregate_of_arithmetic
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(max by (cluster) (network.eth0.tx) + max by (cluster) (network.cost > 9))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+419.5         | 2024-05-10T00:10:00.000Z | prod
+919.875       | 2024-05-10T00:10:00.000Z | qa
+484.5         | 2024-05-10T00:10:00.000Z | staging
+1025.125      | 2024-05-10T00:20:00.000Z | prod
+1151.5        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The share of series above a threshold. At 00:10 two of the three qa series are above 500 and no staging series is,
+// so staging has no element there; at 00:20 every series is.
+// Rows from Prometheus; prod is left out since a pod with two regions is one series in this index and two there.
+comparison_filtering_ratio_of_counts
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(count by (cluster) (network.eth0.tx{cluster!="prod"} > 500) / count by (cluster) (network.eth0.tx{cluster!="prod"}))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+0.666667      | 2024-05-10T00:10:00.000Z | qa
+1.0           | 2024-05-10T00:20:00.000Z | qa
+1.0           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A filtered vector pairs with the unfiltered one series by series: only the series the filter keeps have a result.
+// Rows from Prometheus; the qa series have no region, so both hold the same series.
+comparison_filtering_one_operand_of_raw_arithmetic
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=((network.eth0.tx{cluster="qa"} > 600) + network.eth0.tx{cluster="qa"})
+| SORT step, result;
+
+result:double | step:datetime            | _timeseries:keyword
+1816.0        | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+2400.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+2496.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+3418.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+;
+
+// vector(1) has no labels, so no filtered series pairs with it.
+comparison_filtering_one_operand_beside_constant_vector
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=((network.eth0.tx > 500) + vector(1));
+
+result:double | step:datetime | _timeseries:keyword
+;
+
+// bool compares the series both filters keep: a cluster one of them drops has no element.
+// Rows from Prometheus; max is the same whether a prod pod with two regions is one series, as in this index, or two.
+comparison_bool_over_filter_comparisons
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=((max by (cluster) (network.eth0.tx) > 400) > bool (max by (cluster) (network.cost) > 11))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.0           | 2024-05-10T00:10:00.000Z | qa
+1.0           | 2024-05-10T00:10:00.000Z | staging
+1.0           | 2024-05-10T00:20:00.000Z | prod
+;
+
 unmapped_metric_instant_vector
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2

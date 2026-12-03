@@ -288,6 +288,20 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
         return ESTestCase.copyWriteable(original, namedWriteableRegistry, SearchSourceBuilder::new, version);
     }
 
+    public void testParseScriptFieldWithoutScript() throws IOException {
+        for (String scriptField : List.of("{}", "{ \"ignore_failure\": true }")) {
+            String restContent = "{ \"script_fields\": { \"field\": " + scriptField + " } }";
+            try (XContentParser parser = createParser(JsonXContent.jsonXContent, restContent)) {
+                ParsingException e = expectThrows(
+                    ParsingException.class,
+                    "script field " + scriptField,
+                    () -> new SearchSourceBuilder().parseXContent(parser, true, nf -> false)
+                );
+                assertThat(e.getMessage(), containsString("script"));
+            }
+        }
+    }
+
     public void testParseIncludeExclude() throws IOException {
         {
             String restContent = """
@@ -541,6 +555,24 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
                     new QueryRescorerBuilder(QueryBuilders.matchQuery("content", "baz")).windowSize(50),
                     searchSourceBuilder.rescores().get(0)
                 );
+            }
+        }
+    }
+
+    public void testParseRescoreArrayWithNonObjectElements() throws IOException {
+        for (String rescore : List.of("[ 10, 20 ]", "[ [ 10 ] ]", "[ \"foo\", \"bar\" ]")) {
+            String restContent = Strings.format("""
+                {
+                    "query" : { "match_all": {} },
+                    "rescore": %s
+                }
+                """, rescore);
+            try (XContentParser parser = createParser(JsonXContent.jsonXContent, restContent)) {
+                ParsingException e = expectThrows(
+                    ParsingException.class,
+                    () -> new SearchSourceBuilder().parseXContent(parser, true, nf -> false)
+                );
+                assertThat(e.getMessage(), containsString("rescore"));
             }
         }
     }

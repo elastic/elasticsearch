@@ -12,9 +12,12 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 
 import java.util.List;
 
@@ -40,7 +43,7 @@ import java.util.List;
  */
 public final class WithinSeriesAggregate extends PromqlFunctionCall {
 
-    private List<Attribute> output;
+    private volatile List<Attribute> output;
 
     public WithinSeriesAggregate(Source source, LogicalPlan child, PromqlFunctionDefinition definition, List<Expression> parameters) {
         super(source, child, definition, parameters);
@@ -65,6 +68,12 @@ public final class WithinSeriesAggregate extends PromqlFunctionCall {
         return output;
     }
 
+    /** {@code first_over_time} and {@code last_over_time} keep the metric name; Prometheus drops it from other range functions. */
+    @Override
+    protected boolean dropsMetricName() {
+        return definition() != FirstOverTime.PROMQL_DEFINITION && definition() != LastOverTime.PROMQL_DEFINITION;
+    }
+
     @Override
     public FunctionType functionType() {
         return FunctionType.WITHIN_SERIES_AGGREGATION;
@@ -74,5 +83,10 @@ public final class WithinSeriesAggregate extends PromqlFunctionCall {
     public boolean isIdentityTransparent() {
         // Per-series aggregation (e.g. rate): series identity passes through unchanged.
         return true;
+    }
+
+    @Override
+    public IntermediateResult translate(TranslationContext context) {
+        return translateValueFunction(context);
     }
 }

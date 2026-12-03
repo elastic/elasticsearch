@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.core.ml.datafeed;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.cluster.ClusterState;
@@ -14,6 +15,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -39,6 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * A datafeed update contains partial properties to update a {@link DatafeedConfig}.
@@ -48,7 +51,6 @@ import java.util.Objects;
 public class DatafeedUpdate implements Writeable, ToXContentObject {
 
     static final String ERROR_MESSAGE_ON_JOB_ID_UPDATE = "Datafeed's job_id cannot be changed.";
-
     public static final ParseField FORCE_REKEYING = new ParseField("_force_rekeying");
 
     public static final ObjectParser<Builder, Void> PARSER = new ObjectParser<>("datafeed_update", Builder::new);
@@ -71,6 +73,7 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             (p, c) -> QueryProvider.fromXContent(p, false, Messages.DATAFEED_CONFIG_QUERY_BAD_FORMAT),
             DatafeedConfig.QUERY
         );
+        PARSER.declareString(Builder::setEsqlQuery, DatafeedConfig.ESQL_QUERY);
         PARSER.declareObject(Builder::setAggregationsSafe, (p, c) -> AggProvider.fromXContent(p, false), DatafeedConfig.AGGREGATIONS);
         PARSER.declareObject(Builder::setAggregationsSafe, (p, c) -> AggProvider.fromXContent(p, false), DatafeedConfig.AGGS);
         PARSER.declareObject(Builder::setScriptFields, (p, c) -> {
@@ -89,6 +92,7 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             DatafeedConfig.DELAYED_DATA_CHECK_CONFIG
         );
         PARSER.declareInt(Builder::setMaxEmptySearches, DatafeedConfig.MAX_EMPTY_SEARCHES);
+        PARSER.declareInt(Builder::setMaxConsecutiveExtractionFailures, DatafeedConfig.MAX_CONSECUTIVE_EXTRACTION_FAILURES);
         PARSER.declareObject(
             Builder::setIndicesOptions,
             (p, c) -> IndicesOptions.fromMap(p.map(), SearchRequest.DEFAULT_INDICES_OPTIONS),
@@ -105,12 +109,15 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
     private final TimeValue frequency;
     private final List<String> indices;
     private final QueryProvider queryProvider;
+    // Kept separate from DatafeedConfig's ES|QL query: updates use it only to reject query-shape changes.
+    private final String esqlQuery;
     private final AggProvider aggProvider;
     private final List<SearchSourceBuilder.ScriptField> scriptFields;
     private final Integer scrollSize;
     private final ChunkingConfig chunkingConfig;
     private final DelayedDataCheckConfig delayedDataCheckConfig;
     private final Integer maxEmptySearches;
+    private final Integer maxConsecutiveExtractionFailures;
     private final IndicesOptions indicesOptions;
     private final Map<String, Object> runtimeMappings;
     private final String projectRouting;
@@ -123,12 +130,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         TimeValue frequency,
         List<String> indices,
         QueryProvider queryProvider,
+        String esqlQuery,
         AggProvider aggProvider,
         List<SearchSourceBuilder.ScriptField> scriptFields,
         Integer scrollSize,
         ChunkingConfig chunkingConfig,
         DelayedDataCheckConfig delayedDataCheckConfig,
         Integer maxEmptySearches,
+        Integer maxConsecutiveExtractionFailures,
         IndicesOptions indicesOptions,
         Map<String, Object> runtimeMappings,
         String projectRouting,
@@ -140,12 +149,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         this.frequency = frequency;
         this.indices = indices;
         this.queryProvider = queryProvider;
+        this.esqlQuery = esqlQuery;
         this.aggProvider = aggProvider;
         this.scriptFields = scriptFields;
         this.scrollSize = scrollSize;
         this.chunkingConfig = chunkingConfig;
         this.delayedDataCheckConfig = delayedDataCheckConfig;
         this.maxEmptySearches = maxEmptySearches;
+        this.maxConsecutiveExtractionFailures = maxConsecutiveExtractionFailures;
         this.indicesOptions = indicesOptions;
         this.runtimeMappings = runtimeMappings;
         this.projectRouting = projectRouting;
@@ -164,6 +175,13 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         }
 
         this.queryProvider = in.readOptionalWriteable(QueryProvider::fromStream);
+        if (in.getTransportVersion().supports(DatafeedConfig.ML_DATAFEED_ESQL_QUERY)) {
+            this.esqlQuery = in.readOptionalString();
+            DatafeedConfig.readRemovedSourceTimeField(in);
+            DatafeedConfig.readRemovedGroupingInterval(in);
+        } else {
+            this.esqlQuery = null;
+        }
         this.aggProvider = in.readOptionalWriteable(AggProvider::fromStream);
 
         if (in.readBoolean()) {
@@ -179,11 +197,9 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         this.runtimeMappings = in.readBoolean() ? in.readGenericMap() : null;
         projectRouting = in.getTransportVersion().supports(DatafeedConfig.DATAFEED_PROJECT_ROUTING) ? in.readOptionalString() : null;
         forceRekeying = in.getTransportVersion().supports(DatafeedConfig.DATAFEED_FORCE_REKEYING) ? in.readOptionalBoolean() : null;
-        if (in.getTransportVersion().supports(DatafeedConfig.DATAFEED_MAX_CONSECUTIVE_EXTRACTION_FAILURES)
-            && in.getTransportVersion().supports(DatafeedConfig.DATAFEED_MAX_CONSECUTIVE_EXTRACTION_FAILURES_REMOVED) == false) {
-            // max_consecutive_extraction_failures was removed (#158426); drain the value sent by not-yet-reverted peers
-            in.readOptionalInt();
-        }
+        maxConsecutiveExtractionFailures = DatafeedConfig.maxConsecutiveExtractionFailuresOnWire(in.getTransportVersion())
+            ? in.readOptionalInt()
+            : null;
     }
 
     /**
@@ -207,6 +223,13 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         }
 
         out.writeOptionalWriteable(queryProvider);
+        if (out.getTransportVersion().supports(DatafeedConfig.ML_DATAFEED_ESQL_QUERY)) {
+            out.writeOptionalString(esqlQuery);
+            DatafeedConfig.writeRemovedSourceTimeField(out);
+            DatafeedConfig.writeRemovedGroupingInterval(out);
+        } else {
+            failIfEsqlDatafeedUpdateCannotBeSerialized();
+        }
         out.writeOptionalWriteable(aggProvider);
 
         if (scriptFields != null) {
@@ -237,10 +260,18 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         if (out.getTransportVersion().supports(DatafeedConfig.DATAFEED_FORCE_REKEYING)) {
             out.writeOptionalBoolean(forceRekeying);
         }
-        if (out.getTransportVersion().supports(DatafeedConfig.DATAFEED_MAX_CONSECUTIVE_EXTRACTION_FAILURES)
-            && out.getTransportVersion().supports(DatafeedConfig.DATAFEED_MAX_CONSECUTIVE_EXTRACTION_FAILURES_REMOVED) == false) {
-            // keep the wire format aligned for not-yet-reverted peers that still read this field
-            out.writeOptionalInt(null);
+        if (DatafeedConfig.maxConsecutiveExtractionFailuresOnWire(out.getTransportVersion())) {
+            out.writeOptionalInt(maxConsecutiveExtractionFailures);
+        }
+    }
+
+    private void failIfEsqlDatafeedUpdateCannotBeSerialized() throws IOException {
+        if (esqlQuery != null) {
+            throw new IOException(
+                "Cannot send ES|QL datafeed update ["
+                    + id
+                    + "] to a node that does not support ES|QL datafeeds; upgrade every node before updating it."
+            );
         }
     }
 
@@ -259,6 +290,7 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         if (queryProvider != null) {
             builder.field(DatafeedConfig.QUERY.getPreferredName(), queryProvider.getQuery());
         }
+        addOptionalField(builder, DatafeedConfig.ESQL_QUERY, esqlQuery);
         if (aggProvider != null) {
             builder.field(DatafeedConfig.AGGREGATIONS.getPreferredName(), aggProvider.getAggs());
         }
@@ -273,6 +305,7 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         addOptionalField(builder, DatafeedConfig.CHUNKING_CONFIG, chunkingConfig);
         addOptionalField(builder, DatafeedConfig.DELAYED_DATA_CHECK_CONFIG, delayedDataCheckConfig);
         addOptionalField(builder, DatafeedConfig.MAX_EMPTY_SEARCHES, maxEmptySearches);
+        addOptionalField(builder, DatafeedConfig.MAX_CONSECUTIVE_EXTRACTION_FAILURES, maxConsecutiveExtractionFailures);
         if (indicesOptions != null) {
             builder.startObject(DatafeedConfig.INDICES_OPTIONS.getPreferredName());
             indicesOptions.toXContent(builder, params);
@@ -329,6 +362,22 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         return queryProvider == null ? null : queryProvider.getQuery();
     }
 
+    public String getEsqlQuery() {
+        return esqlQuery;
+    }
+
+    public Optional<Tuple<TransportVersion, String>> minRequiredTransportVersion() {
+        if (esqlQuery != null) {
+            return Optional.of(
+                new Tuple<>(
+                    DatafeedConfig.ML_DATAFEED_ESQL_QUERY,
+                    "datafeed update uses ES|QL datafeed fields, which requires support for ES|QL datafeed updates"
+                )
+            );
+        }
+        return Optional.empty();
+    }
+
     QueryBuilder getParsedQuery(NamedXContentRegistry namedXContentRegistry) throws IOException {
         return XContentObjectTransformer.queryBuilderTransformer(namedXContentRegistry)
             .fromMap(queryProvider.getQuery(), new ArrayList<>());
@@ -366,6 +415,10 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         return maxEmptySearches;
     }
 
+    public Integer getMaxConsecutiveExtractionFailures() {
+        return maxConsecutiveExtractionFailures;
+    }
+
     public IndicesOptions getIndicesOptions() {
         return indicesOptions;
     }
@@ -377,6 +430,16 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
     public DatafeedConfig apply(DatafeedConfig datafeedConfig, Map<String, String> headers, ClusterState clusterState) {
         if (id.equals(datafeedConfig.getId()) == false) {
             throw new IllegalArgumentException("Cannot apply update to datafeedConfig with different id");
+        }
+        if (datafeedConfig.getEsqlQuery() != null && changesEsqlQueryShape()) {
+            throw ExceptionsHelper.badRequestException(
+                Messages.getMessage(Messages.DATAFEED_ESQL_UPDATE_QUERY_SHAPE_IMMUTABLE, datafeedConfig.getId())
+            );
+        }
+        if (datafeedConfig.getEsqlQuery() == null && esqlQuery != null) {
+            throw ExceptionsHelper.badRequestException(
+                Messages.getMessage(Messages.DATAFEED_ESQL_UPDATE_ADD_QUERY_NOT_ALLOWED, datafeedConfig.getId())
+            );
         }
 
         DatafeedConfig.Builder builder = new DatafeedConfig.Builder(datafeedConfig);
@@ -417,6 +480,9 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         if (maxEmptySearches != null) {
             builder.setMaxEmptySearches(maxEmptySearches);
         }
+        if (maxConsecutiveExtractionFailures != null) {
+            builder.setMaxConsecutiveExtractionFailures(maxConsecutiveExtractionFailures);
+        }
         if (indicesOptions != null) {
             builder.setIndicesOptions(indicesOptions);
         }
@@ -430,6 +496,16 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             builder.setHeaders(ClientHelper.getPersistableSafeSecurityHeaders(headers, clusterState));
         }
         return builder.build();
+    }
+
+    private boolean changesEsqlQueryShape() {
+        return esqlQuery != null
+            || indices != null
+            || queryProvider != null
+            || aggProvider != null
+            || scrollSize != null
+            || indicesOptions != null
+            || runtimeMappings != null;
     }
 
     /**
@@ -455,12 +531,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             && Objects.equals(this.queryDelay, that.queryDelay)
             && Objects.equals(this.indices, that.indices)
             && Objects.equals(this.queryProvider, that.queryProvider)
+            && Objects.equals(this.esqlQuery, that.esqlQuery)
             && Objects.equals(this.scrollSize, that.scrollSize)
             && Objects.equals(this.aggProvider, that.aggProvider)
             && Objects.equals(this.delayedDataCheckConfig, that.delayedDataCheckConfig)
             && Objects.equals(this.scriptFields, that.scriptFields)
             && Objects.equals(this.chunkingConfig, that.chunkingConfig)
             && Objects.equals(this.maxEmptySearches, that.maxEmptySearches)
+            && Objects.equals(this.maxConsecutiveExtractionFailures, that.maxConsecutiveExtractionFailures)
             && Objects.equals(this.indicesOptions, that.indicesOptions)
             && Objects.equals(this.runtimeMappings, that.runtimeMappings)
             && Objects.equals(this.projectRouting, that.projectRouting)
@@ -476,12 +554,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             queryDelay,
             indices,
             queryProvider,
+            esqlQuery,
             scrollSize,
             aggProvider,
             scriptFields,
             chunkingConfig,
             delayedDataCheckConfig,
             maxEmptySearches,
+            maxConsecutiveExtractionFailures,
             indicesOptions,
             runtimeMappings,
             projectRouting,
@@ -535,6 +615,7 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             && (queryDelay == null || Objects.equals(queryDelay, datafeed.getQueryDelay()))
             && (indices == null || Objects.equals(indices, datafeed.getIndices()))
             && (queryProvider == null || Objects.equals(queryProvider.getQuery(), datafeed.getQuery()))
+            && (esqlQuery == null || Objects.equals(esqlQuery, datafeed.getEsqlQuery()))
             && (scrollSize == null || Objects.equals(scrollSize, datafeed.getScrollSize()))
             && (aggProvider == null || Objects.equals(aggProvider.getAggs(), datafeed.getAggregations()))
             && (scriptFields == null || Objects.equals(scriptFields, datafeed.getScriptFields()))
@@ -543,6 +624,9 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             && (maxEmptySearches == null
                 || Objects.equals(maxEmptySearches, datafeed.getMaxEmptySearches())
                 || (maxEmptySearches == -1 && datafeed.getMaxEmptySearches() == null))
+            && (maxConsecutiveExtractionFailures == null
+                || Objects.equals(maxConsecutiveExtractionFailures, datafeed.getMaxConsecutiveExtractionFailures())
+                || (maxConsecutiveExtractionFailures == -1 && datafeed.getMaxConsecutiveExtractionFailures() == null))
             && (indicesOptions == null || Objects.equals(indicesOptions, datafeed.getIndicesOptions()))
             && (runtimeMappings == null || Objects.equals(runtimeMappings, datafeed.getRuntimeMappings()))
             && (projectRouting == null || Objects.equals(projectRouting, datafeed.getProjectRouting()));
@@ -556,12 +640,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         private TimeValue frequency;
         private List<String> indices;
         private QueryProvider queryProvider;
+        private String esqlQuery;
         private AggProvider aggProvider;
         private List<SearchSourceBuilder.ScriptField> scriptFields;
         private Integer scrollSize;
         private ChunkingConfig chunkingConfig;
         private DelayedDataCheckConfig delayedDataCheckConfig;
         private Integer maxEmptySearches;
+        private Integer maxConsecutiveExtractionFailures;
         private IndicesOptions indicesOptions;
         private Map<String, Object> runtimeMappings;
         private String projectRouting;
@@ -580,12 +666,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             this.frequency = config.frequency;
             this.indices = config.indices;
             this.queryProvider = config.queryProvider;
+            this.esqlQuery = config.esqlQuery;
             this.aggProvider = config.aggProvider;
             this.scriptFields = config.scriptFields;
             this.scrollSize = config.scrollSize;
             this.chunkingConfig = config.chunkingConfig;
             this.delayedDataCheckConfig = config.delayedDataCheckConfig;
             this.maxEmptySearches = config.maxEmptySearches;
+            this.maxConsecutiveExtractionFailures = config.maxConsecutiveExtractionFailures;
             this.indicesOptions = config.indicesOptions;
             this.runtimeMappings = config.runtimeMappings != null ? new HashMap<>(config.runtimeMappings) : null;
             this.projectRouting = config.projectRouting;
@@ -619,6 +707,11 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
 
         public Builder setQuery(QueryProvider query) {
             this.queryProvider = query;
+            return this;
+        }
+
+        public Builder setEsqlQuery(String esqlQuery) {
+            this.esqlQuery = esqlQuery;
             return this;
         }
 
@@ -680,6 +773,19 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
             return this;
         }
 
+        public Builder setMaxConsecutiveExtractionFailures(int maxConsecutiveExtractionFailures) {
+            if (maxConsecutiveExtractionFailures < -1 || maxConsecutiveExtractionFailures == 0) {
+                String msg = Messages.getMessage(
+                    Messages.DATAFEED_CONFIG_INVALID_OPTION_VALUE,
+                    DatafeedConfig.MAX_CONSECUTIVE_EXTRACTION_FAILURES.getPreferredName(),
+                    maxConsecutiveExtractionFailures
+                );
+                throw ExceptionsHelper.badRequestException(msg);
+            }
+            this.maxConsecutiveExtractionFailures = maxConsecutiveExtractionFailures;
+            return this;
+        }
+
         public Builder setIndicesOptions(IndicesOptions indicesOptions) {
             this.indicesOptions = indicesOptions;
             return this;
@@ -708,12 +814,14 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
                 frequency,
                 indices,
                 queryProvider,
+                esqlQuery,
                 aggProvider,
                 scriptFields,
                 scrollSize,
                 chunkingConfig,
                 delayedDataCheckConfig,
                 maxEmptySearches,
+                maxConsecutiveExtractionFailures,
                 indicesOptions,
                 runtimeMappings,
                 projectRouting,

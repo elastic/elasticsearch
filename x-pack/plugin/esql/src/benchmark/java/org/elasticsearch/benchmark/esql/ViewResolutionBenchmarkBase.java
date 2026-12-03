@@ -56,12 +56,15 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
+import org.elasticsearch.xpack.esql.view.ViewBoundaryPreservation;
 import org.elasticsearch.xpack.esql.view.ViewResolutionService;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -138,7 +141,7 @@ public abstract class ViewResolutionBenchmarkBase {
     private ViewResolver viewResolver;
     private LogicalPlan preParsedPlan;
     private String queryString;
-    private BiFunction<String, String, LogicalPlan> viewParser;
+    private BiFunction<String, String, EsqlStatement> viewParser;
     private Analyzer analyzer;
     private LogicalPlanOptimizer optimizer;
     private ThreadPool threadPool;
@@ -155,7 +158,14 @@ public abstract class ViewResolutionBenchmarkBase {
         TransportVersion minimumVersion = TransportVersion.current();
 
         parser = new EsqlParser(new EsqlConfig(functionRegistry));
-        viewParser = (query, viewName) -> parser.parseView(query, new QueryParams(), inferenceSettings, viewName).plan();
+        viewParser = (query, viewName) -> parser.parseView(
+            query,
+            new QueryParams(),
+            inferenceSettings,
+            viewName,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS
+        );
 
         LinkedHashMap<String, EsField> mapping = new LinkedHashMap<>();
         for (int i = 0; i < 5; i++) {
@@ -274,7 +284,7 @@ public abstract class ViewResolutionBenchmarkBase {
         allSettings.add(ViewResolver.MAX_VIEW_DEPTH_SETTING);
         ClusterSettings clusterSettings = new ClusterSettings(settings, allSettings);
 
-        threadPool = new ThreadPool(settings, MeterRegistry.NOOP, new DefaultBuiltInExecutorBuilders());
+        threadPool = new ThreadPool(new ThreadContext(settings), settings, MeterRegistry.NOOP, new DefaultBuiltInExecutorBuilders());
         clusterService = new ClusterService(settings, clusterSettings, threadPool, null);
 
         ProjectMetadata.Builder projectBuilder = ProjectMetadata.builder(Metadata.DEFAULT_PROJECT_ID);
@@ -307,7 +317,7 @@ public abstract class ViewResolutionBenchmarkBase {
     @Benchmark
     public void resolveViews(Blackhole blackhole) {
         PlainActionFuture<ViewResolver.ViewResolutionResult> future = new PlainActionFuture<>();
-        viewResolver.replaceViews(preParsedPlan, null, true, viewParser, false, future);
+        viewResolver.replaceViews(preParsedPlan, null, true, true, viewParser, ViewBoundaryPreservation.NONE, future);
         blackhole.consume(future.actionGet());
     }
 
@@ -317,7 +327,7 @@ public abstract class ViewResolutionBenchmarkBase {
         LogicalPlan parsed = parsePlan(queryString);
 
         PlainActionFuture<ViewResolver.ViewResolutionResult> future = new PlainActionFuture<>();
-        viewResolver.replaceViews(parsed, null, true, viewParser, false, future);
+        viewResolver.replaceViews(parsed, null, true, true, viewParser, ViewBoundaryPreservation.NONE, future);
         LogicalPlan resolved = future.actionGet().plan();
 
         LogicalPlan analyzed = analyzer.analyze(resolved);

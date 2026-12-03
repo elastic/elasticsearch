@@ -244,6 +244,19 @@ public final class HivePartitionDetector implements PartitionDetector {
         }
     }
 
+    /**
+     * The {@code key=value} bindings a single path carries, first binding per key.
+     * <p>
+     * The per-path read {@code PartitionMetadata.tokenFor} needs: it values one file's column from that file's own
+     * path rather than from metadata typed over a different set of paths. Same grammar as the walk, by construction -
+     * it is {@link #fillPartitions} - so a value read here and a value pruned on cannot disagree.
+     */
+    static Map<String, String> extractPartitions(StoragePath storagePath) {
+        LinkedHashMap<String, String> bindings = new LinkedHashMap<>();
+        fillPartitions(storagePath, bindings);
+        return bindings;
+    }
+
     /** Clears {@code into} and fills it with the first {@code key=value} binding of each directory segment. */
     private static void fillPartitions(StoragePath storagePath, LinkedHashMap<String, String> into) {
         into.clear();
@@ -332,6 +345,9 @@ public final class HivePartitionDetector implements PartitionDetector {
             if (v == null) {
                 continue;
             }
+            if (DeclaredTypeCoercions.isPlainNumberText(v) == false) {
+                return null;
+            }
             try {
                 Number n = StringUtils.parseIntegral(v);
                 if (n instanceof BigInteger) {
@@ -359,6 +375,9 @@ public final class HivePartitionDetector implements PartitionDetector {
         for (String v : values) {
             if (v == null) {
                 continue;
+            }
+            if (DeclaredTypeCoercions.isPlainNumberText(v) == false) {
+                return false;
             }
             try {
                 StringUtils.parseDouble(v);
@@ -409,6 +428,10 @@ public final class HivePartitionDetector implements PartitionDetector {
         return castValue(value, type, null);
     }
 
+    private static boolean isNumericType(DataType type) {
+        return type == DataType.INTEGER || type == DataType.LONG || type == DataType.UNSIGNED_LONG || type == DataType.DOUBLE;
+    }
+
     /**
      * Casts one raw partition token. When {@code interner} is non-null (one detect pass), identical
      * {@link DataType#INTEGER}, {@link DataType#LONG}, and {@link DataType#KEYWORD} results share one
@@ -419,6 +442,9 @@ public final class HivePartitionDetector implements PartitionDetector {
     static Object castValue(String value, DataType type, @Nullable CastInterner interner) {
         if (value == null) {
             return null;
+        }
+        if (isNumericType(type) && DeclaredTypeCoercions.isPlainNumberText(value) == false) {
+            throw new NumberFormatException("Cannot parse number [" + value + "]");
         }
         Object cast;
         if (type == DataType.INTEGER) {

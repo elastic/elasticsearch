@@ -14,10 +14,11 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Parity tests for {@link BooleanFieldMapper#mapColumnBatch} against the row path.
@@ -31,7 +32,6 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
     private static Settings columnarSettings() {
         return Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
             .put(FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.getKey(), false)
             .build();
     }
@@ -167,6 +167,26 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
+    // ---- field only in documents of another shard ---------------------------------------------
+
+    public void testFieldOnlyInDocsOfOtherShard() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
+            columnarSettings(),
+            List.of("{\"f\":true}"),
+            batch("field only on other shard", 1L, doc("d1", 1L, "{}"), doc("d2", 2L, "{}"))
+        );
+    }
+
+    public void testIndexedFieldOnlyInDocsOfOtherShard() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("index", true).endObject()),
+            columnarSettings(),
+            List.of("{\"f\":true}", "{\"f\":false}"),
+            batch("indexed field only on other shard", 1L, doc("d1", 1L, "{}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{}"))
+        );
+    }
+
     // ---- explicit index=false -----------------------------------------------------------------
 
     /**
@@ -189,10 +209,7 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
      * so array values reach the mapper instead of being rejected at parse time.
      */
     private static Settings multiValueColumnarSettings() {
-        return Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
+        return Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
     }
 
     // ---- stored field support ------------------------------------------------------------------
@@ -209,7 +226,6 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
             .put(IndexMetadata.INDEX_DIMENSIONS.getKey(), "dim")
             .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), "-9999-01-01T00:00:00Z")
             .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "9999-01-01T00:00:00Z")
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
             .put(IndexSettings.SYNTHETIC_ID.getKey(), false)
             .build();
     }
@@ -245,6 +261,19 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
             b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
             b.startObject(FIELD).field("type", "boolean").field("store", true).endObject();
         }), tsdbSettings(), batch("boolean stored absent", 1L, doc(id, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + "}")));
+    }
+
+    public void testStoredFieldOnlyInDocsOfOtherShard() throws IOException {
+        final String id = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "boolean").field("store", true).endObject();
+        }),
+            tsdbSettings(),
+            List.of("{\"@timestamp\":" + ST_TS_A + ",\"f\":true}"),
+            batch("boolean stored only on other shard", 1L, doc(id, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + "}"))
+        );
     }
 
     public void testStoredAndIndexed() throws IOException {
@@ -291,7 +320,6 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
             .putList(IndexMetadata.INDEX_DIMENSIONS.getKey(), "dim", FIELD)
             .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), "-9999-01-01T00:00:00Z")
             .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "9999-01-01T00:00:00Z")
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
             .put(IndexSettings.SYNTHETIC_ID.getKey(), false)
             .build();
     }
@@ -376,7 +404,7 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
         assertFalse(
             "a dimension whose routing is extracted while mapping must not be columnar",
-            mapper.supportsColumnarParse(mapperService.getIndexSettings())
+            mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
     }
 
@@ -447,10 +475,22 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // on_failure=FAIL document-level error instead.
         final var mapperService = createMapperService(columnarSettings(), mapping(b -> {
             b.startObject(FIELD).field("type", "boolean");
-            b.startObject("doc_values").field("nullability", false).endObject();
+            b.field("nullability", false);
             b.endObject();
         }));
         expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":true}", "{\"f\":null}"));
+    }
+
+    /**
+     * A nullability=false field missing from a document goes in _ignored under on_failure=ignore, as on the row path, and the batch path
+     * keeps the batch. A null would pack the column as a UNION, which this mapper refuses, so such a batch falls back instead.
+     */
+    public void testRequiredFieldMissingIsIgnored() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("nullability", false).endObject()),
+            Settings.builder().put(columnarSettings()).put(FieldMapper.DOC_VALUES_ON_FAILURE_SETTING.getKey(), "ignore").build(),
+            batch("missing", 1L, doc("d1", 1L, "{\"f\":" + randomBoolean() + "}"), doc("d2", 2L, "{}"))
+        );
     }
 
     public void testBooleanParentWithKeywordSubField() throws IOException {

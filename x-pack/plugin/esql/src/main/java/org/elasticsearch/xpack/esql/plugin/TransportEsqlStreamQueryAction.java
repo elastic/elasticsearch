@@ -20,29 +20,38 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.logging.HeaderWarning;
-import org.elasticsearch.common.logging.activity.ActivityLogger;
+import org.elasticsearch.common.logging.activity.QueryInterceptor;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xpack.core.ClientHelper;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
-import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -54,21 +63,22 @@ import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
-import org.elasticsearch.xpack.esql.querylog.EsqlLogContext;
-import org.elasticsearch.xpack.esql.querylog.EsqlStreamLogContextBuilder;
+import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
+import org.elasticsearch.xpack.esql.querylog.EsqlStreamCaptureContextBuilder;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -78,12 +88,14 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOrCreateSessionID;
 
 /**
- * Transport action for streaming ES|QL execution on {@code POST /_query?streaming=true}.
+ * Transport action for streaming ES|QL execution on {@code POST /_query/stream}.
  * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and publisher out-of-band
  * (via {@link EsqlStreamQueryRequest#resultStreamListener()}) before compute finishes, so the
  * transport task stays registered for the full duration of the query. This keeps
@@ -140,7 +152,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     private final ClusterService clusterService;
     private final Executor requestExecutor;
     private final Client client;
-    private final ActivityLogger<EsqlLogContext> activityLogger;
+    private final QueryInterceptor<EsqlCaptureContext> queryInterceptor;
     private final TransportEsqlQueryAction transportEsqlQueryAction;
     private volatile boolean defaultAllowPartialResults;
     private volatile int resultTruncationMaxSize;
@@ -170,7 +182,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         this.computeService = transportEsqlQueryAction.computeService();
         this.enrichPolicyResolver = transportEsqlQueryAction.enrichPolicyResolver();
         this.datasetResolver = transportEsqlQueryAction.datasetResolver();
-        this.activityLogger = transportEsqlQueryAction.activityLogger();
+        this.queryInterceptor = transportEsqlQueryAction.activityInterceptor();
         this.transportEsqlQueryAction = transportEsqlQueryAction;
         this.clusterService = clusterService;
         this.viewResolver = viewResolver;
@@ -204,39 +216,87 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
 
     @Override
     protected void doExecute(Task task, EsqlStreamQueryRequest request, ActionListener<ActionResponse.Empty> listener) {
-        requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, l)));
+        // The security headers of the user who starts the query. They are stored with the stream, so that a later request for the
+        // stream can be checked against its creator. They are taken at the start of the action, as an async query takes them when
+        // its task is created, so that what is stored does not depend on which thread starts the stream later.
+        Map<String, String> originHeaders = ClientHelper.getPersistableSafeSecurityHeaders(
+            threadPool.getThreadContext(),
+            clusterService.state()
+        );
+        // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
+        streamTask(task).setOriginHeaders(originHeaders);
+        requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
     }
 
-    private void prepareAndExecuteWithLogging(Task task, EsqlStreamQueryRequest request, ActionListener<ActionResponse.Empty> listener) {
+    private void prepareAndExecuteWithLogging(
+        Task task,
+        EsqlStreamQueryRequest request,
+        Map<String, String> originHeaders,
+        ActionListener<ActionResponse.Empty> listener
+    ) {
         if (request.allowPartialResults() == null) {
-            request.allowPartialResults(defaultAllowPartialResults);
+            request.defaultAllowPartialResults(defaultAllowPartialResults);
         }
-        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(
-            clusterAlias -> remoteClusterService.shouldSkipOnFailure(clusterAlias, request.allowPartialResults()),
-            EsqlExecutionInfo.IncludeExecutionMetadata.NEVER
-        );
-        PageStreamPublisher publisher = new PageStreamPublisher(request.batchSize());
+        EsqlExecutionInfo executionInfo = transportEsqlQueryAction.createEsqlExecutionInfo(request);
+        PageStreamPublisher publisher = new PageStreamPublisher();
         AtomicReference<Result> resultRef = new AtomicReference<>();
-        activityLogger.wrapAndRun(
+        queryInterceptor.wrapAndRun(
             listener,
-            new EsqlStreamLogContextBuilder(task, request, executionInfo, publisher, resultRef::get),
-            l -> innerExecute(task, request, executionInfo, publisher, resultRef, l)
+            new EsqlStreamCaptureContextBuilder(task, request, executionInfo, publisher, resultRef::get),
+            l -> innerExecute(task, request, originHeaders, executionInfo, publisher, resultRef, l)
         );
     }
 
     private void innerExecute(
         Task task,
         EsqlStreamQueryRequest request,
+        Map<String, String> originHeaders,
         EsqlExecutionInfo executionInfo,
         PageStreamPublisher publisher,
         AtomicReference<Result> resultRef,
-        ActionListener<ActionResponse.Empty> listener
+        ActionListener<ActionResponse.Empty> streamListener
     ) {
+        // The coordination part lives until the query completes, so planning charges the query's breaker too.
+        QueryScheduler.QueryPart coordination = computeService.coordinate(task);
+        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseAfter(streamListener, coordination);
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);
         AtomicBoolean streamStarted = new AtomicBoolean(false);
         AtomicBoolean outputRunSeen = new AtomicBoolean(false);
+        // Set just before this action hands the publisher its end (the footer or a failure), so the close listener below can
+        // tell a response that ended early (a limit, or a client that went away) from one that simply finished.
+        AtomicBoolean computeDone = new AtomicBoolean(false);
+        publisher.addCloseListener(ActionListener.running(() -> {
+            if (computeDone.get() == false) {
+                // The response was released while the query was still producing rows, for example because it ended at max_rows
+                // or max_bytes. The connection is still open, so nothing else would stop the query.
+                taskManager.cancelTaskAndDescendants(
+                    (CancellableTask) task,
+                    "the streaming response ended before the query finished",
+                    false,
+                    ActionListener.noop()
+                );
+            }
+        }));
         AtomicReference<Map<NameId, Map<String, Object>>> columnMetadataRef = new AtomicReference<>();
+        DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
+        BooleanSupplier isPartialSoFar = partialSoFar(executionInfo, completedWork);
+        // The stream is started from one of two places, depending on whether the query runs a plan that produces rows. What
+        // does not depend on the place is bound here, once, so that neither place can leave out the owner of the stream.
+        StreamStarter streamStarter = (columns, nullColumns, zoneId) -> startStream(
+            request,
+            publisher,
+            streamStarted,
+            columns,
+            nullColumns,
+            zoneId,
+            streamTask(task).streamId(),
+            isPartialSoFar,
+            completedWork::warnings,
+            originHeaders
+        );
+        // The metrics of the query are reported once, with the first outcome that is decided for it.
+        AtomicBoolean metricsCollected = new AtomicBoolean();
 
         PlanRunner planRunner = new PlanRunner() {
             @Override
@@ -251,10 +311,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 Configuration configuration,
                 FoldContext foldCtx,
                 PlanTimeProfile planTimeProfile,
+                ByteSizeValue maxResultSize,
                 ActionListener<Result> resultListener
             ) {
                 if (QuerySettings.UNMAPPED_FIELDS.get(configuration.resolvedSettings()).loadsAllUnmappedFields()) {
-                    throw new IllegalArgumentException("[unmapped_fields=LOAD_ALL] cannot be used with [streaming=true]");
+                    throw new IllegalArgumentException("[unmapped_fields=LOAD_ALL] cannot be used with [POST /_query/stream]");
                 }
                 if (role == PlanRunner.Role.INTERMEDIATE) {
                     computeService.execute(
@@ -266,7 +327,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         foldCtx,
                         executionInfo,
                         planTimeProfile,
-                        resultListener
+                        maxResultSize,
+                        resultListener.map(r -> {
+                            completedWork.accumulate(r.completionInfo());
+                            return r;
+                        })
                     );
                     return;
                 }
@@ -281,10 +346,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 Consumer<boolean[]> startCompute = nullColumns -> {
                     try {
                         StreamingOutputExec streamingPlan = new StreamingOutputExec(plan, publisher);
-                        Exception startFailure = startStream(
-                            request,
-                            publisher,
-                            streamStarted,
+                        Exception startFailure = streamStarter.start(
                             columns,
                             nullColumns,
                             QuerySettings.TIME_ZONE.get(configuration.resolvedSettings())
@@ -302,6 +364,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             foldCtx,
                             executionInfo,
                             planTimeProfile,
+                            maxResultSize,
                             resultListener
                         );
                     } catch (Exception e) {
@@ -364,32 +427,60 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             services,
             externalBlobStoreExecutor(),
             externalSourceConcurrency(),
-            ((CancellableTask) task)::isCancelled,
+            (CancellableTask) task,
+            coordination.breaker(),
             ActionListener.wrap(versionedResult -> {
-                transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);
                 Result result = versionedResult.inner();
+                try {
+                    TransportEsqlQueryAction.failIfCancelled(task, result);
+                } catch (TaskCancelledException cancelled) {
+                    // The compute completed, and the query turns into a failure: its work is not lost with the result.
+                    transportEsqlQueryAction.collectMetricsOnce(
+                        metricsCollected,
+                        executionInfo,
+                        result.completionInfo(),
+                        QueryMetricsListener.Outcome.CANCELLED
+                    );
+                    throw cancelled;
+                }
+                transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);
                 markPartialFromCompletionInfo(result);
                 resultRef.set(result);
                 if (streamStarted.get() == false) {
                     assert outputRunSeen.get() == false : "an OUTPUT plan ran but the stream was never started";
                     List<ColumnInfoImpl> columns = buildColumns(result.schema(), result.attributeMetadata());
-                    Exception startFailure = startStream(
-                        request,
-                        publisher,
-                        streamStarted,
+                    Exception startFailure = streamStarter.start(
                         columns,
                         request.dropNullColumns() ? new boolean[columns.size()] : null,
                         QuerySettings.TIME_ZONE.get(result.configuration().resolvedSettings())
                     );
                     if (startFailure != null) {
+                        // The compute completed and nobody reads the result: its work is still reported.
+                        transportEsqlQueryAction.collectMetricsOnce(
+                            metricsCollected,
+                            executionInfo,
+                            result.completionInfo(),
+                            PlanExecutor.outcomeOf(startFailure)
+                        );
                         listener.onFailure(startFailure);
                         return;
                     }
                     publisher.registerProducer().finish();
                 }
                 assert streamStarted.get() : "the footer must not be delivered before the stream is started";
-                long tookMillis = executionInfo.overallTook() != null ? executionInfo.overallTook().millis() : 0L;
+                long tookMillis = tookMillis(executionInfo);
                 List<String> warnings = footerWarnings(threadPool.getThreadContext(), result.completionInfo());
+                ChunkedToXContent profile = request.profile()
+                    ? EsqlQueryResponse.profileXContent(
+                        new EsqlQueryResponse.Profile(
+                            result.completionInfo().driverProfiles(),
+                            result.completionInfo().planProfiles(),
+                            versionedResult.minimumVersion()
+                        ),
+                        executionInfo
+                    )
+                    : null;
+                computeDone.set(true);
                 publisher.completeWithFooter(
                     new PageStreamPublisher.StreamFooter(
                         200,
@@ -397,31 +488,78 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         executionInfo.isPartial(),
                         warnings,
                         result.completionInfo(),
-                        null
+                        footerClusters(executionInfo),
+                        null,
+                        profile
                     )
                 );
                 planExecutor.metrics().recordTook(tookMillis);
-                transportEsqlQueryAction.collectMetrics(result);
+                transportEsqlQueryAction.collectMetricsOnce(
+                    metricsCollected,
+                    executionInfo,
+                    result.completionInfo(),
+                    QueryMetricsListener.Outcome.SUCCESS
+                );
                 listener.onResponse(ActionResponse.Empty.INSTANCE);
             }, ex -> {
+                computeDone.set(true);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
+                transportEsqlQueryAction.collectMetricsOnce(
+                    metricsCollected,
+                    executionInfo,
+                    workDoneBeforeFailure(executionInfo, resultRef.get()),
+                    PlanExecutor.outcomeOf(ex)
+                );
+                PageStreamPublisher.StreamFooter footer = failureFooter(
+                    ex,
+                    executionInfo,
+                    completedWork.finish(),
+                    threadPool.getThreadContext()
+                );
                 if (streamStarted.get()) {
-                    long tookMillis = executionInfo.overallTook() != null ? executionInfo.overallTook().millis() : 0L;
-                    publisher.failStream(
-                        ex,
-                        new PageStreamPublisher.StreamFooter(
-                            ExceptionsHelper.status(ex).getStatus(),
-                            tookMillis,
-                            executionInfo.isPartial(),
-                            footerWarnings(threadPool.getThreadContext(), DriverCompletionInfo.EMPTY),
-                            null,
-                            ex
-                        )
-                    );
+                    publisher.failStream(ex, footer);
+                } else {
+                    request.preHeaderFailureFooterConsumer().accept(footer);
                 }
                 listener.onFailure(ex);
             })
         );
+    }
+
+    /**
+     * What is known to have been done by a query that failed. If its final compute completed and the failure came after it, for
+     * example while the footer was written, that is everything the query did: its completion info includes the intermediate computes.
+     * Otherwise it is what the computes that failed and the sub-plans that completed before them did, see
+     * {@link EsqlExecutionInfo#addFailedWork}.
+     */
+    static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
+        return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
+    }
+
+    static ToXContent footerClusters(EsqlExecutionInfo executionInfo) {
+        if (executionInfo.hasMetadataToReport() == false) {
+            return null;
+        }
+        return ChunkedToXContent.wrapAsToXContent(executionInfo);
+    }
+
+    /**
+     * The task of this action, which {@link EsqlStreamQueryRequest#createTask} creates. It holds the id of the stream.
+     */
+    private static EsqlStreamQueryRequestTask streamTask(Task task) {
+        if (task instanceof EsqlStreamQueryRequestTask streamTask) {
+            return streamTask;
+        }
+        throw new IllegalStateException("the task of a stream query must be an [" + EsqlStreamQueryRequestTask.class.getSimpleName() + "]");
+    }
+
+    /** Starts the stream of a query, see {@link #startStream}. */
+    @FunctionalInterface
+    private interface StreamStarter {
+        /**
+         * @return the failure that kept the stream from starting, or {@code null}
+         */
+        Exception start(List<ColumnInfoImpl> columns, boolean[] nullColumns, ZoneId zoneId);
     }
 
     private static Exception startStream(
@@ -430,9 +568,25 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         AtomicBoolean streamStarted,
         List<ColumnInfoImpl> columns,
         boolean[] nullColumns,
-        ZoneId zoneId
+        ZoneId zoneId,
+        StreamId streamId,
+        BooleanSupplier isPartial,
+        Supplier<Set<String>> completedWarnings,
+        Map<String, String> originHeaders
     ) {
-        request.resultStreamListener().onResponse(new EsqlStreamQueryAction.ResultStream(columns, publisher, nullColumns, zoneId));
+        request.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(
+                    columns,
+                    publisher,
+                    nullColumns,
+                    zoneId,
+                    streamId,
+                    isPartial,
+                    completedWarnings,
+                    originHeaders
+                )
+            );
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;
@@ -442,8 +596,6 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     }
 
     static List<ColumnInfoImpl> buildColumns(List<Attribute> output, Map<NameId, Map<String, Object>> columnMetadata) {
-        assert output.stream().noneMatch(a -> a instanceof UnmappedFieldsAttribute)
-            : UnmappedFieldsAttribute.ATTRIBUTE_NAME + " reached the stream header unexpanded: " + Expressions.names(output);
         return output.stream().map(c -> {
             List<String> originalTypes = null;
             if (c instanceof UnsupportedAttribute ua) {
@@ -473,8 +625,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         String[] fieldNames = new String[output.size()];
         for (int i = 0; i < output.size(); i++) {
             Attribute terminal = aliasSources.resolve(output.get(i), output.get(i));
-            if (terminal instanceof FieldAttribute fa
-                && (terminal instanceof UnsupportedAttribute) == false
+            if (terminal instanceof FieldAttribute fa && (terminal instanceof UnsupportedAttribute) == false
+            // field_caps only sees mappings, so it cannot vouch that a field loaded from _source is empty
+                && fa.isPotentiallyUnmapped() == false
                 && fa.field().isAggregatable()
                 && FIELD_CAPS_EMPTINESS_IS_TRUSTWORTHY.contains(fa.dataType())) {
                 fieldNames[i] = fa.fieldName().string();
@@ -542,12 +695,48 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         }
     }
 
-    static List<String> footerWarnings(ThreadContext threadContext, DriverCompletionInfo completionInfo) {
-        LinkedHashSet<String> warnings = new LinkedHashSet<>(completionInfo.warnings());
+    public static List<String> footerWarnings(ThreadContext threadContext, DriverCompletionInfo completionInfo) {
+        return footerWarnings(threadContext, completionInfo.warnings());
+    }
+
+    /** The driver warnings followed by the warning headers in the thread context, without duplicates. */
+    public static List<String> footerWarnings(ThreadContext threadContext, Collection<String> driverWarnings) {
+        LinkedHashSet<String> warnings = new LinkedHashSet<>(driverWarnings);
         for (String header : threadContext.getResponseHeaders().getOrDefault("Warning", List.of())) {
             warnings.add(HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(header, false)));
         }
         return List.copyOf(warnings);
+    }
+
+    static long tookMillis(EsqlExecutionInfo executionInfo) {
+        return executionInfo.tookOrElapsed().millis();
+    }
+
+    /**
+     * A live view of whether the query is partial so far: the execution info's flag, or work already completed by an earlier
+     * phase. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with one that fails.
+     * The warnings that explain it travel alongside, as {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
+     */
+    static BooleanSupplier partialSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
+        return () -> executionInfo.isPartial() || completedWork.partial();
+    }
+
+    static PageStreamPublisher.StreamFooter failureFooter(
+        Exception ex,
+        EsqlExecutionInfo executionInfo,
+        DriverCompletionInfo completedWork,
+        ThreadContext threadContext
+    ) {
+        return new PageStreamPublisher.StreamFooter(
+            ExceptionsHelper.status(ex).getStatus(),
+            tookMillis(executionInfo),
+            executionInfo.isPartial() || completedWork.partial(),
+            footerWarnings(threadContext, completedWork),
+            null,
+            null,
+            ex,
+            null
+        );
     }
 
     protected Executor externalBlobStoreExecutor() {

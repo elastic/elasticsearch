@@ -42,9 +42,12 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -78,7 +81,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /**
@@ -117,6 +120,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     /** Minimal {@link StorageObject} that only reports a length — all the fast-path decision inspects. */
     private static StorageObject fixedLengthObject(long length) {
         return new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
             @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
@@ -774,7 +780,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             {{{not-an-object
             {"id":3}
             """;
-        var object = new BytesStorageObject("memory://warn.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
+        var object = new BytesStorageObject("memory://bucket/private/warn.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
         try (
             var iterator = reader.read(
@@ -789,7 +795,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         List<String> warnings = drainWarnings();
         // 1 summary + 1 detail
         assertEquals(2, warnings.size());
-        assertEquals("Some rows in [memory://warn.ndjson] cannot be read; skipping them", warnings.get(0));
+        assertEquals("Some rows in [warn.ndjson] cannot be read; skipping them", warnings.get(0));
         assertTrue("Detail should mention the malformed row, got: " + warnings.get(1), warnings.get(1).endsWith(": malformed JSON"));
     }
 
@@ -803,7 +809,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      */
     public void testStreamConstraintViolationEmitsResponseWarningHeaderAndKeepsGoodRows() throws IOException {
         String ndjson = "{\"id\":1}\n{\"id\":" + "1".repeat(1200) + "}\n{\"id\":3}\n";
-        var object = new BytesStorageObject("memory://constraint.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
+        var object = new BytesStorageObject("memory://bucket/private/constraint.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
         List<Integer> ids = new ArrayList<>();
         try (
@@ -826,7 +832,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         List<String> warnings = drainWarnings();
         // 1 summary + 1 detail
         assertEquals(2, warnings.size());
-        assertEquals("Some rows in [memory://constraint.ndjson] cannot be read; skipping them", warnings.get(0));
+        assertEquals("Some rows in [constraint.ndjson] cannot be read; skipping them", warnings.get(0));
         assertTrue(
             "Detail should mention the over-limit row, got: " + warnings.get(1),
             warnings.get(1).endsWith(": JSON over a parser limit")
@@ -985,6 +991,39 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             ParsingException ex = expectThrows(ParsingException.class, iterator::hasNext);
             assertThat(ex.getMessage(), Matchers.containsString("malformed JSON; set [error_mode] to [skip_row] to skip the row instead"));
         }
+    }
+
+    /**
+     * A batch size at or above the external-source default (4,096 rows, or a larger {@code page_size} pragma) shapes the
+     * emitted pages exactly.
+     */
+    public void testLargeBatchSizeShapesPages() throws IOException {
+        int batchSize = randomFrom(4096, 8192);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        StringBuilder ndjson = new StringBuilder(totalRows * 24);
+        for (int i = 0; i < totalRows; i++) {
+            ndjson.append("{\"id\":").append(i).append(",\"tag\":\"tag-").append(i % 7).append("\"}\n");
+        }
+        var object = new BytesStorageObject("memory://large-batch.ndjson", ndjson.toString().getBytes(StandardCharsets.UTF_8));
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        var ctx = FormatReadContext.builder().projectedColumns(List.of("id", "tag")).batchSize(batchSize).build();
+        List<Integer> pageSizes = new ArrayList<>();
+        int nextId = 0;
+        try (var iterator = reader.read(object, ctx)) {
+            while (iterator.hasNext()) {
+                Page page = iterator.next();
+                try {
+                    pageSizes.add(page.getPositionCount());
+                    IntBlock ids = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        assertEquals(nextId++, ids.getInt(ids.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
     }
 
     public void testRowLimitTrimsLastPage() throws IOException {
@@ -1700,7 +1739,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testMixedValuesToString() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"id": 1, "data": "a"}
@@ -1731,7 +1770,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testNestedObject() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"address": {"city": "NYC", "zip": "10001"}}
@@ -1756,7 +1795,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testNestedObjectSometimesNull() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         // "address" is a nested-object prefix in the schema (address.city / address.zip), but in one row it is a JSON null.
         // Reproduces https://github.com/elastic/elasticsearch/issues/152574 (NPE on structural decoder nodes).
@@ -1784,7 +1823,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testDeeplyNestedObjectSometimesNull() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         // Intermediate prefix "user.sessionContext" is an object in one row and JSON null in another.
         String ndjson = """
@@ -1818,7 +1857,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      * mismatched rows null-filled and every column staying row-aligned.
      */
     public void testCloudTrailNestedObjectsWithInferredSchema() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"eventSource":"s3.amazonaws.com","userIdentity":{"type":"Root","arn":"arn:1"},"responseElements":{"code":"200"}}
@@ -1984,7 +2023,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             {"id":1,"ts":"2023-10-23T12:15:03.360103847Z"}
             {"id":2,"ts":"2023-10-23T12:15:03.360Z"}
             """;
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         var reader = new NdJsonFormatReader(null, blockFactory);
         var object = new BytesStorageObject("file:///temporal.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
 
@@ -2013,7 +2052,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testArrayOfObjects() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"events": [{"type": "click", "page": 1}, {"type": "view", "page": 2}], "id": 1}
@@ -2040,7 +2079,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testNullsInArray() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"tags": ["a", null, "b"], "id": 1}
@@ -2067,7 +2106,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testNullsInArray2() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"id":1,"name":null,"age":null,"active":null}
@@ -2094,7 +2133,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testNestedArraysMisalignment() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"matrix": [[1,2],[3,4]], "id": 1}
@@ -2113,7 +2152,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testNonNullValueForNullTypedColumn() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"data": null, "id": 0}
@@ -2140,7 +2179,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testDateParsing() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"timestamp": "2025-03-26T18:12:34Z"}
@@ -2167,7 +2206,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testBigInteger() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         String ndjson = """
             {"id": 1, "big": 18446744073709551615}
@@ -2190,7 +2229,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     public void testBigDecimal() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         // Extra large numeric values convert to Infinity
         // DOUBLE.MAX_VALUE is 1.7976931348623157e+308
@@ -2848,7 +2887,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      * formatter must preserve millisecond precision when decoding to epoch-milliseconds.
      */
     public void testDatetimeWithMilliseconds() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         String ndjson = """
             {"ts":"2024-03-10T15:30:45.123Z"}
             {"ts":"2024-03-10T15:30:45.999Z"}
@@ -2876,7 +2915,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      * normalised to their UTC equivalent epoch-milliseconds.
      */
     public void testDatetimeWithTimezoneOffset() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         String ndjson = """
             {"ts":"2024-06-15T12:00:00+05:30"}
             {"ts":"2024-06-15T10:00:00-08:00"}
@@ -2904,7 +2943,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      * widen to KEYWORD — the resulting block is a {@link BytesRefBlock} with the raw string values.
      */
     public void testDatetimeMixedWithNonDatetimeStringFallsBackToKeyword() throws IOException {
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         String ndjson = """
             {"tag":"2024-01-01T00:00:00Z"}
             {"tag":"not-a-date"}
@@ -3044,11 +3083,16 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     /**
-     * Default segment size: 4 MiB, larger than the SPI's 1 MiB default. Locked in so a refactor
-     * that drops the override (and silently falls back to 1 MiB) trips a precommit failure.
+     * Default segment size: 4 MiB less the array header, larger than the SPI's 1 MiB default. Locked in so a
+     * refactor that drops the override (and silently falls back to 1 MiB) trips a precommit failure, and so the
+     * header carve-out that keeps each chunk array out of an extra G1 humongous region is not rounded back
+     * up to an exact 4 MiB.
      */
-    public void testMinimumSegmentSizeDefaultIsFourMiB() {
-        assertEquals(4L * 1024 * 1024, new NdJsonFormatReader(Settings.EMPTY, blockFactory).minimumSegmentSize());
+    public void testMinimumSegmentSizeDefaultIsRegionFriendlyFourMiB() {
+        assertEquals(
+            HeapFootprint.regionFriendlyLength(4 * 1024 * 1024),
+            new NdJsonFormatReader(Settings.EMPTY, blockFactory).minimumSegmentSize()
+        );
     }
 
     /**
@@ -3058,7 +3102,29 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      */
     public void testMinimumSegmentSizeRespectsNodeSetting() {
         var settings = Settings.builder().put(NdJsonFormatReader.SEGMENT_SIZE_SETTING, "8mb").build();
-        assertEquals(8L * 1024 * 1024, new NdJsonFormatReader(settings, blockFactory).minimumSegmentSize());
+        assertEquals(
+            HeapFootprint.regionFriendlyLength(8 * 1024 * 1024),
+            new NdJsonFormatReader(settings, blockFactory).minimumSegmentSize()
+        );
+    }
+
+    /**
+     * A configured size is trimmed by the array header, whether it comes from the node setting or {@code WITH}: an
+     * exact power of two such as {@code 4mb} would make every chunk array spill into an extra G1 humongous region.
+     * Other values lose only the header. The 64 KiB minimum is checked against the value as configured.
+     */
+    public void testConfiguredSegmentSizeIsTrimmedByArrayHeader() {
+        var reader = new NdJsonFormatReader(Settings.EMPTY, blockFactory);
+        for (String size : List.of("4mb", "16mb", "5mb", "64kb")) {
+            long configured = ByteSizeValue.parseBytesSizeValue(size, "test").getBytes();
+            long expected = HeapFootprint.lengthFittingIn(configured);
+            assertThat(expected, Matchers.lessThan(configured));
+            assertThat(configured - expected, Matchers.lessThan(32L));
+            var nodeSettings = Settings.builder().put(NdJsonFormatReader.SEGMENT_SIZE_SETTING, size).build();
+            assertEquals(size, expected, new NdJsonFormatReader(nodeSettings, blockFactory).minimumSegmentSize());
+            assertEquals(size, expected, ((NdJsonFormatReader) reader.withConfig(Map.of("segment_size", size))).minimumSegmentSize());
+        }
+        assertEquals(HeapFootprint.regionFriendlyLength(4 * 1024 * 1024), HeapFootprint.lengthFittingIn(4 * 1024 * 1024));
     }
 
     /**
@@ -3070,8 +3136,16 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         var reader = new NdJsonFormatReader(Settings.EMPTY, blockFactory);
         FormatReader tuned = reader.withConfig(Map.of("segment_size", "2mb"));
         assertNotSame(reader, tuned);
-        assertEquals("Per-query override applied", 2L * 1024 * 1024, ((NdJsonFormatReader) tuned).minimumSegmentSize());
-        assertEquals("Original reader still uses the default", 4L * 1024 * 1024, reader.minimumSegmentSize());
+        assertEquals(
+            "Per-query override applied",
+            HeapFootprint.regionFriendlyLength(2 * 1024 * 1024),
+            ((NdJsonFormatReader) tuned).minimumSegmentSize()
+        );
+        assertEquals(
+            "Original reader still uses the default",
+            HeapFootprint.lengthFittingIn(NdJsonFormatReader.DEFAULT_SEGMENT_SIZE.getBytes()),
+            reader.minimumSegmentSize()
+        );
     }
 
     /** Configurations that hurt more than they help (sub-64 KiB) must be rejected up front. */
@@ -3094,6 +3168,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n";
         byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
         StorageObject lengthUnsupported = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
             @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
@@ -3149,6 +3226,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     public void testLargeObjectFallsBackToStreaming() throws IOException {
         byte[] payload = "{\"id\":42}\n".getBytes(StandardCharsets.UTF_8);
         StorageObject oversized = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
             @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
@@ -3237,6 +3317,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         int start = "{\"a\":1}\n".getBytes(StandardCharsets.UTF_8).length;
         int length = all.length - start;
         StorageObject tailAlignedStart = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
             @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
@@ -3533,9 +3616,271 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"));
     }
 
+    /**
+     * In-place wrap: a padded backing array must be the decoder's sourceBytes, and records parse
+     * from the region, not the prefix.
+     */
+    public void testInPlaceParseSharesBackingArrayWithNonZeroOffset() throws IOException {
+        byte[] payload = "{\"id\":1}\n{\"id\":2}\n".getBytes(StandardCharsets.UTF_8);
+        int pad = 7;
+        byte[] padded = padded(pad, payload);
+        var object = new BytesStorageObject("file:///padded.ndjson", padded, pad, payload.length);
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        try (
+            var iterator = reader.read(
+                object,
+                FormatReadContext.builder().projectedColumns(List.of("id")).batchSize(10).errorPolicy(ErrorPolicy.STRICT).build()
+            )
+        ) {
+            NdJsonPageIterator it = (NdJsonPageIterator) iterator;
+            assertSame(object.bytes(), it.decoder().sourceBytes());
+            assertTrue(iterator.hasNext());
+            var page = iterator.next();
+            assertEquals(2, page.getPositionCount());
+            IntBlock id = page.getBlock(0);
+            assertEquals(1, id.getInt(0));
+            assertEquals(2, id.getInt(1));
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Plain {@link ByteArrayInputStream} is not a {@link org.elasticsearch.xpack.esql.datasources.spi.ByteRegionInputStream},
+     * so the fast path copies via {@code readAllBytes()}.
+     */
+    public void testCopyFallbackWhenStreamIsPlainByteArrayInputStream() throws IOException {
+        byte[] bytes = "{\"id\":1}\n{\"id\":2}\n".getBytes(StandardCharsets.UTF_8);
+        StorageObject plain = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return AbstractTestStorageObject.NOOP;
+            }
+
+            @Override
+            public InputStream newStream() {
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("file:///copy.ndjson");
+            }
+        };
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        try (
+            var iterator = reader.read(
+                plain,
+                FormatReadContext.builder().projectedColumns(List.of("id")).batchSize(10).errorPolicy(ErrorPolicy.STRICT).build()
+            )
+        ) {
+            NdJsonPageIterator it = (NdJsonPageIterator) iterator;
+            assertNotSame(bytes, it.decoder().sourceBytes());
+            assertArrayEquals(bytes, it.decoder().sourceBytes());
+            assertTrue(iterator.hasNext());
+            var page = iterator.next();
+            assertEquals(2, page.getPositionCount());
+            IntBlock id = page.getBlock(0);
+            assertEquals(1, id.getInt(0));
+            assertEquals(2, id.getInt(1));
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Trim wraps the region stream, so {@code instanceof ByteRegionInputStream} fails and the
+     * iterator copies the trimmed bytes. Partial trailing line is dropped.
+     */
+    public void testTrimWrapsRegionStreamOntoCopyFallback() throws IOException {
+        byte[] payload = "{\"id\":1}\n{\"id\":2}\npartial".getBytes(StandardCharsets.UTF_8);
+        int pad = 3;
+        byte[] padded = padded(pad, payload);
+        var object = new BytesStorageObject("file:///trim.ndjson", padded, pad, payload.length);
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        try (
+            var iterator = reader.read(
+                object,
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id"))
+                    .batchSize(10)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .firstSplit(true)
+                    .lastSplit(false)
+                    .build()
+            )
+        ) {
+            NdJsonPageIterator it = (NdJsonPageIterator) iterator;
+            assertNotSame(object.bytes(), it.decoder().sourceBytes());
+            assertArrayEquals("{\"id\":1}\n{\"id\":2}\n".getBytes(StandardCharsets.UTF_8), it.decoder().sourceBytes());
+            assertTrue(iterator.hasNext());
+            var page = iterator.next();
+            assertEquals(2, page.getPositionCount());
+            IntBlock id = page.getBlock(0);
+            assertEquals(1, id.getInt(0));
+            assertEquals(2, id.getInt(1));
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Iterator wiring: a record-aligned padded region must wrap in place <em>and</em> attribute
+     * stripes from {@code statsBase}, not {@code statsBase + pad}. Decoder unit tests cover the
+     * formula; this pins that the iterator passes the region offset through to tracking.
+     */
+    public void testInPlacePaddedRegionStripeOffsetsIgnorePrefix() throws IOException {
+        byte[] payload = "{\"a\":1}\n{\"a\":2}\n".getBytes(StandardCharsets.UTF_8);
+        assertEquals("fixture: each record is 8 bytes", 8, "{\"a\":1}\n".getBytes(StandardCharsets.UTF_8).length);
+        int pad = 5;
+        byte[] padded = padded(pad, payload);
+        var object = new BytesStorageObject("file:///stripe-region.ndjson", padded, pad, payload.length);
+        long statsBase = 1000L;
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        try (
+            var iterator = reader.read(
+                object,
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("a"))
+                    .batchSize(10)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .recordAligned(true)
+                    .firstSplit(true)
+                    .lastSplit(true)
+                    .stats(statsBase, 8, true)
+                    .build()
+            )
+        ) {
+            NdJsonPageIterator it = (NdJsonPageIterator) iterator;
+            assertSame(object.bytes(), it.decoder().sourceBytes());
+            assertTrue(iterator.hasNext());
+            var page = iterator.next();
+            assertEquals(2, page.getPositionCount());
+            assertEquals(2, it.decoder().lastPageRecordCount());
+            long[] offsets = it.decoder().lastPageRecordOffsets();
+            assertEquals("in-place wrap must not add the pooled prefix to stripe offsets", statsBase, offsets[0]);
+            assertEquals(statsBase + 8, offsets[1]);
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Skip on a padded {@link org.elasticsearch.xpack.esql.datasources.spi.ByteRegionInputStream} must
+     * wrap in place at {@code position()} and keep file-global {@code _rowPosition}.
+     */
+    public void testSkipOnPaddedRegionKeepsFileGlobalRowPosition() throws IOException {
+        String data = "{\"id\":1}\n{\"id\":22}\n{\"id\":333}\n";
+        byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
+        int pad = 4;
+        byte[] padded = padded(pad, bytes);
+        int splitStart = 12;
+        var object = new BytesStorageObject("file:///offsets.ndjson", padded, pad + splitStart, bytes.length - splitStart);
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        try (
+            var iterator = reader.read(
+                object,
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", ColumnExtractor.ROW_POSITION_COLUMN))
+                    .batchSize(100)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .firstSplit(false)
+                    .lastSplit(true)
+                    .splitStartByte(splitStart)
+                    .build()
+            )
+        ) {
+            NdJsonPageIterator it = (NdJsonPageIterator) iterator;
+            assertSame(object.bytes(), it.decoder().sourceBytes());
+            assertTrue(iterator.hasNext());
+            var page = iterator.next();
+            assertEquals(1, page.getPositionCount());
+            IntBlock id = page.getBlock(0);
+            LongBlock rowPos = page.getBlock(1);
+            assertEquals(333, id.getInt(0));
+            assertEquals("anchor must be file-global: splitStartByte + skipped partial bytes", 20L, rowPos.getLong(0));
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Lenient recovery on an in-place padded region must keep array identity and file-global
+     * {@code _rowPosition} for the surviving rows.
+     */
+    public void testLenientRecoveryOnPaddedRegionKeepsRowPosition() throws IOException {
+        String data = "{\"id\":1}\nNOT-JSON\n{\"id\":3}\n";
+        byte[] payload = data.getBytes(StandardCharsets.UTF_8);
+        int pad = 6;
+        byte[] padded = padded(pad, payload);
+        var object = new BytesStorageObject("file:///lenient-region.ndjson", padded, pad, payload.length);
+        var reader = new NdJsonFormatReader(null, blockFactory);
+        try (
+            var iterator = reader.read(
+                object,
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", ColumnExtractor.ROW_POSITION_COLUMN))
+                    .batchSize(100)
+                    .errorPolicy(ErrorPolicy.LENIENT)
+                    .build()
+            )
+        ) {
+            NdJsonPageIterator it = (NdJsonPageIterator) iterator;
+            assertSame(object.bytes(), it.decoder().sourceBytes());
+            assertTrue(iterator.hasNext());
+            var page = iterator.next();
+            assertEquals(2, page.getPositionCount());
+            IntBlock id = page.getBlock(0);
+            LongBlock rowPos = page.getBlock(1);
+            assertEquals(1, id.getInt(0));
+            assertEquals(3, id.getInt(1));
+            assertEquals(1L, rowPos.getLong(0));
+            int thirdStart = "{\"id\":1}\nNOT-JSON\n".getBytes(StandardCharsets.UTF_8).length;
+            assertEquals(thirdStart + 1L, rowPos.getLong(1));
+            page.releaseBlocks();
+        }
+        drainWarnings();
+    }
+
+    public void testBytesStorageObjectRangeRejectsPastLogicalEnd() {
+        byte[] payload = "{\"a\":1}\n".getBytes(StandardCharsets.UTF_8);
+        byte[] padded = padded(3, payload);
+        var object = new BytesStorageObject("file:///range.ndjson", padded, 3, payload.length);
+        expectThrows(IllegalArgumentException.class, () -> object.newStream(-1, 1));
+        expectThrows(IllegalArgumentException.class, () -> object.newStream(2, payload.length));
+    }
+
+    private static byte[] padded(int pad, byte[] payload) {
+        byte[] all = new byte[pad + payload.length];
+        Arrays.fill(all, 0, pad, (byte) 'X');
+        System.arraycopy(payload, 0, all, pad, payload.length);
+        return all;
+    }
+
     /** A {@link StorageObject} that streams its bytes but reports no length, forcing the streaming read path. */
     private static StorageObject streamOnlyObject(String path, byte[] data) {
         return new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
             @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;

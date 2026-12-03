@@ -75,13 +75,13 @@ On {{serverless-full}}, the default is `.jina-embeddings-v5-text-small`, which r
 
 ::::{applies-item} { ece: ga, eck: ga, self: ga }
 
-On {{ece}}, {{eck}}, and self-managed clusters:
+On {{ece}}, {{eck}}, and self-managed clusters, the default depends on whether the cluster is connected to EIS through [Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md):
 
-| Index version | Model | Runs on |
-| --- | --- | --- |
-| {applies_to}`stack: ga 9.4+` With [EIS through Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
-| {applies_to}`stack: ga =9.3` With [EIS through Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
-| {applies_to}`stack: ga 9.0+` Without [EIS](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
+| Index version | Cloud Connect | Model | Runs on |
+| --- | --- | --- | --- |
+| {applies_to}`stack: ga 9.4+` | Connected | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
+| {applies_to}`stack: ga =9.3` | Connected | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
+| {applies_to}`stack: ga 9.0+` | Not connected | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
 
 ::::
 

@@ -110,7 +110,7 @@ public class NdJsonRecordFramingIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Seven lines, three of them mis-framed: line 2 is left open and runs into line 3, line 4 holds two values and
+     * Six lines, three of them mis-framed: line 2 is left open and runs into line 3, line 4 holds two values and
      * line 5 has content after its record. Registers {@code default_ds} (default error policy) and
      * {@code skip_row_ds} ({@code error_mode: skip_row}).
      */

@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
+import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
@@ -366,6 +367,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // Must be after ResolveRefs: derivation reads the resolved child output and the resolved upstream WHERE predicates.
                 new ResolveHighlight(),
                 new ImplicitCasting(),
+                // After ImplicitCasting, so the values of an IN are already cast when the condition is type checked.
+                new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
                 new ResolveUnmapped(),
@@ -377,6 +380,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 "Finish Analysis",
                 Limiter.ONCE,
                 new BindNestedAny(),
+                // Once the casting rules of the resolution have had their chance, a condition with an "Any" parameter that still
+                // doesn't type check is given the type error it would have for any value of the parameter.
+                ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
                 new RejectCollisionsPolicyIntoDataStream(),
                 new ResolveDescribe(),
@@ -2777,9 +2783,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // The output has to be populated even when no branch changes: view resolution builds a BranchPlan with an empty
             // output and relies on this rule to fill it in.
             newSubPlans = changed ? newSubPlans : mergePlan.children();
-            List<Attribute> newOutput = mergePlan.mergesScoreAsMetadata()
-                ? MergePlan.toReferenceAttributesPreservingIds(newSubPlans, outputUnion, mergePlan.output())
-                : Expressions.toReferenceAttributesPreservingIds(outputUnion, mergePlan.output());
+            List<Attribute> newOutput = MergePlan.toReferenceAttributesPreservingIds(newSubPlans, outputUnion, mergePlan.output());
             if (unmappedResolution.loadsAllUnmappedFields()) {
                 newOutput = keepExistingUnsupportedAttributes(newOutput, mergePlan.output());
             }
@@ -4277,6 +4281,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
         plan.forEachDown(p -> FeatureMetric.set(p, b));
         return b;
+    }
+
+    /**
+     * The {@code IN} with its string literals cast to the type of its value, as the implicit casting of the analysis does it, for the
+     * rules that need to know what an {@code IN} is once the analysis has cast it. A literal that can't be cast is an
+     * {@link UnresolvedAttribute} with the reason. The {@code IN} is returned as it is when there is nothing to cast.
+     */
+    public static Expression castInValues(In in, Configuration configuration) {
+        return ImplicitCasting.processIn(in, configuration);
     }
 
     /**

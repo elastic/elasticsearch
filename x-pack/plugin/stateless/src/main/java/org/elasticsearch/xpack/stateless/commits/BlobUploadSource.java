@@ -12,6 +12,7 @@ import org.elasticsearch.index.shard.ShardId;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 
 /// A blob to upload to the object store: what to write and how to read its bytes. The caller keeps the source of the bytes readable
 /// until the listener of the upload is completed, and the upload holds a reference of its own while it writes the blob.
@@ -41,4 +42,13 @@ public interface BlobUploadSource extends RefCounted {
     /// @param offset the offset of the part in the blob
     /// @param length the length of the part
     InputStream openRangedStream(long offset, long length) throws IOException;
+
+    /// Writes the bytes of a range of the blob to the output. It can be called concurrently and repeatedly, including after the upload
+    /// released its reference, so the implementation must keep its own source of the bytes alive for the duration of the call and throw
+    /// an exception if the source is gone.
+    ///
+    /// @param offset the offset of the range in the blob
+    /// @param length the length of the range
+    /// @param output where the bytes are written
+    void getBytesByRange(long offset, long length, OutputStream output) throws IOException;
 }

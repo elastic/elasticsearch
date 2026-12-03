@@ -6,6 +6,7 @@ import {
   isClusterTest,
   isYamlSuite,
   itemsByTask,
+  leaseSeconds,
   measuresFixedCost,
   MIN_OVERHEAD_SAMPLES,
   overheadSeconds,
@@ -17,6 +18,7 @@ import {
   versionedExecutions,
   versionedItemRows,
   versionedItemSums,
+  versionedLeaseRows,
   versionedSplitTaskSeconds,
   versionedTaskRows,
   versionKey,
@@ -214,6 +216,40 @@ describe("durations.json", () => {
   });
 });
 
+describe("lease times", () => {
+  test("are a task's class time per build, with its class count", () => {
+    const { leases, classes } = leaseSeconds([
+      { task: ":x:javaRestTest", ms: 4_800_000, builds: 2, classes: 12 },
+      { task: ":y:test", ms: 0, builds: 0, classes: 0 },
+    ]);
+    expect(leases).toEqual(new Map([[":x:javaRestTest", 2400]]));
+    expect(classes).toEqual(new Map([[":x:javaRestTest", 12]]));
+  });
+
+  test("are written for exported test tasks only, and not at all when not exported", () => {
+    const inputs = {
+      source: "test",
+      config: {},
+      projectWork: "all" as const,
+      currentSplits: new Set<string>(),
+      taskRows: [{ path: ":x:javaRestTest", type: REST, p50Ms: 300_000 }],
+      executions: [],
+      itemRows: [],
+      itemSums: [],
+    };
+    expect(buildDurations(inputs).leases).toBeUndefined();
+    const durations = buildDurations({
+      ...inputs,
+      leaseRows: [
+        { task: ":x:javaRestTest", ms: 2_400_400, builds: 2, classes: 7 },
+        { task: ":gone:test", ms: 1_000, builds: 1, classes: 1 },
+      ],
+    });
+    expect(durations.leases).toEqual({ ":x:javaRestTest": 1200 });
+    expect(durations.classes).toEqual({ ":x:javaRestTest": 7 });
+  });
+});
+
 describe("BWC versions", () => {
   test("keys replace the version of BWC test task paths only", () => {
     expect(versionKey(":qa:rolling-upgrade:v9.1.0#bwcTest")).toBe(":qa:rolling-upgrade:v{V}#bwcTest");
@@ -264,5 +300,14 @@ describe("BWC versions", () => {
     // 2 shards with 60 s of fixed cost each: 300 + 300 - 60 for 9.1.0, 500 + 500 - 60 for 8.19.3; the slowest version's
     expect(versionedSplitTaskSeconds(rows, new Set([":qa:ru:v{V}#bwcTest"]), () => 60).get(":qa:ru:v{V}#bwcTest")).toBe(940);
     expect(versionedItemSums([{ task: ":qa:ru:v9.1.0#bwcTest", jobId: "j", ms: 1 }])).toEqual([{ task: ":qa:ru:v{V}#bwcTest", jobId: "j", ms: 1 }]);
+  });
+
+  test("lease rows fold to the slowest version's time per build", () => {
+    expect(
+      versionedLeaseRows([
+        { task: ":qa:ru:v9.1.0#bwcTest", ms: 600_000, builds: 2, classes: 3 },
+        { task: ":qa:ru:v8.19.3#bwcTest", ms: 400_000, builds: 1, classes: 3 },
+      ])
+    ).toEqual([{ task: ":qa:ru:v{V}#bwcTest", ms: 400_000, builds: 1, classes: 3 }]);
   });
 });

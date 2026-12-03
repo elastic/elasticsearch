@@ -90,6 +90,40 @@ public class CiPartAssignmentTests {
         assertThat(CiPartAssignment.parse(json), equalTo(assignment));
     }
 
+    @Test
+    public void testForksRoundTripAndDefaultToOne() {
+        CiPartAssignment withForks = new CiPartAssignment(
+            2,
+            Map.of(":a", 1),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(":a:javaRestTest", 3),
+            List.of(8, 2, 1)
+        );
+        assertThat(withForks.forksOf(":a:javaRestTest"), equalTo(3));
+        // a task the planner did not size gets the least weight
+        assertThat(withForks.forksOf(":a:yamlRestTest"), equalTo(1));
+        assertThat(CiPartAssignment.parse(withForks.toJson()), equalTo(withForks));
+        // an assignment without a fork budget writes neither
+        assertThat(assignment.toJson().contains("fork"), equalTo(false));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRejectsMoreForksThanTheBudgetHasLayers() {
+        new CiPartAssignment(2, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(":a:javaRestTest", 3), List.of(8, 2));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRejectsForksWithoutABudget() {
+        new CiPartAssignment(2, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(":a:javaRestTest", 1), List.of());
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRejectsAnEmptyBudgetLayer() {
+        new CiPartAssignment(2, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), List.of(8, 0));
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void testRejectsPartsOutOfRange() {
         new CiPartAssignment(2, Map.of(":server", 3));

@@ -11,13 +11,14 @@ import {
   versionedExecutions,
   versionedItemRows,
   versionedItemSums,
+  versionedLeaseRows,
   versionedTaskRows,
   versionKey,
   type ItemRow,
   type PlannerConfig,
   type ProjectWork,
 } from "./durations.ts";
-import { executionRows, fetchClient, itemRows, jobItemSums, taskRows, type JobSelection } from "./stats.ts";
+import { executionRows, fetchClient, itemRows, jobItemSums, leaseRows, taskRows, type JobSelection } from "./stats.ts";
 
 // Writes a suite's .ci/test-parts durations.json from the last --days of its pull request CI jobs, for the CI part
 // planner to turn into an assignment. Needs CI_STATS_URL and CI_STATS_API_KEY (a read-only key for the CI stats
@@ -105,10 +106,13 @@ const singleClassTasks = candidates.filter((t) => classesPerTask.get(t) === 1);
 const testRows = foldItems(await itemRows(client, jobs, pathsOf(singleClassTasks), false));
 const yamlTasks = singleClassTasks.filter((t) => isYamlSuite(testRows.filter((r) => r.task === t)));
 
-const [rawExecutions, rawClassSums, rawYamlSums] = await Promise.all([
+// lease time is what the planner's lease model balances, so every test task needs it, not just the split candidates
+const testTasks = [...testSeconds(tasks).keys()];
+const [rawExecutions, rawClassSums, rawYamlSums, rawLeases] = await Promise.all([
   executionRows(client, jobs, pathsOf(candidates)),
   jobItemSums(client, jobs, pathsOf(classTasks), true),
   jobItemSums(client, jobs, pathsOf(yamlTasks), false),
+  leaseRows(client, jobs, pathsOf(testTasks)),
 ]);
 const executions = suite.versioned ? versionedExecutions(rawExecutions) : rawExecutions;
 const classSums = suite.versioned ? versionedItemSums(rawClassSums) : rawClassSums;
@@ -133,11 +137,13 @@ const durations = buildDurations({
   executions,
   itemRows: items,
   itemSums: [...classSums, ...yamlSums],
+  leaseRows: suite.versioned ? versionedLeaseRows(rawLeases) : rawLeases,
 });
 const out = resolve(dir, "durations.json");
 writeFileSync(out, formatDurations(durations));
 console.log(
   `Wrote ${out}: ${Object.keys(durations.tests).length} test tasks, ${Object.keys(durations.projects).length} projects, ` +
-    `items for ${Object.keys(durations.items).length} tasks, ${Object.keys(durations.overheads).length} measured fixed costs ` +
+    `items for ${Object.keys(durations.items).length} tasks, ${Object.keys(durations.overheads).length} measured fixed costs, ` +
+    `lease times for ${Object.keys(durations.leases ?? {}).length} tasks ` +
     `(from ${rawTasks.length} task paths, ${executions.length} executions of ${candidates.length} candidate tasks)`
 );

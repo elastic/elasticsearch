@@ -283,8 +283,12 @@ public abstract class FieldMapper extends Mapper {
      *
      * @param indexSettings the settings of the index being mapped, for mappers whose columnar
      *                       support depends on index-level configuration
+     * @param relativePaths  for a {@link #resolvesColumnGroup() group mapper}, the distinct relative paths of its leaves in one batch,
+     *                       as passed to {@link #mapColumnGroupBatch}, so that it can refuse paths its row parser would reject before
+     *                       any of the batch is mapped. Empty when only the mapping is checked, and always for other mappers.
      */
-    public final boolean supportsColumnarParse(IndexSettings indexSettings) {
+    public final boolean supportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        assert relativePaths.isEmpty() || resolvesColumnGroup() != ColumnGroup.NONE : "[" + fullPath() + "] is not a group mapper";
         // Cross-cutting pre-conditions that apply to every mapper, mirroring how parse() handles script
         // enforcement and copyTo before delegating to parseCreateField().
         if (hasScript() || copyTo().copyToFields().isEmpty() == false) {
@@ -301,9 +305,9 @@ public abstract class FieldMapper extends Mapper {
             }
             // Outside strict-columnar modes (which reject the setting), the row path copies every value of a field under
             // synthetic_source_keep: all, scalars included, into _ignored_source, as it does for a field with no synthetic source of its
-            // own (SYNTHETIC_FALLBACK). The batch path writes neither, so such a field must stay on the row path. No mapper that gets
-            // this far reports FALLBACK today (copy_to, scripts and normalizers are refused above or by the mapper), so that half of the
-            // check guards mappers added later.
+            // own (SYNTHETIC_FALLBACK). The batch path writes neither, so such a field must stay on the row path. A keyword field whose
+            // normalizer keeps the original value reports FALLBACK, and this is the check that refuses it; copy_to and scripts are
+            // refused above.
             if (indexSettings.getMode().isStrictColumnar() == false
                 && FallbackPostMapper.capturesScalarValues(
                     syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
@@ -312,7 +316,7 @@ public abstract class FieldMapper extends Mapper {
                 return false;
             }
         }
-        if (doSupportsColumnarParse(indexSettings) == false) {
+        if (doSupportsColumnarParse(indexSettings, relativePaths) == false) {
             return false;
         }
         if (resolvesColumnGroup() != ColumnGroup.NONE) {
@@ -324,20 +328,28 @@ public abstract class FieldMapper extends Mapper {
         }
         for (FieldMapper subMapper : builderParams.multiFields) {
             // The recursive call covers mul.
-            if (subMapper.resolvesColumnGroup() != ColumnGroup.NONE || subMapper.supportsColumnarParse(indexSettings) == false) {
+            if (subMapper.resolvesColumnGroup() != ColumnGroup.NONE || subMapper.supportsColumnarParse(indexSettings, Set.of()) == false) {
                 return false;
             }
         }
         return true;
     }
 
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    /**
+     * The mapper-specific part of {@link #supportsColumnarParse(IndexSettings, Set)}.
+     *
+     * @param relativePaths for a {@link #resolvesColumnGroup() group mapper}, the distinct relative paths of its leaves in one batch,
+     *                      or empty when only the mapping is checked; always empty for other mappers. Refusing a path here falls the
+     *                      batch back to the row path once, at resolution time, whereas a path rejected only in
+     *                      {@link #mapColumnGroupBatch} falls back per chunk, after other mappers have already mapped it.
+     */
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return false;
     }
 
     /**
      * Whether {@link #mapColumnBatch} takes a source column of this {@link EscfColumnKind}. A batch with a column the mapper does
-     * not take falls back to the row path before any column is mapped.
+     * not take falls back to the row path before any column is mapped. Not asked for a column without values, which is not mapped.
      */
     public boolean supportsColumnKind(byte kind) {
         return true;
@@ -387,7 +399,7 @@ public abstract class FieldMapper extends Mapper {
     /**
      * Maps all documents in a batch for this field from the supplied ESCF source column, then hands the same column to each
      * multi-field sub-mapper. Called by the columnar bulk batch driver once per field per batch, only for mappers whose
-     * {@link #supportsColumnarParse(IndexSettings)} returned {@code true}. Attaches the resulting
+     * {@link #supportsColumnarParse(IndexSettings, Set)} returned {@code true}. Attaches the resulting
      * output columns to {@code ctx} via {@link BatchMappingContext#addColumn}.
      *
      * @param ctx    the batch mapping context; receives output columns via {@code addColumn}
@@ -426,6 +438,15 @@ public abstract class FieldMapper extends Mapper {
                     }
                 }
             }
+        }
+        // No document of this chunk has the field, so there is nothing to map, as on the row path. The column still has the kind that
+        // other chunks of the batch gave it, which this mapper possibly does not take.
+        if (source.hasPresentDoc() == false) {
+            // A multi-field has no other caller, and can be nullability=false when this field is not.
+            for (FieldMapper subMapper : builderParams.multiFields) {
+                subMapper.mapColumnBatch(ctx, source);
+            }
+            return;
         }
         // Outside strict-columnar modes (which reject the setting), a non-default synthetic_source_keep makes the row path keep array
         // source as-is, either as positional offsets or in _ignored_source, neither of which the batch path writes.
@@ -500,7 +521,7 @@ public abstract class FieldMapper extends Mapper {
      * paths. A mapper returning anything but {@link ColumnGroup#NONE} receives every such leaf in one call to {@link #mapColumnGroupBatch},
      * and those leaves are never handed to a leaf mapper.
      * <p>
-     * This is orthogonal to {@link #supportsColumnarParse(IndexSettings)}: a group mapper must also return {@code true} from it to
+     * This is orthogonal to {@link #supportsColumnarParse(IndexSettings, Set)}: a group mapper must also return {@code true} from it to
      * participate in the columnar path.
      */
     public ColumnGroup resolvesColumnGroup() {
@@ -512,8 +533,9 @@ public abstract class FieldMapper extends Mapper {
         /** Not a group mapper: the mapper resolves the single leaf at its own path. */
         NONE,
         /**
-         * The row path parses exactly one object at this field's path, so the batch path only takes a group whose leaves all sit
-         * directly in one such object. A dotted key like {@code {"h.values":[1]}}, or the field split across two objects, falls back.
+         * The row path parses exactly one object at this field's path, so the batch path only takes a group whose leaves all come
+         * from one such object. A dotted key spanning the field's path like {@code {"h.values":[1]}}, or the field split across two
+         * objects, falls back. Below that object, the mapper decides which {@link SubFieldPath relative paths} it takes.
          */
         SINGLE_OBJECT,
         /** The mapper merges any number of objects at its path, with keys nested at any depth, as {@code flattened} does. */
@@ -527,10 +549,10 @@ public abstract class FieldMapper extends Mapper {
      *
      * @param ctx          the batch mapping context; receives output columns via {@code addColumn}
      * @param columns      the ESCF source columns owned by this mapper, in schema-leaf order
-     * @param relativeKeys {@code relativeKeys[i]} is {@code columns[i]}'s schema path with this field's path and the separating dot
-     *                     stripped — for {@code flattened} that is exactly the flattened key
+     * @param relativePaths {@code relativePaths[i]} is {@code columns[i]}'s path below this field, as the source spelled it — for
+     *                      {@code flattened}, {@link SubFieldPath#joined()} is exactly the flattened key
      */
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
         throw new UnsupportedOperationException(
             "mapColumnGroupBatch not implemented for mapper [" + typeName() + "] on field [" + fullPath() + "]"
         );
@@ -1754,10 +1776,17 @@ public abstract class FieldMapper extends Mapper {
          * {@link IndexVersions#DOC_VALUES_NO_OP_IN_COLUMNAR_ALL_MAPPERS} the value is ignored, warning on {@code false}.
          */
         public static Parameter<Boolean> docValuesParam(boolean defaultValue) {
+            return docValuesParam(defaultValue, IndexVersions.DOC_VALUES_NO_OP_IN_COLUMNAR_ALL_MAPPERS);
+        }
+
+        /**
+         * Like {@link #docValuesParam(boolean)} but the value is ignored in strict-columnar indices only since {@code since}, for mappers
+         * that adopted the no-op behavior after {@link IndexVersions#DOC_VALUES_NO_OP_IN_COLUMNAR_ALL_MAPPERS}.
+         */
+        public static Parameter<Boolean> docValuesParam(boolean defaultValue, IndexVersion since) {
             return new Parameter<>("doc_values", false, defaultValue ? () -> true : () -> false, (n, c, o) -> {
                 boolean enabled = XContentMapValues.nodeBooleanValue(o, "doc_values");
-                if (defaultValue
-                    && ignoresDocValuesAttribute(c.getIndexSettings(), IndexVersions.DOC_VALUES_NO_OP_IN_COLUMNAR_ALL_MAPPERS)) {
+                if (defaultValue && ignoresDocValuesAttribute(c.getIndexSettings(), since)) {
                     if (enabled == false) {
                         warnDocValuesIgnoredInColumnar(n);
                     }

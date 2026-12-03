@@ -377,9 +377,17 @@ public class TranslogReplicator extends AbstractLifecycleComponent {
 
     public void unregister(ShardId shardId) {
         var unregistered = shardSyncStates.remove(shardId);
+        if (unregistered == null) {
+            // Shards register when their recovery starts, so a shard closed before that point was never registered
+            // TODO: replace register/unregister with a closeable registration owned by each shard copy
+            return;
+        }
         logger.debug(() -> format("shard %s unregistered with translog replicator", shardId));
-        assert unregistered != null;
         unregistered.close();
+    }
+
+    public boolean isRegistered(ShardId shardId) {
+        return shardSyncStates.containsKey(shardId);
     }
 
     public void add(final ShardId shardId, final Translog.Serialized operation, final long seqNo, final Translog.Location location) {
@@ -1056,10 +1064,9 @@ public class TranslogReplicator extends AbstractLifecycleComponent {
                                         ShardSyncState.SyncMarker syncMarker = entry.getValue();
                                         boolean syncFinishedAccepted = shardSyncState.markSyncFinished(syncMarker);
                                         if (syncFinishedAccepted) {
-                                            assert syncMarker.primaryTerm() == shardSyncState.currentPrimaryTerm();
                                             modifiedShardSyncedLocations.add(shardSyncState);
                                         } else if (shardSyncState.isPrimaryTermStale()) {
-                                            assert syncMarker.primaryTerm() < shardSyncState.currentPrimaryTerm();
+                                            assert assertTermStaleOrDeleted(syncMarker.primaryTerm(), shardSyncState.currentPrimaryTerm());
                                             shardsWithNewPrimaryTerm.add(shardSyncState);
                                             logger.debug(
                                                 () -> format(
@@ -1110,6 +1117,11 @@ public class TranslogReplicator extends AbstractLifecycleComponent {
             for (ShardSyncState shardSyncState : shardsWithNewPrimaryTerm) {
                 shardSyncState.failPendingListeners(ShardSyncState.stalePrimaryTermException(shardSyncState.getShardId()));
             }
+        }
+
+        private static boolean assertTermStaleOrDeleted(long markerTerm, long currentTerm) {
+            assert markerTerm < currentTerm || currentTerm == Long.MIN_VALUE;
+            return true;
         }
 
         private void clusterStateValidateForFileDelete(BlobTranslogFile fileToDelete) {

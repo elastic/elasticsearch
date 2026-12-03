@@ -35,6 +35,35 @@
             }
           }
         },
+        "log": {
+          "properties": {
+            "file": {
+              "properties": {
+                "path": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "process": {
+          "properties": {
+            "thread": {
+              "properties": {
+                "name": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "service": {
+          "properties": {
+            "name": {
+              "type": "keyword"
+            }
+          }
+        },
         "elasticsearch": {
           "properties": {
             "task": {
@@ -135,6 +164,14 @@
                   "type": "keyword",
                   "ignore_above": 2048
                 },
+                "datasets": {
+                  "type": "keyword",
+                  "ignore_above": 2048
+                },
+                "data_sources": {
+                  "type": "keyword",
+                  "ignore_above": 2048
+                },
                 "is_remote": {
                   "type": "boolean",
                   "index": false
@@ -162,7 +199,29 @@
                   "type": "flattened",
                   "ignore_above": 256
                 },
+                "time_range_filter": {
+                  "properties": {
+                    "from": {
+                      "type": "date"
+                    },
+                    "to": {
+                      "type": "date"
+                    }
+                  }
+                },
                 "result_count": {
+                  "type": "long",
+                  "index": false
+                },
+                "search_cpu_nanos": {
+                  "type": "long",
+                  "index": false
+                },
+                "search_load_nanos": {
+                  "type": "long",
+                  "index": false
+                },
+                "search_waiting_nanos": {
                   "type": "long",
                   "index": false
                 },

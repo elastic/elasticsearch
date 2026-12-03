@@ -1,0 +1,32 @@
+{
+  "context_engine.memory_mget": {
+    "documentation": {
+      "url": null,
+      "description": "Reads Context Engine session memories of an AI index by id. Designed for indirect use by Kibana, direct use is not supported."
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ],
+      "content_type": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/memory/_mget",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    "body": {
+      "description": "The request definition",
+      "required": true
+    }
+  }
+}

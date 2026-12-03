@@ -195,7 +195,38 @@ teardown:
   - match: { results.0.content: "The deploy freeze starts on Thursday." }
 
 ---
-"Recall returns nothing for session events and AI index entries":
+"Recall searches the user and assistant events of one user in one space":
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-4"
+          session_id: "session-1"
+          events:
+            - id: "evt-001"
+              type: "user"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:00.000Z"
+              content: "When does the billing export job run?"
+            - id: "evt-002"
+              type: "reasoning"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:01.000Z"
+              content: "Look up the billing export job schedule."
+            - id: "evt-003"
+              type: "tool"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:02.000Z"
+              tool_call_id: "call-1"
+              tool_name: "billing_export_job"
+            - id: "evt-004"
+              type: "assistant"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:03.000Z"
+              content: "The billing export job runs at midnight."
+
+  # A resent event is stored again and recalled once.
   - do:
       context_engine.save_event:
         refresh: true
@@ -211,12 +242,119 @@ teardown:
               content: "When does the billing export job run?"
 
   - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-4"
+          session_id: "session-2"
+          events:
+            - id: "evt-001"
+              type: "user"
+              turn_id: "turn-1"
+              event_at: "2026-11-17T09:58:00.000Z"
+              content: "Did the billing export job fail last night?"
+
+  - do:
       context_engine.recall:
         body:
           space: "default"
           user_id: "recall-user-4"
           query: "billing export job"
-          include: [ "session_events", "ai_index:*" ]
+          include: [ "session_events" ]
+          session_ids: [ "session-1" ]
+
+  - gte: { took: 0 }
+  - length: { results: 2 }
+  - match: { results.0.session_id: "session-1" }
+  - match: { results.0.source: "session_events" }
+  - is_true: results.0.id
+  - is_true: results.0.date
+  - is_true: results.0.role
+  - is_true: results.0.content
+  - is_false: results.0.attributes
+  - match: { results.1.source: "session_events" }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-4"
+          query: "billing export job"
+          include: [ "session_events" ]
+
+  - length: { results: 3 }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-4"
+          query: "billing export job"
+          include: [ "session_memory" ]
+
+  - length: { results: 0 }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "marketing"
+          user_id: "recall-user-4"
+          query: "billing export job"
+          include: [ "session_events" ]
+
+  - length: { results: 0 }
+
+---
+"Recall returns session memories before session events":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-7"
+          session_id: "session-1"
+          content: "The deploy freeze starts on Friday."
+
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-7"
+          session_id: "session-1"
+          events:
+            - id: "evt-001"
+              type: "user"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:00.000Z"
+              content: "When does the deploy freeze start?"
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-7"
+          query: "deploy freeze"
+          include: [ "session_events", "session_memory" ]
+
+  - length: { results: 2 }
+  - match: { results.0.source: "session_memory" }
+  - match: { results.1.source: "session_events" }
+  - match: { results.1.id: "evt-001" }
+  - match: { results.1.role: "user" }
+  - match: { results.1.date: "2026-11-16T09:58:00.000Z" }
+  - match: { results.1.content: "When does the deploy freeze start?" }
+
+---
+"Recall returns nothing for AI index entries":
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-8"
+          query: "billing export job"
+          include: [ "ai_index:*", "ai_index:ops-memory" ]
 
   - gte: { took: 0 }
   - length: { results: 0 }

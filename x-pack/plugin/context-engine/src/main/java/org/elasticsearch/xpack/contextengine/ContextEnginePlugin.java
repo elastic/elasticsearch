@@ -37,6 +37,7 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexTemplateRegistry;
 import org.elasticsearch.xpack.contextengine.memory.ForgetAction;
+import org.elasticsearch.xpack.contextengine.memory.GetMemoriesAction;
 import org.elasticsearch.xpack.contextengine.memory.GetTurnAction;
 import org.elasticsearch.xpack.contextengine.memory.ListEventsAction;
 import org.elasticsearch.xpack.contextengine.memory.MemoryExistsAction;
@@ -44,6 +45,7 @@ import org.elasticsearch.xpack.contextengine.memory.ReadRevisedMemoriesAction;
 import org.elasticsearch.xpack.contextengine.memory.RecallAction;
 import org.elasticsearch.xpack.contextengine.memory.RememberAction;
 import org.elasticsearch.xpack.contextengine.memory.RestForgetAction;
+import org.elasticsearch.xpack.contextengine.memory.RestGetMemoriesAction;
 import org.elasticsearch.xpack.contextengine.memory.RestGetTurnAction;
 import org.elasticsearch.xpack.contextengine.memory.RestListEventsAction;
 import org.elasticsearch.xpack.contextengine.memory.RestMemoryExistsAction;
@@ -53,6 +55,7 @@ import org.elasticsearch.xpack.contextengine.memory.RestRememberAction;
 import org.elasticsearch.xpack.contextengine.memory.RestSaveEventAction;
 import org.elasticsearch.xpack.contextengine.memory.SaveEventAction;
 import org.elasticsearch.xpack.contextengine.memory.TransportForgetAction;
+import org.elasticsearch.xpack.contextengine.memory.TransportGetMemoriesAction;
 import org.elasticsearch.xpack.contextengine.memory.TransportGetTurnAction;
 import org.elasticsearch.xpack.contextengine.memory.TransportListEventsAction;
 import org.elasticsearch.xpack.contextengine.memory.TransportMemoryExistsAction;
@@ -176,6 +179,7 @@ public class ContextEnginePlugin extends Plugin implements ActionPlugin, SystemI
             new ActionHandler(ReadRevisedMemoriesAction.INSTANCE, TransportReadRevisedMemoriesAction.class),
             new ActionHandler(ListEventsAction.INSTANCE, TransportListEventsAction.class),
             new ActionHandler(GetTurnAction.INSTANCE, TransportGetTurnAction.class),
+            new ActionHandler(GetMemoriesAction.INSTANCE, TransportGetMemoriesAction.class),
             new ActionHandler(XPackUsageFeatureAction.CONTEXT_ENGINE, ContextEngineUsageTransportAction.class),
             new ActionHandler(XPackInfoFeatureAction.CONTEXT_ENGINE, ContextEngineInfoTransportAction.class)
         );
@@ -195,7 +199,8 @@ public class ContextEnginePlugin extends Plugin implements ActionPlugin, SystemI
             new RestMemoryExistsAction(),
             new RestReadRevisedMemoriesAction(),
             new RestListEventsAction(),
-            new RestGetTurnAction()
+            new RestGetTurnAction(),
+            new RestGetMemoriesAction()
         );
     }
 

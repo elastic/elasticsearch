@@ -69,6 +69,28 @@ public class TransportReadRevisedMemoriesActionTests extends ESTestCase {
         assertThat(response.results().stream().map(memory -> memory.get("id")).toList(), contains("b"));
     }
 
+    public void testMgetReturnsMemoriesInTheOrderGiven() {
+        Map<String, Object> tombstone = revision("forgotten", T2, List.of("ops-memory"));
+        tombstone.put("deleted_at", T2);
+        MemoryListResponse response = TransportGetMemoriesAction.toResponse(
+            "ops-memory",
+            List.of("b", "forgotten", "moved", "missing", "a"),
+            Map.of(
+                "a",
+                revision("a", T1, List.of("ops-memory")),
+                "b",
+                revision("b", T2, List.of("ops-memory")),
+                "forgotten",
+                tombstone,
+                "moved",
+                revision("moved", T2, List.of("docs-memory"))
+            )
+        );
+        assertThat(response.results().stream().map(memory -> memory.get("id")).toList(), contains("b", "a"));
+        assertThat(response.results().get(0).get("revised_at"), equalTo(T2));
+        assertThat(response.next(), nullValue());
+    }
+
     private static Map<String, Object> candidate(String id, String timestamp) {
         return Map.of("id", id, "@timestamp", timestamp);
     }

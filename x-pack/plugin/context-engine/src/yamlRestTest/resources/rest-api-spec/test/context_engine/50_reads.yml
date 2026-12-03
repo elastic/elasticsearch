@@ -382,3 +382,99 @@ teardown:
         size: 0
 
   - match: { error.reason: "Validation Failed: 1: [size] must be between 1 and 10000;" }
+
+---
+"Mget reads memories of an AI index by id in the order given":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The first memory."
+
+  - set: { id: first_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-2"
+          session_id: "session-2"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The second memory."
+          attributes: { incident: "INC-4211" }
+
+  - set: { id: second_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "A memory that is forgotten."
+
+  - set: { id: forgotten_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "docs-memory" ]
+          content: "A memory of another AI index."
+
+  - set: { id: other_index_id }
+
+  - do:
+      context_engine.forget:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          ids: [ $forgotten_id ]
+
+  - do:
+      context_engine.memory_mget:
+        body:
+          space: "reads-mget"
+          ai_index_id: "ops-memory"
+          ids: [ $second_id, $forgotten_id, $other_index_id, "no-such-memory", $first_id, $second_id ]
+
+  - match: { count: 2 }
+  - match: { results.0.id: $second_id }
+  - match: { results.0.session_id: "session-2" }
+  - match: { results.0.user_id: "reads-user-2" }
+  - match: { results.0.ai_index_ids: [ "ops-memory" ] }
+  - match: { results.0.content: "The second memory." }
+  - match: { results.0.attributes: { incident: "INC-4211" } }
+  - is_true: results.0.revised_at
+  - match: { results.1.id: $first_id }
+  - is_false: next
+
+  - do:
+      context_engine.memory_mget:
+        body:
+          space: "another-space"
+          ai_index_id: "ops-memory"
+          ids: [ $first_id ]
+
+  - match: { count: 0 }
+
+  - do:
+      catch: bad_request
+      context_engine.memory_mget:
+        body:
+          space: "reads-mget"
+          ai_index_id: "ops-memory"
+          ids: [ ]
+
+  - match: { error.reason: "Validation Failed: 1: [ids] must name at least one memory;" }

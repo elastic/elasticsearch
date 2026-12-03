@@ -177,6 +177,7 @@ public class Constants {
         "cluster:admin/xpack/context_engine/memory/events",
         "cluster:admin/xpack/context_engine/memory/exists",
         "cluster:admin/xpack/context_engine/memory/forget",
+        "cluster:admin/xpack/context_engine/memory/mget",
         "cluster:admin/xpack/context_engine/memory/remember",
         "cluster:admin/xpack/context_engine/memory/revised",
         "cluster:admin/xpack/context_engine/memory/save_event",

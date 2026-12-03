@@ -107,6 +107,55 @@ public class TransportRecallActionTests extends ESTestCase {
         assertThat(results.get(TransportRecallAction.SIZE - 1).id(), equalTo("m-" + (TransportRecallAction.SIZE - 1)));
     }
 
+    public void testEventResultsKeepRankOrderAndDropResentAndUnsearchableEvents() {
+        List<RecallAction.Result> results = TransportRecallAction.toEventResults(
+            List.of(
+                event("e2", "s-1", "assistant", "It runs at midnight."),
+                event("e1", "s-1", "user", "When does it run?"),
+                event("e1", "s-1", "user", "When does it run?"),
+                event("e1", "s-2", "user", "Did it fail?"),
+                event("e3", "s-1", "tool", "ignored"),
+                event("e4", "s-1", "user", " ")
+            )
+        );
+        assertThat(
+            results,
+            contains(
+                new RecallAction.Result(
+                    "e2",
+                    "s-1",
+                    "session_events",
+                    "2026-11-16T09:58:00.000Z",
+                    "assistant",
+                    "It runs at midnight.",
+                    null
+                ),
+                new RecallAction.Result("e1", "s-1", "session_events", "2026-11-16T09:58:00.000Z", "user", "When does it run?", null),
+                new RecallAction.Result("e1", "s-2", "session_events", "2026-11-16T09:58:00.000Z", "user", "Did it fail?", null)
+            )
+        );
+    }
+
+    public void testEventResultsAreTrimmedToSize() {
+        List<Map<String, Object>> hits = new ArrayList<>();
+        for (int i = 0; i < TransportRecallAction.SIZE + 10; i++) {
+            hits.add(event("e" + i, "s-1", "user", "content"));
+        }
+        assertThat(TransportRecallAction.toEventResults(hits), hasSize(TransportRecallAction.SIZE));
+    }
+
+    private static Map<String, Object> event(String id, String sessionId, String type, String content) {
+        Map<String, Object> event = new HashMap<>();
+        event.put("id", id);
+        event.put("session_id", sessionId);
+        event.put("turn_id", "turn-1");
+        event.put("user_id", "u_1");
+        event.put("type", type);
+        event.put("content", content);
+        event.put("event_at", "2026-11-16T09:58:00.000Z");
+        return event;
+    }
+
     private static Map<String, Object> revision(String id, String sessionId, Map<String, String> attributes) {
         Map<String, Object> revision = new HashMap<>();
         revision.put("@timestamp", "2026-11-16T10:00:00.000Z");

@@ -68,12 +68,12 @@ public class RecallActionResponseTests extends AbstractBWCWireSerializationTestC
                     "content",
                     Map.of("incident", "INC-4211")
                 ),
-                new RecallAction.Result("m-2", "s-2", "session_memory", "2026-11-16T10:03:00.000Z", "other", null)
+                new RecallAction.Result("e-1", "s-2", "session_events", "2026-11-16T10:03:00.000Z", "user", "other", null)
             )
         );
         assertThat(Strings.toString(response), equalTo("""
             {"took":42,"results":[{"id":"m-1","session_id":"s-1","source":"session_memory","date":"2026-11-16T10:02:11.000Z",\
-            "content":"content","attributes":{"incident":"INC-4211"}},{"id":"m-2","session_id":"s-2","source":"session_memory",\
-            "date":"2026-11-16T10:03:00.000Z","content":"other"}]}"""));
+            "content":"content","attributes":{"incident":"INC-4211"}},{"id":"e-1","session_id":"s-2","source":"session_events",\
+            "date":"2026-11-16T10:03:00.000Z","role":"user","content":"other"}]}"""));
     }
 }

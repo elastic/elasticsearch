@@ -162,21 +162,26 @@ public class TransportReadRevisedMemoriesAction extends HandledTransportAction<R
                     continue;
                 }
             }
-            Map<String, Object> memory = new LinkedHashMap<>();
-            memory.put(ID.getPreferredName(), id);
-            memory.put(SESSION_ID.getPreferredName(), revision.get(SESSION_ID.getPreferredName()));
-            memory.put(USER_ID.getPreferredName(), revision.get(USER_ID.getPreferredName()));
-            memory.put(AI_INDEX_IDS, revision.get(AI_INDEX_ID_FIELD));
-            memory.put(CONTENT.getPreferredName(), revision.get(CONTENT.getPreferredName()));
-            Object attributes = revision.get(ATTRIBUTES.getPreferredName());
-            memory.put(ATTRIBUTES.getPreferredName(), attributes == null ? Map.of() : attributes);
-            memory.put(REVISED_AT, revisedAt);
+            Map<String, Object> memory = toMemory(revision);
             memories.add(memory);
         }
         return new MemoryListResponse(memories, next);
     }
 
-    private static boolean listsAiIndex(Map<String, Object> revision, String aiIndexId) {
+    static Map<String, Object> toMemory(Map<String, Object> revision) {
+        Map<String, Object> memory = new LinkedHashMap<>();
+        memory.put(ID.getPreferredName(), revision.get(ID.getPreferredName()));
+        memory.put(SESSION_ID.getPreferredName(), revision.get(SESSION_ID.getPreferredName()));
+        memory.put(USER_ID.getPreferredName(), revision.get(USER_ID.getPreferredName()));
+        memory.put(AI_INDEX_IDS, revision.get(AI_INDEX_ID_FIELD));
+        memory.put(CONTENT.getPreferredName(), revision.get(CONTENT.getPreferredName()));
+        Object attributes = revision.get(ATTRIBUTES.getPreferredName());
+        memory.put(ATTRIBUTES.getPreferredName(), attributes == null ? Map.of() : attributes);
+        memory.put(REVISED_AT, revision.get(TIMESTAMP_FIELD));
+        return memory;
+    }
+
+    static boolean listsAiIndex(Map<String, Object> revision, String aiIndexId) {
         Object aiIndexIds = revision.get(AI_INDEX_ID_FIELD);
         return aiIndexIds instanceof List<?> list ? list.contains(aiIndexId) : aiIndexId.equals(aiIndexIds);
     }

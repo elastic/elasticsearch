@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.contextengine.ContextEnginePlugin.CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME;
 import static org.elasticsearch.xpack.contextengine.ContextEnginePlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.ATTRIBUTES;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.CONTENT;
@@ -55,14 +56,25 @@ import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.s
 import static org.elasticsearch.xpack.core.ClientHelper.CONTEXT_ENGINE_ORIGIN;
 
 /**
- * Recalls session memories with the search Kibana's session memory service runs. Session events are accepted and return nothing, as in
- * Kibana. Entries that name an AI index are accepted and return nothing, because Kibana searches AI indices.
+ * Recalls session memories and session events with the searches Kibana's session memory and session events services run. Entries that
+ * name an AI index are accepted and return nothing, because Kibana searches AI indices.
  */
 public class TransportRecallAction extends HandledTransportAction<RecallAction.Request, RecallAction.Response> {
 
     static final int SIZE = 100;
     static final int OVERFETCH_FACTOR = 2;
     static final int MAX_SEARCH_SIZE = 1000;
+    static final List<String> SEARCHABLE_EVENT_TYPES = List.of(SaveEventAction.TYPE_USER, SaveEventAction.TYPE_ASSISTANT);
+    static final List<String> EVENT_SOURCE_FIELDS = List.of(
+        SaveEventAction.EVENT_ID,
+        "session_id",
+        SaveEventAction.EVENT_TURN_ID,
+        "user_id",
+        "ai_index_id",
+        SaveEventAction.EVENT_TYPE,
+        "content",
+        SaveEventAction.EVENT_AT
+    );
 
     private final Client client;
     private final ThreadPool threadPool;
@@ -85,18 +97,31 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     @Override
     protected void doExecute(Task task, RecallAction.Request request, ActionListener<RecallAction.Response> listener) {
         long startedAt = threadPool.rawRelativeTimeInMillis();
+        Set<String> sessionIds = new LinkedHashSet<>(request.sessionIds());
+        recallMemories(
+            request,
+            sessionIds,
+            listener.delegateFailureAndWrap((l, memories) -> recallEvents(request, sessionIds, l.map(events -> {
+                List<RecallAction.Result> results = new ArrayList<>(memories);
+                results.addAll(events);
+                return new RecallAction.Response(took(startedAt), results);
+            })))
+        );
+    }
+
+    private void recallMemories(RecallAction.Request request, Set<String> sessionIds, ActionListener<List<RecallAction.Result>> listener) {
         if (request.include().contains(RecallAction.SESSION_MEMORY) == false) {
-            listener.onResponse(new RecallAction.Response(took(startedAt), List.of()));
+            listener.onResponse(List.of());
             return;
         }
-        Set<String> sessionIds = new LinkedHashSet<>(request.sessionIds());
+        int fetchSize = Math.min(SIZE * OVERFETCH_FACTOR, MAX_SEARCH_SIZE);
         SearchRequest rankedRequest;
         try {
             rankedRequest = new SearchRequest(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME).indicesOptions(
                 IndicesOptions.lenientExpandOpen()
             )
                 .allowPartialSearchResults(false)
-                .source(rankedSource(request, sessionIds, Math.min(SIZE * OVERFETCH_FACTOR, MAX_SEARCH_SIZE)));
+                .source(rankedSource(request, sessionIds, fetchSize, List.of(ID.getPreferredName()), List.of()));
         } catch (IOException e) {
             listener.onFailure(e);
             return;
@@ -111,25 +136,50 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
                 }
             }
             if (candidateIds.isEmpty()) {
-                l.onResponse(new RecallAction.Response(took(startedAt), List.of()));
+                l.onResponse(List.of());
                 return;
             }
-            findLatestRevisions(
-                request,
-                candidateIds,
-                l.map(latestById -> new RecallAction.Response(took(startedAt), toResults(rankedHits, latestById, sessionIds)))
-            );
+            findLatestRevisions(request, candidateIds, l.map(latestById -> toResults(rankedHits, latestById, sessionIds)));
+        }));
+    }
+
+    private void recallEvents(RecallAction.Request request, Set<String> sessionIds, ActionListener<List<RecallAction.Result>> listener) {
+        if (request.include().contains(RecallAction.SESSION_EVENTS) == false) {
+            listener.onResponse(List.of());
+            return;
+        }
+        SearchRequest rankedRequest;
+        try {
+            rankedRequest = new SearchRequest(CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME).indicesOptions(
+                IndicesOptions.lenientExpandOpen()
+            ).allowPartialSearchResults(false).source(rankedSource(request, sessionIds, SIZE, EVENT_SOURCE_FIELDS, SEARCHABLE_EVENT_TYPES));
+        } catch (IOException e) {
+            listener.onFailure(e);
+            return;
+        }
+        client.search(rankedRequest, listener.map(response -> {
+            List<Map<String, Object>> hits = new ArrayList<>();
+            for (SearchHit hit : response.getHits().getHits()) {
+                hits.add(hit.getSourceAsMap());
+            }
+            return toEventResults(hits);
         }));
     }
 
     /**
      * A hybrid search over the lexical and the semantic content field, written as JSON because the RRF retriever lives in another plugin.
      */
-    SearchSourceBuilder rankedSource(RecallAction.Request request, Set<String> sessionIds, int fetchSize) throws IOException {
+    SearchSourceBuilder rankedSource(
+        RecallAction.Request request,
+        Set<String> sessionIds,
+        int fetchSize,
+        List<String> sourceFields,
+        List<String> eventTypes
+    ) throws IOException {
         XContentBuilder builder = XContentFactory.jsonBuilder();
         builder.startObject();
         builder.field("size", fetchSize);
-        builder.array("_source", ID.getPreferredName());
+        builder.field("_source", sourceFields);
         builder.startObject("retriever").startObject("rrf");
         builder.startArray("retrievers");
         for (String field : List.of(CONTENT.getPreferredName(), SEMANTIC_CONTENT_FIELD)) {
@@ -141,6 +191,9 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
         builder.startArray("filter");
         builder.startObject().startObject("term").field(SPACE.getPreferredName(), request.space()).endObject().endObject();
         builder.startObject().startObject("term").field(USER_ID.getPreferredName(), request.userId()).endObject().endObject();
+        if (eventTypes.isEmpty() == false) {
+            builder.startObject().startObject("terms").field(SaveEventAction.EVENT_TYPE, eventTypes).endObject().endObject();
+        }
         if (sessionIds.isEmpty() == false) {
             builder.startObject().startObject("terms").field(SESSION_ID.getPreferredName(), sessionIds).endObject().endObject();
         }
@@ -219,6 +272,42 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
             );
         }
         return results;
+    }
+
+    /**
+     * Keeps the user and assistant events that have every field recall returns, in rank order, and drops resent copies of an event of the
+     * same session.
+     */
+    static List<RecallAction.Result> toEventResults(List<Map<String, Object>> hits) {
+        List<RecallAction.Result> results = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Map<String, Object> event : hits) {
+            if (results.size() == SIZE) {
+                break;
+            }
+            String role = text(event, SaveEventAction.EVENT_TYPE);
+            String id = text(event, SaveEventAction.EVENT_ID);
+            String sessionId = text(event, SESSION_ID.getPreferredName());
+            String content = text(event, CONTENT.getPreferredName());
+            String eventAt = text(event, SaveEventAction.EVENT_AT);
+            if (role == null
+                || SEARCHABLE_EVENT_TYPES.contains(role) == false
+                || id == null
+                || sessionId == null
+                || content == null
+                || eventAt == null
+                || text(event, SaveEventAction.EVENT_TURN_ID) == null
+                || text(event, USER_ID.getPreferredName()) == null
+                || seen.add(sessionId + "\u0000" + id) == false) {
+                continue;
+            }
+            results.add(new RecallAction.Result(id, sessionId, RecallAction.SESSION_EVENTS, eventAt, role, content, null));
+        }
+        return results;
+    }
+
+    private static String text(Map<String, Object> source, String field) {
+        return source.get(field) instanceof String value && value.isBlank() == false ? value : null;
     }
 
     private long took(long startedAt) {

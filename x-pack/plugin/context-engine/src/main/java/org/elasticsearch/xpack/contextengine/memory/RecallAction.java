@@ -41,7 +41,8 @@ import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.U
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.isBlank;
 
 /**
- * Searches session memory for context relevant to a query, most relevant first.
+ * Searches session memory and session events for context relevant to a query. Session memories come first, and each store's results
+ * are most relevant first.
  */
 public class RecallAction {
 
@@ -62,6 +63,7 @@ public class RecallAction {
     static final ParseField TOOK = new ParseField("took");
     static final ParseField SOURCE = new ParseField("source");
     static final ParseField DATE = new ParseField("date");
+    static final ParseField ROLE = new ParseField("role");
 
     private RecallAction() {/* no instances */}
 
@@ -220,12 +222,22 @@ public class RecallAction {
     }
 
     /**
-     * One recalled session memory. {@code source} names the store it came from.
+     * One recalled session memory or session event. {@code source} names the store it came from. Only a session event has a role, and
+     * only a session memory has attributes.
      */
-    public record Result(String id, String sessionId, String source, String date, String content, @Nullable Map<String, String> attributes)
-        implements
-            Writeable,
-            ToXContentObject {
+    public record Result(
+        String id,
+        String sessionId,
+        String source,
+        String date,
+        @Nullable String role,
+        String content,
+        @Nullable Map<String, String> attributes
+    ) implements Writeable, ToXContentObject {
+
+        public Result(String id, String sessionId, String source, String date, String content, @Nullable Map<String, String> attributes) {
+            this(id, sessionId, source, date, null, content, attributes);
+        }
 
         public Result(StreamInput in) throws IOException {
             this(
@@ -233,6 +245,7 @@ public class RecallAction {
                 in.readString(),
                 in.readString(),
                 in.readString(),
+                in.readOptionalString(),
                 in.readString(),
                 in.readOptional(i -> i.readMap(StreamInput::readString))
             );
@@ -244,6 +257,7 @@ public class RecallAction {
             out.writeString(sessionId);
             out.writeString(source);
             out.writeString(date);
+            out.writeOptionalString(role);
             out.writeString(content);
             out.writeOptional((o, map) -> o.writeMap(map, StreamOutput::writeString), attributes);
         }
@@ -255,6 +269,9 @@ public class RecallAction {
             builder.field(SESSION_ID.getPreferredName(), sessionId);
             builder.field(SOURCE.getPreferredName(), source);
             builder.field(DATE.getPreferredName(), date);
+            if (role != null) {
+                builder.field(ROLE.getPreferredName(), role);
+            }
             builder.field(CONTENT.getPreferredName(), content);
             if (attributes != null) {
                 builder.field(ATTRIBUTES.getPreferredName(), attributes);

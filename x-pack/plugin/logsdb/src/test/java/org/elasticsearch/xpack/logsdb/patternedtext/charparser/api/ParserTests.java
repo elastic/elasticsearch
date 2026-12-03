@@ -145,6 +145,64 @@ public class ParserTests extends ESTestCase {
         assertNull("Sign should be null", ((IntegerArgument) argument).sign());
     }
 
+    public void testIpv4ArgumentReadsOctetsFromTheGivenOffset() {
+        // the parser hands over its whole sub-token value buffer plus the index of the first octet; the four octets are the
+        // four values starting there, wherever the address sits in the buffer
+        IPv4Argument argument = new IPv4Argument(0, 8, new long[] { 99, 98, 10, 0, 0, 1, 97 }, 2);
+        assertArrayEquals(new byte[] { 10, 0, 0, 1 }, argument.value());
+    }
+
+    public void testIpv4AfterBufferedTokensKeepsItsOctets() throws ParseException {
+        // "Jun 14" is buffered as the possible start of a timestamp, so the address's octets do not start at buffer index 0;
+        // once the timestamp fails, the address must still carry its own octets
+        String message = "Jun 14 10.20.30.40 up";
+        List<Argument<?>> parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        IPv4Argument address = parsedArguments.stream()
+            .filter(IPv4Argument.class::isInstance)
+            .map(IPv4Argument.class::cast)
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("no %4 in [" + patternedMessage + "]"));
+        assertArrayEquals(new byte[] { 10, 20, 30, 40 }, address.value());
+    }
+
+    public void testIpv4WithPortIsAddressAndInteger() throws ParseException {
+        // an address with a port is recognized as one token but emitted as two typed arguments, so it never needs a
+        // combined address-and-port type downstream
+        String message = "connect to 10.0.0.1:8080 ok";
+        List<Argument<?>> parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        assertEquals("connect to %4:%I ok", patternedMessage.toString());
+        assertEquals(2, parsedArguments.size());
+        Argument<?> address = parsedArguments.get(0);
+        assertThat(address, instanceOf(IPv4Argument.class));
+        assertArrayEquals(new byte[] { 10, 0, 0, 1 }, ((IPv4Argument) address).value());
+        assertEquals("10.0.0.1", message.substring(address.startPosition(), address.startPosition() + address.length()));
+        Argument<?> port = parsedArguments.get(1);
+        assertThat(port, instanceOf(IntegerArgument.class));
+        assertEquals(8080L, ((IntegerArgument) port).value().longValue());
+        assertEquals("8080", message.substring(port.startPosition(), port.startPosition() + port.length()));
+    }
+
+    public void testIpv4WithPortInsideBrackets() throws ParseException {
+        String message = "peer [192.168.1.20:443] closed";
+        List<Argument<?>> parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        assertEquals("peer [%4:%I] closed", patternedMessage.toString());
+    }
+
+    public void testUuidCompactDecodesToTheSameBytesAsStandard() throws ParseException {
+        // the compact form is the same 128 bits without the dashes (here in upper case), so it must encode identically
+        byte[] standard = (byte[]) parser.parse("id 123e4567-e89b-12d3-a456-426614174000 ok").getFirst().value();
+        List<Argument<?>> compactArguments = parser.parse("id 123E4567E89B12D3A456426614174000 ok");
+        assertThat(compactArguments.getFirst(), instanceOf(UUIDArgument.class));
+        assertArrayEquals(standard, (byte[]) compactArguments.getFirst().value());
+    }
+
+    public void testUuidArgumentRejectsUnknownLength() {
+        expectThrows(IllegalArgumentException.class, () -> new UUIDArgument("id 123e4567 ok", 3, 8));
+    }
+
     public void testUuidStandard() throws ParseException {
         String message = "request 123e4567-e89b-12d3-a456-426614174000 completed";
         List<Argument<?>> parsedArguments = parser.parse(message);

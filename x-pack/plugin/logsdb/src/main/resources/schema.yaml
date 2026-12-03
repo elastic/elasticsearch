@@ -29,7 +29,7 @@ predefined_constructs:
     H: "hexadecimal"                               # Hexadecimal value, retained as a string
     F: "floating point"                            # Floating point numeric value
     4: "IPv4"                                      # IPv4 address
-    V: "IPv4 Address"                              # IPv4 and port combined
+    V: "IPv4 Address"                              # IPv4 and port, recognized as one token but emitted as "%4:%I"
     U: "UUID"                                      # UUID value
     T: "timestamp"                                 # Timestamp value
   # The timestamp component types are used to define the components of a timestamp in the schema section.

@@ -13,6 +13,7 @@ public enum EncodingType {
     DOUBLE('F', "double"),
     HEX('H', "hexadecimal"),
     IPV4('4', "IPv4"),
+    // recognition only: a token of this type is emitted as two arguments, IPV4 and INTEGER ("%4:%I"), never as 'V'
     IPV4_ADDRESS('V', "IPv4 and port"),
     UUID('U', "UUID"),
     TIMESTAMP('T', "timestamp");

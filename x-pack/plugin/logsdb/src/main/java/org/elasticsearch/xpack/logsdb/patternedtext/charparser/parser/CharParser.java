@@ -803,6 +803,30 @@ public final class CharParser implements Parser {
                                     bufferedSubTokenIntValues,
                                     bufferedTokenSubTokenFirstIndexes[i]
                                 );
+                                case IPV4_ADDRESS -> {
+                                    // An address with a port is recognized as one token but emitted as two typed arguments, the
+                                    // address (%4) and the port (%I), so the template reads "%4:%I" and no combined type is needed
+                                    // downstream. The address is added here; the port is yielded like any other single argument.
+                                    int firstOctetIndex = bufferedTokenSubTokenFirstIndexes[i];
+                                    int lastOctetIndex = firstOctetIndex + 3;
+                                    int portIndex = firstOctetIndex + 4;
+                                    int addressLength = bufferedSubTokenStartIndexes[lastOctetIndex]
+                                        + bufferedSubTokenLengths[lastOctetIndex] - bufferedTokenStartIndexes[i];
+                                    templateArguments.addLast(
+                                        new IPv4Argument(
+                                            bufferedTokenStartIndexes[i],
+                                            addressLength,
+                                            bufferedSubTokenIntValues,
+                                            firstOctetIndex
+                                        )
+                                    );
+                                    yield new IntegerArgument(
+                                        bufferedSubTokenStartIndexes[portIndex],
+                                        bufferedSubTokenLengths[portIndex],
+                                        bufferedSubTokenIntValues[portIndex],
+                                        bufferedSubTokenSigns[portIndex]
+                                    );
+                                }
                                 case UUID -> new UUIDArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
                                 // todo - add support for local time arguments, relying on java.time.LocalTime
                                 default -> null;

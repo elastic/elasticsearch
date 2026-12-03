@@ -16,13 +16,18 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.common.EncodingTy
  */
 public final class IPv4Argument extends ByteEncodedArgument {
 
+    /**
+     * @param octets          a buffer of parsed values holding the four octets in consecutive slots
+     * @param firstOctetIndex the slot of the first octet; the address may sit anywhere in the buffer
+     */
     public IPv4Argument(int startPosition, int length, long[] octets, int firstOctetIndex) {
         super(startPosition, length, 4);
-        for (int i = firstOctetIndex; i < 4; i++) {
-            if (octets[i] < 0 || octets[i] > 255) {
+        for (int i = 0; i < 4; i++) {
+            long octet = octets[firstOctetIndex + i];
+            if (octet < 0 || octet > 255) {
                 throw new IllegalArgumentException("Each octet of an IPv4 address must be between 0 and 255.");
             }
-            encodedBytes[i] = (byte) octets[i];
+            encodedBytes[i] = (byte) octet;
         }
     }
 

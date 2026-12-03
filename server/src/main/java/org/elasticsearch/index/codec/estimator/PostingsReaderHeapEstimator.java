@@ -24,10 +24,12 @@ import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.suggest.document.Completion104PostingsFormat;
 import org.apache.lucene.search.suggest.document.CompletionsTermsReader;
+import org.apache.lucene.search.suggest.document.NRTSuggester;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.fst.FST;
 import org.apache.lucene.util.fst.OffHeapFSTStore;
+import org.apache.lucene.util.fst.PairOutputs;
 import org.elasticsearch.index.codec.TrackingPostingsInMemoryBytesCodec;
 import org.elasticsearch.index.codec.bloomfilter.DelegatingBloomFilterFieldsProducer;
 import org.elasticsearch.index.codec.bloomfilter.ES85BloomFilterPostingsFormat;
@@ -124,6 +126,16 @@ public final class PostingsReaderHeapEstimator {
         );
         /** The record the bloom filter formats keep per field: the field name reference, the {@code long} file pointer and its size. */
         static final long BLOOM_FILTER_RECORD_BYTES = objectBytes(REFERENCE_BYTES + Long.BYTES + Integer.BYTES);
+        /**
+         * The suggester that a completion field loads on its first suggest request and keeps for the lifetime of the reader: the
+         * {@link NRTSuggester}, its {@link FST} with the {@link FST.FSTMetadata} and the {@link OffHeapFSTStore} through which the
+         * FST bytes are read from the index file, and the {@link PairOutputs} created for it with its no-output pair. The sliced
+         * {@code IndexInput} it reads from is not included, like every other input.
+         */
+        static final long LOADED_SUGGESTER_BYTES = RamUsageEstimator.shallowSizeOfInstance(NRTSuggester.class) + RamUsageEstimator
+            .shallowSizeOfInstance(FST.class) + RamUsageEstimator.shallowSizeOfInstance(FST.FSTMetadata.class) + RamUsageEstimator
+                .shallowSizeOfInstance(OffHeapFSTStore.class) + RamUsageEstimator.shallowSizeOfInstance(PairOutputs.class)
+            + RamUsageEstimator.shallowSizeOfInstance(PairOutputs.Pair.class);
 
         private ObjectLayout() {}
 
@@ -214,12 +226,14 @@ public final class PostingsReaderHeapEstimator {
 
         /**
          * The completion postings format, which wraps the {@link #BLOCK_TREE} of the current default format and keeps a
-         * {@code CompletionsTermsReader} per field in a map. The suggester FST is loaded on the first suggest request and
-         * read from the index file.
+         * {@link CompletionsTermsReader} per field in a map. The reader loads its suggester on the first suggest request and
+         * keeps it until the segment reader closes. The estimate does not know whether a field has been queried and must not
+         * load the suggester itself, so every field is charged {@link ObjectLayout#LOADED_SUGGESTER_BYTES}: a field that is
+         * never queried is overestimated by that amount.
          */
         COMPLETION(
             BLOCK_TREE.fixedBytes + RamUsageEstimator.shallowSizeOfInstance(CompletionsTermsReader.class)
-                + ObjectLayout.HASH_MAP_ENTRY_BYTES,
+                + ObjectLayout.HASH_MAP_ENTRY_BYTES + ObjectLayout.LOADED_SUGGESTER_BYTES,
             TermsUse.PRESENCE
         ),
 

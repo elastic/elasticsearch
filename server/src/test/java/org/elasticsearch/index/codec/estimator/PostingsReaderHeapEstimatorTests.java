@@ -35,6 +35,8 @@ import org.apache.lucene.index.Terms;
 import org.apache.lucene.internal.hppc.IntObjectHashMap;
 import org.apache.lucene.search.suggest.document.Completion101PostingsFormat;
 import org.apache.lucene.search.suggest.document.Completion104PostingsFormat;
+import org.apache.lucene.search.suggest.document.CompletionTerms;
+import org.apache.lucene.search.suggest.document.NRTSuggester;
 import org.apache.lucene.search.suggest.document.SuggestField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
@@ -45,9 +47,11 @@ import org.apache.lucene.tests.store.BaseDirectoryWrapper;
 import org.apache.lucene.tests.util.RamUsageTester;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.apache.lucene.util.fst.ByteSequenceOutputs;
 import org.apache.lucene.util.fst.FST;
 import org.apache.lucene.util.fst.OffHeapFSTStore;
-import org.apache.lucene.util.fst.Outputs;
+import org.apache.lucene.util.fst.PairOutputs;
+import org.apache.lucene.util.fst.PositiveIntOutputs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.lucene.Lucene;
@@ -111,6 +115,8 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
     private static final long BYTES_REF_BYTES = RamUsageEstimator.shallowSizeOfInstance(BytesRef.class);
     private static final long FST_OBJECT_BYTES = RamUsageEstimator.shallowSizeOfInstance(FST.class) + RamUsageEstimator
         .shallowSizeOfInstance(FST.FSTMetadata.class) + RamUsageEstimator.shallowSizeOfInstance(OffHeapFSTStore.class);
+    private static final long LOADED_SUGGESTER_BYTES = RamUsageEstimator.shallowSizeOfInstance(NRTSuggester.class) + FST_OBJECT_BYTES
+        + RamUsageEstimator.shallowSizeOfInstance(PairOutputs.class) + RamUsageEstimator.shallowSizeOfInstance(PairOutputs.Pair.class);
 
     // NOTE: the rounding the estimate applies on purpose, restated here so that a changed production constant moves only the
     // estimate: three hash slots per entry, half an alignment of padding per array, and the root code encoding of the Lucene
@@ -142,7 +148,27 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
 
     public void testCompletionFormat() throws IOException {
         for (int numFields : fieldCounts()) {
-            assertEstimateMatchesRetainedHeap(measure(new Completion104PostingsFormat(), numFields, 2));
+            Measurement measurement = measure(new Completion104PostingsFormat(), numFields, 2);
+            assertThat(measurement.loadedSuggesters(), equalTo(0));
+            assertEstimateMatchesRetainedHeap(measurement);
+        }
+    }
+
+    public void testCompletionFormatWithLoadedSuggesters() throws IOException {
+        for (int numFields : fieldCounts()) {
+            List<Measurement> measurements = new ArrayList<>(1);
+            Completion104PostingsFormat format = new Completion104PostingsFormat();
+            withSingleSegment(routingEveryFieldTo(format), documents(format, numFields, 2), segmentReader -> {
+                for (FieldInfo fieldInfo : segmentReader.getFieldInfos()) {
+                    if (segmentReader.terms(fieldInfo.name) instanceof CompletionTerms completionTerms) {
+                        completionTerms.suggester();
+                    }
+                }
+                measurements.add(measure(format.getName(), segmentReader));
+            });
+            Measurement measurement = measurements.get(0);
+            assertThat(measurement.loadedSuggesters(), equalTo(measurement.fieldsWithTerms()));
+            assertEstimateMatchesRetainedHeap(measurement);
         }
     }
 
@@ -534,8 +560,9 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
      * @param estimate the reader overhead estimate plus the term bytes that the tracking codec records for the segment
      * @param retained the measured retained heap of the postings reader, excluding what the segment reader owns
      * @param deliberateRoundingBytes what the estimate adds on top of the retained heap by rounding map slots, array padding
-     *                                and the root code up to their assumed sizes, and by the second term holder it charges a
-     *                                single term field
+     *                                and the root code up to their assumed sizes, by the second term holder it charges a
+     *                                single term field, and by the suggester it charges a completion field that has not
+     *                                loaded one
      */
     private record Measurement(
         String label,
@@ -543,6 +570,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         int formats,
         int rootCodeFields,
         int singleTermFields,
+        int loadedSuggesters,
         long largestByteArrayBytes,
         long estimate,
         long retained,
@@ -554,6 +582,10 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
     }
 
     private static Measurement measure(PostingsFormat format, int numFields, int numDocs) throws IOException {
+        return measure(format, documents(format, numFields, numDocs));
+    }
+
+    private static List<Document> documents(PostingsFormat format, int numFields, int numDocs) {
         List<Document> documents = new ArrayList<>(numDocs);
         for (int doc = 0; doc < numDocs; doc++) {
             Document document = format instanceof Completion104PostingsFormat
@@ -562,7 +594,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             document.add(new NumericDocValuesField("doc_values_only", doc));
             documents.add(document);
         }
-        return measure(format, documents);
+        return documents;
     }
 
     private static Measurement measure(PostingsFormat format, List<Document> documents) throws IOException {
@@ -577,7 +609,8 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
 
     private static Measurement measure(String label, SegmentReader segmentReader) throws IOException {
         ByteArrays byteArrays = new ByteArrays();
-        long retained = RamUsageTester.ramUsed(segmentReader.getPostingsReader(), new PostingsReaderAccumulator(byteArrays));
+        PostingsReaderAccumulator accumulator = new PostingsReaderAccumulator(byteArrays);
+        long retained = RamUsageTester.ramUsed(segmentReader.getPostingsReader(), accumulator);
         Set<String> formats = new HashSet<>();
         Map<String, Integer> fieldsPerBlockTreeFormat = new HashMap<>();
         int bloomFilterFields = 0;
@@ -641,6 +674,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             rounding += fields * ASSUMED_HASH_SLOTS_PER_ENTRY * (Integer.BYTES + REFERENCE_BYTES) - intObjectHashMapBufferBytes(fields);
         }
         rounding += 2 * hashMapRoundingBytes(bloomFilterFields) + hashMapRoundingBytes(completionFields);
+        rounding += (completionFields - accumulator.loadedSuggesters) * LOADED_SUGGESTER_BYTES;
         String trackedBytes = segmentReader.getSegmentInfo().info.getAttribute(
             TrackingPostingsInMemoryBytesCodec.IN_MEMORY_POSTINGS_BYTES_KEY
         );
@@ -657,6 +691,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             formats.size(),
             rootCodeFields,
             singleTermFields,
+            accumulator.loadedSuggesters,
             byteArrays.largest,
             PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader) + termBytes,
             retained,
@@ -849,6 +884,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         private static final long ARRAY_LIST_BYTES = RamUsageEstimator.shallowSizeOfInstance(ArrayList.class);
 
         private final ByteArrays byteArrays;
+        private int loadedSuggesters;
 
         PostingsReaderAccumulator(ByteArrays byteArrays) {
             this.byteArrays = byteArrays;
@@ -856,6 +892,9 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
 
         @Override
         public long accumulateObject(Object object, long shallowSize, Map<Field, Object> fieldValues, Collection<Object> queue) {
+            if (object instanceof NRTSuggester) {
+                loadedSuggesters++;
+            }
             for (Object value : fieldValues.values()) {
                 if (isRetainedByPostingsReader(value)) {
                     queue.add(value);
@@ -936,7 +975,8 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             || value instanceof FieldInfos
             || value instanceof FieldInfo
             || value instanceof String
-            || value instanceof Outputs
+            || value instanceof PositiveIntOutputs
+            || value instanceof ByteSequenceOutputs
             || value instanceof PostingsFormat
             || value instanceof Codec
             || value instanceof Directory

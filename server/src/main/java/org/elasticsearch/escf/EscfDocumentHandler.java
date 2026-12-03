@@ -59,6 +59,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     /** See {@link EscfEncoder#EscfEncoder(org.elasticsearch.common.recycler.Recycler, Set)}. */
     private final Set<String> floatElementPaths;
+    /** Whether the arrays at {@link #floatElementPaths} are kept in 4-byte float children, see {@link EscfColumnKind#FLOAT}. */
+    private final boolean floatArrayColumns;
     /** The full paths of the objects entered at the row level, innermost last; empty for the root. Only when paths are tracked. */
     private final ArrayList<String> objectPaths = new ArrayList<>();
     /** Whether the top-level array being accumulated is one whose number elements are parsed as floats. */
@@ -108,7 +110,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private int kvInlineArrayStackDepth;
 
     EscfDocumentHandler(EscfRowBuffer row, EscfBatchBuilder backend, LeafSink sink, boolean rawTextMode, StringBuilder doubleBuffer) {
-        this(row, backend, sink, rawTextMode, Set.of(), doubleBuffer, new EscfArrayAccumulators());
+        this(row, backend, sink, rawTextMode, Set.of(), doubleBuffer);
     }
 
     EscfDocumentHandler(
@@ -117,6 +119,22 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         LeafSink sink,
         boolean rawTextMode,
         Set<String> floatElementPaths,
+        StringBuilder doubleBuffer
+    ) {
+        this(row, backend, sink, rawTextMode, floatElementPaths, false, doubleBuffer, new EscfArrayAccumulators());
+    }
+
+    /**
+     * @param floatArrayColumns whether the arrays at {@code floatElementPaths} are staged with
+     *                          {@link EscfRowBuffer#floatArrayField}, to be kept in 4-byte {@link EscfColumnKind#FLOAT} children
+     */
+    EscfDocumentHandler(
+        EscfRowBuffer row,
+        EscfBatchBuilder backend,
+        LeafSink sink,
+        boolean rawTextMode,
+        Set<String> floatElementPaths,
+        boolean floatArrayColumns,
         StringBuilder doubleBuffer,
         EscfArrayAccumulators arrayAccumulators
     ) {
@@ -126,6 +144,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         this.rawTextMode = rawTextMode;
         this.firePathSink = sink != LeafSink.NO_OP;
         this.floatElementPaths = floatElementPaths;
+        this.floatArrayColumns = floatArrayColumns;
         this.doubleBuffer = doubleBuffer;
         this.arrayAccumulators = arrayAccumulators;
     }
@@ -577,8 +596,10 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             forceUnion = true;
             elemCount++;
         } else {
+            int colIdx = floatElements && floatArrayColumns
+                ? row.floatArrayField(arrayFieldName, packed.arrayType(), packed.packed())
+                : row.arrayField(arrayFieldName, packed.arrayType(), packed.packed());
             floatElements = false;
-            int colIdx = row.arrayField(arrayFieldName, packed.arrayType(), packed.packed());
             if (firePathSink) {
                 sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
             }

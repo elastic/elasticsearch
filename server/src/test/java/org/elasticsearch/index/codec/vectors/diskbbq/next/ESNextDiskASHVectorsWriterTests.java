@@ -13,108 +13,99 @@ import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.test.ESTestCase;
 
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
-/**
- * Unit tests for the merge-time projection-matrix selection rule
- * ({@link ESNextDiskASHVectorsWriter#selectInheritanceCandidate}). The rule decides which input
- * segment's learned matrix is inherited (warm-started) into the merged segment.
- */
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
+
+/** Unit tests for the rules that select which input segment's W a merge reuses or warm-starts from. */
 public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
 
-    private static AshProjectionMatrix learned(int originalDim, int nDims, float fill) {
-        float[] wT = new float[originalDim * nDims];
-        Arrays.fill(wT, fill);
-        return AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), 0);
-    }
-
-    private static AshProjectionMatrix seeded(int originalDim, int nDims) {
-        return AshProjectionMatrix.seeded(originalDim, nDims, randomLong(), null);
-    }
-
-    /** An input segment of {@code size} vectors whose projection matrix is {@code matrix}. */
-    private static ESNextDiskASHVectorsWriter.InheritanceCandidate candidate(AshProjectionMatrix matrix, int size) {
-        AshProjectionMatrix.Header header = new AshProjectionMatrix.Header(
-            matrix.originalDim(),
-            matrix.nDims(),
-            matrix.kind(),
-            matrix.id(),
-            matrix.trainingSampleSize()
-        );
+    /** An input segment of {@code size} vectors whose matrix has the given header. */
+    private static ESNextDiskASHVectorsWriter.InheritanceCandidate candidate(AshProjectionMatrix.Header header, int size) {
         // the selection only uses the header and the size
         return new ESNextDiskASHVectorsWriter.InheritanceCandidate(header, size, null, null);
     }
 
-    /** The id of the projection matrix the selection inherits, or {@code null} if none. */
-    private static UUID selected(
-        int expectedDim,
-        int expectedProjectedDims,
-        List<ESNextDiskASHVectorsWriter.InheritanceCandidate> candidates
-    ) {
-        var selected = ESNextDiskASHVectorsWriter.selectInheritanceCandidate(expectedDim, expectedProjectedDims, candidates);
-        return selected == null ? null : selected.header().id();
+    private static AshProjectionMatrix.Header learnedHeader(int originalDim, int nDims, int trainingSampleSize) {
+        return new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.LEARNED, UUID.randomUUID(), trainingSampleSize);
     }
 
-    public void testReturnsNullWhenNoCandidates() {
-        assertNull(selected(4, 2, List.of()));
+    /** A training sample a learned matrix can have: at least twice as many vectors as projected dimensions. */
+    private static int learnedSample(int nDims) {
+        return randomIntBetween(2 * nDims, 1000);
     }
 
-    public void testPrefersLargestLearnedSegment() {
-        AshProjectionMatrix small = learned(4, 2, 1.0f);
-        AshProjectionMatrix large = learned(4, 2, 2.0f);
-        var candidates = List.of(candidate(small, 10), candidate(large, 100));
-        assertEquals(large.id(), selected(4, 2, candidates));
+    private static AshProjectionMatrix.Header seededHeader(int originalDim, int nDims) {
+        return new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.SEEDED, UUID.randomUUID(), 0);
     }
 
-    public void testSkipsSeededProjections() {
-        AshProjectionMatrix largeSeeded = seeded(4, 2);
-        AshProjectionMatrix smallLearned = learned(4, 2, 1.0f);
-        var candidates = List.of(
-            // The seeded one is bigger but must be skipped so a random projection is not inherited.
-            candidate(largeSeeded, 1000),
-            candidate(smallLearned, 10)
+    public void testInheritableOnlyForLearnedMatricesOfTheExpectedShape() {
+        assertThat(ESNextDiskASHVectorsWriter.inheritable(learnedHeader(4, 2, learnedSample(2)), 4, 2), is(true));
+        // a seeded matrix is a random rotation, which a merge should not carry into the merged segment
+        assertThat(ESNextDiskASHVectorsWriter.inheritable(seededHeader(4, 2), 4, 2), is(false));
+        assertThat("dimension mismatch", ESNextDiskASHVectorsWriter.inheritable(learnedHeader(8, 2, learnedSample(2)), 4, 2), is(false));
+        assertThat(
+            "projected dimension mismatch",
+            ESNextDiskASHVectorsWriter.inheritable(learnedHeader(4, 3, learnedSample(3)), 4, 2),
+            is(false)
         );
-        assertEquals(smallLearned.id(), selected(4, 2, candidates));
     }
 
-    public void testReturnsNullWhenAllSeeded() {
-        var candidates = List.of(candidate(seeded(4, 2), 10), candidate(seeded(4, 2), 20));
-        assertNull(selected(4, 2, candidates));
-    }
-
-    public void testSkipsDimensionMismatch() {
-        AshProjectionMatrix wrongDim = learned(8, 2, 1.0f);
-        AshProjectionMatrix rightDim = learned(4, 2, 2.0f);
-        var candidates = List.of(candidate(wrongDim, 1000), candidate(rightDim, 10));
-        assertEquals(rightDim.id(), selected(4, 2, candidates));
-    }
-
-    public void testSkipsProjectedDimensionMismatch() {
-        AshProjectionMatrix wrongProjectedDims = learned(4, 3, 1.0f);
-        AshProjectionMatrix rightProjectedDims = learned(4, 2, 2.0f);
-        var candidates = List.of(candidate(wrongProjectedDims, 1000), candidate(rightProjectedDims, 10));
-        assertEquals(rightProjectedDims.id(), selected(4, 2, candidates));
+    public void testWarmStartSelectionPrefersMostVectors() {
+        assertThat(ESNextDiskASHVectorsWriter.selectInheritanceCandidate(List.of()), nullValue());
+        var small = candidate(learnedHeader(4, 2, learnedSample(2)), 10);
+        var large = candidate(learnedHeader(4, 2, learnedSample(2)), 100);
+        var candidates = new ArrayList<>(List.of(small, large));
+        Collections.shuffle(candidates, random());
+        assertThat(ESNextDiskASHVectorsWriter.selectInheritanceCandidate(candidates), sameInstance(large));
     }
 
     public void testInheritsProjectionOnlyWhenThereIsSomethingToInherit() {
         // without reduction and without Procrustes iterations the projection is the same seeded rotation everywhere
         int dims = randomIntBetween(2, 4096);
         var fullRotation = IvfSegmentConfig.AshConfig.of(2, 4, 1.0f, Integer.MAX_VALUE);
-        assertFalse(ESNextDiskASHVectorsWriter.inheritsProjection(fullRotation, dims));
+        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(fullRotation, dims), is(false));
 
         // Procrustes iterations refine even a full rotation
         var refinedRotation = new IvfSegmentConfig.AshConfig(1.0f, Integer.MAX_VALUE, 2, 4, 2, 10);
-        assertTrue(ESNextDiskASHVectorsWriter.inheritsProjection(refinedRotation, dims));
+        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(refinedRotation, dims), is(true));
 
         // a reduced projection is learned from the data
         var halfProjection = IvfSegmentConfig.AshConfig.of(2, 4, 0.5f, Integer.MAX_VALUE);
-        assertTrue(ESNextDiskASHVectorsWriter.inheritsProjection(halfProjection, dims));
+        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(halfProjection, dims), is(true));
     }
 
-    public void testReturnsNullWhenAllDimensionMismatch() {
-        var candidates = List.of(candidate(learned(8, 2, 1.0f), 10));
-        assertNull(selected(4, 2, candidates));
+    private static ESNextDiskASHVectorsWriter.InheritanceCandidate selectShareable(
+        int requiredSampleSize,
+        List<ESNextDiskASHVectorsWriter.InheritanceCandidate> candidates
+    ) {
+        return ESNextDiskASHVectorsWriter.selectShareableCandidate(requiredSampleSize, candidates);
+    }
+
+    /** Selects the full-sample W the most vectors use, summed over the inputs that share it, whatever their order. */
+    public void testShareableSelectionPrefersFullSampleMatrixOfMostVectors() {
+        assertThat(selectShareable(100, List.of()), nullValue());
+        var partial = candidate(learnedHeader(4, 2, randomIntBetween(4, 99)), 1000);
+        assertThat("not learned from a full sample", selectShareable(100, List.of(partial)), nullValue());
+
+        AshProjectionMatrix.Header shared = learnedHeader(4, 2, randomIntBetween(100, 200));
+        var largest = candidate(learnedHeader(4, 2, 100), 100);
+        // two inputs sharing W hold more vectors together than the largest input
+        var candidates = new ArrayList<>(List.of(candidate(shared, 60), candidate(shared, 60), largest, partial));
+        Collections.shuffle(candidates, random());
+        assertThat(selectShareable(100, candidates).header().id(), equalTo(shared.id()));
+    }
+
+    public void testShareableSelectionBreaksTiesByCandidateOrder() {
+        var first = candidate(learnedHeader(4, 2, 100), 50);
+        var second = candidate(learnedHeader(4, 2, 100), 50);
+        assertThat(selectShareable(100, List.of(first, second)), sameInstance(first));
+        assertThat(selectShareable(100, List.of(second, first)), sameInstance(second));
     }
 }

@@ -21,8 +21,8 @@ The unit of `scale` and `offset` depends on the type of the value:
 
 * Numeric values and `cartesian_point` use numbers.
 * `geo_point` uses distance strings such as `"200km"` or `"5mi"`. The origin is a point such as `TO_GEOPOINT("POINT(lon lat)")`.
-* `date` and `date_nanos` use time durations such as `12 hours`. {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga`
-  They also accept periods of days and weeks such as `7 days`.
+* `date` and `date_nanos` use time durations such as `12 hours`.
+  {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They also accept periods of days and weeks such as `7 days`.
   {{esql}} rejects months and years because they have no fixed length.
 
 A `null` value scores `null`, but an untyped `null` literal such as `DECAY(null, 0, 10)` causes an error.

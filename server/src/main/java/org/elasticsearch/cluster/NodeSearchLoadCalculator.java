@@ -20,7 +20,9 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Derives each search node's CPU and thread load from the routing table.
@@ -65,9 +67,8 @@ public final class NodeSearchLoadCalculator {
      * The result of {@link #calculate(RoutingNodes)}, kept up to date as simulated shard starts are reported instead of being
      * recomputed from every shard each time it is read.
      * <p>
-     * For optimisation purposes, it is seeded from the routing table once. After that the caller reports each simulated start,
-     * and the delta is computed. The cost of reading the result is proportional to the number of nodes rather than over the shards.
-     * A relocation drops the search load attributed to the source and charges the target the per-replica average
+     * For optimisation purposes, it is seeded from the routing table once. After that the caller reports each simulated start.
+     * The cost of reading the result is proportional to the number of nodes rather than over the shards.
      */
     static final class IncrementalRoutingNodeSearchLoadCalculation {
 
@@ -77,8 +78,6 @@ public final class NodeSearchLoadCalculator {
         private final Map<ShardId, SearchCopyDemand> shardDemands;
         private Map<ShardId, PerReplicaDemand> perReplicaDemands;
         private final Map<String, NodeState> nodes = new HashMap<>();
-        /** Charge actually applied for each active search copy, so a later drop subtracts the same amount. */
-        private final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> attributedCharges = new HashMap<>();
         private NodeSearchLoads calculation;
 
         IncrementalRoutingNodeSearchLoadCalculation(
@@ -92,14 +91,19 @@ public final class NodeSearchLoadCalculator {
             this.metadata = metadata;
             this.shardDemands = shardDemands(searchCopyDemands);
             for (RoutingNode routingNode : routingNodes) {
+                NodeState nodeState = null;
                 for (ShardRouting shardRouting : routingNode) {
                     if (shardRouting.active() && shardRouting.role() == ShardRouting.Role.SEARCH_ONLY) {
-                        addCharge(
-                            routingNode.nodeId(),
-                            shardRouting.shardId(),
-                            attributedCharge(routingNode.nodeId(), shardRouting.shardId())
-                        );
+                        if (nodeState == null) {
+                            nodeState = new NodeState();
+                            nodes.put(routingNode.nodeId(), nodeState);
+                        }
+                        assert nodeState.add(shardRouting.shardId())
+                            : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
                     }
+                }
+                if (nodeState != null) {
+                    recompute(routingNode.nodeId());
                 }
             }
         }
@@ -107,66 +111,60 @@ public final class NodeSearchLoadCalculator {
         /**
          * A shard start is being simulated. The routing table may not yet reflect it.
          * <p>
-         * Copies that are not search copies are ignored. A relocation drops the source charge and charges the target the per-replica
-         * share. A new copy is charged the demand measured on the target when there is one, and the per-replica share otherwise.
+         * Copies that are not search copies are ignored. A relocation removes the copy from the source and places it on the target.
          */
         void onShardStarted(ShardRouting initializingShard) {
             if (initializingShard.role() != ShardRouting.Role.SEARCH_ONLY) {
                 return;
             }
             if (initializingShard.relocatingNodeId() != null) {
-                dropCharge(initializingShard.relocatingNodeId(), initializingShard.shardId());
-                addCharge(initializingShard.currentNodeId(), initializingShard.shardId(), perReplicaShare(initializingShard.shardId()));
-            } else {
-                addCharge(
-                    initializingShard.currentNodeId(),
-                    initializingShard.shardId(),
-                    attributedCharge(initializingShard.currentNodeId(), initializingShard.shardId())
-                );
+                final NodeState source = nodes.get(initializingShard.relocatingNodeId());
+                if (source != null && source.remove(initializingShard.shardId())) {
+                    recompute(initializingShard.relocatingNodeId());
+                }
             }
+            final String targetNodeId = initializingShard.currentNodeId();
+            final NodeState target = nodes.computeIfAbsent(targetNodeId, ignored -> new NodeState());
+            assert target.add(initializingShard.shardId())
+                : "search copy of " + initializingShard.shardId() + " is already placed on [" + targetNodeId + "]";
+            recompute(targetNodeId);
         }
 
         NodeSearchLoads calculation() {
             if (calculation == null) {
-                for (ClusterInfo.NodeAndShard charged : attributedCharges.keySet()) {
-                    ensurePerReplicaDemand(charged.shardId());
-                }
                 final Map<String, NodeLoad> nodeLoads = Maps.newHashMapWithExpectedSize(nodes.size());
                 for (var entry : nodes.entrySet()) {
                     final NodeState nodeState = entry.getValue();
-                    if (nodeState.activeSearchCopies == 0) {
+                    if (nodeState.isEmpty()) {
                         continue;
                     }
-                    nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge, nodeState.threadCharge));
+                    for (ShardId shardId : nodeState.shardIds()) {
+                        ensurePerReplicaDemand(shardId);
+                    }
+                    nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge(), nodeState.threadCharge()));
                 }
                 calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands == null ? Map.of() : perReplicaDemands);
             }
             return calculation;
         }
 
-        private void addCharge(String nodeId, ShardId shardId, SearchCopyDemand charge) {
-            final ClusterInfo.NodeAndShard key = new ClusterInfo.NodeAndShard(nodeId, shardId);
-            final SearchCopyDemand previous = attributedCharges.put(key, charge);
-            assert previous == null : "search copy of " + shardId + " is already charged on [" + nodeId + "]";
-            nodes.computeIfAbsent(nodeId, ignored -> new NodeState()).add(charge.cpuDemand(), charge.threadDemand());
-            calculation = null;
-        }
-
-        private void dropCharge(String nodeId, ShardId shardId) {
-            final SearchCopyDemand charge = attributedCharges.remove(new ClusterInfo.NodeAndShard(nodeId, shardId));
-            if (charge == null) {
-                return;
-            }
+        /** Totals {@code nodeId} from the demand each copy it holds is charged now. */
+        private void recompute(String nodeId) {
             final NodeState nodeState = nodes.get(nodeId);
             assert nodeState != null : "no search-load state for [" + nodeId + "]";
-            nodeState.remove(charge.cpuDemand(), charge.threadDemand());
+            double cpuCharge = 0d;
+            double threadCharge = 0d;
+            for (ShardId shardId : nodeState.shardIds()) {
+                final SearchCopyDemand charge = chargeFor(nodeId, shardId);
+                cpuCharge += charge.cpuDemand();
+                threadCharge += charge.threadDemand();
+            }
+            nodeState.setCharges(cpuCharge, threadCharge);
             calculation = null;
         }
 
-        /**
-         * Measured demand for this copy when the node it is on reported one, otherwise the per-replica share.
-         */
-        private SearchCopyDemand attributedCharge(String nodeId, ShardId shardId) {
+        /** Measured demand published for this node and shard, otherwise the per-replica share. */
+        private SearchCopyDemand chargeFor(String nodeId, ShardId shardId) {
             final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(nodeId, shardId));
             if (measured != null) {
                 return measured;
@@ -228,25 +226,41 @@ public final class NodeSearchLoadCalculator {
         }
     }
 
-    /** Running total of the search copies currently attributed to one node. */
+    /** Search copies placed on one node, and the total charged from those copies. */
     private static final class NodeState {
+        private final Set<ShardId> shardIds = new LinkedHashSet<>();
         private double cpuCharge;
         private double threadCharge;
-        private int activeSearchCopies;
 
-        private void add(double cpu, double threads) {
-            cpuCharge += cpu;
-            threadCharge += threads;
-            activeSearchCopies++;
+        private boolean add(ShardId shardId) {
+            return shardIds.add(shardId);
         }
 
-        private void remove(double cpu, double threads) {
-            cpuCharge -= cpu;
-            threadCharge -= threads;
-            activeSearchCopies--;
-            assert activeSearchCopies >= 0 : "removed a search copy that was not charged";
+        private boolean remove(ShardId shardId) {
+            return shardIds.remove(shardId);
+        }
+
+        private boolean isEmpty() {
+            return shardIds.isEmpty();
+        }
+
+        private Set<ShardId> shardIds() {
+            return shardIds;
+        }
+
+        private double cpuCharge() {
+            return cpuCharge;
+        }
+
+        private double threadCharge() {
+            return threadCharge;
+        }
+
+        private void setCharges(double cpuCharge, double threadCharge) {
             assert cpuCharge >= 0d : "cpuCharge must be non-negative: " + cpuCharge;
             assert threadCharge >= 0d : "threadCharge must be non-negative: " + threadCharge;
+            this.cpuCharge = cpuCharge;
+            this.threadCharge = threadCharge;
         }
     }
 

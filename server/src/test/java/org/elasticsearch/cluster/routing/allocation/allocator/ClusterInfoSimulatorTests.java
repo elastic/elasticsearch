@@ -1156,8 +1156,9 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
     }
 
     /**
-     * Tests a search copy that moves from one node to another. We expect the node it arrives on to be charged the per-replica share,
-     * not the demand measured on the node it left
+     * A search copy that moves is placed on the target and removed from the source. The target has no published measurement, so its
+     * recomputed total is the per-replica share. The source has no copy left, so it is absent. The other copy keeps the demand it
+     * reported.
      */
     public void testSearchCopyRelocation() {
         final int numberOfReplicas = randomIntBetween(2, 6);
@@ -1231,12 +1232,12 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         final double perReplicaThreads = (searchCopyDemand.threadDemand() + searchCopyDemand2.threadDemand()) / numberOfReplicas;
         final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = simulator.getClusterInfo().getNodeSearchLoads().nodeLoads();
 
-        // The copy that finished moving is charged the per-replica share. The demand measured on the source stays there.
+        // We expect the search copy on the target load to have the averaged per-replica share
         final NodeSearchLoadCalculator.NodeLoad targetNodeLoad = nodeLoads.get(targetNodeName);
         assertThat(targetNodeLoad.cpuCharge(), equalTo(perReplicaCpu));
         assertThat(targetNodeLoad.threadCharge(), equalTo(perReplicaThreads));
 
-        // The node it left no longer holds a search copy
+        // The source no longer holds a search copy, so its recomputed total is absent
         assertThat(nodeLoads, not(hasKey(sourceNodeName)));
 
         // The other search copy is still charged the demand it reported

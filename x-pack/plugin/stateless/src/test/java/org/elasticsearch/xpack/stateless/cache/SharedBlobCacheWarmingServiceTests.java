@@ -1293,7 +1293,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var fakeNode = newCapturingWarmingNode(
                 primaryTerm,
                 regionSizeInBytes,
-                earlyRegionsFirst(earlyRegionsFirst),
+                earlyRegionsFirstSetting(earlyRegionsFirst),
                 capturedTasks,
                 (name, position) -> safeAwait(readsMayProceed)
             )
@@ -1338,7 +1338,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var fakeNode = newCapturingWarmingNode(
                 primaryTerm,
                 regionSizeInBytes,
-                earlyRegionsFirst(randomBoolean()),
+                earlyRegionsFirstSetting(randomBoolean()),
                 capturedTasks,
                 (name, position) -> {
                     throw failure;
@@ -1412,7 +1412,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
-    private static Settings earlyRegionsFirst(boolean enabled) {
+    private static Settings earlyRegionsFirstSetting(boolean enabled) {
         return Settings.builder()
             .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), enabled)
             .build();
@@ -1421,7 +1421,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     /// Early regions first, with the ordered runner fetching one region at a time (ratio 0.0)
     private static Settings earlyRegionsFirstOneRegionAtATimeSettings() {
         return Settings.builder()
-            .put(earlyRegionsFirst(true))
+            .put(earlyRegionsFirstSetting(true))
             .put(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING.getKey(), 0.0)
             .build();
     }

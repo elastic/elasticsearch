@@ -367,10 +367,7 @@ public class SnapshotResiliencyTestHelper {
         }
 
         protected void scheduleSoon(Runnable runnable) {
-            deterministicTaskQueue.scheduleAt(
-                deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
-                runnable
-            );
+            deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
         }
 
         public TestClusterNode randomDataNodeSafe(String... excludedNames) {
@@ -634,11 +631,7 @@ public class SnapshotResiliencyTestHelper {
                         if (nodes.get(node.getName()) == TestClusterNode.this) {
                             wrapped.run();
                         } else if (runnable instanceof DisruptableMockTransport.RebootSensitiveRunnable rebootSensitiveRunnable) {
-                            logger.trace(
-                                "running transport ifRebooted() for {} from removed node {}",
-                                runnable,
-                                node
-                            );
+                            logger.trace("running transport ifRebooted() for {} from removed node {}", runnable, node);
                             rebootSensitiveRunnable.ifRebooted();
                         } else {
                             logger.trace("ignoring runnable {} from node {} as node has been removed from cluster", runnable, node);
@@ -661,19 +654,17 @@ public class SnapshotResiliencyTestHelper {
                     new ClusterApplierService(node.getName(), settings, clusterSettings, threadPool) {
                         @Override
                         protected PrioritizedEsThreadPoolExecutor createThreadPoolExecutor() {
-                            return deterministicTaskQueue.getPrioritizedEsThreadPoolExecutor(
-                                command -> onNode(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        command.run();
-                                    }
+                            return deterministicTaskQueue.getPrioritizedEsThreadPoolExecutor(command -> onNode(new Runnable() {
+                                @Override
+                                public void run() {
+                                    command.run();
+                                }
 
-                                    @Override
-                                    public String toString() {
-                                        return "TestClusterNode.ClusterApplierService[" + command + "]";
-                                    }
-                                })
-                            );
+                                @Override
+                                public String toString() {
+                                    return "TestClusterNode.ClusterApplierService[" + command + "]";
+                                }
+                            }));
                         }
 
                         @Override

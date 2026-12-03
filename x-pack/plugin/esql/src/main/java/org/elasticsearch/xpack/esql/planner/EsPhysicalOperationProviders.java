@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.planner;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.elasticsearch.common.Rounding;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -86,7 +87,6 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec.Sort;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
@@ -151,6 +151,12 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * Convert a {@link QueryBuilder} into a real {@link Query lucene query}.
          */
         public abstract Query toQuery(QueryBuilder queryBuilder);
+
+        /**
+         * A {@link Query lucene query} for the documents that have a value for {@code fieldName}. Unlike {@link #toQuery}
+         * it leaves the state of the shard's search context alone, so drivers can call it while they run.
+         */
+        public abstract Query existsQuery(String fieldName);
 
         public abstract IndexSettings indexSettings();
 
@@ -319,10 +325,12 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         };
         if (conversion == null) {
             Expression potentiallyUnmapped = unionTypes.getUnmappedConversionExpression();
-            if (!(potentiallyUnmapped instanceof AbstractConvertFunction convert)) {
+            // The conversion reads the field as its first argument. Conversions with other arguments, like TO_LONG(field, 16), are not
+            // an AbstractConvertFunction, but they have to load the unmapped field too.
+            if (potentiallyUnmapped == null || !(potentiallyUnmapped.children().get(0) instanceof Attribute unmappedField)) {
                 return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
             }
-            fieldName = getFieldName((Attribute) convert.field());
+            fieldName = getFieldName(unmappedField);
             shardContext = wrapWithUnmappedFieldContext(shardContext, new PotentiallyUnmappedKeywordEsField(fieldName));
             conversion = potentiallyUnmapped;
         }
@@ -783,6 +791,12 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     .build();
             }
             return query;
+        }
+
+        @Override
+        public Query existsQuery(String fieldName) {
+            MappedFieldType fieldType = fieldType(fieldName);
+            return fieldType == null ? new MatchNoDocsQuery("unmapped field [" + fieldName + "]") : fieldType.existsQuery(ctx);
         }
 
         @Override

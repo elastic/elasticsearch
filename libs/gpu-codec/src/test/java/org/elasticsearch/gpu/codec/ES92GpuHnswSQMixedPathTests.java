@@ -13,12 +13,15 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.gpu.CuVSGPUSupport;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.BeforeClass;
+import org.junit.runner.RunWith;
 
 import java.util.Random;
 
@@ -31,6 +34,8 @@ import static org.elasticsearch.test.ESTestCase.randomFrom;
  * forcing a mix of GPU and CPU fallback paths across flush calls within the same index.
  * Requires a GPU — skipped on non-GPU nodes.
  */
+@RunWith(ESRandomizedRunner.class)
+@LuceneTestCase.SuppressReproduceLine
 public class ES92GpuHnswSQMixedPathTests extends BaseKnnVectorsFormatTestCase {
 
     static {

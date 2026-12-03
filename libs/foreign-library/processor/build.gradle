@@ -23,9 +23,17 @@ tasks.named('javadoc').configure {
   javadocTool = javaToolchains.javadocToolFor { languageVersion = processorJavaVersion }
 }
 
+tasks.withType(Test).configureEach {
+  def runtimeJavaVersion = buildParams.runtimeJavaVersion
+  def requiredJavaVersion = JavaVersion.toVersion(processorJavaVersion.asInt())
+  onlyIf("runtime java must support java ${requiredJavaVersion}") {
+    runtimeJavaVersion.get().isCompatibleWith(requiredJavaVersion)
+  }
+}
+
 dependencies {
   implementation project(':libs:foreign-library')
-  testImplementation buildLibs.junit
+  testImplementation project(":test:vintage-randomized-runner")
 }
 
 // TestingConventionsCheckTask uses classLoaderIsolation (in-daemon) so it cannot load class

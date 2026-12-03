@@ -46,18 +46,16 @@ public class AmazonBedrockRequestSender implements Sender {
             this(
                 serviceComponents,
                 clusterService,
-                new AmazonBedrockExecuteOnlyRequestSender(
-                    new AmazonBedrockInferenceClientCache(
-                        (model, timeout) -> AmazonBedrockInferenceClient.create(
-                            model,
-                            timeout,
-                            serviceComponents.threadPool(),
-                            HttpSettings.ProxySettings.fromSettings(serviceComponents.settings())
-                        ),
-                        Clock.systemUTC()
-                    ),
-                    serviceComponents.throttlerManager()
-                )
+                new AmazonBedrockExecuteOnlyRequestSender(createClientCache(serviceComponents), serviceComponents.throttlerManager())
+            );
+        }
+
+        private static AmazonBedrockInferenceClientCache createClientCache(ServiceComponents serviceComponents) {
+            // the proxy settings are static, so read them once instead of every time a client is created
+            var proxySettings = HttpSettings.ProxySettings.fromSettings(serviceComponents.settings());
+            return new AmazonBedrockInferenceClientCache(
+                (model, timeout) -> AmazonBedrockInferenceClient.create(model, timeout, serviceComponents.threadPool(), proxySettings),
+                Clock.systemUTC()
             );
         }
 

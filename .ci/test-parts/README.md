@@ -42,15 +42,31 @@ half the Gradle workers (8 on PR agents); `-Dtests.ci.maxParallelHeavyTests=N` o
 When the part count changes, every pipeline that runs `checkPartN` must list all parts;
 `.buildkite/scripts/ci-parts.test.ts` checks that.
 
+## bcUpgradeTest parts
+
+`bc-upgrade/` holds the same three files for `bcUpgradeTestPart1..N`, which split the `bcUpgradeTest` tasks of all
+projects across the `pr-upgrade` and `bc-upgrade` jobs (`.buildkite/scripts/run-pr-upgrade-tests.sh`,
+`run-bc-upgrade-tests.sh`). Splitting is off here too (`maxShards` 1), so the longest task sets the slowest part. With
+it on, long suites would be split by test class; each upgrade test class starts and upgrades its own cluster, so a class
+never spans shards. Durations come from `pr-upgrade-part-*` jobs. Regenerate with
+`./gradlew generateBcUpgradeTestPartAssignment`. One build runs the part tasks of one suite.
+
+Unlike `check`, which every project has, the suite only holds the projects its assignment places: only their test tasks
+are limited to their home part. A project with `bcUpgradeTest` that the assignment does not list (a new one) still runs
+it, in the part its path hashes to, and that job logs a warning.
+
 ## Refreshing
 
 1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` and `gradle-tests` indices:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```
+   `--suite` is `check` or `bc-upgrade`. By default it reads the last 14 days of the suite's pull request jobs
+   (`--days`); `--builds` reads only the given builds instead, for when main doesn't run the part layout being planned.
 2. Regenerate the assignment and review the per-part estimates it prints:
    ```bash
    ./gradlew generateCiPartAssignment --rerun
    ```
+   (or `generateBcUpgradeTestPartAssignment`).
 3. Review the diffs of `durations.json` and `assignment.json`, and commit them together. With splitting on, a test task
    that a mute makes short looks cheap and stops being split; it could be pinned in `pinnedSplits` until it's unmuted.

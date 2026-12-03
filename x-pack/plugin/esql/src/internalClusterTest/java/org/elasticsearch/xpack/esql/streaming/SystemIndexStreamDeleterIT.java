@@ -230,7 +230,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
      * With "store: overflow" only the pages the client did not take right away are stored. So the page numbers of a stream have gaps,
      * and its number of pages counts them all. A page that is not there is nothing to delete, and not a failure.
      */
-    public void testDeleteOfStreamWithUnstoredPages() {
+    public void testDeleteOfStreamWithUnorderedPages() {
         Writer writer = createStream(streamId(randomNonNegativeLong())).skip(randomIntBetween(1, 10)).append(randomIntBetween(1, 10));
         List<Integer> stored = new ArrayList<>(List.of(1));
         int pages = randomIntBetween(2, 12);

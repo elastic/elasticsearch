@@ -160,6 +160,8 @@ public class PITAwareQueryClient extends BasicQueryClient {
 
         client.execute(TransportOpenPointInTimeAction.TYPE, request, listener.delegateFailureAndWrap((l, r) -> {
             pitId = r.getPointInTimeId();
+            // A remote skipped while opening the point in time is left out of it, so no later search reports it.
+            clustersConsumer.accept(r.getClusters());
             try {
                 pitFailures = cfg.crossProjectEnabled() ? SearchHitUtils.skippedClusterFailures(r.getClusters()) : List.of();
                 if (allowPartialSearchResults == false && pitFailures.isEmpty() == false) {

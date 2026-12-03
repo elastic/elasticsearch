@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.core.async.AsyncExecutionId;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
 import org.elasticsearch.xpack.eql.action.EqlSearchTask;
+import org.elasticsearch.xpack.eql.action.RequestDefaults;
 import org.elasticsearch.xpack.eql.analysis.PostAnalyzer;
 import org.elasticsearch.xpack.eql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.eql.analysis.Verifier;
@@ -228,7 +229,8 @@ public class CrossProjectQueryClientTests extends ESTestCase {
             ),
             true,
             resolved,
-            null
+            null,
+            RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS
         );
         return new EqlSession(
             client,

@@ -151,6 +151,8 @@ public final class CharParser implements Parser {
     // index in the raw message of the first character not yet copied to the template
     private int templateCursor;
     private final TemplateId templateId = new TemplateId();
+    // whether the current message produced a keyword argument; only then can it hold an opaque compound
+    private boolean emittedKeyword;
 
     public CharParser(CompiledSchema compiledSchema) {
         this.compiledSchema = compiledSchema;
@@ -230,6 +232,7 @@ public final class CharParser implements Parser {
         resetBuffers();
         templateUtf8Length = 0;
         templateCursor = 0;
+        emittedKeyword = false;
     }
 
     /**
@@ -252,12 +255,168 @@ public final class CharParser implements Parser {
     /** Adds an argument and extends the template with the literal text before it and its placeholder. */
     private void emitArgument(List<Argument<?>> templateArguments, String rawMessage, Argument<?> argument) {
         assert argument.startPosition() >= templateCursor : "arguments must be emitted in message order without overlap";
+        appendTemplatePlaceholder(rawMessage, argument);
+        if (argument.type() == EncodingType.TEXT) {
+            emittedKeyword = true;
+        }
+        templateArguments.addLast(argument);
+    }
+
+    private void appendTemplatePlaceholder(String rawMessage, Argument<?> argument) {
         appendTemplateLiteral(rawMessage, argument.startPosition());
         ensureTemplateCapacity(2);
         templateUtf8[templateUtf8Length++] = (byte) Parser.PLACEHOLDER_PREFIX;
         templateUtf8[templateUtf8Length++] = (byte) argument.type().getSymbol();
         templateCursor = argument.startPosition() + argument.length();
-        templateArguments.addLast(argument);
+    }
+
+    /** Completes the template after all arguments are final: the literal tail, then the id. */
+    private void finishTemplate(String rawMessage, List<Argument<?>> templateArguments) {
+        appendTemplateLiteral(rawMessage, rawMessage.length());
+        // Only a line with a keyword can hold an opaque compound, so other lines skip the check. When a compound collapses, the
+        // template built so far is stale and is rebuilt from the final arguments (rare: a few percent of lines at most).
+        if (emittedKeyword && collapseOpaqueCompounds(rawMessage, templateArguments)) {
+            templateUtf8Length = 0;
+            templateCursor = 0;
+            for (Argument<?> argument : templateArguments) {
+                appendTemplatePlaceholder(rawMessage, argument);
+            }
+            appendTemplateLiteral(rawMessage, rawMessage.length());
+        }
+        templateId.compute(templateUtf8, 0, templateUtf8Length);
+    }
+
+    /**
+     * Replaces each opaque compound with a single keyword argument. A compound is the maximal stretch of ASCII letters, digits and
+     * {@code -._:+/} around a keyword argument, such as the BGL node address {@code R02-M1-N0-C:J12-U11}. Typed piece by piece, such
+     * a value yields a different template for every combination of piece kinds; as one keyword, all its variants share a template.
+     * See {@link #isOpaqueCompound} for when a compound qualifies.
+     *
+     * <p>This runs after the parse on purpose: deciding during the scan would suppress the flush-and-reset that lets the parser
+     * recognize a structured value later in the same token (e.g. the UUID in {@code req-<uuid>}), which fragments templates.
+     *
+     * @return whether any compound was collapsed
+     */
+    private static boolean collapseOpaqueCompounds(String rawMessage, List<Argument<?>> arguments) {
+        boolean collapsed = false;
+        for (int i = 0; i < arguments.size(); i++) {
+            Argument<?> seed = arguments.get(i);
+            if (seed.type() != EncodingType.TEXT) {
+                continue;
+            }
+            int start = seed.startPosition();
+            while (start > 0 && isCompoundChar(rawMessage.charAt(start - 1))) {
+                start--;
+            }
+            int end = seed.startPosition() + seed.length();
+            while (end < rawMessage.length() && isCompoundChar(rawMessage.charAt(end))) {
+                end++;
+            }
+            int first = i;
+            while (first > 0 && arguments.get(first - 1).startPosition() + arguments.get(first - 1).length() > start) {
+                first--;
+            }
+            int last = i;
+            while (last + 1 < arguments.size() && arguments.get(last + 1).startPosition() < end) {
+                last++;
+            }
+            if (isOpaqueCompound(rawMessage, arguments, first, last, start, end)) {
+                // leading and trailing delimiters stay literal (e.g. the ':' in "R02-M1-N0-C: failed")
+                while (start < arguments.get(first).startPosition() && isCompoundDelimiter(rawMessage.charAt(start))) {
+                    start++;
+                }
+                Argument<?> lastArgument = arguments.get(last);
+                while (end > lastArgument.startPosition() + lastArgument.length() && isCompoundDelimiter(rawMessage.charAt(end - 1))) {
+                    end--;
+                }
+                arguments.subList(first + 1, last + 1).clear();
+                arguments.set(first, new KeywordArgument(rawMessage, start, end - start));
+                collapsed = true;
+                i = first;
+            } else {
+                i = last;
+            }
+        }
+        return collapsed;
+    }
+
+    private static final int INTEGER_KIND = 1;
+    private static final int DOUBLE_KIND = 1 << 1;
+    private static final int HEX_KIND = 1 << 2;
+    private static final int KEYWORD_KIND = 1 << 3;
+    private static final int LITERAL_KIND = 1 << 4;
+    private static final int MIN_WORD_LENGTH = 3;
+
+    /**
+     * A compound is opaque when all the arguments in it are generic (integer, double, hex or keyword) and lie inside it, there are
+     * at least two of them and at least one is a keyword, its pieces are of at least two kinds (a short literal piece such as
+     * {@code C} or {@code NE} counts as a kind), and no literal piece is a word of {@value #MIN_WORD_LENGTH} or more characters.
+     * So {@code 0-23} and {@code 1.2.3} (no keyword), {@code R02-M1} (one kind) and {@code worker-5z} (a word) keep their pieces.
+     */
+    private static boolean isOpaqueCompound(String rawMessage, List<Argument<?>> arguments, int first, int last, int start, int end) {
+        if (last == first) {
+            return false;
+        }
+        int kinds = 0;
+        int cursor = start;
+        for (int i = first; i <= last; i++) {
+            Argument<?> argument = arguments.get(i);
+            int argumentStart = argument.startPosition();
+            int argumentEnd = argumentStart + argument.length();
+            if (argumentStart < start || argumentEnd > end) {
+                return false;
+            }
+            switch (argument.type()) {
+                case INTEGER -> kinds |= INTEGER_KIND;
+                case DOUBLE -> kinds |= DOUBLE_KIND;
+                case HEX -> kinds |= HEX_KIND;
+                case TEXT -> kinds |= KEYWORD_KIND;
+                // a structured value is never absorbed into a keyword
+                case IPV4, IPV4_ADDRESS, UUID, TIMESTAMP -> {
+                    return false;
+                }
+            }
+            int literalKind = literalPiecesKind(rawMessage, cursor, argumentStart);
+            if (literalKind < 0) {
+                return false;
+            }
+            kinds |= literalKind;
+            cursor = argumentEnd;
+        }
+        int literalKind = literalPiecesKind(rawMessage, cursor, end);
+        if (literalKind < 0) {
+            return false;
+        }
+        kinds |= literalKind;
+        return (kinds & KEYWORD_KIND) != 0 && Integer.bitCount(kinds) >= 2;
+    }
+
+    /**
+     * Inspects the literal text between two arguments of a compound: returns {@link #LITERAL_KIND} if it holds a short letter or
+     * digit piece, 0 if it holds only delimiters, and -1 if a piece is a word of {@value #MIN_WORD_LENGTH} or more characters.
+     */
+    private static int literalPiecesKind(String rawMessage, int start, int end) {
+        int kind = 0;
+        int pieceLength = 0;
+        for (int i = start; i < end; i++) {
+            if (isCompoundDelimiter(rawMessage.charAt(i))) {
+                pieceLength = 0;
+            } else {
+                kind = LITERAL_KIND;
+                if (++pieceLength >= MIN_WORD_LENGTH) {
+                    return -1;
+                }
+            }
+        }
+        return kind;
+    }
+
+    private static boolean isCompoundChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || isCompoundDelimiter(c);
+    }
+
+    private static boolean isCompoundDelimiter(char c) {
+        return c == '-' || c == '.' || c == '_' || c == ':' || c == '+' || c == '/';
     }
 
     /**
@@ -1031,8 +1190,7 @@ public final class CharParser implements Parser {
                 }
             }
         }
-        appendTemplateLiteral(rawMessage, rawMessage.length());
-        templateId.compute(templateUtf8, 0, templateUtf8Length);
+        finishTemplate(rawMessage, templateArguments);
         return templateArguments;
     }
 

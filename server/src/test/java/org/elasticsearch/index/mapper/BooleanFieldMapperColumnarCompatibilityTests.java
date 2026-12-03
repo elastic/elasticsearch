@@ -167,6 +167,26 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
+    // ---- field only in documents of another shard ---------------------------------------------
+
+    public void testFieldOnlyInDocsOfOtherShard() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
+            columnarSettings(),
+            List.of("{\"f\":true}"),
+            batch("field only on other shard", 1L, doc("d1", 1L, "{}"), doc("d2", 2L, "{}"))
+        );
+    }
+
+    public void testIndexedFieldOnlyInDocsOfOtherShard() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("index", true).endObject()),
+            columnarSettings(),
+            List.of("{\"f\":true}", "{\"f\":false}"),
+            batch("indexed field only on other shard", 1L, doc("d1", 1L, "{}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{}"))
+        );
+    }
+
     // ---- explicit index=false -----------------------------------------------------------------
 
     /**
@@ -245,6 +265,19 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
             b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
             b.startObject(FIELD).field("type", "boolean").field("store", true).endObject();
         }), tsdbSettings(), batch("boolean stored absent", 1L, doc(id, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + "}")));
+    }
+
+    public void testStoredFieldOnlyInDocsOfOtherShard() throws IOException {
+        final String id = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "boolean").field("store", true).endObject();
+        }),
+            tsdbSettings(),
+            List.of("{\"@timestamp\":" + ST_TS_A + ",\"f\":true}"),
+            batch("boolean stored only on other shard", 1L, doc(id, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + "}"))
+        );
     }
 
     public void testStoredAndIndexed() throws IOException {

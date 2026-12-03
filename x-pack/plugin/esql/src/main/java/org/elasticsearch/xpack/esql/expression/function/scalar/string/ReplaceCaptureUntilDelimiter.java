@@ -40,11 +40,13 @@ final class ReplaceCaptureUntilDelimiter {
     /**
      * Compiled fast-path plan produced by {@link #extract}. {@code originalPattern}/{@code
      * originalNewStr} are kept only for the rare per-row fallback to the real regex engine, documented
-     * on {@link #process}.
+     * on {@link #process}. {@code minCaptureStart} is the total length of the required prefix literals, so the
+     * earliest byte at which any combination of the optional prefix segments can start the capture.
      */
     record Idiom(
         PrefixPart[] prefix,
         byte delimiter,
+        int minCaptureStart,
         byte[] replacementPrefix,
         byte[] replacementSuffix,
         boolean tailDotAll,
@@ -378,9 +380,17 @@ final class ReplaceCaptureUntilDelimiter {
             return null;
         }
 
+        int minCaptureStart = 0;
+        for (Idiom.PrefixPart p : parts) {
+            if (p.optional() == false) {
+                minCaptureStart += p.literal().length;
+            }
+        }
+
         return new Idiom(
             parts.toArray(new Idiom.PrefixPart[0]),
             (byte) delimiterCp,
+            minCaptureStart,
             replacementParts[0],
             replacementParts[1],
             dotAll,
@@ -495,7 +505,15 @@ final class ReplaceCaptureUntilDelimiter {
             }
         }
         if (delimIdx <= captureStart) {
-            // [^C]+ needs >=1 char; the greedy pass above consumed an optional segment right up to the
+            // No delimiter at or after the greedy capture start. Whatever combination of the optional segments
+            // matches, its capture starts at or after minCaptureStart and needs a delimiter byte past that start,
+            // so if there is none anywhere past minCaptureStart there is no match at all. A row such as
+            // "http://host" with no path is common, and trying every combination of the optional segments for it
+            // is wasted work.
+            if (delimIdx < 0 && findDelimiter(b, off, captureStart, idiom.minCaptureStart() + 1, idiom.delimiter()) < 0) {
+                return str;
+            }
+            // Otherwise [^C]+ needs >=1 char and the greedy pass consumed an optional segment right up to the
             // delimiter (rare) -- fall back to trying every prefix combination.
             return processWithBacktracking(str, idiom, parts, b, off, len);
         }

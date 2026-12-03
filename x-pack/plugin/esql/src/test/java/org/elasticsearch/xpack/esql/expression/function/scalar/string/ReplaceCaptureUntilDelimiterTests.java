@@ -346,6 +346,85 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * A row with no delimiter after the prefix, like {@code http://host}, has no match whatever combination of the
+     * optional segments is tried, so it is returned unchanged without trying them. The delimiter byte {@code /} is
+     * itself part of the required {@code ://} literal here, which must not be mistaken for the delimiter of the capture.
+     */
+    public void testRowWithoutDelimiterAfterPrefixIsReturnedUnchanged() {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        BytesRef newStrRef = new BytesRef("$1");
+        ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+        assertNotNull(idiom);
+        assertThat(idiom.minCaptureStart(), equalTo("http".length() + "://".length()));
+        for (String input : List.of(
+            "http://host",
+            "https://host",
+            "http://www.host",
+            "https://www.",
+            "http://",
+            "http://www.",
+            "http:///",
+            "http://www./",
+            "http://www.host/x"
+        )) {
+            BytesRef in = new BytesRef(input);
+            assertThat(input, ReplaceCaptureUntilDelimiter.process(in, idiom), equalTo(Replace.safeReplace(in, pattern, newStrRef)));
+        }
+        BytesRef noPath = new BytesRef("http://host");
+        assertSame(noPath, ReplaceCaptureUntilDelimiter.process(noPath, idiom));
+    }
+
+    /**
+     * As {@link #testFastPathAgreesWithRealRegexEngineOnRandomPrefixStructures}, but the prefix literals contain the
+     * delimiter itself, so a delimiter byte can sit inside a prefix segment that one combination of the optional
+     * segments consumes and another does not.
+     */
+    public void testFastPathAgreesWithRealRegexEngineWhenPrefixLiteralsContainTheDelimiter() {
+        String[] alphabet = { "a/", "/a", "//", "a", "/" };
+        int iterations = atLeast(100);
+        for (int iter = 0; iter < iterations; iter++) {
+            int numParts = randomIntBetween(1, 4);
+            record Part(String literal, boolean optional) {}
+            List<Part> partsSpec = new ArrayList<>();
+            int numOptional = 0;
+            for (int p = 0; p < numParts; p++) {
+                boolean optional = numOptional < 4 && randomBoolean();
+                if (optional) {
+                    numOptional++;
+                }
+                partsSpec.add(new Part(randomFrom(alphabet), optional));
+            }
+            StringBuilder regexBuilder = new StringBuilder("^");
+            for (Part part : partsSpec) {
+                String literal = part.literal().replace("/", "\\/");
+                regexBuilder.append(part.optional() ? "(?:" + literal + ")?" : literal);
+            }
+            regexBuilder.append("([^/]+)/.*$");
+            String regex = regexBuilder.toString();
+            Pattern pattern = Pattern.compile(regex);
+            BytesRef newStrRef = new BytesRef("$1");
+            ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+            assertNotNull(regex, idiom);
+
+            for (int i = 0; i < 50; i++) {
+                StringBuilder inputBuilder = new StringBuilder();
+                for (Part part : partsSpec) {
+                    if (randomBoolean()) {
+                        inputBuilder.append(part.literal());
+                    }
+                }
+                inputBuilder.append(randomBoolean() ? "" : randomAlphaOfLengthBetween(0, 4));
+                if (randomBoolean()) {
+                    inputBuilder.append('/').append(randomAlphaOfLengthBetween(0, 4));
+                }
+                BytesRef inputRef = new BytesRef(inputBuilder.toString());
+                BytesRef groundTruth = Replace.safeReplace(inputRef, pattern, newStrRef);
+                assertThat(regex + " / " + inputBuilder, ReplaceCaptureUntilDelimiter.process(inputRef, idiom), equalTo(groundTruth));
+            }
+        }
+    }
+
     public void testBacktracksOptionalPrefix() {
         // Greedily consuming the optional "www." would leave an empty capture ("www./x" -> host starts
         // right at the delimiter), which isn't a valid match; the real regex backtracks to capture

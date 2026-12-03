@@ -1736,6 +1736,14 @@ public class EsqlCapabilities {
         INLINE_STATS_WHERE_IN_SUBQUERY,
 
         /**
+         * Checks that reason about the rows of the main query don't look into the subquery of an {@code IN} or of a {@code JOIN}
+         * on a subquery. Without it, a remote index in the subquery makes a later {@code LOOKUP JOIN} remote, {@code MMR} and
+         * {@code FUSE} also need a {@code LIMIT} in the subquery, and a {@code LOOKUP JOIN _coordinator:} in the subquery rejects
+         * a full-text filter above it.
+         */
+        SUBQUERY_MAIN_QUERY_CHECKS_SCOPE_FIX,
+
+        /**
          * Support for views in cluster state (and REST API).
          */
         VIEWS_IN_CLUSTER_STATE,
@@ -5257,14 +5265,6 @@ public class EsqlCapabilities {
          * {@code FORK}, such as a runtime {@code MATCH}, adds to it instead of being dropped.
          */
         FORK_MERGE_KEEPS_METADATA_SCORE,
-
-        /**
-         * Checks that reason about the rows of the main query don't look into the subquery of an {@code IN} or of a {@code JOIN}
-         * on a subquery. Without it, a remote index in the subquery makes a later {@code LOOKUP JOIN} remote, {@code MMR} and
-         * {@code FUSE} also need a {@code LIMIT} in the subquery, and a {@code LOOKUP JOIN _coordinator:} in the subquery rejects
-         * a full-text filter above it.
-         */
-        SUBQUERY_MAIN_QUERY_CHECKS_SCOPE_FIX,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

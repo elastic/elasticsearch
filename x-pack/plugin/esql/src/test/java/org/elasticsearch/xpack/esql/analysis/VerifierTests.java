@@ -5689,7 +5689,6 @@ public class VerifierTests extends AnalyzerTestCase {
      * The rows come from the left side of an IN subquery: a {@code LIMIT} in the subquery limits only the subquery.
      */
     public void testMMRLimitedInputWithInSubquery() {
-        assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         defaultAnalyzer().error("""
             FROM test
             | WHERE emp_no IN (FROM test | LIMIT 10 | KEEP emp_no)

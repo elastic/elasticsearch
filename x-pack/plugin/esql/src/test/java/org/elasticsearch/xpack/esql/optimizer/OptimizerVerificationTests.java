@@ -494,7 +494,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * The subquery is checked on its own, so a full-text filter in it after its {@code LOOKUP JOIN _coordinator:} is rejected.
      */
     public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
             FROM test
             | WHERE id IN (FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code
@@ -508,7 +507,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * plan the filter has been pushed down in, and the filter can't move past the LIMIT.
      */
     public void testFullTextAfterLimitWithUnionAllInInSubquery() {
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(fullTextAnalyzer().query("""
             FROM test
             | LIMIT 5
@@ -520,7 +518,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
 
     public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
         assumeTrue("requires JOIN on subqueries", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(analyzer().addEmployees("test").addLanguages().query("""
             FROM test
             | LIMIT 5
@@ -1440,7 +1437,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * so the join can't follow STATS.
      */
     public void testRemoteLookupJoinAfterStatsWithWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         var testAnalyzer = analyzer().addDefaultIndex().addIndex("test,remote:test", "mapping-default.json").addLanguagesLookup();
         String expected = "LOOKUP JOIN with remote indices can't be executed after [STATS c = COUNT(*) BY languages]";
         assertThat(error(testAnalyzer.query("""

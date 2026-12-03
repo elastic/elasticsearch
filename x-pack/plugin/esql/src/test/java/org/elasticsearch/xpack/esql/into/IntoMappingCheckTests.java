@@ -74,6 +74,18 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(index, column("m", LONG)), empty());
     }
 
+    // Only some of these types have the parameter, so the setting of the index does not reach the others
+    public void testIndexSettingToIgnoreMalformedValuesDoesNotReachATypeWithoutIt() {
+        IntoDestinationMapping mapping = mapping(
+            "{\"properties\": {\"r\": {\"type\": \"rank_features\"}}}",
+            Settings.builder().put("index.mapping.ignore_malformed", true).build()
+        );
+        assertThat(
+            failures(mapping, column("r", LONG)),
+            contains("INTO cannot write column [r] of type [long] to field [r] of type [rank_features] in [dest]")
+        );
+    }
+
     public void testScalarIntoAnObjectIsRejected() {
         IntoDestinationMapping mapping = mapping("""
             {"properties": {"o": {"properties": {"x": {"type": "keyword"}}}, "n": {"type": "nested"}}}""");

@@ -57,6 +57,14 @@ public final class IntoMappingCheck {
         "percolator"
     );
 
+    /** The mapping types among {@link #OBJECT_VALUED_TYPES} with an {@code ignore_malformed} parameter, which drops a scalar. */
+    private static final Set<String> IGNORING_OBJECT_VALUED_TYPES = Set.of(
+        "aggregate_metric_double",
+        "histogram",
+        "exponential_histogram",
+        "tdigest"
+    );
+
     private static final Set<String> DROPPED_METADATA_COLUMNS = Stream.concat(
         IndicesModule.getBuiltInMetadataFields().stream(),
         MetadataAttribute.ATTRIBUTES_MAP.keySet().stream()
@@ -138,7 +146,9 @@ public final class IntoMappingCheck {
                 return;
             }
             // Such a field that ignores malformed values drops the scalar instead of refusing it
-            if (fieldType != null && OBJECT_VALUED_TYPES.contains(fieldType) && mapping.ignoresMalformed(name) == false) {
+            boolean objectValued = fieldType != null && OBJECT_VALUED_TYPES.contains(fieldType);
+            boolean ignores = objectValued && IGNORING_OBJECT_VALUED_TYPES.contains(fieldType) && mapping.ignoresMalformed(name);
+            if (objectValued && ignores == false) {
                 failures.add(fail(at, CANNOT_WRITE_TO_FIELD, name, column.dataType().typeName(), name, fieldType, into.destination()));
                 return;
             }

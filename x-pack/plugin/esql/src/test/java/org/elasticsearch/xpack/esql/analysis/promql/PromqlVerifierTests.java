@@ -226,6 +226,85 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * A scalar operand of a set operator is illegal in PromQL whatever its metric: Prometheus rejects it when it parses the
+     * query. A {@code scalar()} of a metric no index maps is not resolved when the command is verified, and with the label
+     * container functions it is a scalar by its type all the same: on either side, behind an empty matching list, in an
+     * arithmetic between scalars, at the top level and below it.
+     */
+    public void testSetOperatorWithScalarOfUnmappedMetricIsRejected() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
+        String scalar = "scalar(does_not_exist)";
+        for (String op : List.of("and", "unless", "or")) {
+            for (String query : List.of(
+                "network.bytes_in " + op + " " + scalar,
+                scalar + " " + op + " network.bytes_in",
+                scalar + " " + op + " " + scalar,
+                "network.bytes_in " + op + " on () " + scalar,
+                "network.bytes_in " + op + " ignoring () " + scalar,
+                "network.bytes_in " + op + " (" + scalar + " + 1)",
+                "(" + scalar + " + 1) " + op + " network.bytes_in",
+                "sum(network.bytes_in " + op + " " + scalar + ")",
+                "network.connections or (network.bytes_in " + op + " " + scalar + ")",
+                "network.connections or network.bytes_in " + op + " " + scalar
+            )) {
+                analyzer.error(
+                    "PROMQL index=test step=5m " + query,
+                    allOf(
+                        containsString("Found 1 problem"),
+                        containsString("set operator \"" + op + "\" not allowed in binary scalar expression")
+                    )
+                );
+            }
+            // Matching labels beside a scalar are rejected first, by the parser, as Prometheus reports them first.
+            for (String modifier : List.of("on (pod)", "ignoring (pod)")) {
+                analyzer.error(
+                    "PROMQL index=test step=5m network.bytes_in " + op + " " + modifier + " " + scalar,
+                    ParsingException.class,
+                    containsString("Vector matching only allowed between instant vectors")
+                );
+            }
+        }
+    }
+
+    /**
+     * Without the label container functions a set operator beside a {@code scalar()} of a metric no index maps is verified as
+     * it was before them, when only a resolved operand counted as a scalar: {@code and} and {@code unless} are rejected as
+     * unsupported, and {@code or} passes at the top level and is rejected below it like any nested {@code or}.
+     */
+    public void testSetOperatorWithScalarOfUnmappedMetricWithoutContainerFunctions() {
+        String scalar = "scalar(does_not_exist)";
+        for (String op : List.of("and", "unless")) {
+            for (String query : List.of(
+                "network.bytes_in " + op + " " + scalar,
+                scalar + " " + op + " network.bytes_in",
+                "network.bytes_in " + op + " on () " + scalar,
+                "network.bytes_in " + op + " (" + scalar + " + 1)",
+                "sum(network.bytes_in " + op + " " + scalar + ")"
+            )) {
+                mixedTsdb.error(
+                    "PROMQL index=test step=5m " + query,
+                    containsString("set operator [" + op + "] is not supported at this time")
+                );
+            }
+        }
+        for (String query : List.of(
+            "network.bytes_in or " + scalar,
+            "network.bytes_in or on () " + scalar,
+            "network.bytes_in or (" + scalar + " + 1)",
+            "network.connections or network.bytes_in or " + scalar
+        )) {
+            assertTrue(query, mixedTsdb.query("PROMQL index=test step=5m " + query).resolved());
+        }
+        mixedTsdb.error(
+            "PROMQL index=test step=5m sum(network.bytes_in or " + scalar + ")",
+            containsString("set operator [or] is only supported at the top-level at this time")
+        );
+    }
+
     public void testNestedUnionIsRejected() {
         // `or` is only supported at the top level; nested inside an aggregation it is rejected.
         mixedTsdb.error(

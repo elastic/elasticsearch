@@ -968,7 +968,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * </ul>
      */
     private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion, boolean containerFunctions) {
-        if (PromqlPlan.returnsScalar(setOp.left()) || PromqlPlan.returnsScalar(setOp.right())) {
+        if (returnsScalar(setOp.left(), containerFunctions) || returnsScalar(setOp.right(), containerFunctions)) {
             failures.add(fail(setOp, "set operator \"{}\" not allowed in binary scalar expression", setOp.op().keyword()));
             return;
         }
@@ -992,6 +992,16 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             // https://github.com/elastic/elasticsearch/issues/158182
             failures.add(fail(setOp, "set operator [or] is only supported at the top-level at this time [{}]", setOp.sourceText()));
         }
+    }
+
+    /**
+     * Whether the operand of a set operator is a scalar. With the label container functions its type alone tells, as it does
+     * for Prometheus, which rejects the operand when it parses the query: an operand over a metric no index maps stays
+     * unresolved until the analyzer nulls the metric, and is a scalar all the same. Without them only a resolved operand
+     * counts, as it did before them.
+     */
+    private static boolean returnsScalar(LogicalPlan operand, boolean containerFunctions) {
+        return containerFunctions ? PromqlPlan.getType(operand) == PromqlDataType.SCALAR : PromqlPlan.returnsScalar(operand);
     }
 
     /**

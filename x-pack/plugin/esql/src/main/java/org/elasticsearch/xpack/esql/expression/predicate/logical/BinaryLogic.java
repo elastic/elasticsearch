@@ -149,10 +149,10 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
             try (
                 DoubleBlock leftScores = (DoubleBlock) left.eval(page);
                 DoubleBlock rightScores = (DoubleBlock) right.eval(page);
-                DoubleVector.Builder builder = driverContext.blockFactory().newDoubleVectorFixedBuilder(positions)
+                DoubleVector.FixedBuilder builder = driverContext.blockFactory().newDoubleVectorFixedBuilder(positions)
             ) {
                 for (int i = 0; i < positions; i++) {
-                    builder.appendDouble(score(leftScores, i) + score(rightScores, i));
+                    builder.appendDouble(i, score(leftScores, i) + score(rightScores, i));
                 }
                 return builder.build().asBlock();
             }

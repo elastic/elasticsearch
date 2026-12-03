@@ -399,6 +399,17 @@ public class SharedBlobCacheWarmingService {
         Setting.Property.Dynamic
     );
 
+    /// Whether the offline warming of a search shard recovery warms the early regions of every blob before the later regions of the
+    /// others, instead of warming the blobs one after the other, so that a recovery that times out has the start of every blob in the
+    /// cache. While enabled, the limits of the warming that apply to a single blob, like
+    /// [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING], may not apply. Applies to the tasks created after a change of the setting.
+    public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING = Setting.boolSetting(
+        SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".early_regions_first.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final Setting<ByteSizeValue> UPLOAD_PREWARM_MAX_SIZE_SETTING = Setting.byteSizeSetting(
         "stateless.blob_cache_warming.upload_prewarm_max_size",
         ByteSizeValue.ofMb(16),

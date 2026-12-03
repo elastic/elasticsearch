@@ -411,6 +411,15 @@ dependencies {
 
 tasks.named('test').configure {
   useJUnitPlatform()
+  // CiHeavyTestThrottleTests checks the CI part planner configs against the throttle they model. The configs are inputs,
+  // so that the tests run again when they change, and their absolute path is not, for cache relocatability.
+  def ciTestPartsDir = layout.projectDirectory.dir("../.ci/test-parts")
+  inputs.files(fileTree(ciTestPartsDir) { include '**/config.json' })
+    .withPropertyName("ciTestPartsConfigs")
+    .withPathSensitivity(PathSensitivity.RELATIVE)
+  jvmArgumentProviders.add({
+    ["-Dci.testParts.dir=${ciTestPartsDir.asFile}".toString()]
+  } as CommandLineArgumentProvider)
 }
 tasks.register("archunitTest", Test) {
   dependsOn("testClasses", "integTestClasses")

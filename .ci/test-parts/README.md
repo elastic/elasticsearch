@@ -7,7 +7,7 @@ Running every part runs exactly what `check` runs.
 
 | File | Edited by | Content |
 |---|---|---|
-| `config.json` | hand | part count, effective workers per job, and whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache) |
+| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), and `heavyTestLimit` (cluster test tasks a part runs at once, see below) |
 | `durations.json` | export script | measured only: median executed duration (s) of each test task, and of each project's non-test tasks (without compilation and jars) |
 | `assignment.json` | `./gradlew generateCiPartAssignment` | the generated project to part assignment; do not edit |
 
@@ -18,7 +18,12 @@ Projects missing from `assignment.json` (for example ones added since it was gen
 hash of their path, so the assignment only needs regenerating to keep the parts balanced, never to keep them correct. The
 part job that runs such a project logs a warning naming it.
 
-When the part count changes, every pipeline that runs `checkPartN` must list all parts.
+When part tasks are requested, test tasks that start clusters (REST, cluster and spec tests) share a throttle, by default
+half the Gradle workers (8 on PR agents); `-Dtests.ci.maxParallelHeavyTests=N` overrides it and 0 turns it off.
+`heavyTestLimit` in `config.json` tells the planner that limit; `CiHeavyTestThrottleTests` checks that the two match.
+
+When the part count changes, every pipeline that runs `checkPartN` must list all parts;
+`.buildkite/scripts/ci-parts.test.ts` checks that.
 
 ## Refreshing
 

@@ -26,8 +26,9 @@ import java.util.TreeMap;
  *
  * <p>Projects are placed longest first onto the part where they finish earliest under a simple model of one CI job: a
  * part runs {@code workers} tasks at a time, so it takes at least its total work divided by {@code workers}, and at least
- * as long as its longest chain of work that cannot run in parallel. Without the configuration cache Gradle runs the
- * tasks of one project one at a time, so a project is one such chain; with it
+ * as long as its longest chain of work that cannot run in parallel, and with {@link Config#heavyTestLimit()}, at least
+ * its test tasks that start clusters divided by that limit (see {@link CiHeavyTestThrottle}). Without the configuration
+ * cache Gradle runs the tasks of one project one at a time, so a project is one such chain; with it
  * ({@link Config#parallelProjectTasks()}), the project's test tasks run in parallel and its longest test task is the
  * chain.
  *
@@ -44,17 +45,27 @@ public final class CiPartPlanner {
      * @param workers              effective parallel tasks per CI part (calibrated from CI timelines)
      * @param parallelProjectTasks whether the part jobs run tasks of one project in parallel (they use the configuration
      *                             cache)
+     * @param heavyTestLimit       test tasks that start clusters a part runs at once ({@link CiHeavyTestThrottle});
+     *                             0 for no limit beyond {@code workers}
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Config(
         @JsonProperty("parts") int parts,
         @JsonProperty("workers") int workers,
-        @JsonProperty("parallelProjectTasks") boolean parallelProjectTasks
+        @JsonProperty("parallelProjectTasks") boolean parallelProjectTasks,
+        @JsonProperty("heavyTestLimit") int heavyTestLimit
     ) {
         public Config {
             if (parts < 1 || workers < 1) {
                 throw new IllegalArgumentException("parts and workers must be positive");
             }
+            if (heavyTestLimit < 0) {
+                throw new IllegalArgumentException("heavyTestLimit must not be negative");
+            }
+        }
+
+        public Config(int parts, int workers, boolean parallelProjectTasks) {
+            this(parts, workers, parallelProjectTasks, 0);
         }
     }
 
@@ -79,19 +90,24 @@ public final class CiPartPlanner {
      *
      * @param seconds all of its work
      * @param chain   the part of it that runs one task after another
+     * @param heavy   the part of it in test tasks that start clusters
      */
-    private record Unit(String project, double seconds, double chain) {}
+    private record Unit(String project, double seconds, double chain, double heavy) {}
 
     /** The model's state of every part while projects are placed. */
     private static final class Parts {
         private final double[] load;
+        private final double[] heavyLoad;
         private final double[] chain;
         private final int workers;
+        private final int heavyTestLimit;
 
         Parts(Config config) {
             load = new double[config.parts()];
+            heavyLoad = new double[config.parts()];
             chain = new double[config.parts()];
             workers = config.workers();
+            heavyTestLimit = config.heavyTestLimit();
         }
 
         int count() {
@@ -99,16 +115,22 @@ public final class CiPartPlanner {
         }
 
         double finish(int part) {
-            return Math.max(load[part] / workers, chain[part]);
+            return finish(load[part], heavyLoad[part], chain[part]);
         }
 
         /** The finish time of {@code part} if {@code unit} were placed on it. */
         double finishWith(Unit unit, int part) {
-            return Math.max((load[part] + unit.seconds()) / workers, Math.max(chain[part], unit.chain()));
+            return finish(load[part] + unit.seconds(), heavyLoad[part] + unit.heavy(), Math.max(chain[part], unit.chain()));
+        }
+
+        private double finish(double partLoad, double partHeavyLoad, double longestChain) {
+            double finish = Math.max(partLoad / workers, longestChain);
+            return heavyTestLimit > 0 ? Math.max(finish, partHeavyLoad / heavyTestLimit) : finish;
         }
 
         void place(Unit unit, int part) {
             load[part] += unit.seconds();
+            heavyLoad[part] += unit.heavy();
             chain[part] = Math.max(chain[part], unit.chain());
         }
     }
@@ -163,15 +185,19 @@ public final class CiPartPlanner {
     private static List<Unit> units(Config config, Durations durations) {
         Map<String, Double> seconds = new TreeMap<>(durations.projects());
         Map<String, Double> longestTest = new TreeMap<>();
+        Map<String, Double> heavySeconds = new TreeMap<>();
         for (Map.Entry<String, Double> e : durations.tests().entrySet()) {
-            String project = projectOf(e.getKey());
+            String taskPath = e.getKey();
+            String project = projectOf(taskPath);
+            boolean heavy = CiHeavyTestThrottle.isHeavy(taskPath.substring(taskPath.lastIndexOf(':') + 1));
             seconds.merge(project, e.getValue(), Double::sum);
             longestTest.merge(project, e.getValue(), Math::max);
+            heavySeconds.merge(project, heavy ? e.getValue() : 0.0, Double::sum);
         }
         List<Unit> units = new ArrayList<>();
         seconds.forEach((project, total) -> {
             double chain = config.parallelProjectTasks() ? longestTest.getOrDefault(project, 0.0) : total;
-            units.add(new Unit(project, total, chain));
+            units.add(new Unit(project, total, chain, heavySeconds.getOrDefault(project, 0.0)));
         });
         return units;
     }

@@ -1,5 +1,6 @@
 {
-  "parts": 6,
+  "parts": 10,
   "workers": 13,
-  "parallelProjectTasks": false
+  "parallelProjectTasks": true,
+  "heavyTestLimit": 8
 }

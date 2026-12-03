@@ -2229,24 +2229,6 @@ public class SharedBlobCacheWarmingService {
             }
 
             private void fetchRange(FileCacheKey cacheKey, CacheBlobReader cacheBlobReader, ActionListener<Void> l) {
-                final Executor fillExecutor;
-                final StatelessSharedBlobCacheService.RegionFetchScheduler regionScheduler;
-                if (earlyRegionsFirst) {
-                    // The work of each region, which allocates the region in the cache and fetches it, waits in the ordered runner, so
-                    // the early regions of every file go before the later regions of the others. The runner also bounds how many regions
-                    // are allocated at a time, as an allocated region cannot be evicted until it is fetched: no per-file limit is needed.
-                    fillExecutor = fetchExecutor;
-                    regionScheduler = this::scheduleRegion;
-                } else {
-                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
-                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
-                    fillExecutor = new ThrottledTaskRunner(
-                        "warm-byte-range-per-file",
-                        warmByteRangePerFileConcurrency,
-                        warmByteRangeThrottledTaskRunner.asExecutor()
-                    ).asExecutor();
-                    regionScheduler = StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE;
-                }
                 cacheService.fetchRange(
                     cacheKey,
                     byteRangeToWarm,
@@ -2254,13 +2236,35 @@ public class SharedBlobCacheWarmingService {
                     WarmBlobByteRangeTask.this,
                     writeBuffer::get,
                     totalBytesCopied::addAndGet,
-                    fillExecutor,
-                    regionScheduler,
+                    newFetchExecutor(),
+                    regionFetchScheduler(),
                     true,
                     timestampMillis,
                     awaitPendingFills,
                     l
                 );
+            }
+
+            private Executor newFetchExecutor() {
+                if (earlyRegionsFirst) {
+                    // The ordered runner bounds how many regions are fetched at a time: no per-file limit is needed.
+                    return fetchExecutor;
+                } else {
+                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
+                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
+                    return new ThrottledTaskRunner(
+                        "warm-byte-range-per-file",
+                        warmByteRangePerFileConcurrency,
+                        warmByteRangeThrottledTaskRunner.asExecutor()
+                    ).asExecutor();
+                }
+            }
+
+            private StatelessSharedBlobCacheService.RegionFetchScheduler regionFetchScheduler() {
+                // The work of each region, which allocates the region in the cache and fetches it, waits in the ordered runner, so the
+                // early regions of every file go before the later regions of the others. Otherwise, all the regions of the range are
+                // allocated right away.
+                return earlyRegionsFirst ? this::scheduleRegion : StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE;
             }
 
             private void scheduleRegion(

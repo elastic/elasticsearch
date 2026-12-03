@@ -135,7 +135,13 @@ The `SORT` matters too: it lets the spatial functions run on the data nodes, whe
 
 `ST_X` and `ST_Y` read the field from the source document, unless other spatial functions in the same query read it from doc values. Either way they return values aligned with the Lucene index grid, so if you return both the original `location` and the extracted `x` and `y` you will see very slight differences in the extracted values due to the precision loss.
 
-{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` Shape fields benefit in the same way. When the original `geo_shape` or `cartesian_shape` field is not returned, spatial functions that run on the data nodes, for example before a `SORT` or `STATS`, read the geometry from [doc values](/reference/elasticsearch/mapping-reference/geo-shape.md#geoshape-doc-values) at index precision instead of from the source document:
+##### Shape fields [esql-limitations-spatial-precision-shapes]
+```{applies_to}
+stack: ga 9.7
+serverless: ga
+```
+
+Shape fields benefit in the same way. When the original `geo_shape` or `cartesian_shape` field is not returned, spatial functions that run on the data nodes, for example before a `SORT` or `STATS`, read the geometry from [doc values](/reference/elasticsearch/mapping-reference/geo-shape.md#geoshape-doc-values) at index precision instead of from the source document:
 
 ```esql
 FROM airport_city_boundaries
@@ -144,7 +150,7 @@ FROM airport_city_boundaries
 | KEEP abbrev, simplified
 ```
 
-Functions that transform geometries, such as `ST_SIMPLIFY` and `ST_BUFFER`, round their input to the index grid even when it is read from the source document, so this query returns the same result if you also keep `city_boundary`, only more slowly. Constant geometries written in the query are not rounded. Shapes in indices created before 9.7 are always read from the source document.
+Functions that transform geometries, such as `ST_SIMPLIFY` and `ST_BUFFER`, round their input to the index grid even when it is read from the source document, so this query returns the same result if you also keep `city_boundary`, only more slowly. Constant geometries written in the query are not rounded. In indices created before 9.7, functions that need the whole geometry always read shapes from the source document.
 
 When a spatial function reads a shape field from doc values, other functions and aggregations that consume the same field, such as `VALUES`, also receive it at index precision. To get the original geometries, return the field itself, without applying any function or aggregation to it.
 

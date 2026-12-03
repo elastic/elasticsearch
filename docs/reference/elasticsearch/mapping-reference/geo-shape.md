@@ -378,4 +378,6 @@ Neither GeoJSON nor WKT supports a point-radius circle type. Instead, use a [cir
 
 ### Sorting and Retrieving index Shapes [_sorting_and_retrieving_index_shapes]
 
-Due to the complex input structure and index representation of shapes, it is not currently possible to sort shapes or retrieve their fields directly. The `geo_shape` value is only retrievable through the `_source` field. {{esql}} spatial functions can process a geoshape reconstructed from [doc values](#geoshape-doc-values) at index precision, but returning the original value still requires the `_source`.
+Due to the complex input structure and index representation of shapes, it is not currently possible to sort shapes or retrieve their fields directly. The `geo_shape` value is only retrievable through the `_source` field.
+
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` {{esql}} spatial functions can process a geoshape reconstructed from [doc values](#geoshape-doc-values) at index precision.

@@ -14,6 +14,7 @@ import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.xpack.esql.LicenseAware;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisPlanVerificationAware;
@@ -38,7 +39,9 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
@@ -71,22 +74,27 @@ import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Lookup;
 import org.elasticsearch.xpack.esql.plan.logical.MMR;
+import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
+import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -102,6 +110,7 @@ import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -160,8 +169,8 @@ public class Verifier {
 
         Failures failures = new Failures();
 
-        // JOIN on a subquery parses but cannot be planned; its unresolved join keys would only add noise to this failure.
-        plan.forEachDown(SubqueryJoin.class, join -> failures.add(fail(join, "JOIN on a subquery is not supported yet")));
+        // Checked first: in these modes, the join keys may resolve in ways the join does not support, and add errors of their own.
+        checkSubqueryJoinUnmappedFields(plan, unmappedResolution, context, failures);
         if (failures.hasFailures()) {
             return failures.failures();
         }
@@ -374,6 +383,45 @@ public class Verifier {
     }
 
     private static void checkUnresolvedAttributes(LogicalPlan plan, Failures failures, boolean skipUnresolvedTimestamp) {
+        /*
+         * The "Any" parameters of a condition that is replaced with true as soon as its other operands resolve, or of a function
+         * that doesn't exist. They are still in the plan only because of what else is unresolved, which is what the query has to
+         * be told about.
+         */
+        WaitingAnyParams waitingForOthers = new WaitingAnyParams();
+        int failuresBefore = failures.failures().size();
+        checkUnresolvedAttributes(plan, failures, skipUnresolvedTimestamp, waitingForOthers);
+        if (failures.failures().size() == failuresBefore) {
+            // Nothing else explains why the plan is unresolved: that the parameter stays is what has to be reported.
+            waitingForOthers.markers.forEach(any -> failures.add(fail(any, any.unresolvedMessage())));
+        }
+    }
+
+    /**
+     * The markers that are waiting, in the order they were found. A marker is the same one however many times the traversal of the
+     * plan finds it, so they are told apart by identity, which keeps looking them up from growing with their number.
+     */
+    private static final class WaitingAnyParams {
+        private final Set<AnyParam> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final List<AnyParam> markers = new ArrayList<>();
+
+        void add(AnyParam marker) {
+            if (seen.add(marker)) {
+                markers.add(marker);
+            }
+        }
+
+        boolean contains(Expression e) {
+            return seen.contains(e);
+        }
+    }
+
+    private static void checkUnresolvedAttributes(
+        LogicalPlan plan,
+        Failures failures,
+        boolean skipUnresolvedTimestamp,
+        WaitingAnyParams waitingForOthers
+    ) {
         plan.forEachUp(p -> {
             // if the children are unresolved, so will this node; counting it will only add noise
             if (p.childrenResolved() == false) {
@@ -394,15 +442,33 @@ public class Verifier {
                     return;
                 }
 
+                // An unknown function says nothing about what its arguments would be, so it's the error, not the "Any" argument.
+                e.forEachDown(operation -> {
+                    if (ReplaceAnyParams.isSupportedCondition(operation) || operation instanceof UnresolvedFunction) {
+                        for (Expression operand : operation.children()) {
+                            if (operand instanceof AnyParam any && any.reason() == null) {
+                                waitingForOthers.add(any);
+                            }
+                        }
+                    }
+                });
+
                 e.forEachUp(ae -> {
+                    if (ae instanceof AnyParam any && waitingForOthers.contains(any)) {
+                        return;
+                    }
                     // UnsupportedAttribute can pass through a Project unchanged.
                     // Renaming is checked separately in #checkUnsupportedAttributeRenaming.
                     if (p instanceof Project && ae instanceof UnsupportedAttribute) {
                         return;
                     }
 
-                    // Do not fail multiple times in case the children are already unresolved.
-                    if (ae.childrenResolved() == false) {
+                    // Do not fail multiple times in case the children are already unresolved. The exception is an unknown function whose
+                    // only unresolved arguments are "Any" markers: the markers are not the reason that it is unresolved, and it has to
+                    // be reported as unknown. For any other node, asking its type with a marker as a child would fail.
+                    boolean onlyWaitingAnyParamsUnresolved = ae instanceof UnresolvedFunction
+                        && ae.children().stream().allMatch(c -> c.resolved() || waitingForOthers.contains(c));
+                    if (ae.childrenResolved() == false && onlyWaitingAnyParamsUnresolved == false) {
                         return;
                     }
 
@@ -681,6 +747,34 @@ public class Verifier {
     }
 
     /**
+     * Rejects a {@code JOIN} on a subquery in a scope whose {@code unmapped_fields} is not the default. A view decides the mode of its
+     * own body, as in {@link #checkLoadRestrictions}.
+     */
+    private static void checkSubqueryJoinUnmappedFields(
+        LogicalPlan plan,
+        UnmappedResolution resolution,
+        AnalyzerContext context,
+        Failures failures
+    ) {
+        if (plan instanceof BranchPlan branchPlan) {
+            List<LogicalPlan> children = branchPlan.children();
+            for (int i = 0; i < children.size(); i++) {
+                UnmappedResolution childResolution = branchPlan.isViewBranch(i)
+                    ? ViewQuerySettings.forView(branchPlan.branchIdentity(i).settingsViewName(), context.viewSettings()).unmappedFields()
+                    : resolution;
+                checkSubqueryJoinUnmappedFields(children.get(i), childResolution, context, failures);
+            }
+            return;
+        }
+        if (plan instanceof SubqueryJoin join && resolution != UnmappedResolution.DEFAULT) {
+            failures.add(fail(join, "JOIN on a subquery is not supported with unmapped_fields=\"{}\"", resolution.settingValue()));
+        }
+        for (LogicalPlan child : plan.children()) {
+            checkSubqueryJoinUnmappedFields(child, resolution, context, failures);
+        }
+    }
+
+    /**
      * Applies the loading-mode restrictions to one scope, then to each nested view under that view's own mode.
      * A view branch is not inspected as part of the enclosing scope.
      * <p>
@@ -752,17 +846,17 @@ public class Verifier {
     }
 
     static String loadAllUnsupportedCommandMessage(String command) {
-        return "unmapped_fields=\"LOAD_ALL\" only supports the FROM, KEEP, DROP, RENAME, EVAL, GROK, DISSECT, IP_LOCATION, "
+        return "unmapped_fields=\"LOAD_ALL\" only supports the FROM, ROW, KEEP, DROP, RENAME, EVAL, GROK, DISSECT, IP_LOCATION, "
             + (EsqlCapabilities.Cap.FILLNULL.isEnabled() ? "FILLNULL, " : "")
             + "REGISTERED_DOMAIN, URI_PARTS, USER_AGENT, MV_EXPAND, SAMPLE, CHANGE_POINT, DEDUP, WHERE, SORT, LIMIT, "
             + "LIMIT BY, STATS, INLINE STATS, LOOKUP JOIN, ENRICH, COMPLETION, DENSE_VECTOR, RERANK, FUSE, HIGHLIGHT, MMR, "
-            + "FORK and subquery commands; ["
+            + "TS, METRICS_INFO, TS_INFO, FORK and subquery commands; ["
             + command
             + "] is not supported yet";
     }
 
     private static boolean supportedInLoadAllMode(LogicalPlan plan) {
-        return (plan instanceof EsRelation esr && esr.indexMode().isTsdb() == false) || plan instanceof Project
+        return plan instanceof EsRelation || plan instanceof Project || plan instanceof Row
         // Keep/Drop/Rename may still be present, or already resolved to Project, by the time verification runs.
             || plan instanceof Keep
             || plan instanceof Drop
@@ -802,7 +896,14 @@ public class Verifier {
             || plan instanceof FuseScoreEval
             || plan instanceof Highlight
             || plan instanceof MMR
-            || plan instanceof AbstractSubqueryJoin;
+            || plan instanceof AbstractInSubqueryJoin
+            // The time-series commands. PackDims and UnpackDims pack and unpack the dimension columns that a time-series aggregation groups
+            // by. METRICS_INFO and TS_INFO replace the columns of their input with their own, so, like STATS, they do not return the
+            // _unmapped_fields column.
+            || plan instanceof PackDims
+            || plan instanceof UnpackDims
+            || plan instanceof MetricsInfo
+            || plan instanceof TsInfo;
     }
 
     /**

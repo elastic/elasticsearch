@@ -46,6 +46,8 @@ import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -458,7 +460,8 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
             transportActionServices(),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             1,
-            () -> false,
+            new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+            NoopCircuitBreaker.INSTANCE,
             future
         );
         future.actionGet(TEST_REQUEST_TIMEOUT);
@@ -507,12 +510,16 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
             indexFilters.add(indexFilter);
             List<FieldCapabilitiesIndexResponse> indices = new ArrayList<>();
             for (String index : matchingIndices.apply(indexFilter)) {
-                indices.add(new FieldCapabilitiesIndexResponse(index, index, mapping(index), true, IndexMode.STANDARD, 0, 0, 0, 0));
+                indices.add(new FieldCapabilitiesIndexResponse(index, index, mapping(index), true, IndexMode.STANDARD, 0, 0, 0, 0, null));
             }
             EsqlResolveFieldsResponse response = new EsqlResolveFieldsResponse(
                 FieldCapabilitiesResponse.builder()
                     .withIndexResponses(indices)
                     .withResolvedLocally(new ResolvedIndexExpressions(List.of(), null))
+                    // Every node is on the current version, as field caps reports for a cluster that is not being upgraded.
+                    // Without a version the session plans for the oldest node that it is compatible with, and warns that
+                    // such a node gets the request filter in the indices of a view rather than on its output.
+                    .withMinTransportVersion(TransportVersion.current())
                     .build()
             );
             fieldCapsThreadPool.executor(ThreadPool.Names.SEARCH_COORDINATION).execute(() -> listener.onResponse(response));
@@ -573,7 +580,8 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
             IpLocationService.NOOP,
             new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
             new PlannerSettings.Holder(clusterService),
-            CrossProjectModeDecider.NOOP
+            CrossProjectModeDecider.NOOP,
+            null
         );
     }
 }

@@ -3,6 +3,8 @@
 ### REPEAT
 Returns a string constructed by concatenating `string` with itself the specified `number` of times.
 
+Note: If the result is longer than 1MB, `REPEAT` returns `null` and emits a warning.
+
 ```esql
 ROW a = "Hello!"
 | EVAL triple_a = REPEAT(a, 3)

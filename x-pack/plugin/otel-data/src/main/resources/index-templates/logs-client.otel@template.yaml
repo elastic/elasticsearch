@@ -1,11 +1,15 @@
 ---
 version: ${xpack.oteldata.template.version}
-index_patterns: ["logs-ios.otel-*"]
+index_patterns:
+  - "logs-browser.otel-*"
+  - "logs-android.otel-*"
+  - "logs-ios.otel-*"
+  - "logs-react_native.otel-*"
 priority: 130
 data_stream: {}
 allow_auto_create: true
 _meta:
-  description: OpenTelemetry ios logs sorted by service and session
+  description: OpenTelemetry client logs sorted by service and session
   managed: true
 composed_of:
   - logs@mappings
@@ -17,10 +21,12 @@ composed_of:
   - otel-client-session@settings
   - logs@custom
   - logs-otel@custom
+  - otel-client@custom
   - ecs@mappings
 ignore_missing_component_templates:
   - logs@custom
   - logs-otel@custom
+  - otel-client@custom
 template:
   mappings:
     properties:

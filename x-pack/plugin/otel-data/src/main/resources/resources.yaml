@@ -41,11 +41,5 @@ index-templates:
   - metrics-service_destination.60m.otel@template
   - metrics-service_destination.10m.otel@template
   - metrics-service_destination.1m.otel@template
-  - logs-browser.otel@template
-  - logs-android.otel@template
-  - logs-ios.otel@template
-  - logs-react_native.otel@template
-  - traces-browser.otel@template
-  - traces-android.otel@template
-  - traces-ios.otel@template
-  - traces-react_native.otel@template
+  - logs-client.otel@template
+  - traces-client.otel@template

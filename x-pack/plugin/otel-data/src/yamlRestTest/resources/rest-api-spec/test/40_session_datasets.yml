@@ -12,7 +12,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: logs-browser.otel-default
-  - match: { data_streams.0.template: "logs-browser.otel@template" }
+  - match: { data_streams.0.template: "logs-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -75,7 +75,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: logs-android.otel-production
-  - match: { data_streams.0.template: "logs-android.otel@template" }
+  - match: { data_streams.0.template: "logs-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -138,7 +138,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: logs-ios.otel-default
-  - match: { data_streams.0.template: "logs-ios.otel@template" }
+  - match: { data_streams.0.template: "logs-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -201,7 +201,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: logs-react_native.otel-production
-  - match: { data_streams.0.template: "logs-react_native.otel@template" }
+  - match: { data_streams.0.template: "logs-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -294,7 +294,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: traces-browser.otel-default
-  - match: { data_streams.0.template: "traces-browser.otel@template" }
+  - match: { data_streams.0.template: "traces-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -357,7 +357,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: traces-android.otel-production
-  - match: { data_streams.0.template: "traces-android.otel@template" }
+  - match: { data_streams.0.template: "traces-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -420,7 +420,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: traces-ios.otel-default
-  - match: { data_streams.0.template: "traces-ios.otel@template" }
+  - match: { data_streams.0.template: "traces-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -483,7 +483,7 @@ setup:
   - do:
       indices.get_data_stream:
         name: traces-react_native.otel-production
-  - match: { data_streams.0.template: "traces-react_native.otel@template" }
+  - match: { data_streams.0.template: "traces-client.otel@template" }
   - set: { data_streams.0.indices.0.index_name: backing_index }
   - do:
       indices.get_settings:
@@ -567,3 +567,48 @@ setup:
       indices.get_settings:
         index: $backing_index
   - match: { .$backing_index.settings.index.sort.field: ["resource.attributes.host.name", "@timestamp"] }
+
+---
+"Shared OTel client custom sort overrides signal-specific custom sorts":
+  - do:
+      cluster.put_component_template:
+        name: logs-otel@custom
+        body:
+          template:
+            settings:
+              index.sort.field: ["resource.attributes.service.name"]
+              index.sort.order: ["asc"]
+  - do:
+      cluster.put_component_template:
+        name: traces-otel@custom
+        body:
+          template:
+            settings:
+              index.sort.field: ["resource.attributes.service.name"]
+              index.sort.order: ["asc"]
+  - do:
+      cluster.put_component_template:
+        name: otel-client@custom
+        body:
+          template:
+            settings:
+              index.sort.field: ["@timestamp"]
+              index.sort.order: ["desc"]
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.settings.index.sort.field: ["@timestamp"] }
+  - match: { template.settings.index.sort.order: ["desc"] }
+  - do:
+      indices.simulate_index_template:
+        name: traces-ios.otel-production
+  - match: { template.settings.index.sort.field: ["@timestamp"] }
+  - match: { template.settings.index.sort.order: ["desc"] }
+  - do:
+      indices.simulate_index_template:
+        name: logs-generic.otel-production
+  - match: { template.settings.index.sort.field: ["resource.attributes.service.name"] }
+  - do:
+      indices.simulate_index_template:
+        name: traces-generic.otel-production
+  - match: { template.settings.index.sort.field: ["resource.attributes.service.name"] }

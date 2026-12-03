@@ -89,6 +89,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
         0,
         0,
         0,
+        0,
         SearchLoadMetrics.EMPTY,
         List.of(),
         List.of(),

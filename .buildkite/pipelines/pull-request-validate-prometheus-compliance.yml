@@ -1,7 +1,7 @@
 # Reuses the existing promcheck pipeline and its permissions. Schedules run nightly;
 # other builds compare a PR.
 env:
-  PROMCHECK_VER: "0.11.0+prometheus-3.13.1"
+  PROMCHECK_VER: "0.13.0+prometheus-3.13.1"
   PROMCHECK_TEST_INSTANCE_TIMEOUT: "900"
   PROMCHECK_WORKLOAD: grafanalabs-top100
 steps:

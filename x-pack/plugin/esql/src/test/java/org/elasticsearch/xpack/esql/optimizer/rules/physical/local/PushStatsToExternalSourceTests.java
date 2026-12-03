@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -844,6 +845,54 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(2, remainingSplits(result).size());
     }
 
+    public void testCoalescedMatchAndMissBesideTopLevelMatchStillFolds() {
+        SplitStats matchChild = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats missChild = buildSplitStatsWithMinMax("age", 1, 15, 200L, 0L);
+        SplitStats topMatch = buildSplitStatsWithMinMax("age", 60, 80, 100L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplitList(
+            new CoalescedSplit("parquet", List.of(fileSplit(0, matchChild), fileSplit(1, missChild))),
+            fileSplit(2, topMatch)
+        );
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(600L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testCoalescedMatchPlusAmbiguousDoesNotFoldMatchChild() {
+        SplitStats matchChild = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambChild = buildSplitStatsWithMinMax("age", 10, 80, 200L, 0L);
+        SplitStats topMatch = buildSplitStatsWithMinMax("age", 60, 80, 100L, 0L);
+        CoalescedSplit glue = new CoalescedSplit("parquet", List.of(fileSplit(0, matchChild), fileSplit(1, ambChild)));
+        ExternalSourceExec ext = externalSourceWithSplitList(glue, fileSplit(2, topMatch));
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(((AggregateExec) result).child());
+        assertEquals(List.of(glue), source.splits());
+        Page page = source.matchInitialPage().get();
+        assertEquals(60, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(100L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testCoalescedConstantInValuesBesideTopLevelMatchStillFolds() {
+        SplitStats fortyTwo = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
+        SplitStats ninetyNine = buildSplitStatsWithMinMax("age", 99, 99, 50L, 0L);
+        SplitStats topMatch = buildSplitStatsWithMinMax("age", 42, 42, 10L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplitList(
+            new CoalescedSplit("parquet", List.of(fileSplit(0, fortyTwo), fileSplit(1, ninetyNine))),
+            fileSplit(2, topMatch)
+        );
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, new In(Source.EMPTY, AGE, List.of(of(42), of(99))));
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(42, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(99, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(160L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
     public void testHybridMatchPageSurvivesInfoRebuildAndWithAttributes() {
         SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
         SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
@@ -1102,6 +1151,11 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(expectedMin, as(page.getBlock(0), IntBlock.class).getInt(0));
         assertEquals(expectedMax, as(page.getBlock(1), IntBlock.class).getInt(0));
         assertEquals(expectedCount, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
+
+    private static ExternalSourceExec externalSourceWithSplitList(ExternalSplit... splits) {
+        return new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", defaultAttrs(), Map.of(), Map.of(), null, null)
+            .withSplits(List.of(splits));
     }
 
     @SafeVarargs

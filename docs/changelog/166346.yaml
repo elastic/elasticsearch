@@ -1,4 +1,4 @@
-area: Machine Learning
+area: Inference
 issues: []
 pr: 166346
 summary: Add HTTP proxy support for the Inference API

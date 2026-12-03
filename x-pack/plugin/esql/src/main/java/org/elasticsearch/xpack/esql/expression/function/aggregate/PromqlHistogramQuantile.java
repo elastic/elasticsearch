@@ -85,6 +85,11 @@ public class PromqlHistogramQuantile extends AggregateFunction implements ToAggr
         .stdDivergence(
             "A quantile that isn't a number literal, such as `histogram_quantile(scalar(a), b)`, isn't supported yet. "
                 + PromqlFunctionDefinition.HISTOGRAM_OVER_SELECTION_NOT_SUPPORTED_YET
+                // Ours: ExponentialHistogramQuantile.getQuantile, via HistogramPercentile. Prometheus: HistogramQuantile
+                // in promql/quantile.go.
+                + " On native histograms, results can differ, more so with wider buckets: {{es}} places all values of a bucket "
+                + "at one point in it, interpolates linearly between neighboring values, and keeps the result between the "
+                + "histogram's minimum and maximum, where {{prom}} interpolates within the bucket."
         )
         .name("histogram_quantile");
 

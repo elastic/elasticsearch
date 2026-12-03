@@ -48,6 +48,7 @@ The functions in the [{{promql}} functions](/reference/query-languages/promql/fu
 |---|---|---|---|---|---|
 | 58 | `absent_over_time` with no data or over a gap | `absent_over_time(x{job="none"}[5m])` | No results | `1`, with the labels of the selector's equality matchers | - |
 | 59 | `histogram_count`, `histogram_sum`, or `histogram_avg` on classic buckets | `histogram_count(rate(x_bucket[5m]))` | An error. They accept only native histograms | No results | - |
-| 60 | `quantile_over_time` | `quantile_over_time(0.9, x[5m])` | Approximate, using t-digest | Exact, with linear interpolation | - |
-| 61 | `rate`, `increase` | `rate(x[5m])` | Computed over fixed time buckets, interpolated at bucket boundaries. Results can differ slightly | Extrapolated within each range window | - |
+| 60 | `histogram_quantile` on native histograms | `histogram_quantile(0.9, sum by (job) (increase(h[5m])))` | All values of a bucket at one point in it, interpolated linearly between neighboring values and kept between the histogram's minimum and maximum. Results can differ, more so with wider buckets | Interpolated within the bucket | - |
+| 61 | `quantile_over_time` over 20,000 or more samples in the range | `quantile_over_time(0.9, x[1w])`, where `x` has a sample every 15s | Approximate, using t-digest | Exact, with linear interpolation | - |
+| 62 | `rate`, `increase` | `rate(x[5m])` | Computed over fixed time buckets, interpolated at bucket boundaries. Results can differ slightly | Extrapolated within each range window | - |
 :::

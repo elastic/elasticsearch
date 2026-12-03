@@ -610,15 +610,29 @@ took:
   # count histogram buckets (files scanned)
   - exists: esql.datasources.discovery.files_scanned.lt_1
   - exists: esql.datasources.discovery.files_scanned.gt_100M
-  # bytes histogram buckets (bytes scanned — uses the same count ladder as files_scanned)
-  - exists: esql.datasources.discovery.bytes_scanned.lt_1
-  - exists: esql.datasources.discovery.bytes_scanned.gt_100M
   # splits scanned histogram
   - exists: esql.datasources.parse.splits_scanned.lt_1
   # cluster-state inventory counters — no datasource registered in this test, so counts are 0
   # and by_type keys are absent (they only appear when at least one datasource is registered).
   - match: { esql.datasources.config.datasources.count: 0 }
   - match: { esql.datasources.config.datasets.count: 0 }
+
+---
+"Datasource discovery bytes listed telemetry":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_datasources_discovery_bytes_listed ]
+      reason: "Listed bytes are reported as discovery.bytes_listed, no longer as discovery.bytes_scanned"
+
+  - do: { xpack.usage: { } }
+  # size of the files found by listing, not bytes read — uses the same count ladder as files_scanned
+  - exists: esql.datasources.discovery.bytes_listed.lt_1
+  - exists: esql.datasources.discovery.bytes_listed.gt_100M
+  - is_false: esql.datasources.discovery.bytes_scanned
 
 ---
 "Datasource query CPU telemetry":
@@ -965,3 +979,77 @@ took:
   - exists: esql.datasources.config.datasets.changes.by_op.opened
   - exists: esql.datasources.config.datasets.changes.by_op.closed
   - exists: esql.datasources.queries.failures.by_error_type.closed
+
+---
+"Queries by source command":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_source_commands ]
+      reason: "source_commands splits queries.rest by what the query reads"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - set: { esql.queries.rest.total: rest_total }
+  - set: { esql.source_commands.from.total: from_total }
+  - set: { esql.source_commands.from.failed: from_failed }
+  - set: { esql.source_commands.ts.total: ts_total }
+  - set: { esql.source_commands.ts.failed: ts_failed }
+  - set: { esql.source_commands.promql.total: promql_total }
+  - set: { esql.source_commands.promql.failed: promql_failed }
+  - set: { esql.source_commands.external.total: external_total }
+  - set: { esql.source_commands.external.failed: external_failed }
+  - set: { esql.source_commands.mixed.total: mixed_total }
+  - set: { esql.source_commands.mixed.failed: mixed_failed }
+  - set: { esql.source_commands.other.total: other_total }
+  - set: { esql.source_commands.other.failed: other_failed }
+  - set: { esql.source_commands.unknown.total: unknown_total }
+  - set: { esql.source_commands.unknown.failed: unknown_failed }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | LIMIT 1'
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      esql.query:
+        body:
+          query: 'TS test-ts | LIMIT 1'
+
+  - do:
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'ROW a = | LIMIT 1'
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - gt: { esql.queries.rest.total: $rest_total }
+  - gt: { esql.source_commands.from.total: $from_total }
+  - gt: { esql.source_commands.from.failed: $from_failed }
+  - gt: { esql.source_commands.ts.total: $ts_total }
+  - match: { esql.source_commands.ts.failed: $ts_failed }
+  - match: { esql.source_commands.promql.total: $promql_total }
+  - match: { esql.source_commands.promql.failed: $promql_failed }
+  - match: { esql.source_commands.external.total: $external_total }
+  - match: { esql.source_commands.external.failed: $external_failed }
+  - match: { esql.source_commands.mixed.total: $mixed_total }
+  - match: { esql.source_commands.mixed.failed: $mixed_failed }
+  - gt: { esql.source_commands.other.total: $other_total }
+  - match: { esql.source_commands.other.failed: $other_failed }
+  - gt: { esql.source_commands.unknown.total: $unknown_total }
+  - gt: { esql.source_commands.unknown.failed: $unknown_failed }

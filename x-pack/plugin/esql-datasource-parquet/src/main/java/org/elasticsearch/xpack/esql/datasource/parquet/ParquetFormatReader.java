@@ -2156,6 +2156,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 final OptionalLong nullCount = nc != null && unknownNullCounts.contains(name) == false && poisoned == false
                     ? OptionalLong.of(nc[0])
                     : OptionalLong.empty();
+                // Single-valued leaf with a known null_count: value_count is the non-null rows.
+                // A repeated leaf or omitted num_nulls leaves this empty so MATCH stays AMBIGUOUS.
+                final OptionalLong valueCount = nullCount.isPresent()
+                    ? OptionalLong.of(rowCount - nullCount.getAsLong())
+                    : OptionalLong.empty();
                 final boolean minServable = poisoned == false && boundsUnknown == false && poisonedMinBounds.contains(name) == false;
                 final boolean maxServable = poisoned == false && boundsUnknown == false && poisonedMaxBounds.contains(name) == false;
                 final Object minVal = mn != null && minServable && isNaNBound(mn[0]) == false ? mn[0] : null;
@@ -2165,6 +2170,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     @Override
                     public OptionalLong nullCount() {
                         return nullCount;
+                    }
+
+                    @Override
+                    public OptionalLong valueCount() {
+                        return valueCount;
                     }
 
                     @Override
@@ -2457,7 +2467,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // null count is withheld (left unset) too. The leaf min/max span every element, which is
             // exactly ES|QL MIN/MAX over the multivalue, so those stay published and remain pushable.
             if (colStats.isNumNullsSet() && isRepeatedLeaf(desc) == false) {
-                stats.put(SourceStatisticsSerializer.columnNullCountKey(colName), colStats.getNumNulls());
+                long numNulls = colStats.getNumNulls();
+                stats.put(SourceStatisticsSerializer.columnNullCountKey(colName), numNulls);
+                stats.put(SourceStatisticsSerializer.columnValueCountKey(colName), rowGroup.getRowCount() - numNulls);
             }
             if (colStats.isEmpty()) {
                 continue;
@@ -2474,6 +2486,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     // null count so MIN/MAX/COUNT fall back to a scan for this column. Map values may not be
                     // null anyway (Map.copyOf below rejects nulls).
                     stats.remove(SourceStatisticsSerializer.columnNullCountKey(colName));
+                    stats.remove(SourceStatisticsSerializer.columnValueCountKey(colName));
                 } else {
                     if (isUnservableFloatingBound(minVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMinKey(colName), minVal);
@@ -3537,8 +3550,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Bloom pages are a single range, so spanning two chunks is not a cover.
      */
     private static boolean chunkCovers(NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks, long pos, int length) {
-        Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = preWarmedChunks.floorEntry(pos);
-        return entry != null && pos + (long) length <= entry.getValue().offset() + entry.getValue().length();
+        return ColumnChunkPrefetcher.findCoveringChunk(preWarmedChunks, pos, length) != null;
     }
 
     /**

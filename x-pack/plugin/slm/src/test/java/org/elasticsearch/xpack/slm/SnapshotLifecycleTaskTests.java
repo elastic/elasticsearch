@@ -1313,7 +1313,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
                 true
             )
         );
-        assertThat(error.getMessage(), containsString(snapshotId.toString()));
+        assertThat(error.getMessage(), containsString("snapshot [" + snapshotId.getName() + "]"));
     }
 
     public void testCompletedRegisteredSnapshotInfosRejectsInfoOutsideQueriedSet() {

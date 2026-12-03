@@ -715,9 +715,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                 newPolicyMetadata.incrementInvocationsSinceLastSuccess();
             } else {
                 newStats = newStats.withTakenIncremented(policyName);
-                newPolicyMetadata.setLastSuccess(
-                    new SnapshotInvocationRecord(snapshotName, snapshotStartTime, snapshotFinishTime, null)
-                );
+                newPolicyMetadata.setLastSuccess(new SnapshotInvocationRecord(snapshotName, snapshotStartTime, snapshotFinishTime, null));
                 newPolicyMetadata.setInvocationsSinceLastSuccess(0L);
             }
 

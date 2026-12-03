@@ -308,8 +308,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
 
     /**
      * Whether the result ended before page {@code fromSeq}: its metadata document says the query is done, with at most
-     * {@code fromSeq} pages when it says how many, or without page {@code fromSeq} when it does not. The pages are indexed before the final status, on the same shard, so a reader
-     * that sees the end sees every page before it.
+     * {@code fromSeq} pages when it says how many, or without page {@code fromSeq} when it does not. The pages are indexed before
+     * the final status, on the same shard, so a reader that sees the end sees every page before it.
      */
     private static boolean endsBefore(
         Engine.Searcher searcher,

@@ -453,6 +453,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (broadcasts(left(), right()) || broadcasts(right(), left())) {
             return true;
         }
+        if (isPureScalar(left()) || isPureScalar(right())) {
+            // One value for every series of the other operand, which is then the only pipeline, whatever it holds.
+            return false;
+        }
         if (anyMatch(p -> p instanceof VectorBinaryComparison comparison && comparison.filterMode())) {
             return true;
         }
@@ -478,6 +482,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     private static boolean hasSourceBackedExpression(LogicalPlan plan) {
         return plan.anyMatch(p -> p instanceof Selector && (p instanceof LiteralSelector) == false);
+    }
+
+    /** A scalar reading no source: a literal, {@code time()}, {@code pi()}, or arithmetic over those. */
+    private static boolean isPureScalar(LogicalPlan plan) {
+        return PromqlPlan.returnsScalar(plan) && hasSourceBackedExpression(plan) == false;
     }
 
     /** Whether {@code scalar} is a scalar read from the source and {@code vector} a vector whose series carry labels. */

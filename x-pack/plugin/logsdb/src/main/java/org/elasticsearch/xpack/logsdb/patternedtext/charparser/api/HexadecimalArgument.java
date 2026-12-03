@@ -20,9 +20,9 @@ public final class HexadecimalArgument extends ByteEncodedArgument {
         super(startPosition, length, (length + 1) / 2);
         int endIndex = startPosition + length;
         for (int i = startPosition, j = 0; i < endIndex; i += 2, j++) {
-            int high = Character.digit(s.charAt(i), 16);
+            int high = hexDigit(s.charAt(i));
             if (i + 1 < endIndex) {
-                int low = Character.digit(s.charAt(i + 1), 16);
+                int low = hexDigit(s.charAt(i + 1));
                 encodedBytes[j] = (byte) ((high << 4) | low);
             } else {
                 // this is the last nibble for an odd-length string.
@@ -30,6 +30,15 @@ public final class HexadecimalArgument extends ByteEncodedArgument {
                 encodedBytes[j] = (byte) high;
             }
         }
+    }
+
+    private static int hexDigit(char c) {
+        int digit = Character.digit(c, 16);
+        if (digit < 0) {
+            // e.g. a sign the sub-token shape admits but hex cannot encode; decoding it as -1 would corrupt the byte
+            throw new IllegalArgumentException("Not a hexadecimal digit: [" + c + "]");
+        }
+        return digit;
     }
 
     @Override

@@ -727,110 +727,123 @@ public final class CharParser implements Parser {
                         // write each buffered token as a pattern argument
                         for (int i = flushedTokens; i <= bufferedTokensIndex; i++) {
                             TokenType tokenType = bufferedTokens[i];
-                            Argument<?> argument = switch (tokenType.encodingType) {
-                                case TIMESTAMP -> {
-                                    if (i > 0) {
-                                        // if we are here, it means that a valid multi-token timestamp was not formed and timestamp tokens
-                                        // cannot be non-first in a multi-token
-                                        throw new ParseException(
-                                            "Timestamp token cannot be the non-first in a multi-token, but found at position " + i
-                                        );
-                                    }
-                                    try {
-                                        long timestampMillis = tokenType.getTimestampFormat().toTimestamp(bufferedSubTokenIntValues);
-                                        yield new Timestamp(
-                                            bufferedTokenStartIndexes[i],
-                                            bufferedTokenLengths[i],
-                                            timestampMillis,
-                                            tokenType.getTimestampFormat().getJavaTimeFormat()
-                                        );
-                                    } catch (DateTimeException e) {
-                                        // Matched the shape but the values are not a valid calendar date/time (e.g. a compact
-                                        // yyyymmdd that decomposes to month 13). Not actually a timestamp: yield null so the
-                                        // token's sub-tokens are emitted individually. Mirrors the multi-token handling above.
-                                        yield null;
-                                    }
-                                }
-                                case INTEGER -> {
-                                    int integerSubTokenIndex = bufferedTokenSubTokenFirstIndexes[i];
-                                    yield new IntegerArgument(
-                                        bufferedTokenStartIndexes[i],
-                                        bufferedTokenLengths[i],
-                                        bufferedSubTokenIntValues[integerSubTokenIndex],
-                                        bufferedSubTokenSigns[integerSubTokenIndex]
-                                    );
-                                }
-                                case DOUBLE -> {
-                                    int firstSubTokenIndex = bufferedTokenSubTokenFirstIndexes[i];
-                                    // Fast path for a simple decimal (int '.' int): compute from the pre-accumulated sub-token int
-                                    // values, but ONLY when both parts fit an int (<= MAX_FAST_DECIMAL_DIGITS). A longer decimal would
-                                    // overflow the int accumulators and produce a wrong value, so it falls through to parseDouble below
-                                    // (correct, and still %F - a long decimal is a real double, not a keyword).
-                                    if (isBufferedTokenDecimalNumber[i]
-                                        && bufferedSubTokenLengths[firstSubTokenIndex] <= MAX_FAST_DECIMAL_DIGITS
-                                        && bufferedSubTokenLengths[firstSubTokenIndex + 1] <= MAX_FAST_DECIMAL_DIGITS) {
-                                        int fractionalSubTokenLength = bufferedSubTokenLengths[firstSubTokenIndex + 1];
-                                        // guarded above by MAX_FAST_DECIMAL_DIGITS, so this fits an int
-                                        long fractionalSubTokenIntValue = bufferedSubTokenIntValues[firstSubTokenIndex + 1];
-                                        if (bufferedSubTokenSigns[firstSubTokenIndex] == Sign.MINUS) {
-                                            fractionalSubTokenIntValue = -fractionalSubTokenIntValue;
+                            Argument<?> argument;
+                            try {
+                                argument = switch (tokenType.encodingType) {
+                                    case TIMESTAMP -> {
+                                        if (i > 0) {
+                                            // if we are here, it means that a valid multi-token timestamp was not formed and timestamp
+                                            // tokens
+                                            // cannot be non-first in a multi-token
+                                            throw new ParseException(
+                                                "Timestamp token cannot be the non-first in a multi-token, but found at position " + i
+                                            );
                                         }
-                                        // POW10 index is safe: fractionalSubTokenLength <= MAX_FAST_DECIMAL_DIGITS < POW10.length
-                                        double doubleValue = bufferedSubTokenIntValues[firstSubTokenIndex] + fractionalSubTokenIntValue
-                                            / POW10[fractionalSubTokenLength];
-                                        yield new DoubleArgument(bufferedTokenStartIndexes[i], bufferedTokenLengths[i], doubleValue);
-                                    } else if (isBufferedTokenDecimalNumber[i] || bufferedTokenValidDouble[i]) {
-                                        // General double: a valid non-simple double (e.g. an exponent form), OR a simple decimal too long
-                                        // for the fast path. Parse directly (correct value, consistent %F). The try/catch is a fallback for
-                                        // rarer malformed shapes the interior-sign state does not cover (e.g. "1.2.3", "1e") - yield null
-                                        // so
-                                        // the token's sub-tokens are emitted individually.
                                         try {
-                                            yield new DoubleArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
-                                        } catch (NumberFormatException e) {
+                                            long timestampMillis = tokenType.getTimestampFormat().toTimestamp(bufferedSubTokenIntValues);
+                                            yield new Timestamp(
+                                                bufferedTokenStartIndexes[i],
+                                                bufferedTokenLengths[i],
+                                                timestampMillis,
+                                                tokenType.getTimestampFormat().getJavaTimeFormat()
+                                            );
+                                        } catch (DateTimeException e) {
+                                            // Matched the shape but the values are not a valid calendar date/time (e.g. a compact
+                                            // yyyymmdd that decomposes to month 13). Not actually a timestamp: yield null so the
+                                            // token's sub-tokens are emitted individually. Mirrors the multi-token handling above.
                                             yield null;
                                         }
-                                    } else {
-                                        // interior non-exponent sign (e.g. a range "0-23"): not a double. Yield null so the token's
-                                        // sub-tokens are emitted individually ("0-23" -> %I-%I). Decided during the scan, no rescan here.
-                                        yield null;
                                     }
-                                }
-                                case HEX -> new HexadecimalArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
-                                case IPV4 -> new IPv4Argument(
-                                    bufferedTokenStartIndexes[i],
-                                    bufferedTokenLengths[i],
-                                    bufferedSubTokenIntValues,
-                                    bufferedTokenSubTokenFirstIndexes[i]
-                                );
-                                case IPV4_ADDRESS -> {
-                                    // An address with a port is recognized as one token but emitted as two typed arguments, the
-                                    // address (%4) and the port (%I), so the template reads "%4:%I" and no combined type is needed
-                                    // downstream. The address is added here; the port is yielded like any other single argument.
-                                    int firstOctetIndex = bufferedTokenSubTokenFirstIndexes[i];
-                                    int lastOctetIndex = firstOctetIndex + 3;
-                                    int portIndex = firstOctetIndex + 4;
-                                    int addressLength = bufferedSubTokenStartIndexes[lastOctetIndex]
-                                        + bufferedSubTokenLengths[lastOctetIndex] - bufferedTokenStartIndexes[i];
-                                    templateArguments.addLast(
-                                        new IPv4Argument(
+                                    case INTEGER -> {
+                                        int integerSubTokenIndex = bufferedTokenSubTokenFirstIndexes[i];
+                                        yield new IntegerArgument(
                                             bufferedTokenStartIndexes[i],
-                                            addressLength,
-                                            bufferedSubTokenIntValues,
-                                            firstOctetIndex
-                                        )
+                                            bufferedTokenLengths[i],
+                                            bufferedSubTokenIntValues[integerSubTokenIndex],
+                                            bufferedSubTokenSigns[integerSubTokenIndex]
+                                        );
+                                    }
+                                    case DOUBLE -> {
+                                        int firstSubTokenIndex = bufferedTokenSubTokenFirstIndexes[i];
+                                        // Fast path for a simple decimal (int '.' int): compute from the pre-accumulated sub-token int
+                                        // values, but ONLY when both parts fit an int (<= MAX_FAST_DECIMAL_DIGITS). A longer decimal would
+                                        // overflow the int accumulators and produce a wrong value, so it falls through to parseDouble below
+                                        // (correct, and still %F - a long decimal is a real double, not a keyword).
+                                        if (isBufferedTokenDecimalNumber[i]
+                                            && bufferedSubTokenLengths[firstSubTokenIndex] <= MAX_FAST_DECIMAL_DIGITS
+                                            && bufferedSubTokenLengths[firstSubTokenIndex + 1] <= MAX_FAST_DECIMAL_DIGITS) {
+                                            int fractionalSubTokenLength = bufferedSubTokenLengths[firstSubTokenIndex + 1];
+                                            // guarded above by MAX_FAST_DECIMAL_DIGITS, so this fits an int
+                                            long fractionalSubTokenIntValue = bufferedSubTokenIntValues[firstSubTokenIndex + 1];
+                                            if (bufferedSubTokenSigns[firstSubTokenIndex] == Sign.MINUS) {
+                                                fractionalSubTokenIntValue = -fractionalSubTokenIntValue;
+                                            }
+                                            // POW10 index is safe: fractionalSubTokenLength <= MAX_FAST_DECIMAL_DIGITS < POW10.length
+                                            double doubleValue = bufferedSubTokenIntValues[firstSubTokenIndex] + fractionalSubTokenIntValue
+                                                / POW10[fractionalSubTokenLength];
+                                            yield new DoubleArgument(bufferedTokenStartIndexes[i], bufferedTokenLengths[i], doubleValue);
+                                        } else if (isBufferedTokenDecimalNumber[i] || bufferedTokenValidDouble[i]) {
+                                            // General double: a valid non-simple double (e.g. an exponent form), OR a simple decimal too
+                                            // long
+                                            // for the fast path. Parse directly (correct value, consistent %F). The try/catch is a fallback
+                                            // for
+                                            // rarer malformed shapes the interior-sign state does not cover (e.g. "1.2.3", "1e") - yield
+                                            // null
+                                            // so
+                                            // the token's sub-tokens are emitted individually.
+                                            try {
+                                                yield new DoubleArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
+                                            } catch (NumberFormatException e) {
+                                                yield null;
+                                            }
+                                        } else {
+                                            // interior non-exponent sign (e.g. a range "0-23"): not a double. Yield null so the token's
+                                            // sub-tokens are emitted individually ("0-23" -> %I-%I). Decided during the scan, no rescan
+                                            // here.
+                                            yield null;
+                                        }
+                                    }
+                                    case HEX -> new HexadecimalArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
+                                    case IPV4 -> new IPv4Argument(
+                                        bufferedTokenStartIndexes[i],
+                                        bufferedTokenLengths[i],
+                                        bufferedSubTokenIntValues,
+                                        bufferedTokenSubTokenFirstIndexes[i]
                                     );
-                                    yield new IntegerArgument(
-                                        bufferedSubTokenStartIndexes[portIndex],
-                                        bufferedSubTokenLengths[portIndex],
-                                        bufferedSubTokenIntValues[portIndex],
-                                        bufferedSubTokenSigns[portIndex]
-                                    );
-                                }
-                                case UUID -> new UUIDArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
-                                // todo - add support for local time arguments, relying on java.time.LocalTime
-                                default -> null;
-                            };
+                                    case IPV4_ADDRESS -> {
+                                        // An address with a port is recognized as one token but emitted as two typed arguments, the
+                                        // address (%4) and the port (%I), so the template reads "%4:%I" and no combined type is needed
+                                        // downstream. The address is added here; the port is yielded like any other single argument.
+                                        int firstOctetIndex = bufferedTokenSubTokenFirstIndexes[i];
+                                        int lastOctetIndex = firstOctetIndex + 3;
+                                        int portIndex = firstOctetIndex + 4;
+                                        int addressLength = bufferedSubTokenStartIndexes[lastOctetIndex]
+                                            + bufferedSubTokenLengths[lastOctetIndex] - bufferedTokenStartIndexes[i];
+                                        templateArguments.addLast(
+                                            new IPv4Argument(
+                                                bufferedTokenStartIndexes[i],
+                                                addressLength,
+                                                bufferedSubTokenIntValues,
+                                                firstOctetIndex
+                                            )
+                                        );
+                                        yield new IntegerArgument(
+                                            bufferedSubTokenStartIndexes[portIndex],
+                                            bufferedSubTokenLengths[portIndex],
+                                            bufferedSubTokenIntValues[portIndex],
+                                            bufferedSubTokenSigns[portIndex]
+                                        );
+                                    }
+                                    case UUID -> new UUIDArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
+                                    // todo - add support for local time arguments, relying on java.time.LocalTime
+                                    default -> null;
+                                };
+                            } catch (IllegalArgumentException e) {
+                                // The token matched a typed shape but its value cannot be decoded (e.g. a hex shape holding a
+                                // sign). Keep it as a keyword over the same text, so one bad value never fails the message and
+                                // never yields a wrong typed value.
+                                argument = new KeywordArgument(rawMessage, bufferedTokenStartIndexes[i], bufferedTokenLengths[i]);
+                            }
                             if (argument != null) {
                                 templateArguments.addLast(argument);
                                 flushedTokens++;
@@ -848,25 +861,31 @@ public final class CharParser implements Parser {
                             int subTokenBitmask = bufferedSubTokenBitmasks[i] & genericSubTokenTypesBitmask;
                             if (subTokenBitmask != 0) {
                                 SubTokenType subTokenType = subTokenBitmaskRegistry.getHighestPriorityType(subTokenBitmask);
-                                argument = switch (subTokenType.encodingType) {
-                                    case INTEGER -> new IntegerArgument(
-                                        bufferedSubTokenStartIndexes[i],
-                                        bufferedSubTokenLengths[i],
-                                        bufferedSubTokenIntValues[i],
-                                        bufferedSubTokenSigns[i]
-                                    );
-                                    case DOUBLE -> new DoubleArgument(
-                                        rawMessage,
-                                        bufferedSubTokenStartIndexes[i],
-                                        bufferedSubTokenLengths[i]
-                                    );
-                                    case HEX -> new HexadecimalArgument(
-                                        rawMessage,
-                                        bufferedSubTokenStartIndexes[i],
-                                        bufferedSubTokenLengths[i]
-                                    );
-                                    default -> null;
-                                };
+                                try {
+                                    argument = switch (subTokenType.encodingType) {
+                                        case INTEGER -> new IntegerArgument(
+                                            bufferedSubTokenStartIndexes[i],
+                                            bufferedSubTokenLengths[i],
+                                            bufferedSubTokenIntValues[i],
+                                            bufferedSubTokenSigns[i]
+                                        );
+                                        case DOUBLE -> new DoubleArgument(
+                                            rawMessage,
+                                            bufferedSubTokenStartIndexes[i],
+                                            bufferedSubTokenLengths[i]
+                                        );
+                                        case HEX -> new HexadecimalArgument(
+                                            rawMessage,
+                                            bufferedSubTokenStartIndexes[i],
+                                            bufferedSubTokenLengths[i]
+                                        );
+                                        default -> null;
+                                    };
+                                } catch (IllegalArgumentException e) {
+                                    // same policy as for tokens: an undecodable value (e.g. a sign inside a hex shape, or a double
+                                    // shape that does not parse) becomes a keyword over the same text
+                                    argument = new KeywordArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
+                                }
                             } else if (bufferedSubTokenContainsDigits[i]) {
                                 argument = new KeywordArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
                             }

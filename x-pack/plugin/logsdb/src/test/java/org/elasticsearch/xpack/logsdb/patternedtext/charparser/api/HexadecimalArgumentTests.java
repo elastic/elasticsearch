@@ -40,4 +40,10 @@ public class HexadecimalArgumentTests extends ESTestCase {
         String expected = "obLD1A"; // Base64 encoding of {0xA1, 0xB2, 0xC3, 0xD4}
         assertEquals(expected, arg.encode());
     }
+
+    public void testNonHexCharacterIsRejected() {
+        // a leading sign is not a hex digit: decoding it would silently produce a wrong byte
+        expectThrows(IllegalArgumentException.class, () -> new HexadecimalArgument("x -1e y", 2, 3));
+        expectThrows(IllegalArgumentException.class, () -> new HexadecimalArgument("1g", 0, 2));
+    }
 }

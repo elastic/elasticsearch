@@ -203,6 +203,17 @@ public class ParserTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new UUIDArgument("id 123e4567 ok", 3, 8));
     }
 
+    public void testUndecodableValueBecomesKeyword() throws ParseException {
+        // "-1e" matches the hex sub-token shape, sign included, but a sign is not a hex digit, so its value cannot be decoded.
+        // A value that cannot be decoded becomes a keyword over the same text instead of a wrong value or a failed message.
+        String message = "x -1e y";
+        List<Argument<?>> parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        assertEquals("x %A y", patternedMessage.toString());
+        assertThat(parsedArguments.getFirst(), instanceOf(KeywordArgument.class));
+        assertEquals("-1e", parsedArguments.getFirst().value());
+    }
+
     public void testUuidStandard() throws ParseException {
         String message = "request 123e4567-e89b-12d3-a456-426614174000 completed";
         List<Argument<?>> parsedArguments = parser.parse(message);

@@ -393,6 +393,8 @@ public class ReshardIndexService {
                             shardId,
                             flushedGeneration
                         );
+                        // The upload path sends its own notification for this commit but doesn't expose the response, so send
+                        // another one to wait on.
                         indexEngine.notifySearchShardsOfUploadedCommit(
                             flushedGeneration,
                             notifiedListener.delegateFailure((inner, notified) -> {

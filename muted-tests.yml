@@ -286,10 +286,6 @@ tests:
   tasks:
   - :x-pack:plugin:sql:qa:server:security:with-ssl:javaRestTest
   issue: https://github.com/elastic/elasticsearch/issues/164747
-- class: org.elasticsearch.search.CCSDuelIT
-  tasks:
-  - :qa:multi-cluster-search:v9.4.10#multi-cluster
-  issue: https://github.com/elastic/elasticsearch/issues/165032
 - class: org.elasticsearch.indices.mapping.UpdateMappingIntegrationIT
   tasks:
   - :server:internalClusterTest

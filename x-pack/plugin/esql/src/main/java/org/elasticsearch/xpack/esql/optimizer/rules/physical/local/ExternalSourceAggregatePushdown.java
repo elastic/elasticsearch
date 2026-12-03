@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.MergedSplitStats;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -456,10 +455,25 @@ public final class ExternalSourceAggregatePushdown {
     }
 
     /**
+     * MATCH-merged stats plus the AMBIGUOUS splits that still need a scan. {@code matchStats} is
+     * {@link SplitStats#EMPTY} when every classified split is MISS. {@code null} from
+     * {@link #resolveFilteredStats} means abort: missing stats, one-split AMBIGUOUS, or
+     * multi-split with no MATCH (all AMBIGUOUS, or MISS+AMBIGUOUS).
+     */
+    record FilteredStats(org.elasticsearch.xpack.esql.datasources.spi.SplitStats matchStats, List<ExternalSplit> ambiguous) {
+        boolean mixed() {
+            return matchStats != null && matchStats != SplitStats.EMPTY && ambiguous.isEmpty() == false;
+        }
+    }
+
+    /**
      * Resolves effective stats for splits filtered by the given condition. Evaluates
      * the filter against per-split statistics, classifying each split as MATCH, MISS, or
-     * AMBIGUOUS. Returns merged statistics from MATCH-only splits, or null if any split
-     * is AMBIGUOUS or classification fails.
+     * AMBIGUOUS. Returns merged MATCH stats plus the AMBIGUOUS list. Aborts ({@code null})
+     * when a split has no stats, or when a single-split plan is AMBIGUOUS.
+     * <p>
+     * Grain is the split list the source already holds — coalesced MATCH+AMBIGUOUS glue is
+     * classified as one unit and is not split.
      * <p>
      * When a single split is present and has its own statistics, those are preferred over
      * file-level metadata to avoid misclassification when split stats differ from the whole.
@@ -468,7 +482,7 @@ public final class ExternalSourceAggregatePushdown {
      * {@link org.elasticsearch.xpack.esql.datasources.FileSplit} and
      * {@link org.elasticsearch.xpack.esql.datasources.CoalescedSplit} transparently.
      */
-    static org.elasticsearch.xpack.esql.datasources.spi.SplitStats resolveFilteredStats(
+    static FilteredStats resolveFilteredStats(
         ExternalSourceExec externalExec,
         Expression filterCondition,
         boolean implicitNullsForAbsentColumn
@@ -502,15 +516,16 @@ public final class ExternalSourceAggregatePushdown {
                 implicitNullsForAbsentColumn
             );
             return switch (result) {
-                case MATCH -> stats;
-                case MISS -> SplitStats.EMPTY;
+                case MATCH -> new FilteredStats(stats, List.of());
+                case MISS -> new FilteredStats(SplitStats.EMPTY, List.of());
                 case AMBIGUOUS -> null;
             };
         }
 
-        List<ExternalSplit> flatSplits = CoalescedSplit.flatten(splits);
+        // Do not flatten coalesced glue: a MATCH+AMBIGUOUS coalesced split stays AMBIGUOUS as a unit.
         List<org.elasticsearch.xpack.esql.datasources.spi.SplitStats> matchedStats = new ArrayList<>();
-        for (ExternalSplit split : flatSplits) {
+        List<ExternalSplit> ambiguous = new ArrayList<>();
+        for (ExternalSplit split : splits) {
             org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats = split.splitStats();
             if (stats == null) {
                 return null;
@@ -527,16 +542,14 @@ public final class ExternalSourceAggregatePushdown {
                 case MATCH -> matchedStats.add(stats);
                 case MISS -> {
                 }
-                case AMBIGUOUS -> {
-                    return null;
-                }
+                case AMBIGUOUS -> ambiguous.add(split);
             }
         }
 
         if (matchedStats.isEmpty()) {
-            return SplitStats.EMPTY;
+            return ambiguous.isEmpty() ? new FilteredStats(SplitStats.EMPTY, List.of()) : null;
         }
         // Pure value-fold: matched splits' stats are already normalized to the reconciled type upstream.
-        return new MergedSplitStats(matchedStats);
+        return new FilteredStats(new MergedSplitStats(matchedStats), List.copyOf(ambiguous));
     }
 }

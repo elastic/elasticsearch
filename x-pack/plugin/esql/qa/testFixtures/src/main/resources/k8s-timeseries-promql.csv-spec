@@ -4045,3 +4045,46 @@ result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
 1.0           | 2024-05-10T00:20:00.000Z
 ;
+
+// An or below the top level keeps the columns it lines its branches up under to itself, so a chain over a function of it
+// still keeps one series per label set: the right operand adds nothing here.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_over_function_of_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}) or network.eth0.tx{cluster!="prod"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""cluster"":""qa"",""pod"":""two""}"
+364.0         | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+388.0         | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+603.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// An or with matching is a branch of its own in an or chain, whose series the later branches match like any other.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_over_matched_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} or on (cluster) network.eth0.tx{cluster="staging"}) or network.eth0.tx{cluster!="prod"} * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""cluster"":""qa"",""pod"":""two""}"
+346.0         | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+448.0         | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+472.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;

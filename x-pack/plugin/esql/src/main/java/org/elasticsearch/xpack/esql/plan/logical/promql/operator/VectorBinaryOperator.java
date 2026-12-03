@@ -920,6 +920,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // column of their own, which a join over the union would not carry.
         Alias valueAlias = new Alias(source, cmd.valueColumnName(), value, new NameId());
         LogicalPlan plan = new Eval(source, union, List.of(valueAlias, stepAlias));
+        // The result carries its value, step and labels alone, as a join does: not the columns the branches line up under.
+        plan = new Project(source, plan, List.of(valueAlias.toAttribute(), stepAlias.toAttribute(), unionLabels));
         return finish(context, new LabeledTable(plan, valueAlias.toAttribute(), stepAlias.toAttribute(), unionLabels));
     }
 

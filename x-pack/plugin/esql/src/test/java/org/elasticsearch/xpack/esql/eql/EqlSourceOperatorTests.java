@@ -122,6 +122,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             List.of(fieldAttribute("process.name", KEYWORD)),
             Source.EMPTY,
             false,
+            true,
             executionInfo(LOCAL)
         );
     }
@@ -181,6 +182,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             List.of(fieldAttribute("process.name", KEYWORD)),
             Source.EMPTY,
             false,
+            true,
             executionInfo(LOCAL)
         );
         DriverContext driverContext = driverContext();
@@ -630,6 +632,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             List.of(fieldAttribute("process.name", KEYWORD)),
             source,
             false,
+            true,
             executionInfo(LOCAL)
         ).get(driverContext);
         VerificationException e;
@@ -1399,6 +1402,34 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         assertThat(local.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
     }
 
+    public void testShardCountsOutsideABranchReplaceEarlierCounts() {
+        EsqlExecutionInfo executionInfo = executionInfo(LOCAL);
+        executionInfo.swapCluster(
+            LOCAL,
+            (k, v) -> new EsqlExecutionInfo.Cluster.Builder(v).setTotalShards(1)
+                .setSuccessfulShards(1)
+                .setSkippedShards(0)
+                .setFailedShards(0)
+                .build()
+        );
+        boolean timedOut = false;
+        boolean accumulateShardCounts = false;
+        pullEventPage(
+            executionInfo,
+            eqlRequestOn("logs"),
+            5L,
+            List.of(new EqlClusterShards(LOCAL, 3, 2, 1, 0)),
+            timedOut,
+            accumulateShardCounts
+        );
+        EsqlExecutionInfo.Cluster local = executionInfo.getCluster(LOCAL);
+        assertThat(local.getTotalShards(), equalTo(3));
+        assertThat(local.getSuccessfulShards(), equalTo(2));
+        assertThat(local.getSkippedShards(), equalTo(1));
+        assertThat(local.getFailedShards(), equalTo(0));
+        assertThat(local.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL));
+    }
+
     public void testForwardedSingleClusterCountsAreAppliedToTheSearchedCluster() {
         EsqlExecutionInfo executionInfo = executionInfo("remote1");
         pullEventPage(
@@ -1466,6 +1497,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             List.of(fieldAttribute("process.name", KEYWORD)),
             source,
             true,
+            true,
             executionInfo(LOCAL)
         ).get(driverContext);
         try {
@@ -1523,7 +1555,21 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         List<Attribute> schema,
         EsqlExecutionInfo executionInfo
     ) {
-        return new EqlSourceOperator.Factory(client, request, mode, schema, Source.EMPTY, false, executionInfo).get(driverContext);
+        return operator(client, driverContext, request, mode, schema, true, executionInfo);
+    }
+
+    private SourceOperator operator(
+        CapturingEqlClient client,
+        DriverContext driverContext,
+        EqlSearchRequest request,
+        EqlRelation.Mode mode,
+        List<Attribute> schema,
+        boolean accumulateShardCounts,
+        EsqlExecutionInfo executionInfo
+    ) {
+        return new EqlSourceOperator.Factory(client, request, mode, schema, Source.EMPTY, false, accumulateShardCounts, executionInfo).get(
+            driverContext
+        );
     }
 
     private static EsqlExecutionInfo executionInfo(String... clusters) {
@@ -1565,6 +1611,18 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         boolean timedOut,
         ShardSearchFailure... failures
     ) {
+        return pullEventPage(executionInfo, request, tookInMillis, clusterShards, timedOut, true, failures);
+    }
+
+    private DriverContext pullEventPage(
+        EsqlExecutionInfo executionInfo,
+        EqlSearchRequest request,
+        long tookInMillis,
+        List<EqlClusterShards> clusterShards,
+        boolean timedOut,
+        boolean accumulateShardCounts,
+        ShardSearchFailure... failures
+    ) {
         CapturingEqlClient client = new CapturingEqlClient(threadPool);
         DriverContext driverContext = driverContext();
         Hits hits = new Hits(List.of(fieldEvent("a")), null, new TotalHits(1, TotalHits.Relation.EQUAL_TO));
@@ -1575,6 +1633,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             request,
             EqlRelation.Mode.EVENT,
             List.of(fieldAttribute("process.name", KEYWORD)),
+            accumulateShardCounts,
             executionInfo
         );
         Page page = null;

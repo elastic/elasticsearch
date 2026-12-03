@@ -81,6 +81,8 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
     private static final String PARTIAL_EVENT = "process where value == 1 or fail_me == 1";
     private static final String PARTIAL_SAMPLE = "sample by host [process where value == 1 or fail_me == 1] [process where value == 3]";
     private static final List<String> PARTIAL_MATCH_IDS = List.of("ok1", "ok3");
+    private static final String FAILING_OR_LATE_QUERY = "EQL eql_partial_fail,eql_partial_late \"process where fail_me == 1\" METADATA _id"
+        + " | KEEP _id";
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -440,7 +442,7 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
     public void testSequenceCountsAShardWhenLaterStagesFail() throws Exception {
         setupFailingShardIndices();
         String eql = "sequence [process where value == 1 or value == 3] [process where value == 3 or fail_me == 1]";
-        String query = "EQL " + PARTIAL_PATTERN + " \"" + eql + "\" METADATA _id WITH {\"fetch_size\": 2}  | KEEP _id";
+        String query = "EQL " + PARTIAL_PATTERN + " \"" + eql + "\" METADATA _id WITH {\"fetch_size\": 2} | KEEP _id";
         updateClusterSettings(Settings.builder().put(EqlPlugin.DEFAULT_ALLOW_PARTIAL_SEQUENCE_RESULTS.getKey(), true));
         try {
             CapturedQuery result = assertPartialResults(query, PARTIAL_MATCH_IDS);
@@ -462,10 +464,39 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testShardsThatAllFailOrAreSkippedFailTheQuery() {
+        setupFailingShardIndices();
+        setupIndexAfterTheFailingShard();
+        EsqlQueryRequest request = syncEsqlQueryRequest(FAILING_OR_LATE_QUERY).filter(
+            new RangeQueryBuilder("@timestamp").lte("2026-07-22T23:59:59Z")
+        ).allowPartialResults(true);
+        Exception e = expectThrows(Exception.class, () -> run(request).close());
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("Accessing failing field"));
+    }
+
+    public void testAShardThatSucceedsWithoutMatchesKeepsTheQueryPartial() throws Exception {
+        setupFailingShardIndices();
+        setupIndexAfterTheFailingShard();
+        CapturedQuery result = assertPartialResults(FAILING_OR_LATE_QUERY, List.of());
+        assertShardCounts(result.localCluster(), 2, 1, 0, 1);
+    }
+
     public void testForkBranchesReportALostShard() throws Exception {
         setupFailingShardIndices();
         String query = "EQL " + PARTIAL_PATTERN + " \"" + PARTIAL_EVENT + "\" METADATA _id | FORK (WHERE true) (WHERE true) | KEEP _id";
-        assertPartialResults(query, List.of("ok1", "ok1"));
+        CapturedQuery result = assertPartialResults(query, List.of("ok1", "ok1"));
+        assertShardCounts(result.localCluster(), 4, 2, 0, 2);
+    }
+
+    public void testEqlShardCountsReplaceThoseOfAnInSubqueryOnTheSameCluster() throws Exception {
+        setupFailingShardIndices();
+        String query = "EQL "
+            + PARTIAL_PATTERN
+            + " \""
+            + PARTIAL_EVENT
+            + "\" METADATA _id | WHERE value IN (FROM eql_partial_ok | KEEP value) | KEEP _id";
+        CapturedQuery result = assertPartialResults(query, List.of("ok1"));
+        assertShardCounts(result.localCluster(), 2, 1, 0, 1);
     }
 
     public void testInSubqueryReportsALostShard() throws Exception {
@@ -485,7 +516,9 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
             + " \""
             + PARTIAL_EVENT
             + "\" | KEEP value) | KEEP _id";
-        assertPartialResults(query, List.of("ok1"));
+        CapturedQuery result = assertPartialResults(query, List.of("ok1"));
+        // As with FROM, the main plan's counts replace the subquery's, so the lost shard only shows in the status and failure.
+        assertShardCounts(result.localCluster(), 1, 1, 0, 0);
     }
 
     public void testLostShardFailsTheQueryWhenPartialResultsAreDisallowed() {
@@ -676,6 +709,21 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
                 new IndexRequest("eql_partial_ok").id("ok3")
                     .source("@timestamp", "2026-07-22T10:00:02Z", "event.category", "process", "value", 3, "host", "h1")
             )
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+    }
+
+    private void setupIndexAfterTheFailingShard() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("eql_partial_late")
+                .setSettings(Settings.builder().put("index.number_of_shards", 1))
+                .setMapping("@timestamp", "type=date", "event.category", "type=keyword", "fail_me", "type=long")
+        );
+        client().prepareIndex("eql_partial_late")
+            .setId("late1")
+            .setSource("@timestamp", "2026-07-23T10:00:00Z", "event.category", "process", "fail_me", 2)
             .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             .get();
     }

@@ -43,9 +43,6 @@ public interface ExchangeSink {
      */
     IsBlockedResult waitForWriting();
 
-    /**
-     * Calls {@code onPageDiscarded} with each page of this sink that the exchange drops, before releasing it. Set it before
-     * adding a page. Sinks whose exchange can't tell which sink added a page ignore it.
-     */
+    // Must be set before the first page is added. Sinks whose exchange can't tell which sink added a page ignore it.
     default void setOnPageDiscarded(Consumer<Page> onPageDiscarded) {}
 }

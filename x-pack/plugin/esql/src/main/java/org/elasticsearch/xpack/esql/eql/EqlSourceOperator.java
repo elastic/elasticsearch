@@ -69,6 +69,7 @@ public class EqlSourceOperator extends SourceOperator {
         List<Attribute> schema,
         Source source,
         boolean warnOnDefaultSize,
+        boolean accumulateShardCounts,
         EsqlExecutionInfo executionInfo
     ) implements SourceOperatorFactory {
         @Override
@@ -78,7 +79,17 @@ public class EqlSourceOperator extends SourceOperator {
 
         @Override
         public SourceOperator get(DriverContext driverContext) {
-            return new EqlSourceOperator(driverContext, client, request, mode, schema, source, warnOnDefaultSize, executionInfo);
+            return new EqlSourceOperator(
+                driverContext,
+                client,
+                request,
+                mode,
+                schema,
+                source,
+                warnOnDefaultSize,
+                accumulateShardCounts,
+                executionInfo
+            );
         }
     }
 
@@ -95,6 +106,7 @@ public class EqlSourceOperator extends SourceOperator {
     private final List<Attribute> schema;
     private final Source source;
     private final boolean warnOnDefaultSize;
+    private final boolean accumulateShardCounts;
     private final EsqlExecutionInfo executionInfo;
 
     private boolean requested;
@@ -115,6 +127,7 @@ public class EqlSourceOperator extends SourceOperator {
         List<Attribute> schema,
         Source source,
         boolean warnOnDefaultSize,
+        boolean accumulateShardCounts,
         EsqlExecutionInfo executionInfo
     ) {
         this.driverContext = driverContext;
@@ -124,6 +137,7 @@ public class EqlSourceOperator extends SourceOperator {
         this.schema = schema;
         this.source = source;
         this.warnOnDefaultSize = warnOnDefaultSize;
+        this.accumulateShardCounts = accumulateShardCounts;
         this.executionInfo = executionInfo;
     }
 
@@ -361,7 +375,7 @@ public class EqlSourceOperator extends SourceOperator {
                         counts.successful(),
                         counts.skipped(),
                         counts.failed(),
-                        true
+                        accumulateShardCounts
                     );
                     if (reportsStatus) {
                         boolean failed = counts.failed() > 0

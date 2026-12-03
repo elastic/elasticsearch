@@ -169,6 +169,7 @@ public abstract class SourceOperator implements Operator {
         return false;
     }
 
-    // The driver calls this, possibly from another thread and after close, for each page of its own dropped before its consumer.
+    // Called only if tracksDiscardedOutput() is true, possibly from another thread and after close, with each page this source or a later
+    // operator produced that the driver drops between two operators or a sink honoring setOnPageDiscarded drops. Released on return.
     public void outputDiscarded(Page page) {}
 }

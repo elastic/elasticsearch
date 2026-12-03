@@ -469,10 +469,13 @@ public class Driver implements Releasable, Describable {
                     try {
                         driverContext.checkForEarlyTermination();
                     } catch (DriverEarlyTerminationException | TaskCancelledException e) {
-                        if (discardTrackingSource != null) {
-                            discardTrackingSource.outputDiscarded(page);
+                        try {
+                            if (discardTrackingSource != null) {
+                                notifySourceOfDiscard(page);
+                            }
+                        } finally {
+                            page.releaseBlocks();
                         }
-                        page.releaseBlocks();
                         throw e;
                     }
                     nextOp.addInput(page);
@@ -640,11 +643,20 @@ public class Driver implements Releasable, Describable {
             if (driver.activeOperators.getLast() instanceof ExchangeSinkOperator sinkOperator) {
                 sinkOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
                 if (driver.discardTrackingSource != null) {
-                    sinkOperator.setOnPageDiscarded(driver.discardTrackingSource::outputDiscarded);
+                    sinkOperator.setOnPageDiscarded(driver::notifySourceOfDiscard);
                 }
             } else if (driver.activeOperators.getLast() instanceof StreamingPageOperator streamingOperator) {
                 streamingOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
             }
+        }
+    }
+
+    // The exchange releases the remaining pages only if this returns normally, so a failing hook must not escape.
+    private void notifySourceOfDiscard(Page page) {
+        try {
+            discardTrackingSource.outputDiscarded(page);
+        } catch (Exception e) {
+            LOGGER.debug("source of driver [{}] failed to handle a discarded page", shortDescription, e);
         }
     }
 

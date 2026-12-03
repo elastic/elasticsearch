@@ -2668,6 +2668,7 @@ public class LocalExecutionPlanner {
                 eqlSource.output(),
                 eqlSource.source(),
                 EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
+                exchangeSinkSupplier != null,
                 executionInfo
             ),
             layout.build()

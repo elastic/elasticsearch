@@ -1166,6 +1166,36 @@ public class DriverTests extends ESTestCase {
         }
     }
 
+    public void testPageDroppedBeforeTheNextOperatorIsReleasedWhenTheSourceHookThrows() {
+        DriverContext driverContext = driverContext();
+        Block block = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        Page page = new Page(block);
+        LocalExchange exchange = new LocalExchange(10);
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(page), () -> exchange.finish(false)) {
+            @Override
+            public void outputDiscarded(Page dropped) {
+                super.outputDiscarded(dropped);
+                throw new IllegalStateException("hook failed");
+            }
+        };
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, contains(sameInstance(page)));
+            assertTrue(block.isReleased());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
     public void testSourceIsToldOfAPageDerivedFromItsOutputDroppedBeforeTheSinkTakesIt() {
         DriverContext driverContext = driverContext();
         Block block = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
@@ -1225,15 +1255,13 @@ public class DriverTests extends ESTestCase {
         try {
             PlainActionFuture<Void> future = new PlainActionFuture<>();
             Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
-            assertBusy(() -> {
-                assertTrue(secondBlock.isReleased());
-                assertThat(source.discarded, contains(sameInstance(second)));
-            });
+            assertBusy(() -> assertThat(List.copyOf(source.discarded), contains(sameInstance(second))));
             Page polled = exchangeSource.pollPage();
             assertThat(polled, sameInstance(first));
             polled.releaseBlocks();
             assertNull(exchangeSource.pollPage());
             future.actionGet(30, TimeUnit.SECONDS);
+            assertTrue(secondBlock.isReleased());
             assertThat(source.discarded, contains(sameInstance(second)));
         } finally {
             terminate(threadPool);
@@ -1263,6 +1291,44 @@ public class DriverTests extends ESTestCase {
             assertThat(source.discarded, contains(sameInstance(first), sameInstance(second)));
             assertTrue(firstBlock.isReleased());
             assertTrue(secondBlock.isReleased());
+            assertNull(exchangeSource.pollPage());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testExchangeReleasesEveryDroppedPageWhenTheSourceHookThrows() {
+        DriverContext driverContext = driverContext();
+        Block firstBlock = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        Block secondBlock = driverContext.blockFactory().newConstantIntBlockWith(2, 1);
+        Block thirdBlock = driverContext.blockFactory().newConstantIntBlockWith(3, 1);
+        Page first = new Page(firstBlock);
+        Page second = new Page(secondBlock);
+        Page third = new Page(thirdBlock);
+        LocalExchange exchange = new LocalExchange(10);
+        ExchangeSource exchangeSource = exchange.exchangeSource();
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(first, second, third), () -> exchange.finish(true)) {
+            @Override
+            public void outputDiscarded(Page dropped) {
+                super.outputDiscarded(dropped);
+                throw new IllegalStateException("hook failed");
+            }
+        };
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, contains(sameInstance(first), sameInstance(second), sameInstance(third)));
+            assertTrue(firstBlock.isReleased());
+            assertTrue(secondBlock.isReleased());
+            assertTrue(thirdBlock.isReleased());
             assertNull(exchangeSource.pollPage());
         } finally {
             terminate(threadPool);

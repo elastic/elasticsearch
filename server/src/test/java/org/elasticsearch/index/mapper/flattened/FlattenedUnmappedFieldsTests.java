@@ -338,7 +338,7 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
         MapperService mapperService = createMapperService(settings, mapping(b -> {}));
         var sink = (UnmappedSinkFieldMapper) mapperService.mappingLookup().getMapper(FlattenedFieldMapper.UNMAPPED_SINK_NAME);
         assertTrue(sink.supportsColumnarMetadataParse(mapperService.getIndexSettings()));
-        assertEquals(rootDocValues == false, sink.supportsColumnarAbsorb(mapperService.getIndexSettings()));
+        assertNotEquals(rootDocValues, sink.supportsColumnarAbsorb(mapperService.getIndexSettings()));
         assertFalse(sink.supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
     }
 

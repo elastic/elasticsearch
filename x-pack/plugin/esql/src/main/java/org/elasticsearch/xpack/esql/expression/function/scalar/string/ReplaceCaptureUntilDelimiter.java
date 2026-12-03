@@ -8,6 +8,9 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.string;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.util.ArrayList;
@@ -431,6 +434,17 @@ final class ReplaceCaptureUntilDelimiter {
      * {@code idiom.originalNewStr()} rather than risk an incorrect result.
      */
     static BytesRef process(BytesRef str, Idiom idiom) {
+        return process(str, idiom, false);
+    }
+
+    /**
+     * As {@link #process(BytesRef, Idiom)}, but with {@code noLineTerminators} the caller vouches that {@code str}
+     * contains no line terminator at all, typically because {@link #provablyHasNoLineTerminators} proved it for
+     * the whole page {@code str} came from. That lets this skip the per-row {@link #hasLineTerminator} scan, which
+     * is the single most expensive step for short rows: its trip count varies with the row length, so it
+     * mispredicts, and it re-reads bytes that one pass over the page can clear for all rows at once.
+     */
+    static BytesRef process(BytesRef str, Idiom idiom, boolean noLineTerminators) {
         if (str == null) {
             return null;
         }
@@ -486,7 +500,7 @@ final class ReplaceCaptureUntilDelimiter {
             return processWithBacktracking(str, idiom, parts, b, off, len);
         }
 
-        if (idiom.tailDotAll() == false && hasLineTerminator(b, off, delimIdx + 1, len)) {
+        if (idiom.tailDotAll() == false && noLineTerminators == false && hasLineTerminator(b, off, delimIdx + 1, len)) {
             // A line terminator anywhere in the remainder disqualifies the fast path (see
             // hasLineTerminator's javadoc) -- defer to the real regex engine for this row.
             return Replace.safeReplace(str, idiom.originalPattern(), idiom.originalNewStr());
@@ -602,6 +616,54 @@ final class ReplaceCaptureUntilDelimiter {
     private static final byte LT_CR = '\r';
     private static final byte LT_C2 = (byte) 0xC2; // U+0085 NEL
     private static final byte LT_E2 = (byte) 0xE2; // U+2028 / U+2029
+
+    /**
+     * Whether it is proven that no value in {@code block} contains a line terminator, so that
+     * {@link #process(BytesRef, Idiom, boolean)} can skip its per-row check. A {@code false} result means
+     * "unknown", not "present".
+     * <p>
+     * Only {@link BytesRefArrayVector}s can be proven, because only they expose the pages that back all their
+     * values. Each page is swept once with {@link ESVectorUtil#indexOfLineTerminatorLeadByte}, and every
+     * candidate lead byte is confirmed with {@link #lineTerminatorLengthAt}, so unrelated {@code 0xC2}/{@code 0xE2}
+     * bytes (letters such as {@code Â}, or an em-dash) don't spoil the proof. That matters: in real web data
+     * a few rows in a thousand carry such a byte, which is enough to put several in every page of a few thousand rows.
+     * <p>
+     * A page boundary can split a multi-byte terminator, so a lead byte too close to the end of a page to be
+     * confirmed counts as "unknown" rather than as a miss.
+     */
+    static boolean provablyHasNoLineTerminators(BytesRefBlock block) {
+        BytesRefVector vector = block.asVector();
+        if (vector instanceof BytesRefArrayVector arrayVector) {
+            return arrayVector.anyByteRun(ReplaceCaptureUntilDelimiter::runMayHaveLineTerminator) == false;
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code b[off, off+len)} contains a line terminator, or ends in a lead byte that the next run might
+     * complete into one. Unlike {@link #hasLineTerminator} this can't see past the end of the run, so it errs on
+     * the side of {@code true}.
+     */
+    static boolean runMayHaveLineTerminator(byte[] b, int off, int len) {
+        int j = 0;
+        while (j < len) {
+            int idx = ESVectorUtil.indexOfLineTerminatorLeadByte(b, off + j, len - j);
+            if (idx < 0) {
+                return false;
+            }
+            int candidate = j + idx;
+            if (lineTerminatorLengthAt(b, off, candidate, len) > 0) {
+                return true;
+            }
+            byte lead = b[off + candidate];
+            int needed = lead == LT_C2 ? 2 : lead == LT_E2 ? 3 : 1;
+            if (candidate + needed > len) {
+                return true; // truncated by the end of the run; can't tell
+            }
+            j = candidate + 1;
+        }
+        return false;
+    }
 
     /**
      * Whether {@code b[off+from, off+len)} contains a default-mode {@link Pattern} line terminator

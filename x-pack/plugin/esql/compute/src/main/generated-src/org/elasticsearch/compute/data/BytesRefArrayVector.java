@@ -82,6 +82,15 @@ public final class BytesRefArrayVector extends AbstractVector implements BytesRe
         return values.get(position, scratch);
     }
 
+    /**
+     * Whether {@code predicate} accepts any contiguous run of the bytes backing this vector's values. See
+     * {@link BytesRefArray#anyByteRun} for the caveats: runs can split a value and ignore value boundaries,
+     * so this is only suitable for per-byte questions such as "is this byte present anywhere".
+     */
+    public boolean anyByteRun(BytesRefArray.ByteRunPredicate predicate) {
+        return values.anyByteRun(predicate);
+    }
+
     @Override
     public int valueMaxByteSize() {
         return values.valueMaxByteSize();

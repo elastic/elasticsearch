@@ -48,6 +48,10 @@ import static org.elasticsearch.xpack.eql.util.SearchHitUtils.qualifiedIndex;
 
 public class EqlSearchResponse extends ActionResponse implements ToXContentObject, QlStatusResponse.AsyncStatus {
 
+    public static final TransportVersion EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS = TransportVersion.fromName(
+        "eql_search_response_skipped_clusters"
+    );
+
     private final Hits hits;
     private final RefCounted refCounted = LeakTracker.wrap(new SimpleRefCounted());
     private final long tookInMillis;
@@ -58,6 +62,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     private final List<ShardSearchFailure> shardFailures;
     private final List<EqlClusterShards> clusterShards;
     private DirectoryMetrics directoryMetrics = DirectoryMetrics.EMPTY;
+    private Map<String, List<ShardSearchFailure>> skippedClusters = Map.of();
 
     public static final TransportVersion EQL_RESPONSE_CLUSTER_SHARDS = TransportVersion.fromName("eql_response_cluster_shards");
 
@@ -135,6 +140,9 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         if (in.getTransportVersion().supports(SearchResponse.SEARCH_DIRECTORY_METRICS)) {
             directoryMetrics = new DirectoryMetrics(in);
         }
+        if (in.getTransportVersion().supports(EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS)) {
+            skippedClusters = in.readImmutableMap(i -> i.readCollectionAsImmutableList(ShardSearchFailure::readShardSearchFailure));
+        }
         if (in.getTransportVersion().supports(EQL_RESPONSE_CLUSTER_SHARDS)) {
             clusterShards = in.readCollectionAsImmutableList(EqlClusterShards::new);
         } else {
@@ -153,6 +161,9 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         out.writeCollection(shardFailures);
         if (out.getTransportVersion().supports(SearchResponse.SEARCH_DIRECTORY_METRICS)) {
             directoryMetrics.writeTo(out);
+        }
+        if (out.getTransportVersion().supports(EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS)) {
+            out.writeMap(skippedClusters, StreamOutput::writeCollection);
         }
         if (out.getTransportVersion().supports(EQL_RESPONSE_CLUSTER_SHARDS)) {
             out.writeCollection(clusterShards);
@@ -195,6 +206,14 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
 
     public void setDirectoryMetrics(DirectoryMetrics directoryMetrics) {
         this.directoryMetrics = directoryMetrics;
+    }
+
+    public Map<String, List<ShardSearchFailure>> skippedClusters() {
+        return skippedClusters;
+    }
+
+    public void setSkippedClusters(Map<String, List<ShardSearchFailure>> skippedClusters) {
+        this.skippedClusters = skippedClusters;
     }
 
     public boolean isTimeout() {

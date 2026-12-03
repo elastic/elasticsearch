@@ -46,6 +46,19 @@ public class EqlClusterShardsTests extends ESTestCase {
         assertThat(adjusted, equalTo(List.of(new EqlClusterShards("", 2, 1, 0, 1))));
     }
 
+    public void testPlaceholderFailuresAreNotCountedAsShards() {
+        List<EqlClusterShards> pit = List.of(new EqlClusterShards("remote1", 2, 2, 0, 0));
+        SearchShardTarget dropped = new SearchShardTarget(null, new ShardId("logs", "_na_", -1), "remote1");
+        SearchShardTarget lost = new SearchShardTarget("n1", new ShardId("logs", "_na_", 0), "remote1");
+        ShardSearchFailure dropNote = new ShardSearchFailure(new IllegalStateException("Dropped [1] matches"), dropped);
+        ShardSearchFailure fetchFailure = new ShardSearchFailure(new IllegalStateException("lost"), lost);
+        assertThat(EqlClusterShards.withSearchFailures(pit, List.of(dropNote)), equalTo(pit));
+        assertThat(
+            EqlClusterShards.withSearchFailures(pit, List.of(dropNote, fetchFailure)),
+            equalTo(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)))
+        );
+    }
+
     public void testPitOpenFailureIsNotCountedAgain() {
         List<EqlClusterShards> pit = List.of(new EqlClusterShards("", 2, 1, 0, 1));
         SearchShardTarget lostAtOpen = new SearchShardTarget(null, new ShardId("logs", "_na_", 1), null);

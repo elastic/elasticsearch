@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence;
 import org.elasticsearch.xpack.eql.session.Payload.Type;
 
 import java.util.List;
+import java.util.Map;
 
 public class Results {
 
@@ -29,12 +30,17 @@ public class Results {
     private final List<ShardSearchFailure> shardFailures;
     private final List<EqlClusterShards> clusterShards;
     private final DirectoryMetrics directoryMetrics;
+    private final Map<String, List<ShardSearchFailure>> skippedClusters;
 
     public static Results fromPayload(Payload payload) {
-        return fromPayload(payload, DirectoryMetrics.EMPTY);
+        return fromPayload(payload, DirectoryMetrics.EMPTY, Map.of());
     }
 
-    public static Results fromPayload(Payload payload, DirectoryMetrics directoryMetrics) {
+    public static Results fromPayload(
+        Payload payload,
+        DirectoryMetrics directoryMetrics,
+        Map<String, List<ShardSearchFailure>> skippedClusters
+    ) {
         List<?> values = payload.values();
         return new Results(
             new TotalHits(values.size(), Relation.EQUAL_TO),
@@ -44,7 +50,8 @@ public class Results {
             payload.resultType(),
             payload.shardFailures(),
             payload.clusterShards(),
-            directoryMetrics
+            directoryMetrics,
+            skippedClusters
         );
     }
 
@@ -56,7 +63,8 @@ public class Results {
         Type type,
         List<ShardSearchFailure> shardFailures,
         List<EqlClusterShards> clusterShards,
-        DirectoryMetrics directoryMetrics
+        DirectoryMetrics directoryMetrics,
+        Map<String, List<ShardSearchFailure>> skippedClusters
     ) {
         this.totalHits = totalHits;
         this.tookTime = tookTime;
@@ -66,6 +74,7 @@ public class Results {
         this.shardFailures = shardFailures;
         this.clusterShards = List.copyOf(clusterShards);
         this.directoryMetrics = directoryMetrics;
+        this.skippedClusters = skippedClusters;
     }
 
     public TotalHits totalHits() {
@@ -92,6 +101,10 @@ public class Results {
 
     public DirectoryMetrics directoryMetrics() {
         return directoryMetrics;
+    }
+
+    public Map<String, List<ShardSearchFailure>> skippedClusters() {
+        return skippedClusters;
     }
 
     public TimeValue tookTime() {

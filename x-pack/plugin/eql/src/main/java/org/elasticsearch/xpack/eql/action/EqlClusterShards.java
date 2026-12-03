@@ -100,7 +100,8 @@ public record EqlClusterShards(String clusterAlias, int total, int successful, i
         }
         Map<String, Set<String>> failedShardIds = new HashMap<>();
         for (ShardSearchFailure failure : failures) {
-            if (failure.shard() == null || failure.shard().getShardId() == null) {
+            // Placeholders for a dropped match or a skipped project carry shard id -1 and name no shard to count.
+            if (failure.shard() == null || failure.shard().getShardId() == null || failure.shard().getShardId().id() < 0) {
                 continue;
             }
             String alias = failure.shard().getClusterAlias();

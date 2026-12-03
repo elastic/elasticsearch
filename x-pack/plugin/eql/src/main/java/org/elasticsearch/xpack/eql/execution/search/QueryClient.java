@@ -43,4 +43,8 @@ public interface QueryClient {
     void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener);
 
     default void multiQuery(List<SearchRequest> searches, ActionListener<MultiSearchResponse> listener) {}
+
+    default List<ShardSearchFailure> searchFailures(SearchResponse response) {
+        return response.getShardFailures();
+    }
 }

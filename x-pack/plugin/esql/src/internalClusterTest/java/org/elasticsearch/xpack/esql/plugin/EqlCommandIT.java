@@ -517,7 +517,6 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
             + PARTIAL_EVENT
             + "\" | KEEP value) | KEEP _id";
         CapturedQuery result = assertPartialResults(query, List.of("ok1"));
-        // As with FROM, the main plan's counts replace the subquery's, so the lost shard only shows in the status and failure.
         assertShardCounts(result.localCluster(), 1, 1, 0, 0);
     }
 

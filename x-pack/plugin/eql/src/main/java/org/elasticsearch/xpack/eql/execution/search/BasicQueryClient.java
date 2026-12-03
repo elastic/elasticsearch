@@ -15,7 +15,9 @@ import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.index.query.IdsQueryBuilder;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.SearchHit;
@@ -27,6 +29,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.session.EqlConfiguration;
 import org.elasticsearch.xpack.eql.session.EqlSession;
+import org.elasticsearch.xpack.eql.util.SearchHitUtils;
 import org.elasticsearch.xpack.ql.util.StringUtils;
 
 import java.util.ArrayList;
@@ -48,6 +51,7 @@ public class BasicQueryClient implements QueryClient {
     private static final Logger log = RuntimeUtils.QUERY_LOG;
 
     final Consumer<DirectoryMetrics> directoryMetricsConsumer;
+    final Consumer<SearchResponse.Clusters> clustersConsumer;
     final EqlConfiguration cfg;
     final Client client;
     final String[] indices;
@@ -57,6 +61,7 @@ public class BasicQueryClient implements QueryClient {
 
     public BasicQueryClient(EqlSession eqlSession) {
         this.directoryMetricsConsumer = eqlSession::accumulateDirectoryMetrics;
+        this.clustersConsumer = eqlSession::recordSkippedClusters;
         this.cfg = eqlSession.configuration();
         this.client = eqlSession.client();
         this.indices = cfg.indices();
@@ -70,7 +75,7 @@ public class BasicQueryClient implements QueryClient {
         // set query timeout
         searchSource.timeout(cfg.requestTimeout());
         SearchRequest search = prepareRequest(searchSource, false, allowPartialSearchResults, indices);
-        search(search, allowPartialSearchResults, searchLogListener(listener, log, allowPartialSearchResults));
+        search(search, allowPartialSearchResults, searchLogListener(listener, log, allowPartialSearchResults, this::searchFailures));
     }
 
     protected void search(SearchRequest search, boolean allowPartialSearchResults, ActionListener<SearchResponse> listener) {
@@ -79,16 +84,18 @@ public class BasicQueryClient implements QueryClient {
             return;
         }
 
+        search.setCcsMinimizeRoundtrips(cfg.ccsMinimizeRoundtrips());
         if (log.isTraceEnabled()) {
             log.trace("About to execute query {} on {}", StringUtils.toString(search.source()), indices);
         }
 
         // PIT contains the options already, and _search won't accept them a second time
-        if (usingPit() == false && cfg.crossProjectEnabled()) {
-            search.indicesOptions(CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout(search.indicesOptions()));
+        if (usingPit() == false) {
+            applyCrossProjectSearchOptions(search);
         }
         client.search(search, listener.delegateFailureAndWrap((delegate, response) -> {
             directoryMetricsConsumer.accept(response.getDirectoryMetrics());
+            clustersConsumer.accept(response.getClusters());
             delegate.onResponse(response);
         }));
     }
@@ -99,6 +106,9 @@ public class BasicQueryClient implements QueryClient {
             return;
         }
 
+        for (SearchRequest request : search.requests()) {
+            request.setCcsMinimizeRoundtrips(cfg.ccsMinimizeRoundtrips());
+        }
         if (log.isTraceEnabled()) {
             StringJoiner sj = new StringJoiner("\n");
             for (SearchRequest request : search.requests()) {
@@ -110,9 +120,19 @@ public class BasicQueryClient implements QueryClient {
         if (usingPit() == false && cfg.crossProjectEnabled()) {
             search.indicesOptions(CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout(search.indicesOptions()));
         }
-        ActionListener<MultiSearchResponse> downstream = multiSearchLogListener(listener, allowPartialSearchResults, log);
+        ActionListener<MultiSearchResponse> downstream = multiSearchLogListener(
+            listener,
+            allowPartialSearchResults,
+            log,
+            this::searchFailures
+        );
         client.multiSearch(search, downstream.delegateFailureAndWrap((delegate, response) -> {
             directoryMetricsConsumer.accept(response.mergeDirectoryMetrics());
+            for (MultiSearchResponse.Item item : response.getResponses()) {
+                if (item.isFailure() == false) {
+                    clustersConsumer.accept(item.getResponse().getClusters());
+                }
+            }
             delegate.onResponse(response);
         }));
     }
@@ -184,7 +204,7 @@ public class BasicQueryClient implements QueryClient {
                         return;
                     }
                     SearchResponse response = item.getResponse();
-                    addShardFailures(fetchedShardFailures, response);
+                    addShardFailures(fetchedShardFailures, searchFailures(response));
                     // otherwise proceed
                     // for each doc, find its reference and its position inside the matrix
                     for (SearchHit doc : response.getHits()) {
@@ -229,8 +249,39 @@ public class BasicQueryClient implements QueryClient {
         return List.copyOf(fetchedShardFailures.values());
     }
 
+    @Override
+    public List<ShardSearchFailure> searchFailures(SearchResponse response) {
+        return cfg.crossProjectEnabled() ? SearchHitUtils.shardFailures(response) : response.getShardFailures();
+    }
+
     protected boolean usingPit() {
         return false;
+    }
+
+    final String[] unresolvedIndices() {
+        String[] original = cfg.originalIndices();
+        if (original == null) {
+            return indices;
+        }
+        // An empty index list is "all indices" for a search, and open-PIT rejects it as unspecified.
+        if (original.length == 0) {
+            return new String[] { Metadata.ALL };
+        }
+        return original.clone();
+    }
+
+    private void applyCrossProjectSearchOptions(SearchRequest search) {
+        IndicesOptions options = cfg.indicesOptions();
+        if (options != null && options.resolveCrossProjectIndexExpression()) {
+            search.indices(unresolvedIndices());
+            search.indicesOptions(options);
+            String projectRouting = cfg.projectRouting();
+            if (projectRouting != null) {
+                search.setProjectRouting(projectRouting);
+            }
+        } else if (cfg.crossProjectEnabled()) {
+            search.indicesOptions(CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout(search.indicesOptions()));
+        }
     }
 
     /**

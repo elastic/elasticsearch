@@ -40,6 +40,7 @@ public class StandardVersusLogsdbFieldLevelSecurityWildcardFieldNameRestIT exten
     /** The wildcard field's name escaped as an FLS pattern, so that it matches only itself. */
     private static final String WILDCARD_FIELD_PATTERN = "a\\*b";
 
+    // The default distribution is required: FLS (security) and logsdb index mode both ship only in x-pack.
     @ClassRule()
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
         .distribution(DistributionType.DEFAULT)

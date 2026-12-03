@@ -153,7 +153,10 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         return randomFrom(fields);
     }
 
-    /** Mirrors {@code Automatons.isLiteralPattern}: FLS reads {@code *}, {@code ?}, backslash and a leading {@code /} as pattern syntax. */
+    /**
+     * Mirrors {@code Automatons.isLiteralPattern} in x-pack core: FLS reads {@code *}, {@code ?}, backslash and a leading {@code /} as pattern
+     * syntax. It is copied because x-pack core is not on this source set's classpath; keep it in sync with that method.
+     */
     private static boolean isLiteralFieldName(final String field) {
         return field.startsWith("/") == false && field.indexOf('*') == -1 && field.indexOf('?') == -1 && field.indexOf('\\') == -1;
     }

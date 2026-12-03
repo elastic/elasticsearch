@@ -525,8 +525,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * The parsed source map only has to live inside {@link UpdateHelper#prepare}, so an update that returns no {@code _source} must
-     * not keep it reachable while its bulk is in flight.
+     * When an update doesn't ask for {@code _source}, the source map is no longer reachable while the nested bulk is held, and the
+     * response has no get result.
      */
     public void testUpdateWithoutSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
@@ -542,7 +542,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * An unfiltered {@code _source: true} update returns the bytes that were sent to the bulk, so it never needs the source map.
+     * When an update asks for an unfiltered {@code _source: true}, the source map is no longer reachable while the nested bulk is held,
+     * and the response source is the bytes the update sent to the bulk.
      */
     public void testUnfilteredSourceUpdateReturnsIndexedBytesWithoutRetainingTheMap() throws Exception {
         final XContentType contentType = randomContentType();
@@ -559,8 +560,9 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * A filtered {@code _source} is built from the bytes the index request carried before the bulk ran, even if the bulk rewrote the
-     * request's source (as inference does). The source map is not kept alive to do it.
+     * When an update asks for a filtered {@code _source}, the source map is no longer reachable while the nested bulk is held. The
+     * response source matches the filter applied to the original document even though the bulk replaced the item's source before
+     * completing (and the filter leaves something to compare).
      */
     public void testFilteredUpdateReturnsPreBulkSourceWithoutRetainingTheMap() throws Exception {
         final XContentType contentType = randomContentType();
@@ -581,7 +583,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * A delete that returns no {@code _source} has no use for the source map, so it must not be kept reachable while the bulk runs.
+     * When a delete doesn't ask for {@code _source}, the source map is no longer reachable while the nested bulk is held, and the
+     * response has no get result.
      */
     public void testDeleteWithoutSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
@@ -597,7 +600,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * With {@code _source} switched off the includes are ignored, so a delete has no use for the map even though a filter is present.
+     * When a delete turns {@code _source} off but still carries includes or excludes, the source map is no longer reachable while the
+     * nested bulk is held, and the response has no get result.
      */
     public void testDeleteWithSourceDisabledAndIncludesDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
@@ -614,7 +618,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * An unfiltered {@code _source: true} reads no map either. A delete has no bytes to return, so the get result carries no source.
+     * When a delete asks for an unfiltered {@code _source: true}, the source map is no longer reachable while the nested bulk is held,
+     * and the response has a get result with no source.
      */
     public void testDeleteWithUnfilteredSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
@@ -635,8 +640,9 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * A delete that asks for a filtered {@code _source} has no other copy of the document, because the bulk delete carries no source,
-     * so the map stays reachable until the response is built and is released straight afterwards.
+     * When a delete asks for a filtered {@code _source}, the source map is still reachable while the nested bulk is held. A delete request
+     * carries no source, so the map is the only copy of the document. The response source matches the filter applied to the original
+     * document, and the map is no longer reachable after the response is built.
      */
     public void testFilteredDeleteKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
         final XContentType contentType = randomContentType();
@@ -654,7 +660,8 @@ public class TransportUpdateActionTests extends ESTestCase {
         reachabilityChecker.ensureUnreachable();
     }
 
-    // None of the reachability tests depends on these, but the response has to carry them through from the bulk's reply.
+    // The handler looks the shard up by shardId, but no check depends on the particular values. The response has to carry both through
+    // from the bulk's reply.
     private final ShardId shardId = new ShardId(randomIndexName(), randomUUID(), between(0, 10));
     private final String docId = randomIdentifier();
 
@@ -662,6 +669,11 @@ public class TransportUpdateActionTests extends ESTestCase {
         return randomFrom(XContentType.JSON, XContentType.SMILE, XContentType.CBOR, XContentType.YAML);
     }
 
+    /**
+     * An update request as the coordinating step would send it to the shard-level handler. These tests call the handler directly, so
+     * nothing has resolved the concrete index or picked the shard, and this sets both by hand. The handler looks up the index service and
+     * shard by the shard id, and names the response's get result after the concrete index.
+     */
     private UpdateRequest updateRequest() {
         final UpdateRequest request = new UpdateRequest(shardId.getIndexName(), docId);
         request.shardId = shardId;
@@ -705,11 +717,20 @@ public class TransportUpdateActionTests extends ESTestCase {
         ).internalSourceRef();
     }
 
+    /**
+     * An update result like the one {@link UpdateHelper#prepare} returns, with its source map registered with {@code checker}. The map
+     * is parsed fresh from the document, so the result is the only thing holding it and the checker can tell whether the action still
+     * does. The index request carries the document's bytes, which are the copy the action uses once the write is done.
+     */
     private UpdateHelper.Result updatedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
         final IndexRequest indexRequest = new IndexRequest(shardId.getIndexName()).id(docId).source(document.bytes(), contentType);
         return new UpdateHelper.Result(indexRequest, DocWriteResponse.Result.UPDATED, checker.register(document.build()), contentType);
     }
 
+    /**
+     * A delete result registered with {@code checker} the same way as {@link #updatedResult}. A delete request carries no source, so
+     * here the map is the only copy of the document.
+     */
     private UpdateHelper.Result deletedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
         final DeleteRequest deleteRequest = new DeleteRequest(shardId.getIndexName()).id(docId);
         return new UpdateHelper.Result(deleteRequest, DocWriteResponse.Result.DELETED, checker.register(document.build()), contentType);
@@ -788,6 +809,11 @@ public class TransportUpdateActionTests extends ESTestCase {
         return inFlight;
     }
 
+    /**
+     * Tracks an update that {@link #startUpdate} started, from when it hands its nested bulk to the client until it responds or fails.
+     * A test checks what TransportUpdateAction keeps reachable while the bulk is held, then answers the bulk and checks the update's
+     * response.
+     */
     private final class InFlightUpdate {
         private final PlainActionFuture<InFlightBulk> bulkStarted = new PlainActionFuture<>();
         private final PlainActionFuture<TransportResponse> response = new PlainActionFuture<>();
@@ -809,7 +835,6 @@ public class TransportUpdateActionTests extends ESTestCase {
         }
 
         private void complete(InFlightBulk bulk, DocWriteRequest.OpType opType, DocWriteResponse itemResponse) {
-            // Clear the holder's reference so the test doesn't keep the listener, and the map it could reach, alive.
             bulk.takeListener()
                 .onResponse(new BulkResponse(new BulkItemResponse[] { BulkItemResponse.success(0, opType, itemResponse) }, 0));
         }
@@ -834,6 +859,11 @@ public class TransportUpdateActionTests extends ESTestCase {
         }
     }
 
+    /**
+     * The bulk request and listener that an update handed to the client, which the test holds to keep the update in flight. The listener
+     * is TransportUpdateAction's own callback, so while the test holds it the reachability checks see whatever that callback can reach
+     * (including the source map, if the action captured it).
+     */
     private static final class InFlightBulk {
         private final BulkRequest request;
         private ActionListener<BulkResponse> listener;
@@ -847,6 +877,10 @@ public class TransportUpdateActionTests extends ESTestCase {
             return request;
         }
 
+        /**
+         * Hands over the listener and drops this holder's reference to it, so completing the bulk doesn't leave the listener (and the map
+         * it could reach) alive for the rest of the test. A second call returns null.
+         */
         ActionListener<BulkResponse> takeListener() {
             final ActionListener<BulkResponse> taken = listener;
             listener = null;

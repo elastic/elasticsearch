@@ -1275,27 +1275,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * When the early regions are not warmed first, the task that warms the byte range of a blob holds its slot in the warming task
-     * runner until the whole range is warmed.
+     * While the reads of a blob are blocked, the task that warms its byte range has released its slot only if the early regions are warmed
+     * first, so that the blobs of newer recoveries do not wait for a slot behind the blobs that are being warmed. Otherwise it holds the
+     * slot until the whole range is warmed. In both cases the slot is released once the warming is done.
      */
-    public void testWarmByteRangeTaskHoldsItsSlotUntilBlobIsWarmed() throws Exception {
-        runWarmByteRangeTaskWithBlockedReads(false);
-    }
-
-    /**
-     * When the early regions are warmed first, the task that warms the byte range of a blob releases its slot as soon as its regions are
-     * submitted to the ordered runner, so that the blobs of newer recoveries do not wait for a slot behind the blobs that are being
-     * warmed, and their early regions are fetched first.
-     */
-    public void testWarmByteRangeTaskReleasesItsSlotWhenRegionsAreSubmittedIfWarmingEarlyRegionsFirst() throws Exception {
-        runWarmByteRangeTaskWithBlockedReads(true);
-    }
-
-    /**
-     * Runs the task that warms a blob while the reads of the blob are blocked, and checks that the task has released its slot only if the
-     * early regions are warmed first. The slot must be released in any case once the warming is done.
-     */
-    private void runWarmByteRangeTaskWithBlockedReads(boolean earlyRegionsFirst) throws Exception {
+    public void testWarmByteRangeTaskSlotWhileReadsAreBlocked() throws Exception {
+        final boolean earlyRegionsFirst = randomBoolean();
         final long primaryTerm = randomLongBetween(10, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
         final long generation = 1L;

@@ -19,6 +19,8 @@ import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInter
 import org.elasticsearch.search.aggregations.bucket.range.RangeAggregator;
 import org.elasticsearch.search.aggregations.bucket.sampler.DiversifiedOrdinalsSamplerAggregator;
 import org.elasticsearch.search.aggregations.bucket.terms.GlobalOrdinalsStringTermsAggregator;
+import org.elasticsearch.search.aggregations.bucket.terms.Terms;
+import org.elasticsearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.elasticsearch.search.profile.ProfileResult;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
@@ -34,6 +36,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.search.aggregations.AggregationBuilders.avg;
+import static org.elasticsearch.search.aggregations.AggregationBuilders.cardinality;
 import static org.elasticsearch.search.aggregations.AggregationBuilders.diversifiedSampler;
 import static org.elasticsearch.search.aggregations.AggregationBuilders.histogram;
 import static org.elasticsearch.search.aggregations.AggregationBuilders.max;
@@ -317,6 +320,35 @@ public class AggregationProfilerIT extends ESIntegTestCase {
                 }
             }
         );
+    }
+
+    public void testBreadthFirstTermsOrderedByCardinalityProfile() {
+        updateClusterSettings(Settings.builder().put(SearchService.ENABLE_REWRITE_AGGS_TO_FILTER_BY_FILTER.getKey(), false));
+        try {
+            CardinalityAggregationBuilder card = cardinality("card").field(STRING_FIELD);
+            card.executionHint("global_ordinals");
+            assertNoFailuresAndResponse(
+                prepareSearch("idx").setProfile(true)
+                    .addAggregation(
+                        terms("terms").collectMode(SubAggCollectionMode.BREADTH_FIRST)
+                            .field(TAG_FIELD)
+                            .size(1)
+                            .order(BucketOrder.aggregation("card", false))
+                            .subAggregation(card)
+                    ),
+                response -> {
+                    Terms terms = response.getAggregations().get("terms");
+                    assertThat(terms.getBuckets().size(), equalTo(1));
+                    for (SearchProfileShardResult profileShardResult : response.getSearchProfileShardResults().values()) {
+                        ProfileResult termsResult = profileShardResult.getAggregationProfileResults().getProfileResults().get(0);
+                        assertThat(termsResult.getLuceneDescription(), equalTo("terms"));
+                        assertThat(termsResult.getDebugInfo().get(DEFERRED), equalTo(null));
+                    }
+                }
+            );
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(SearchService.ENABLE_REWRITE_AGGS_TO_FILTER_BY_FILTER.getKey()));
+        }
     }
 
     public void testDiversifiedAggProfile() {

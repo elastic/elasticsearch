@@ -64,7 +64,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
@@ -863,7 +862,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
             new ReferenceAttribute(Source.EMPTY, IdFieldMapper.NAME, DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, "host", DataType.KEYWORD)
         );
-        sink = newSink(factory.breaker(), columns, options, Set.of(), writesToDataStream);
+        sink = newSink(factory.breaker(), columns, options, writesToDataStream);
         return sink.create(driverContext);
     }
 
@@ -899,36 +898,16 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     private IntoPageWriter.Factory newSink(CircuitBreaker breaker, List<Attribute> columns, IntoOptions options) {
-        return newSink(breaker, columns, options, Set.of());
+        return newSink(breaker, columns, options, false);
     }
 
     private IntoPageWriter.Factory newSink(
         CircuitBreaker breaker,
         List<Attribute> columns,
         IntoOptions options,
-        Set<String> unsignedLongTextColumns
-    ) {
-        return newSink(breaker, columns, options, unsignedLongTextColumns, false);
-    }
-
-    private IntoPageWriter.Factory newSink(
-        CircuitBreaker breaker,
-        List<Attribute> columns,
-        IntoOptions options,
-        Set<String> unsignedLongTextColumns,
         boolean writesToDataStream
     ) {
-        return IntoPageWriter.Factory.createFactory(
-            bulks(),
-            client,
-            breaker,
-            DEST,
-            columns,
-            INDEX,
-            options,
-            writesToDataStream,
-            unsignedLongTextColumns
-        );
+        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, writesToDataStream);
     }
 
     /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */
@@ -939,7 +918,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     public void testUnsignedLongAboveLongMaxIsSentAsADecimalString() throws IOException {
         Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var unsignedWriter = newSink(driverContext.breaker(), List.of(column), IntoOptions.DEFAULT, Set.of("n")).create(driverContext);
+        var unsignedWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
         try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
             values.appendLong(NumericUtils.asLongUnsigned(BigInteger.TWO.pow(64).subtract(BigInteger.ONE)));
             unsignedWriter.consume(new Page(values.build()));

@@ -1087,8 +1087,7 @@ public class LocalExecutionPlanner {
                     into.sourceAttributes(),
                     indexing,
                     into.options(),
-                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target),
-                    IntoPageWriter.Factory.unsignedLongColumnsMappedExplicitly(projectMetadata, target, into.sourceAttributes())
+                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target)
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),

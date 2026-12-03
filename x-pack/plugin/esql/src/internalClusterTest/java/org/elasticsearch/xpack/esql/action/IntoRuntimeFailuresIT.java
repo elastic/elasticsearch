@@ -212,32 +212,6 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testRuntimeUnsignedLongMaxIntoADynamicallyMappedFieldFailsWhenItComesFirst() {
-        assertUnsignedLongMaxIntoADynamicallyMappedFieldFails(true);
-    }
-
-    public void testRuntimeUnsignedLongMaxIntoADynamicallyMappedFieldFailsWhenItComesLast() {
-        assertUnsignedLongMaxIntoADynamicallyMappedFieldFails(false);
-    }
-
-    private void assertUnsignedLongMaxIntoADynamicallyMappedFieldFails(boolean maxFirst) {
-        assertAcked(indicesAdmin().prepareCreate(RUNTIME_DESTINATION).setSettings(batchIndexingSettings().put(singleShard())).setMapping("""
-            { "properties": { "k": { "type": "keyword" } } }"""));
-        String small = "TO_UNSIGNED_LONG(1)";
-        String values = maxFirst ? TO_UNSIGNED_LONG_MAX + ", " + small : small + ", " + TO_UNSIGNED_LONG_MAX;
-        String query = Strings.format("""
-            ROW k = ["a", "b"] | MV_EXPAND k | EVAL f = CASE(k == "a", %s) | INTO %s""", values, RUNTIME_DESTINATION);
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            equalTo(
-                "INTO cannot write column [f]: it holds an unsigned_long above Long.MAX_VALUE, which the destination can only take when "
-                    + "it maps the field explicitly, not through dynamic mapping"
-            ),
-            () -> run(query).close()
-        );
-        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-    }
-
     public void testKeepGoingCountsEveryRowOfALargeWrite() {
         assertKeepGoingCountsEveryRowOfALargeWrite(this::run);
     }

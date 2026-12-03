@@ -27,7 +27,6 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -64,8 +63,7 @@ public class IntoOperatorTests extends ComputeTestCase {
             COLUMNS,
             indexing,
             options,
-            false,
-            Set.of()
+            false
         );
     }
 

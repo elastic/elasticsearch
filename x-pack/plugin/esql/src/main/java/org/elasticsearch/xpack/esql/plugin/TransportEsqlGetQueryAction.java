@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.GetTaskRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.GetTaskResponse;
@@ -82,7 +84,7 @@ public class TransportEsqlGetQueryAction extends HandledTransportAction<EsqlGetQ
                 @Override
                 public void onFailure(Exception e) {
                     // The underlying root cause is meaningless to the user, but that is what will be shown, so we remove it.
-                    var withoutCause = new Exception(e.getMessage());
+                    var withoutCause = new ElasticsearchStatusException(e.getMessage(), ExceptionsHelper.status(e));
                     listener.onFailure(withoutCause);
                 }
             }

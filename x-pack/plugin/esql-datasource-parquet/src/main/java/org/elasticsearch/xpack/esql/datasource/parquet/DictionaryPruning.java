@@ -8,11 +8,11 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.column.Dictionary;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.DictionaryPageReadStore;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.dictionarylevel.DictionaryFilter;
+import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.LogicalInverseRewriter;
 import org.apache.parquet.filter2.predicate.Operators;
@@ -28,7 +28,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -36,83 +35,57 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Row-group dictionary pruning that reads a dictionary only when that column can prove the
- * group does not match. Equality, {@code IN}, not-equal and {@code NOT IN} probe the literals
- * against dictionary ids. Range comparisons and null checks never do: footer min/max already
- * cover them, and a dictionary page cannot prove a value is absent once a data page fell back
- * to a non-dictionary encoding or the dictionary is most of the column chunk.
+ * Chooses the dictionary pages that can still eliminate a row group, then asks parquet-mr's
+ * {@link DictionaryFilter} to probe them. Pages that cannot change the answer are not read:
+ * {@link DictionaryFilter} sees a constant for those leaves, and {@link #canDrop} wraps the
+ * store so an unselected path returns null instead of a GET.
  *
- * <p>Drop decisions for the leaves that still probe match {@link DictionaryFilter} after
- * {@link LogicalInverseRewriter}. A leaf this class refuses to probe can only keep a group
- * {@code DictionaryFilter} would have dropped.
+ * <p>A range whose min/max is missing or still overlaps the literal is probed, including when
+ * the dictionary is most of the column chunk. Footer min/max does not see a gap, and a large
+ * dictionary can still prove a value is absent. A comparison min/max already decides, a plain
+ * page, and a column hidden by an {@code OR} that might match are left unread.
  */
 final class DictionaryPruning {
 
     private static final Logger logger = LogManager.getLogger(DictionaryPruning.class);
 
-    /**
-     * Skip an equality / {@code IN} dictionary when it is at least this large and at least half
-     * the column chunk. Both sizes come from the footer. Below the floor a dictionary that
-     * happens to be most of a tiny chunk is still cheap to probe.
-     */
-    static final long MIN_LARGE_DICTIONARY_BYTES = 64L * 1024;
-
-    /** Test hook. Counts dictionary pages actually decoded by {@link #canDrop}, per column path. */
+    /** Test hook. Counts dictionary pages {@link #canDrop} actually reads, per column path. */
     static final ThreadLocal<Map<String, Integer>> decodedPagesForTests = new ThreadLocal<>();
+
+    /** {@link DictionaryFilter} drops {@code eq} on a column that is not in the file. */
+    private static final FilterPredicate MUST_DROP = FilterApi.eq(FilterApi.intColumn("\0drop"), 0);
+    /** {@link DictionaryFilter} keeps {@code eq(null)} without reading. */
+    private static final FilterPredicate MUST_KEEP = FilterApi.eq(FilterApi.intColumn("\0keep"), (Integer) null);
 
     private DictionaryPruning() {}
 
     /**
      * Columns whose dictionary pages can still eliminate {@code block}. Empty when the dictionary
-     * level should not run. Does not read a dictionary.
+     * level should not run. Does not read a dictionary. The preload and the open path both use this
+     * set, so a page that is probed was fetched and a page that was not fetched is not probed.
      */
     static Set<String> columns(FilterPredicate predicate, BlockMetaData block) {
-        Decision decision = walk(predicate, block, null);
+        Decision decision = walk(predicate, block);
         return decision.kind == Kind.PROBE ? decision.columns : Set.of();
     }
 
     /**
-     * {@code true} when no row in {@code block} can match {@code predicate} from dictionary ids.
-     * Reads only columns {@link #columns} would return, and only through {@code store} (the
-     * pre-warmed reader on the open path).
+     * {@code true} when no row in {@code block} can match {@code predicate}. Reads only columns
+     * {@link #columns} would return, through {@code store}.
      */
     static boolean canDrop(FilterPredicate predicate, BlockMetaData block, DictionaryPageReadStore store) {
-        return walk(predicate, block, store).kind == Kind.DROP;
-    }
-
-    private static Decision walk(FilterPredicate predicate, BlockMetaData block, @Nullable DictionaryPageReadStore store) {
-        FilterPredicate rewritten = LogicalInverseRewriter.rewrite(predicate);
-        // Selection does not read. Probing then reads only that set: an OR whose other branch
-        // cannot prune is MIGHT and must not GET the equality column that columns() left out.
-        Decision selected = rewritten.accept(new Walker(block, null, null));
-        if (store == null || selected.kind != Kind.PROBE) {
-            return selected;
+        Decision decision = walk(predicate, block);
+        if (decision.kind == Kind.DROP) {
+            return true;
         }
-        return rewritten.accept(new Walker(block, store, selected.columns));
-    }
-
-    /**
-     * On-disk dictionary page size from the footer, or {@code -1} when the footer does not
-     * place the page before the first data page.
-     */
-    static long dictionaryBytes(ColumnChunkMetaData column) {
-        long data = column.getFirstDataPageOffset();
-        long dictOffset = column.getDictionaryPageOffset();
-        long start = dictOffset > 0 ? dictOffset : column.getStartingPos();
-        if (start > 0 && data > start) {
-            return data - start;
-        }
-        return -1L;
-    }
-
-    /** Footer sizes only. {@code false} when either size is unknown. */
-    static boolean dictionaryTooLarge(ColumnChunkMetaData column) {
-        long dictBytes = dictionaryBytes(column);
-        long chunkBytes = column.getTotalSize();
-        if (dictBytes < MIN_LARGE_DICTIONARY_BYTES || chunkBytes <= 0) {
+        if (decision.kind != Kind.PROBE) {
             return false;
         }
-        return dictBytes * 2 >= chunkBytes;
+        return DictionaryFilter.canDrop(decision.predicate, block.getColumns(), new SelectedStore(store, decision.columns));
+    }
+
+    private static Decision walk(FilterPredicate predicate, BlockMetaData block) {
+        return LogicalInverseRewriter.rewrite(predicate).accept(new Walker(block));
     }
 
     private enum Kind {
@@ -120,16 +93,23 @@ final class DictionaryPruning {
         MIGHT,
         /** Proven false without a dictionary read. */
         DROP,
-        /** Might be false; {@link Decision#columns} names the pages to read. */
+        /** Might be false; {@link Decision#columns} names the pages {@link DictionaryFilter} may read. */
         PROBE
     }
 
-    private record Decision(Kind kind, Set<String> columns) {
-        static final Decision MIGHT = new Decision(Kind.MIGHT, Set.of());
-        static final Decision DROP = new Decision(Kind.DROP, Set.of());
+    private enum Bound {
+        LT,
+        LTE,
+        GT,
+        GTE
+    }
 
-        static Decision probe(String column) {
-            return new Decision(Kind.PROBE, Set.of(column));
+    private record Decision(Kind kind, Set<String> columns, @Nullable FilterPredicate predicate) {
+        static final Decision MIGHT = new Decision(Kind.MIGHT, Set.of(), null);
+        static final Decision DROP = new Decision(Kind.DROP, Set.of(), null);
+
+        static Decision probe(String column, FilterPredicate leaf) {
+            return new Decision(Kind.PROBE, Set.of(column), leaf);
         }
     }
 
@@ -137,31 +117,17 @@ final class DictionaryPruning {
 
         private final List<ColumnChunkMetaData> columnsList;
         private final Map<ColumnPath, ColumnChunkMetaData> columns;
-        /** {@code null} while selecting columns. Non-null while probing. */
-        @Nullable
-        private final DictionaryPageReadStore store;
-        /** Columns selected for this group. {@code null} while selecting; probing refuses anything else. */
-        @Nullable
-        private final Set<String> readable;
-        private final Map<String, Dictionary> loaded = new HashMap<>();
-        private final Set<String> failed = new HashSet<>();
 
-        Walker(BlockMetaData block, @Nullable DictionaryPageReadStore store, @Nullable Set<String> readable) {
+        Walker(BlockMetaData block) {
             this.columnsList = block.getColumns();
             this.columns = new HashMap<>();
             for (ColumnChunkMetaData column : columnsList) {
                 columns.put(column.getPath(), column);
             }
-            this.store = store;
-            this.readable = readable;
         }
 
         private ColumnChunkMetaData column(Operators.Column<?> col) {
             return columns.get(col.getColumnPath());
-        }
-
-        private boolean selecting() {
-            return store == null;
         }
 
         @Override
@@ -174,25 +140,13 @@ final class DictionaryPruning {
             if (meta == null) {
                 return Decision.DROP;
             }
-            if (nanLiteral(meta, value) || probeable(meta) == false) {
+            if (nanLiteral(meta, value) || readable(meta) == false || valueIsPresent(meta, value)) {
                 return Decision.MIGHT;
             }
-            // Outside min/max on a pure dictionary is absence. Checked only after probeable:
-            // a plain page or an unsupported type stays might-match, matching DictionaryFilter.
             if (miss(eq)) {
                 return Decision.DROP;
             }
-            if (eqMatchesAll(meta, value)) {
-                return Decision.MIGHT;
-            }
-            if (selecting()) {
-                return Decision.probe(meta.getPath().toDotString());
-            }
-            Dictionary dictionary = dictionary(meta);
-            if (dictionary == null || contains(meta, dictionary, value)) {
-                return Decision.MIGHT;
-            }
-            return Decision.DROP;
+            return Decision.probe(meta.getPath().toDotString(), eq);
         }
 
         @Override
@@ -202,47 +156,51 @@ final class DictionaryPruning {
             if (value == null && meta == null) {
                 return Decision.DROP;
             }
-            if (value == null || meta == null || nanLiteral(meta, value)) {
+            if (value == null || meta == null || nanLiteral(meta, value) || readable(meta) == false || mayContainNull(meta)) {
                 return Decision.MIGHT;
             }
-            // Unset null count is might-match even when min == max == literal: nulls satisfy !=.
-            // StatisticsFilter drops that leaf; an OR of it with another drop must not.
-            if (notEqMatchesAll(meta, value) || mayContainNull(meta) || hasMinMax(meta) || probeable(meta) == false) {
-                return Decision.MIGHT;
+            // A known min/max that is not this value is more than one dictionary entry, or the value
+            // is absent. DictionaryFilter drops NotEq only for a singleton equal to the literal.
+            // Float min/max omit NaN, so a column whose min and max equal the literal can still hold
+            // NaN and must be read.
+            if (hasMinMax(meta)) {
+                if (valueIsPresent(meta, value) == false) {
+                    return Decision.MIGHT;
+                }
+                if (mayOmitNaN(meta)) {
+                    return Decision.probe(meta.getPath().toDotString(), notEq);
+                }
+                return Decision.DROP;
             }
-            if (selecting()) {
-                return Decision.probe(meta.getPath().toDotString());
-            }
-            Dictionary dictionary = dictionary(meta);
-            if (dictionary == null || singleton(meta, dictionary, value) == false) {
-                return Decision.MIGHT;
-            }
-            return Decision.DROP;
+            return Decision.probe(meta.getPath().toDotString(), notEq);
         }
 
         @Override
         public <T extends Comparable<T>> Decision visit(Operators.Lt<T> lt) {
-            return range(lt, column(lt.getColumn()));
+            return range(lt, column(lt.getColumn()), lt.getValue(), Bound.LT);
         }
 
         @Override
         public <T extends Comparable<T>> Decision visit(Operators.LtEq<T> ltEq) {
-            return range(ltEq, column(ltEq.getColumn()));
+            return range(ltEq, column(ltEq.getColumn()), ltEq.getValue(), Bound.LTE);
         }
 
         @Override
         public <T extends Comparable<T>> Decision visit(Operators.Gt<T> gt) {
-            return range(gt, column(gt.getColumn()));
+            return range(gt, column(gt.getColumn()), gt.getValue(), Bound.GT);
         }
 
         @Override
         public <T extends Comparable<T>> Decision visit(Operators.GtEq<T> gtEq) {
-            return range(gtEq, column(gtEq.getColumn()));
+            return range(gtEq, column(gtEq.getColumn()), gtEq.getValue(), Bound.GTE);
         }
 
         @Override
         public <T extends Comparable<T>> Decision visit(Operators.In<T> in) {
             Set<T> values = in.getValues();
+            if (values != null && values.isEmpty()) {
+                return Decision.DROP;
+            }
             ColumnChunkMetaData meta = column(in.getColumn());
             if (containsNull(values) || (meta != null && containsNan(meta, values))) {
                 return Decision.MIGHT;
@@ -250,47 +208,30 @@ final class DictionaryPruning {
             if (meta == null) {
                 return Decision.DROP;
             }
-            if (probeable(meta) == false) {
+            if (readable(meta) == false || anyValuePresent(meta, values)) {
                 return Decision.MIGHT;
             }
             if (miss(in)) {
                 return Decision.DROP;
             }
-            if (inMatchesAll(meta, values)) {
-                return Decision.MIGHT;
-            }
-            if (selecting()) {
-                return Decision.probe(meta.getPath().toDotString());
-            }
-            Dictionary dictionary = dictionary(meta);
-            if (dictionary == null || intersects(meta, dictionary, values)) {
-                return Decision.MIGHT;
-            }
-            return Decision.DROP;
+            return Decision.probe(meta.getPath().toDotString(), in);
         }
 
         @Override
         public <T extends Comparable<T>> Decision visit(Operators.NotIn<T> notIn) {
             Set<T> values = notIn.getValues();
             ColumnChunkMetaData meta = column(notIn.getColumn());
-            if (values.size() == 1 && containsNull(values) && meta == null) {
+            if (values != null && values.size() == 1 && containsNull(values) && meta == null) {
                 return Decision.DROP;
             }
-            if (containsNull(values) || meta == null || containsNan(meta, values)) {
+            if (containsNull(values) || meta == null || containsNan(meta, values) || readable(meta) == false || mayContainNull(meta)) {
                 return Decision.MIGHT;
             }
-            // StatisticsFilter never drops NotIn. mayContainNull still blocks a dictionary drop.
-            if (notInMatchesAll(meta, values) || mayContainNull(meta) || probeable(meta) == false) {
+            // Every non-null value sits outside the set, so NotIn is true for every row.
+            if (notInMatchesAll(meta, values)) {
                 return Decision.MIGHT;
             }
-            if (selecting()) {
-                return Decision.probe(meta.getPath().toDotString());
-            }
-            Dictionary dictionary = dictionary(meta);
-            if (dictionary == null || subset(meta, dictionary, values) == false) {
-                return Decision.MIGHT;
-            }
-            return Decision.DROP;
+            return Decision.probe(meta.getPath().toDotString(), notIn);
         }
 
         @Override
@@ -311,12 +252,12 @@ final class DictionaryPruning {
             if (left.kind == Kind.MIGHT && right.kind == Kind.MIGHT) {
                 return Decision.MIGHT;
             }
-            return new Decision(Kind.PROBE, union(left.columns, right.columns));
+            return new Decision(Kind.PROBE, union(left.columns, right.columns), FilterApi.and(pred(left), pred(right)));
         }
 
         @Override
         public Decision visit(Operators.Or or) {
-            // A side that might match blocks the OR. Do not probe the other side: one drop is not enough.
+            // A side that might match blocks the OR. Do not probe the other side.
             Decision left = or.getLeft().accept(this);
             if (left.kind == Kind.MIGHT) {
                 return Decision.MIGHT;
@@ -328,7 +269,7 @@ final class DictionaryPruning {
             if (left.kind == Kind.DROP && right.kind == Kind.DROP) {
                 return Decision.DROP;
             }
-            return new Decision(Kind.PROBE, union(left.columns, right.columns));
+            return new Decision(Kind.PROBE, union(left.columns, right.columns), FilterApi.or(pred(left), pred(right)));
         }
 
         @Override
@@ -338,16 +279,17 @@ final class DictionaryPruning {
 
         @Override
         public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Decision visit(Operators.UserDefined<T, U> ud) {
-            return userDefined(ud, false);
+            return userDefined(ud, ud, false);
         }
 
         @Override
         public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Decision visit(Operators.LogicalNotUserDefined<T, U> ud) {
-            return userDefined(ud.getUserDefined(), true);
+            return userDefined(ud.getUserDefined(), ud, true);
         }
 
         private <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Decision userDefined(
             Operators.UserDefined<T, U> ud,
+            FilterPredicate leaf,
             boolean inverted
         ) {
             ColumnChunkMetaData meta = column(ud.getColumn());
@@ -359,50 +301,41 @@ final class DictionaryPruning {
                 }
                 return acceptsNull ? Decision.MIGHT : Decision.DROP;
             }
-            if (probeable(meta) == false) {
+            // Same answer as DictionaryFilter, including NOT(udp) on a group that still has nulls.
+            if (readable(meta) == false || predicate.acceptsNullValue()) {
                 return Decision.MIGHT;
             }
-            // NOT(udp) is true for null rows when udp rejects nulls. DictionaryFilter drops that
-            // group anyway; keeping it is the only result that still returns those rows.
-            if (inverted && predicate.acceptsNullValue() == false && mayContainNull(meta)) {
-                return Decision.MIGHT;
-            }
-            if (predicate.acceptsNullValue()) {
-                return Decision.MIGHT;
-            }
-            if (inverted == false && miss(ud)) {
-                return Decision.DROP;
-            }
-            if (selecting()) {
-                return Decision.probe(meta.getPath().toDotString());
-            }
-            Dictionary dictionary = dictionary(meta);
-            if (dictionary == null || rejectsAll(meta, dictionary, predicate, inverted) == false) {
-                return Decision.MIGHT;
-            }
-            return Decision.DROP;
+            return Decision.probe(meta.getPath().toDotString(), leaf);
         }
 
-        /** Range and null checks never read a dictionary. A missing column is all nulls, which fails a comparison. */
-        private Decision range(FilterPredicate leaf, @Nullable ColumnChunkMetaData meta) {
+        /**
+         * Min/max that already misses drops without a read. Min/max that already covers every
+         * value cannot drop. Anything else, including a missing statistic and a dictionary that
+         * is most of the chunk, is probed: a gap can still eliminate the group.
+         */
+        private Decision range(FilterPredicate leaf, @Nullable ColumnChunkMetaData meta, @Nullable Object value, Bound bound) {
             if (meta == null) {
                 return Decision.DROP;
             }
-            // Plain pages stay might-match. A pure-dictionary statistics miss matches DictionaryFilter
-            // without expanding the page. An ambiguous range is not probed.
-            if (probeable(meta) && miss(leaf)) {
+            if (value == null || nanLiteral(meta, value) || readable(meta) == false) {
+                return Decision.MIGHT;
+            }
+            if (miss(leaf)) {
                 return Decision.DROP;
             }
-            return Decision.MIGHT;
+            if (rangeCovers(meta, value, bound)) {
+                return Decision.MIGHT;
+            }
+            return Decision.probe(meta.getPath().toDotString(), leaf);
         }
 
-        private boolean probeable(ColumnChunkMetaData meta) {
+        private boolean readable(ColumnChunkMetaData meta) {
             PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
-            // expandDictionary returns null for these and the leaf stays might-match.
+            // DictionaryFilter reads these and then discards the page. Null from the store is the same answer.
             if (type == PrimitiveTypeName.BOOLEAN || type == PrimitiveTypeName.INT96) {
                 return false;
             }
-            return ParquetFormatReader.dictionaryFilterReadsDictionary(meta) && dictionaryTooLarge(meta) == false;
+            return ParquetFormatReader.dictionaryFilterReadsDictionary(meta);
         }
 
         private boolean miss(FilterPredicate leaf) {
@@ -414,40 +347,50 @@ final class DictionaryPruning {
             }
         }
 
-        private boolean eqMatchesAll(ColumnChunkMetaData meta, Object value) {
-            Statistics<?> stats = nonNullableStats(meta);
+        private boolean valueIsPresent(ColumnChunkMetaData meta, Object value) {
+            Statistics<?> stats = minMax(meta);
             return stats != null && compareMin(stats, value) == 0 && compareMax(stats, value) == 0;
         }
 
-        private boolean notEqMatchesAll(ColumnChunkMetaData meta, Object value) {
-            Statistics<?> stats = nonNullableStats(meta);
-            return stats != null && (compareMin(stats, value) > 0 || compareMax(stats, value) < 0);
-        }
-
-        private boolean inMatchesAll(ColumnChunkMetaData meta, Set<?> values) {
-            Statistics<?> stats = nonNullableStats(meta);
-            if (stats == null || values == null) {
+        private boolean anyValuePresent(ColumnChunkMetaData meta, Set<?> values) {
+            if (values == null) {
                 return false;
             }
-            for (Object candidate : values) {
-                if (compareMin(stats, candidate) == 0 && compareMax(stats, candidate) == 0) {
+            for (Object value : values) {
+                if (valueIsPresent(meta, value)) {
                     return true;
                 }
             }
             return false;
         }
 
+        /** Every non-null value is outside {@code values}, so NotIn matches every row. */
         private boolean notInMatchesAll(ColumnChunkMetaData meta, Set<?> values) {
-            Statistics<?> stats = nonNullableStats(meta);
+            Statistics<?> stats = minMax(meta);
             if (stats == null || values == null || values.isEmpty()) {
                 return false;
             }
             for (Object candidate : values) {
-                if (compareMin(stats, candidate) <= 0 && compareMax(stats, candidate) >= 0) {
+                if (candidate != null && compareMin(stats, candidate) <= 0 && compareMax(stats, candidate) >= 0) {
                     return false;
                 }
             }
             return true;
+        }
+
+        private boolean rangeCovers(ColumnChunkMetaData meta, Object value, Bound bound) {
+            Statistics<?> stats = minMax(meta);
+            if (stats == null) {
+                return false;
+            }
+            int min = compareMin(stats, value);
+            int max = compareMax(stats, value);
+            return switch (bound) {
+                case LT -> max < 0;
+                case LTE -> max <= 0;
+                case GT -> min > 0;
+                case GTE -> min >= 0;
+            };
         }
 
         @SuppressWarnings({ "unchecked", "rawtypes" })
@@ -460,21 +403,16 @@ final class DictionaryPruning {
             return stats.compareMaxToValue((Comparable) value);
         }
 
-        @SuppressWarnings("rawtypes")
-        private Statistics nonNullableStats(ColumnChunkMetaData meta) {
+        private static Statistics<?> minMax(ColumnChunkMetaData meta) {
             Statistics<?> stats = meta.getStatistics();
-            if (stats == null || stats.isEmpty() || stats.isNumNullsSet() == false) {
-                return null;
-            }
-            if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
+            if (stats == null || stats.isEmpty() || stats.hasNonNullValue() == false) {
                 return null;
             }
             return stats;
         }
 
         private boolean hasMinMax(ColumnChunkMetaData meta) {
-            Statistics<?> stats = meta.getStatistics();
-            return stats != null && stats.isEmpty() == false && stats.hasNonNullValue();
+            return minMax(meta) != null;
         }
 
         private static boolean mayContainNull(ColumnChunkMetaData meta) {
@@ -482,139 +420,10 @@ final class DictionaryPruning {
             return stats == null || stats.isNumNullsSet() == false || stats.getNumNulls() > 0;
         }
 
-        private Dictionary dictionary(ColumnChunkMetaData meta) {
-            String path = meta.getPath().toDotString();
-            if (readable != null && readable.contains(path) == false) {
-                return null;
-            }
-            if (failed.contains(path)) {
-                return null;
-            }
-            Dictionary cached = loaded.get(path);
-            if (cached != null || loaded.containsKey(path)) {
-                return cached;
-            }
-            if (store == null) {
-                return null;
-            }
-            try {
-                ColumnDescriptor descriptor = new ColumnDescriptor(meta.getPath().toArray(), meta.getPrimitiveType(), -1, -1);
-                DictionaryPage page = store.readDictionaryPage(descriptor);
-                if (page == null) {
-                    failed.add(path);
-                    return null;
-                }
-                Dictionary dictionary = page.getEncoding().initDictionary(descriptor, page);
-                loaded.put(path, dictionary);
-                noteDecoded(path);
-                return dictionary;
-            } catch (IOException e) {
-                logger.debug("Failed to read dictionary for [{}]", path, e);
-                failed.add(path);
-                return null;
-            }
-        }
-
-        private static void noteDecoded(String path) {
-            Map<String, Integer> decoded = decodedPagesForTests.get();
-            if (decoded != null) {
-                decoded.merge(path, 1, Integer::sum);
-            }
-        }
-
-        private boolean contains(ColumnChunkMetaData meta, Dictionary dictionary, Object literal) {
-            for (int i = 0; i <= dictionary.getMaxId(); i++) {
-                if (same(meta, dictionary, i, literal)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        /** Every id equals {@code literal}. An empty dictionary does not. */
-        private boolean singleton(ColumnChunkMetaData meta, Dictionary dictionary, Object literal) {
-            if (dictionary.getMaxId() < 0) {
-                return false;
-            }
-            for (int i = 0; i <= dictionary.getMaxId(); i++) {
-                if (same(meta, dictionary, i, literal) == false) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private boolean intersects(ColumnChunkMetaData meta, Dictionary dictionary, Set<?> values) {
-            for (int i = 0; i <= dictionary.getMaxId(); i++) {
-                Object decoded = decode(meta, dictionary, i);
-                // Compare before the next decode. Some decoders reuse the binary buffer.
-                if (decoded != null && values.contains(decoded)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        /** Dictionary values are a subset of {@code values}, including the empty dictionary. */
-        private boolean subset(ColumnChunkMetaData meta, Dictionary dictionary, Set<?> values) {
-            int count = dictionary.getMaxId() + 1;
-            if (count > values.size()) {
-                return false;
-            }
-            for (int i = 0; i <= dictionary.getMaxId(); i++) {
-                Object decoded = decode(meta, dictionary, i);
-                if (decoded == null || values.contains(decoded) == false) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private <T extends Comparable<T>> boolean rejectsAll(
-            ColumnChunkMetaData meta,
-            Dictionary dictionary,
-            UserDefinedPredicate<T> predicate,
-            boolean inverted
-        ) {
-            for (int i = 0; i <= dictionary.getMaxId(); i++) {
-                Object decoded = decode(meta, dictionary, i);
-                if (decoded == null || nanLiteral(meta, decoded)) {
-                    return false;
-                }
-                @SuppressWarnings("unchecked")
-                boolean keep = predicate.keep((T) decoded);
-                if ((keep && inverted == false) || (keep == false && inverted)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private static Object decode(ColumnChunkMetaData meta, Dictionary dictionary, int id) {
-            return switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
-                case INT32 -> dictionary.decodeToInt(id);
-                case INT64 -> dictionary.decodeToLong(id);
-                case FLOAT -> dictionary.decodeToFloat(id);
-                case DOUBLE -> dictionary.decodeToDouble(id);
-                case BOOLEAN -> dictionary.decodeToBoolean(id);
-                case BINARY, FIXED_LEN_BYTE_ARRAY -> dictionary.decodeToBinary(id);
-                case INT96 -> null;
-            };
-        }
-
-        /** HashSet equality: {@code floatToIntBits} distinguishes {@code +0} and {@code -0}. */
-        private static boolean same(ColumnChunkMetaData meta, Dictionary dictionary, int id, Object literal) {
-            return switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
-                case INT32 -> literal instanceof Integer value && dictionary.decodeToInt(id) == value;
-                case INT64 -> literal instanceof Long value && dictionary.decodeToLong(id) == value;
-                case FLOAT -> literal instanceof Float value
-                    && Float.floatToIntBits(dictionary.decodeToFloat(id)) == Float.floatToIntBits(value);
-                case DOUBLE -> literal instanceof Double value
-                    && Double.doubleToLongBits(dictionary.decodeToDouble(id)) == Double.doubleToLongBits(value);
-                case BOOLEAN -> literal instanceof Boolean value && dictionary.decodeToBoolean(id) == value;
-                case BINARY, FIXED_LEN_BYTE_ARRAY -> literal instanceof Binary value && value.equals(dictionary.decodeToBinary(id));
-                case INT96 -> false;
-            };
+        /** Float, double, and float16 statistics do not include NaN in min/max. */
+        private static boolean mayOmitNaN(ColumnChunkMetaData meta) {
+            PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
+            return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
         }
 
         private static boolean nanLiteral(ColumnChunkMetaData meta, Object value) {
@@ -647,7 +456,6 @@ final class DictionaryPruning {
             if (values == null) {
                 return false;
             }
-            // Set.of throws on contains(null). A null member is a might-match for the whole leaf.
             for (Object value : values) {
                 if (value == null) {
                     return true;
@@ -655,17 +463,49 @@ final class DictionaryPruning {
             }
             return false;
         }
+    }
 
-        private static Set<String> union(Set<String> left, Set<String> right) {
-            if (left.isEmpty()) {
-                return right;
+    private static FilterPredicate pred(Decision decision) {
+        return switch (decision.kind) {
+            case DROP -> MUST_DROP;
+            case MIGHT -> MUST_KEEP;
+            case PROBE -> decision.predicate;
+        };
+    }
+
+    private static Set<String> union(Set<String> left, Set<String> right) {
+        if (left.isEmpty()) {
+            return right;
+        }
+        if (right.isEmpty()) {
+            return left;
+        }
+        Set<String> both = new HashSet<>(left);
+        both.addAll(right);
+        return both;
+    }
+
+    /** {@link DictionaryFilter} gets null, and no GET, for a column the selector left out. */
+    private static final class SelectedStore implements DictionaryPageReadStore {
+        private final DictionaryPageReadStore delegate;
+        private final Set<String> columns;
+
+        SelectedStore(DictionaryPageReadStore delegate, Set<String> columns) {
+            this.delegate = delegate;
+            this.columns = columns;
+        }
+
+        @Override
+        public DictionaryPage readDictionaryPage(ColumnDescriptor descriptor) {
+            String path = ColumnPath.get(descriptor.getPath()).toDotString();
+            if (columns.contains(path) == false) {
+                return null;
             }
-            if (right.isEmpty()) {
-                return left;
+            Map<String, Integer> decoded = decodedPagesForTests.get();
+            if (decoded != null) {
+                decoded.merge(path, 1, Integer::sum);
             }
-            Set<String> both = new HashSet<>(left);
-            both.addAll(right);
-            return both;
+            return delegate.readDictionaryPage(descriptor);
         }
     }
 }

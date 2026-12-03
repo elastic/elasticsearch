@@ -54,22 +54,22 @@ public class DictionaryPruningTests extends ESTestCase {
         .addDataEncoding(Encoding.PLAIN)
         .build();
 
-    public void testAndOfRangeEqAndInSkipsTheRangeColumn() {
+    public void testAndOfAmbiguousRangeEqAndInProbesTheRange() {
         BlockMetaData block = block(longCol("bytes", 0L, 20_000_000L), intCol("action", 0, 2), intCol("interface_id", 1, 3));
         FilterPredicate pred = FilterApi.and(
             FilterApi.gtEq(FilterApi.longColumn("bytes"), 10_485_760L),
             FilterApi.and(FilterApi.eq(FilterApi.intColumn("action"), 1), FilterApi.in(FilterApi.intColumn("interface_id"), Set.of(1, 9)))
         );
-        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("action", "interface_id"));
+        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("bytes", "action", "interface_id"));
     }
 
-    public void testOrWithRangeIsNotProbed() {
+    public void testOrOfAmbiguousRangeAndEqProbesBoth() {
         BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 2));
         FilterPredicate pred = FilterApi.or(
             FilterApi.gtEq(FilterApi.intColumn("bytes"), 10),
             FilterApi.eq(FilterApi.intColumn("action"), 1)
         );
-        assertTrue(DictionaryPruning.columns(pred, block).isEmpty());
+        assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("bytes", "action"));
     }
 
     public void testOrOfTwoEqualitiesProbesBoth() {
@@ -81,32 +81,42 @@ public class DictionaryPruningTests extends ESTestCase {
         assertThat(DictionaryPruning.columns(pred, block), containsInAnyOrder("action", "interface_id"));
     }
 
-    public void testRangeOnlyAndNullEqSkipTheLevel() {
+    public void testCoveringRangeAndNullEqSkipTheLevel() {
         BlockMetaData block = block(intCol("bytes", 0, 100));
-        assertTrue(DictionaryPruning.columns(FilterApi.gt(FilterApi.intColumn("bytes"), 1), block).isEmpty());
+        // min/max already sits inside the comparison, so the dictionary cannot drop it.
+        assertTrue(DictionaryPruning.columns(FilterApi.gt(FilterApi.intColumn("bytes"), -1), block).isEmpty());
         assertTrue(DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("bytes"), (Integer) null), block).isEmpty());
         assertTrue(
             DictionaryPruning.columns(
-                FilterApi.and(FilterApi.gt(FilterApi.intColumn("bytes"), 1), FilterApi.lt(FilterApi.intColumn("bytes"), 50)),
+                FilterApi.and(FilterApi.gt(FilterApi.intColumn("bytes"), -1), FilterApi.lt(FilterApi.intColumn("bytes"), 200)),
                 block
             ).isEmpty()
         );
     }
 
-    public void testPlainFallbackAndOversizedDictionaryAreSkipped() {
+    public void testAmbiguousRangeWithMissingStatsIsProbed() {
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(chunk("bytes", PrimitiveType.PrimitiveTypeName.INT32, stats, PURE, 100L, 1L, 200L));
+        assertEquals(Set.of("bytes"), DictionaryPruning.columns(FilterApi.gt(FilterApi.intColumn("bytes"), 10), block));
+    }
+
+    public void testPlainFallbackIsSkippedAndOversizedDictionaryIsProbed() throws IOException {
         BlockMetaData fallback = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, intStats(0, 10), PLAIN_FALLBACK, 100L, 1L, 200L));
         assertTrue(DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("id"), 5), fallback).isEmpty());
 
-        long dictBytes = DictionaryPruning.MIN_LARGE_DICTIONARY_BYTES * 2;
+        long dictBytes = 128L * 1024;
         BlockMetaData huge = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, intStats(0, 10), PURE, dictBytes, 1L, dictBytes));
-        assertTrue("dictionary is half the chunk and above the floor", DictionaryPruning.dictionaryTooLarge(huge.getColumns().get(0)));
-        assertTrue(DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("id"), 5), huge).isEmpty());
-        assertTrue(DictionaryPruning.columns(FilterApi.in(FilterApi.intColumn("id"), Set.of(5)), huge).isEmpty());
+        FilterPredicate eq = FilterApi.eq(FilterApi.intColumn("id"), 5);
+        assertEquals(Set.of("id"), DictionaryPruning.columns(eq, huge));
+        RecordingStore store = store(Map.of("id", () -> ints(0, 1)));
+        assertTrue(DictionaryPruning.canDrop(eq, huge, store));
+        assertEquals(List.of("id"), store.reads);
+        assertEquals(Set.of("id"), DictionaryPruning.columns(FilterApi.in(FilterApi.intColumn("id"), Set.of(5)), huge));
     }
 
     public void testSmallDictionaryIsStillProbed() {
         BlockMetaData block = block(intCol("id", 0, 10));
-        assertFalse(DictionaryPruning.dictionaryTooLarge(block.getColumns().get(0)));
         assertEquals(Set.of("id"), DictionaryPruning.columns(FilterApi.eq(FilterApi.intColumn("id"), 5), block));
     }
 
@@ -158,6 +168,18 @@ public class DictionaryPruningTests extends ESTestCase {
         assertFalse(DictionaryPruning.canDrop(inNan, floats, store(Map.of("f", () -> floats(1f)))));
     }
 
+    public void testNotEqFloatSingletonWithNaNDoesNotDrop() throws IOException {
+        org.apache.parquet.column.statistics.FloatStatistics stats = new org.apache.parquet.column.statistics.FloatStatistics();
+        stats.setMinMax(1f, 1f);
+        stats.setNumNulls(0);
+        BlockMetaData block = block(chunk("f", PrimitiveType.PrimitiveTypeName.FLOAT, stats, PURE, 100L, 1L, 200L));
+        FilterPredicate pred = FilterApi.notEq(FilterApi.floatColumn("f"), 1f);
+        assertEquals(Set.of("f"), DictionaryPruning.columns(pred, block));
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("f", () -> floats(1f, Float.NaN));
+        assertFalse(DictionaryPruning.canDrop(pred, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), block.getColumns(), store(pages)));
+    }
+
     public void testSignedZeroMatchesHashSetEquality() throws IOException {
         // No min/max: statistics must not decide +0 versus -0. num nulls is 0 so NotEq can probe.
         org.apache.parquet.column.statistics.FloatStatistics stats = new org.apache.parquet.column.statistics.FloatStatistics();
@@ -179,13 +201,17 @@ public class DictionaryPruningTests extends ESTestCase {
     }
 
     public void testProbeDoesNotReadAnEqualityHiddenByAnUnprunableOr() throws IOException {
-        BlockMetaData block = block(intCol("a", 0, 10), intCol("b", 0, 100), intCol("c", 0, 10));
+        // b has a plain page, so its range cannot be proved and the OR must not GET a.
+        BlockMetaData block = block(
+            intCol("a", 0, 10),
+            chunk("b", PrimitiveType.PrimitiveTypeName.INT32, intStats(0, 100), PLAIN_FALLBACK, 100L, 1L, 200L),
+            intCol("c", 0, 10)
+        );
         FilterPredicate pred = FilterApi.and(
             FilterApi.or(FilterApi.eq(FilterApi.intColumn("a"), 1), FilterApi.gt(FilterApi.intColumn("b"), 10)),
             FilterApi.eq(FilterApi.intColumn("c"), 9)
         );
         assertEquals(Set.of("c"), DictionaryPruning.columns(pred, block));
-        // a does not contain 1, so a probe that ignores the selected set would GET it before the range blocks the OR.
         RecordingStore absent = store(Map.of("a", () -> ints(0, 2), "b", () -> ints(0, 100), "c", () -> ints(0, 1)));
         assertTrue(DictionaryPruning.canDrop(pred, block, absent));
         assertEquals(List.of("c"), absent.reads);
@@ -195,18 +221,17 @@ public class DictionaryPruningTests extends ESTestCase {
         assertEquals(List.of("c"), present.reads);
     }
 
-    public void testNegatedUdpThatRejectsNullsKeepsGroupsWithNulls() throws IOException {
+    public void testNegatedUdpMatchesDictionaryFilter() throws IOException {
         FilterPredicate pred = FilterApi.not(FilterApi.userDefined(FilterApi.intColumn("id"), RejectNullAcceptValuesUdp.class));
         IntStatistics withNulls = new IntStatistics();
         withNulls.setMinMax(1, 1);
         withNulls.setNumNulls(3);
         BlockMetaData nulls = block(chunk("id", PrimitiveType.PrimitiveTypeName.INT32, withNulls, PURE, 100L, 1L, 200L));
-        assertTrue(DictionaryPruning.columns(pred, nulls).isEmpty());
-        RecordingStore store = store(Map.of("id", () -> ints(1)));
-        assertFalse(DictionaryPruning.canDrop(pred, nulls, store));
-        assertEquals(List.of(), store.reads);
-        // parquet-mr drops the group. Null rows satisfy NOT(udp) when udp rejects nulls, so the rows would be lost.
-        assertTrue(DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), nulls.getColumns(), store(Map.of("id", () -> ints(1)))));
+        assertEquals(Set.of("id"), DictionaryPruning.columns(pred, nulls));
+        assertEquals(
+            DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), nulls.getColumns(), store(Map.of("id", () -> ints(1)))),
+            DictionaryPruning.canDrop(pred, nulls, store(Map.of("id", () -> ints(1))))
+        );
 
         BlockMetaData noNulls = block(intCol("id", 1, 1));
         assertEquals(Set.of("id"), DictionaryPruning.columns(pred, noNulls));
@@ -216,15 +241,39 @@ public class DictionaryPruningTests extends ESTestCase {
         );
     }
 
-    public void testProbeDoesNotReadARangeColumn() throws IOException {
+    public void testAmbiguousRangeIsReadAndACoveringRangeIsNot() throws IOException {
         BlockMetaData block = block(intCol("bytes", 0, 100), intCol("action", 0, 100));
-        FilterPredicate pred = FilterApi.and(
+        FilterPredicate ambiguous = FilterApi.and(
             FilterApi.gtEq(FilterApi.intColumn("bytes"), 10),
             FilterApi.eq(FilterApi.intColumn("action"), 9)
         );
-        RecordingStore store = store(Map.of("bytes", () -> ints(0, 100), "action", () -> ints(0, 1)));
+        RecordingStore probed = store(Map.of("bytes", () -> ints(0, 100), "action", () -> ints(0, 1)));
+        assertThat(DictionaryPruning.columns(ambiguous, block), containsInAnyOrder("bytes", "action"));
+        assertTrue(DictionaryPruning.canDrop(ambiguous, block, probed));
+        assertEquals(List.of("bytes", "action"), probed.reads);
+
+        FilterPredicate covering = FilterApi.and(
+            FilterApi.gtEq(FilterApi.intColumn("bytes"), -1),
+            FilterApi.eq(FilterApi.intColumn("action"), 9)
+        );
+        RecordingStore skipped = store(Map.of("bytes", () -> ints(0, 100), "action", () -> ints(0, 1)));
+        assertEquals(Set.of("action"), DictionaryPruning.columns(covering, block));
+        assertTrue(DictionaryPruning.canDrop(covering, block, skipped));
+        assertEquals(List.of("action"), skipped.reads);
+    }
+
+    public void testMissingStatsRangeDropsWhenNoDictionaryValueMatches() throws IOException {
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(chunk("bytes", PrimitiveType.PrimitiveTypeName.INT32, stats, PURE, 100L, 1L, 200L));
+        FilterPredicate pred = FilterApi.gt(FilterApi.intColumn("bytes"), 10);
+        RecordingStore store = store(Map.of("bytes", () -> ints(0, 1)));
         assertTrue(DictionaryPruning.canDrop(pred, block, store));
-        assertEquals(List.of("action"), store.reads);
+        assertEquals(
+            DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(pred), block.getColumns(), store(Map.of("bytes", () -> ints(0, 1)))),
+            true
+        );
+        assertEquals(List.of("bytes"), store.reads);
     }
 
     public void testOrOfNotEqWithUnsetNullCountDoesNotDrop() throws IOException {

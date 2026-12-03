@@ -129,21 +129,21 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.notIn(FilterApi.intColumn(COL), values), block, false, false);
     }
 
-    // ----- comparisons / NotEq: useful only when min/max missing -----
+    // ----- comparisons: a gap or a missing statistic can still drop; a decided min/max cannot -----
 
-    public void testLtAmbiguousWithStatsIsNotDictUseful() {
+    public void testLtAmbiguousWithStatsIsDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, false, false);
+        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
-    public void testGtAmbiguousWithStatsIsNotDictUseful() {
+    public void testGtAmbiguousWithStatsIsDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, false, false);
+        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
-    public void testGtEqAmbiguousWithStatsIsNotDictUseful() {
+    public void testGtEqAmbiguousWithStatsIsDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.gtEq(FilterApi.intColumn(COL), 5), block, false, false);
+        assertUseful(FilterApi.gtEq(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
     public void testNotEqAmbiguousWithStatsIsNotDictUseful() {
@@ -156,9 +156,9 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 10), block, false, false);
     }
 
-    public void testLtWithMissingStatsIsNotDictUseful() {
+    public void testLtWithMissingStatsIsDictUseful() {
         BlockMetaData block = dictBlockMissingStats(true);
-        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, false, false);
+        assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
     public void testNotEqWithMissingNullCountIsNotDictUseful() {
@@ -176,9 +176,9 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.notEq(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
-    public void testGtWithMissingStatsIsNotDictUseful() {
+    public void testGtWithMissingStatsIsDictUseful() {
         BlockMetaData block = dictBlockMissingStats(true);
-        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, false, false);
+        assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
     // ----- UserDefined -----
@@ -204,19 +204,18 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(pred, block, false, false);
     }
 
-    public void testOrWithRangeBranchIsNotDictUseful() {
-        // The range might match, so the OR cannot be dropped from the equality dictionary.
+    public void testOrWithAmbiguousRangeProbesBothSides() {
         FilterPredicate pred = FilterApi.or(FilterApi.lt(FilterApi.intColumn(COL), 5), FilterApi.eq(FilterApi.intColumn(COL), 5));
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(pred, block, false, true);
+        assertUseful(pred, block, true, true);
     }
 
     public void testNotDelegatesToInnerLeaf() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
         // NOT(eq) rewrites to NotEq. Min/max already cover the only dictionary drop, so the page is not read.
-        // Bloom still follows the inner Eq.
+        // Bloom still follows the inner Eq. NOT(lt) is an ambiguous GtEq, so the dictionary is probed.
         assertUseful(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), block, false, true);
-        assertUseful(FilterApi.not(FilterApi.lt(FilterApi.intColumn(COL), 5)), block, false, false);
+        assertUseful(FilterApi.not(FilterApi.lt(FilterApi.intColumn(COL), 5)), block, true, false);
     }
 
     // ----- survivors / null predicate -----

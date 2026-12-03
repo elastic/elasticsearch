@@ -76,9 +76,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>{@code rangeOnLargeDict} is {@code bytes >= N AND action == "a"}. Each row group repeats
  * {@link #DISTINCT} int64s so the writer keeps a pure dictionary (unique values are larger than the
- * plain page and are not dictionary-encoded) that straddles {@code N}. Statistics cannot drop it, and
- * the equality keeps the dictionary level alive, so the previous reader expanded {@code bytes}.
- * {@code keywordEquals} is only {@code action == "a"} on the same file.
+ * plain page and are not dictionary-encoded) that straddles {@code N}. Statistics cannot drop the
+ * range, so the dictionary is probed even though it is most of the chunk. {@code keywordEquals} is
+ * only {@code action == "a"} on the same file.
  */
 @Fork(2)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -93,7 +93,7 @@ public class DictionaryRowGroupFilterBenchmark {
     /**
      * Cardinality of {@code bytes}. Repeated across the row group so dictionary-plus-ids stays smaller
      * than the plain page (the writer otherwise falls back and never stores the dictionary) while the
-     * dictionary itself stays above the 64KiB size gate.
+     * dictionary itself stays large enough that probing it dominates the scan.
      */
     static final int DISTINCT = 20_000;
     private static final int DICTIONARY_PAGE_BYTES = 4 * 1024 * 1024;

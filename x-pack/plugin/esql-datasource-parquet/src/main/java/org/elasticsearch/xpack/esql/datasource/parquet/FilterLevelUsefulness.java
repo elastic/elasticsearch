@@ -30,9 +30,10 @@ import java.util.Set;
  * bloom pages that cannot change the survivor set.
  *
  * <p>The bloom bit is conservative: a group is useful if any leaf under AND/OR/NOT is useful.
- * The visitor decides bloom only. The dictionary bit is {@link DictionaryPruning#columns}: only
- * columns that can prove the group false are fetched, and an {@code OR} with a branch that cannot
- * be proved false is not dictionary-useful. Skipping a useful bloom only keeps extra row groups.
+ * The visitor decides bloom only. The dictionary bit is {@link DictionaryPruning#columns}: an
+ * ambiguous range and a large dictionary are fetched, a comparison min/max already decides is
+ * not, and an {@code OR} with a branch that cannot be proved false is not dictionary-useful.
+ * Skipping a useful bloom only keeps extra row groups.
  *
  * <p>{@code Contains} is not pushed by ES|QL today and is never dictionary-useful. Bloom follows
  * the leaf rules below.

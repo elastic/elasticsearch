@@ -262,10 +262,11 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
     }
 
     /**
-     * {@code bytes >= N AND action == ACCEPT AND interface_id IN (...)} must not pre-warm or
-     * decode the {@code bytes} dictionary. Equality and {@code IN} still probe.
+     * {@code bytes >= N AND action == ACCEPT AND interface_id IN (...)} with min/max that still
+     * overlap {@code N}. The range dictionary can contain a gap, so preload fetches it and the
+     * open path decodes it along with the equality and {@code IN} columns.
      */
-    public void testAndOfRangeEqAndInDoesNotReadTheRangeDictionary() throws Exception {
+    public void testAndOfAmbiguousRangeEqAndInReadsTheRangeDictionary() throws Exception {
         byte[] file = flowLogFile();
         Map<String, long[]> dicts = dictionaryRanges(file);
         long[] bytesDict = dicts.get("bytes");
@@ -304,23 +305,20 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
             DictionaryPruning.decodedPagesForTests.remove();
         }
         assertThat(result.ids().size(), greaterThan(0));
-        assertEquals("bytes dictionary must not be decoded while filtering row groups", 0, decoded.getOrDefault("bytes", 0).intValue());
+        assertThat("ambiguous range dictionary is decoded", decoded.getOrDefault("bytes", 0), greaterThan(0));
         assertThat(decoded.getOrDefault("action", 0), greaterThan(0));
         assertThat(decoded.getOrDefault("interface_id", 0), greaterThan(0));
         boolean sawInterface = false;
+        boolean sawBytes = false;
         for (long[] get : result.asyncRanges()) {
-            assertFalse(
-                "bytes dictionary must not be its own GET " + get[0] + "+" + get[1],
-                get[0] == bytesDict[0] && get[1] <= bytesDict[1] + 32
-            );
-            assertFalse(
-                "a pre-warm span starting at the equality columns must not cover bytes",
-                get[0] <= actionDict[0] && overlaps(get, bytesDict)
-            );
+            if (overlaps(get, bytesDict)) {
+                sawBytes = true;
+            }
             if (overlaps(get, interfaceDict)) {
                 sawInterface = true;
             }
         }
+        assertTrue("bytes dictionary page is fetched", sawBytes);
         assertTrue("interface_id dictionary page is fetched", sawInterface);
     }
 

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.nativeaccess.lib;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.foreign.MethodHandleResolver;
 import org.elasticsearch.foreign.ResolvedSymbol;
 
@@ -33,6 +34,7 @@ public final class PosixMethodHandleResolver implements MethodHandleResolver {
 
     @Override
     @SuppressWarnings("restricted") // Linker.downcallHandle is a restricted native-access method; this resolver exists to call it.
+    @SuppressForbidden(reason = "a MethodHandleResolver, the binding framework's extension point for building downcalls")
     public MethodHandle resolve(ResolvedSymbol symbol, FunctionDescriptor descriptor, Linker linker, Linker.Option... options) {
         if ("__fxstat".equals(symbol.name())) {
             List<MemoryLayout> argLayouts = new ArrayList<>();

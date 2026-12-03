@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -90,6 +91,20 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
         var plan = planPromqlMetricNamedLabel("PROMQL index=metrics step=30s result=(sum by (name) (container_cpu_usage_seconds_total))");
         assertThat(outputColumns(plan), equalTo(List.of("result", "step")));
         assertThat(groupingKeyNames(plan), not(hasItem("name")));
+    }
+
+    /**
+     * A {@code by} of a reduction naming a label that collides with a metric field ranks within one partition: the
+     * partition is no grouping key of the aggregate below, which would rank each series by its own value.
+     */
+    public void testReductionByMetricNamedLabelIsOnePartition() {
+        assumeTrue("Requires PROMQL_TOPK capability", EsqlCapabilities.Cap.PROMQL_TOPK.isEnabled());
+        var plan = planPromqlMetricNamedLabel(
+            "PROMQL index=metrics step=30s result=(topk by (name) (1, container_cpu_usage_seconds_total))"
+        );
+        assertThat(plan.collect(TopNBy.class), hasSize(1));
+        assertThat(groupingKeyNames(plan), not(hasItem("name")));
+        assertThat(fieldsRead(plan), not(hasItem("name")));
     }
 
     /**

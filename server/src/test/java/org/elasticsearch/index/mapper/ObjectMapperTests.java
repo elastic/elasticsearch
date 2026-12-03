@@ -1506,10 +1506,9 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testStrictColumnarModesAllowEnabledFalseBeforeGateVersion() throws Exception {
-        IndexVersion before = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS);
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(before, settings, mapping(b -> {
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("attributes");
                 {
                     b.field("enabled", false);

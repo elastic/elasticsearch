@@ -18,6 +18,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.recycler.Recycler;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -75,6 +76,7 @@ public final class EscfColumnBuilder implements Releasable {
     /** Sentinel returned by {@link #arrayChildKind} for arrays that aren't a single fixed primitive kind. */
     private static final byte UNION_CHILD_KIND = -2;
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final String STRING_WRITE_FAILED = "a string write threw; the column must be repaired with discardRow first";
     /** Reusable zero buffer for bulk absent writes in {@link FixedNumericBuilder#addAbsents}. */
     private static final byte[] ZERO_BYTES = new byte[512];
 
@@ -84,6 +86,8 @@ public final class EscfColumnBuilder implements Releasable {
     private int leadingAbsents;
     /** Row index of the last written value (not an absent gap); {@code -1} before any value. */
     private int lastWrittenRow = -1;
+    /** Whether a string write threw and {@link #discardRow} has not repaired the column yet. Only maintained by assertions. */
+    private boolean stringWriteFailed;
     /** {@code true} between {@link #beginArray} and {@link #endArray}. */
     private boolean arrayOpen;
     /** When set via {@link #lockScalar}, asserts that every scalar write uses this exact kind. {@code -1} = unrestricted. */
@@ -129,6 +133,7 @@ public final class EscfColumnBuilder implements Releasable {
     public void hintArray(byte childKind) {
         assert childKind == EscfColumnKind.LONG
             || childKind == EscfColumnKind.DOUBLE
+            || childKind == EscfColumnKind.FLOAT
             || childKind == EscfColumnKind.STRING
             || childKind == EscfColumnKind.BINARY : "invalid array child kind: " + EscfColumnKind.name(childKind);
         if (canHint()) {
@@ -159,6 +164,7 @@ public final class EscfColumnBuilder implements Releasable {
     }
 
     public void addAbsent() {
+        assert stringWriteFailed == false : STRING_WRITE_FAILED;
         if (current == null) {
             leadingAbsents++;
         } else {
@@ -168,6 +174,7 @@ public final class EscfColumnBuilder implements Releasable {
 
     /** Records {@code n} consecutive absent rows; more efficient than {@code n} {@link #addAbsent()} calls. */
     public void addAbsents(int n) {
+        assert stringWriteFailed == false : STRING_WRITE_FAILED;
         if (n <= 0) {
             return;
         }
@@ -204,13 +211,16 @@ public final class EscfColumnBuilder implements Releasable {
 
     /**
      * Adds a {@code STRING} value for the next row. The {@code STRING} case of {@link #newRowScalar}, with the value written by
-     * {@link Utf8Value#copyTo} so that its bytes are copied once, into the column's buffer.
+     * {@link Utf8Value#copyTo} so that its bytes are copied once, into the column's buffer. A column of another kind is promoted
+     * only once the value has been copied out, so that a value {@link Utf8Value#copyTo} rejects leaves the column's kind as it
+     * was. If {@link Utf8Value#copyTo} throws, the column must be repaired with {@link #discardRow} before it is written again.
      */
     void addUtf8String(Utf8Value value) {
         final int row = nextAppendRow();
         assert lockedKind == -1 || lockedKind == EscfColumnKind.STRING
             : "column locked to " + EscfColumnKind.name(lockedKind) + " but received STRING";
         assert row > lastWrittenRow : nonDecreasing(row);
+        assert setStringWriteFailed(true);
         fillGapTo(row);
         if (current == null) {
             current = newScalarWithBackfill(EscfColumnKind.STRING);
@@ -220,16 +230,109 @@ public final class EscfColumnBuilder implements Releasable {
                 ab.startRow();
                 ab.appendString(value);
             } else {
+                Utf8Value copied = copyOut(value);
                 promoteToUnion();
-                current.addString(value);
+                current.addString(copied);
             }
         } else if (current.kind() == EscfColumnKind.STRING || current.kind() == EscfColumnKind.UNION) {
             current.addString(value);
         } else {
+            Utf8Value copied = copyOut(value);
             promoteToUnion();
-            current.addString(value);
+            current.addString(copied);
         }
+        assert setStringWriteFailed(false);
         lastWrittenRow = row;
+    }
+
+    /** Copies {@code value} into a new array; promotions do this first, as they cannot be undone (see {@link #discardRow}). */
+    private static Utf8Value copyOut(Utf8Value value) {
+        byte[] bytes = new byte[value.maxLength() + StringPadding.BYTES];
+        return Utf8Value.of(bytes, 0, value.copyTo(bytes, 0));
+    }
+
+    /**
+     * Adds a string array row of {@code values}, each written by {@link Utf8Value#copyTo}. A columnar {@code STRING} array
+     * column receives the elements straight into its buffer; any other column takes them packed as a {@code FIXED_ARRAY}, packed
+     * before the column is promoted, as {@link #addUtf8String} does. If {@link Utf8Value#copyTo} throws, the column must be
+     * repaired with {@link #discardRow} before it is written again.
+     */
+    void addUtf8StringArray(Utf8Value[] values) {
+        final int row = nextAppendRow();
+        assert row > lastWrittenRow : nonDecreasing(row);
+        assert setStringWriteFailed(true);
+        fillGapTo(row);
+        if (current == null
+            || current instanceof ArrayBuilder columnar
+                && (columnar.childKind() == EscfColumnKind.STRING || columnar.childKind() == UNSET_ARRAY_KIND)) {
+            appendStringRow(prepareColumnarArrayRow(EscfColumnKind.STRING), values);
+        } else {
+            PackedStringArray packed = packStringArray(values);
+            ArrayBuilder ab = prepareColumnarArrayRow(EscfColumnKind.STRING);
+            if (ab != null) {
+                // MERGE promotes a string column to an array rather than a union
+                appendStringRow(ab, values);
+            } else {
+                ((UnionBuilder) current).addInlineArray(SourceValueType.FIXED_ARRAY, packed.bytes(), packed.length());
+            }
+        }
+        assert setStringWriteFailed(false);
+        lastWrittenRow = row;
+    }
+
+    private static void appendStringRow(ArrayBuilder ab, Utf8Value[] values) {
+        ab.startRow();
+        for (Utf8Value value : values) {
+            ab.appendString(value);
+        }
+    }
+
+    /** {@code bytes[0, length)} hold a string array in the {@code FIXED_ARRAY} layout; see {@link #packStringArray}. */
+    private record PackedStringArray(byte[] bytes, int length) {}
+
+    /** Packs {@code values} in the {@code FIXED_ARRAY} layout of {@code STRING} elements: the type, then each length and bytes. */
+    private static PackedStringArray packStringArray(Utf8Value[] values) {
+        int maxLength = 1;
+        for (Utf8Value value : values) {
+            maxLength += Integer.BYTES + value.maxLength();
+        }
+        byte[] packed = new byte[maxLength + StringPadding.BYTES];
+        packed[0] = SourceValueType.STRING;
+        int pos = 1;
+        for (Utf8Value value : values) {
+            int length = value.copyTo(packed, pos + Integer.BYTES);
+            ByteUtils.writeIntLE(length, packed, pos);
+            pos += Integer.BYTES + length;
+        }
+        return new PackedStringArray(packed, pos);
+    }
+
+    /**
+     * Restores the column to {@code row} rows after the write for {@code row}, of any value or an absent row, either completed
+     * or threw (only {@link #addUtf8String} and {@link #addUtf8StringArray} can). Absent rows that write filled in before
+     * {@code row} stay, as does a builder it created for a column that had none. A write that throws does so before it would
+     * promote the column, so the rows before {@code row} are unchanged.
+     */
+    void discardRow(int row) {
+        assert policy == CollisionPolicy.SPLIT : "absent rows are only told apart from present ones by validity under SPLIT";
+        assert arrayOpen == false : "discardRow while an array is open";
+        assert row == nextAppendRowUnchecked() || row == nextAppendRowUnchecked() - 1 : "row " + row + " is not the last row written";
+        if (current == null) {
+            leadingAbsents = Math.min(leadingAbsents, row);
+        } else {
+            current.truncate(row);
+            lastWrittenRow = current.lastPresentRow();
+        }
+        assert setStringWriteFailed(false);
+    }
+
+    /**
+     * Sets {@link #stringWriteFailed}: {@code true} before a string write copies, {@code false} once it completes or is
+     * discarded, so it stays {@code true} only if the write threw. Returns {@code true}, to run inside an assert.
+     */
+    private boolean setStringWriteFailed(boolean failed) {
+        stringWriteFailed = failed;
+        return true;
     }
 
     public void addBinary(BytesRef value) {
@@ -301,6 +404,32 @@ public final class EscfColumnBuilder implements Releasable {
      */
     public void addDoubleArray(long[] rawBits, int size) {
         addColumnarFixedArray(EscfColumnKind.DOUBLE, rawBits, size);
+    }
+
+    /**
+     * Adds a packed inline array whose number elements were parsed straight to float, as for a {@code float}
+     * {@code dense_vector}. An array of floats only ({@code FIXED_ARRAY} of {@link SourceValueType#FLOAT}) keeps its elements
+     * in a {@link EscfColumnKind#FLOAT} child, 4 bytes each, rather than widened to the 8-byte {@code DOUBLE}s that
+     * {@link #addArray} stores them as; any other array is added as {@link #addArray} adds it.
+     *
+     * <p>Only an encoder that knows every node reads {@link EscfColumnKind#FLOAT} children may call this.
+     */
+    public void addFloatArray(byte arrayType, byte[] packed) {
+        if (arrayType != SourceValueType.FIXED_ARRAY || packed.length == 0 || packed[0] != SourceValueType.FLOAT) {
+            addArray(arrayType, packed);
+            return;
+        }
+        int row = nextAppendRow();
+        fillGapTo(row);
+        ArrayBuilder ab = prepareColumnarArrayRow(EscfColumnKind.FLOAT);
+        if (ab != null) {
+            ab.startRow();
+            // packed is the shared type byte followed by the elements' raw LE float bits: the FLOAT child's own layout
+            ab.appendFloatBytes(packed, 1, packed.length - 1);
+        } else {
+            ((UnionBuilder) current).addInlineArray(arrayType, packed);
+        }
+        lastWrittenRow = row;
     }
 
     private void addColumnarFixedArray(byte elemKind, long[] values, int size) {
@@ -551,6 +680,23 @@ public final class EscfColumnBuilder implements Releasable {
         }
     }
 
+    /**
+     * Appends a raw 32-bit float element ({@link Float#floatToRawIntBits}) to the current array row, which keeps it in a
+     * {@link EscfColumnKind#FLOAT} child. Counterpart to {@link #appendFixedBits} for that child kind.
+     */
+    public void appendFloatBits(int bits) {
+        if (current instanceof ArrayBuilder ab) {
+            if (ab.childKind() == UNSET_ARRAY_KIND || ab.childKind() == EscfColumnKind.FLOAT) {
+                ab.appendFloatBits(bits);
+                return;
+            }
+            // a union keeps the element widened to a DOUBLE, as it did before FLOAT children existed
+            heterogeneousArrayElement(SourceValueType.DOUBLE, 0L, Float.intBitsToFloat(bits), null, 0, 0);
+        } else {
+            appendUnionArrayElement(SourceValueType.DOUBLE, 0L, Float.intBitsToFloat(bits), null, 0, 0);
+        }
+    }
+
     private void appendBytesElement(byte childKind, byte typeByte, byte[] bytes, int off, int len) {
         if (current instanceof ArrayBuilder ab) {
             if (ab.childKind() == UNSET_ARRAY_KIND || ab.childKind() == childKind) {
@@ -604,6 +750,7 @@ public final class EscfColumnBuilder implements Releasable {
     public EscfColumnData finish(int docCount) {
         assert arrayOpen == false : "finish while an array is open";
         assert finished == false : "finish called twice";
+        assert stringWriteFailed == false : STRING_WRITE_FAILED;
         if (current == null) {
             FixedNumericBuilder allAbsent = new FixedNumericBuilder(EscfColumnKind.LONG, recycler);
             backfillLeadingAbsents(allAbsent);
@@ -640,6 +787,11 @@ public final class EscfColumnBuilder implements Releasable {
      * recorded so far — the row index the next {@code addX}/{@code addAbsent} call would land on.
      */
     public int nextAppendRow() {
+        assert stringWriteFailed == false : STRING_WRITE_FAILED;
+        return nextAppendRowUnchecked();
+    }
+
+    private int nextAppendRowUnchecked() {
         return current == null ? leadingAbsents : current.rowsConsumed();
     }
 
@@ -844,7 +996,7 @@ public final class EscfColumnBuilder implements Releasable {
         ab.seal();
         UnionBuilder union = new UnionBuilder(recycler);
         BytesReference childBytes = ab.childData.bytes();
-        boolean fixed = ab.childKind == EscfColumnKind.LONG || ab.childKind == EscfColumnKind.DOUBLE;
+        int width = fixedWidth(ab.childKind);
         // Unresolved kind (only empty arrays/absents) never reaches the typed slot branch below.
         byte elemType = ab.childKind == UNSET_ARRAY_KIND ? 0 : childInlineType(ab.childKind);
         for (int r = 0; r < upToRow; r++) {
@@ -857,8 +1009,10 @@ public final class EscfColumnBuilder implements Releasable {
             } else {
                 union.beginInlineSlot(SourceValueType.FIXED_ARRAY);
                 union.slotByte(elemType);
-                if (fixed) {
-                    union.slotSlice(childBytes, from * 8, (to - from) * 8);
+                if (ab.childKind == EscfColumnKind.FLOAT) {
+                    appendWidenedFloats(union, childBytes, from, to);
+                } else if (width > 0) {
+                    union.slotSlice(childBytes, from * width, (to - from) * width);
                 } else {
                     for (int e = from; e < to; e++) {
                         int bf = ab.childOffsets[e];
@@ -879,30 +1033,68 @@ public final class EscfColumnBuilder implements Releasable {
 
     /** Replays row {@code r} of {@code ab} into the currently-open union slot as typed elements. */
     private void replayRowAsUnionElements(UnionBuilder union, ArrayBuilder ab, int r) {
-        boolean fixed = ab.childKind == EscfColumnKind.LONG || ab.childKind == EscfColumnKind.DOUBLE;
+        int width = fixedWidth(ab.childKind);
         byte elemType = childInlineType(ab.childKind);
         BytesReference childBytes = ab.childData.bytes();
         int from = ab.rowOffsets[r];
         int to = ab.elemCount;
-        for (int e = from; e < to; e++) {
-            union.slotByte(elemType);
-            if (fixed) {
-                union.slotSlice(childBytes, e * 8, 8);
-            } else {
-                int bf = ab.childOffsets[e];
-                int bt = ab.childOffsets[e + 1];
-                union.slotIntLE(bt - bf);
-                union.slotSlice(childBytes, bf, bt - bf);
+        if (ab.childKind == EscfColumnKind.FLOAT) {
+            EscfFloatColumn.forEachRawBits(childBytes.slice(from * Float.BYTES, (to - from) * Float.BYTES), bits -> {
+                union.slotByte(elemType);
+                union.slotLongLE(widen(bits));
+            });
+        } else {
+            for (int e = from; e < to; e++) {
+                union.slotByte(elemType);
+                if (width > 0) {
+                    union.slotSlice(childBytes, e * width, width);
+                } else {
+                    int bf = ab.childOffsets[e];
+                    int bt = ab.childOffsets[e + 1];
+                    union.slotIntLE(bt - bf);
+                    union.slotSlice(childBytes, bf, bt - bf);
+                }
             }
         }
         ab.childData.close();
         ab.consumed = true;
     }
 
+    /**
+     * The bytes an element of a fixed-width array child of {@code childKind} takes, or {@code -1} for a variable-width (or
+     * unresolved) child. Each fixed-width child stores its elements in the inline array layout of its element type.
+     */
+    private static int fixedWidth(byte childKind) {
+        return switch (childKind) {
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> Long.BYTES;
+            case EscfColumnKind.FLOAT -> Float.BYTES;
+            default -> -1;
+        };
+    }
+
+    /**
+     * Appends the elements {@code [from, to)} of a FLOAT child to the open inline slot of {@code union}, widened to doubles. A FLOAT
+     * child rewritten to a union keeps its elements as the DOUBLEs it held before FLOAT children existed, so that the union, and the
+     * row sizes estimated from it, are the same whichever child kind the encoder used.
+     */
+    private static void appendWidenedFloats(UnionBuilder union, BytesReference childBytes, int from, int to) {
+        EscfFloatColumn.forEachRawBits(
+            childBytes.slice(from * Float.BYTES, (to - from) * Float.BYTES),
+            bits -> union.slotLongLE(widen(bits))
+        );
+    }
+
+    /** The raw bits of the double that the float with raw bits {@code bits} widens to. */
+    private static long widen(int bits) {
+        return Double.doubleToRawLongBits(Float.intBitsToFloat(bits));
+    }
+
     private static byte childInlineType(byte childKind) {
         return switch (childKind) {
             case EscfColumnKind.LONG -> SourceValueType.LONG;
             case EscfColumnKind.DOUBLE -> SourceValueType.DOUBLE;
+            // A union keeps the elements of a FLOAT child widened to DOUBLEs (see appendWidenedFloats)
+            case EscfColumnKind.FLOAT -> SourceValueType.DOUBLE;
             case EscfColumnKind.STRING -> SourceValueType.STRING;
             case EscfColumnKind.BINARY -> SourceValueType.BINARY;
             default -> throw new AssertionError("not a columnar array child kind: " + EscfColumnKind.name(childKind));
@@ -986,6 +1178,15 @@ public final class EscfColumnBuilder implements Releasable {
          * re-encoding its value. The last row must be present.
          */
         void repeatLastRow(int additionalCopies);
+
+        /**
+         * Drops the rows from {@code rows} on, and any bytes written past the end of the last row kept, such as those of a
+         * value whose write threw.
+         */
+        void truncate(int rows);
+
+        /** The last present row, or {@code -1} if none; only meaningful under SPLIT, where validity marks every absent row. */
+        int lastPresentRow();
 
         /** Near-free promotion to a union (adopts the value buffer where the layout allows). */
         UnionBuilder promote(Recycler<BytesRef> recycler);
@@ -1093,6 +1294,21 @@ public final class EscfColumnBuilder implements Releasable {
                 validity.set(count, count + n);
             }
             count += n;
+        }
+
+        @Override
+        public final int lastPresentRow() {
+            if (count == 0) {
+                return -1;
+            }
+            return validity == null ? count - 1 : validity.prevSetBit(count - 1);
+        }
+
+        /** Clears the validity bits of the rows from {@code rows} on, which later writes expect to be clear. */
+        final void clearValidity(int rows) {
+            if (validity != null) {
+                validity.clear(rows, count);
+            }
         }
 
         final boolean isAbsentAt(int d) {
@@ -1230,6 +1446,24 @@ public final class EscfColumnBuilder implements Releasable {
         }
 
         @Override
+        public void truncate(int rows) {
+            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
+            if (rows < count) {
+                clearValidity(rows);
+                count = rows;
+            }
+            data.seek((long) rows * Long.BYTES);
+            if (lexicalForms != null) {
+                lexicalForms.truncate(rows);
+                if (lexicalForms.dataLen == 0) {
+                    // A stored spelling is never empty, so the sidecar holds none: it was created by a dropped row.
+                    lexicalForms.discard();
+                    lexicalForms = null;
+                }
+            }
+        }
+
+        @Override
         public UnionBuilder promote(Recycler<BytesRef> recycler) {
             if (lexicalForms != null) {
                 // TODO: Union rows cannot carry a stored spelling yet, so a promoted column loses them and its string
@@ -1352,6 +1586,18 @@ public final class EscfColumnBuilder implements Releasable {
         }
 
         @Override
+        public void truncate(int rows) {
+            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
+            if (rows < count) {
+                if (values != null && rows < values.length()) {
+                    values.clear(rows, Math.min(count, values.length()));
+                }
+                clearValidity(rows);
+                count = rows;
+            }
+        }
+
+        @Override
         public UnionBuilder promote(Recycler<BytesRef> recycler) {
             byte[] typeVec = new byte[count];
             for (int i = 0; i < count; i++) {
@@ -1440,6 +1686,17 @@ public final class EscfColumnBuilder implements Releasable {
             data.repeatLastBytes(blockBytes, additionalCopies);
             dataLen += blockBytes * additionalCopies;
             bulkAdvancePresent(additionalCopies);
+        }
+
+        @Override
+        public void truncate(int rows) {
+            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
+            if (rows < count) {
+                dataLen = offsets[rows];
+                clearValidity(rows);
+                count = rows;
+            }
+            data.seek(dataLen);
         }
 
         /** Records a present, zero-length row. Used for the spellings sidecar of a value that has none. */
@@ -1604,10 +1861,11 @@ public final class EscfColumnBuilder implements Releasable {
             repeatIntBlock(rowOffsets, count - 1, additionalCopies, blockElems);
             if (blockElems > 0) {
                 final int blockBytes;
-                if (childKind == EscfColumnKind.LONG || childKind == EscfColumnKind.DOUBLE) {
-                    // A fixed child keeps element e at byte e * 8 and never consults childOffsets, so only the
+                final int width = fixedWidth(childKind);
+                if (width > 0) {
+                    // A fixed child keeps element e at byte e * width and never consults childOffsets, so only the
                     // payload has to be replicated.
-                    blockBytes = blockElems * Long.BYTES;
+                    blockBytes = blockElems * width;
                 } else {
                     blockBytes = childDataLen - childOffsets[firstElem];
                     childOffsets = ensureIntCapacity(childOffsets, elemCount + blockElems * additionalCopies);
@@ -1618,6 +1876,22 @@ public final class EscfColumnBuilder implements Releasable {
                 elemCount += blockElems * additionalCopies;
             }
             bulkAdvancePresent(additionalCopies);
+        }
+
+        @Override
+        public void truncate(int rows) {
+            assert sealed == false : "truncate would invalidate the sealed row and child fences";
+            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
+            if (rows < count) {
+                final int firstElem = rowOffsets[rows];
+                if (elemCount > firstElem) {
+                    childDataLen = childOffsets[firstElem];
+                    elemCount = firstElem;
+                }
+                clearValidity(rows);
+                count = rows;
+            }
+            childData.seek(childDataLen);
         }
 
         /** Begins a new present row; the caller then appends zero or more elements. */
@@ -1665,6 +1939,28 @@ public final class EscfColumnBuilder implements Releasable {
             writeLongLE(childData, bits);
             childDataLen += Long.BYTES;
             elemCount++;
+        }
+
+        /** Appends a 4-byte element from its raw float bits. */
+        void appendFloatBits(int bits) {
+            resolveKind(EscfColumnKind.FLOAT);
+            // no element offset: a fixed-width child never reads them (see repeatLastRow and finish)
+            writeIntLE(childData, bits);
+            childDataLen += Float.BYTES;
+            elemCount++;
+        }
+
+        /**
+         * Appends the 4-byte elements whose raw little-endian float bits are {@code bytes[offset, offset + length)}, in one
+         * copy. {@code length} must be a multiple of 4.
+         */
+        void appendFloatBytes(byte[] bytes, int offset, int length) {
+            assert length % Float.BYTES == 0 : "float element bytes " + length + " are not a multiple of 4";
+            resolveKind(EscfColumnKind.FLOAT);
+            // no element offsets: a fixed-width child never reads them (see repeatLastRow and finish)
+            writeBytes(childData, bytes, offset, length);
+            childDataLen += length;
+            elemCount += length / Float.BYTES;
         }
 
         private void resolveKind(byte k) {
@@ -1718,6 +2014,8 @@ public final class EscfColumnBuilder implements Releasable {
             final EscfColumnData child;
             if (childKind == EscfColumnKind.LONG || childKind == EscfColumnKind.DOUBLE) {
                 child = EscfColumnData.ofFixed64(childKind, elemCount, null, childData.moveToBytesReference());
+            } else if (childKind == EscfColumnKind.FLOAT) {
+                child = EscfColumnData.ofFloat(elemCount, null, childData.moveToBytesReference());
             } else {
                 child = EscfColumnData.ofVarWidth(
                     childKind,
@@ -1811,9 +2109,14 @@ public final class EscfColumnBuilder implements Releasable {
         }
 
         void addInlineArray(byte arrayType, byte[] packed) {
+            addInlineArray(arrayType, packed, packed.length);
+        }
+
+        /** Adds the inline array {@code packed[0, length)}. */
+        void addInlineArray(byte arrayType, byte[] packed, int length) {
             prep(arrayType);
-            writeBytes(data, packed, 0, packed.length);
-            dataLen += packed.length;
+            writeBytes(data, packed, 0, length);
+            dataLen += length;
             advancePresent();
         }
 
@@ -1888,6 +2191,17 @@ public final class EscfColumnBuilder implements Releasable {
             data.repeatLastBytes(blockBytes, additionalCopies);
             dataLen += blockBytes * additionalCopies;
             bulkAdvancePresent(additionalCopies);
+        }
+
+        @Override
+        public void truncate(int rows) {
+            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
+            if (rows < count) {
+                dataLen = offsets[rows];
+                clearValidity(rows);
+                count = rows;
+            }
+            data.seek(dataLen);
         }
 
         private void prep(byte type) {

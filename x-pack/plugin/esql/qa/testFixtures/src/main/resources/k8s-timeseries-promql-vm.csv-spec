@@ -1458,7 +1458,8 @@ result:double | cluster:keyword | pod:keyword
 ;
 
 // A one-to-one on(...) names every label of its result, so it carries no label container: a without over it regroups the
-// labels that remain as columns.
+// labels that remain as columns. The rows are Prometheus' own: the sum is over the pods and keeps region, so prod, whose
+// series hold region as two values here and are two series each in Prometheus, has this value there once per region.
 without_over_one_to_one_on_match
 required_capability: promql_command_v0
 required_capability: promql_vector_matching_v0
@@ -1476,7 +1477,8 @@ result:double | cluster:keyword | region:keyword
 2.887942      | staging         | us
 ;
 
-// The same where the left operand names the labels: the result takes its label columns from the label containers.
+// The same where the left operand names the labels: the result takes its label columns from the label containers. The
+// rows are Prometheus' own: it only takes a max, which the two values of region in prod do not change.
 without_over_one_to_one_on_match_of_aggregates
 required_capability: promql_command_v0
 required_capability: promql_vector_matching_v0
@@ -1494,7 +1496,8 @@ result:double | cluster:keyword
 1.154639      | staging
 ;
 
-// A topk without over it ranks within its label columns but the listed ones, and a without regroups the kept series.
+// A topk without over it ranks within its label columns but the listed ones, and a without regroups the kept series. The
+// rows are Prometheus' own: the series of prod that differ by region alone tie, and the max of the kept one is the same.
 without_over_topk_without_over_one_to_one_on_match
 required_capability: promql_command_v0
 required_capability: promql_topk
@@ -1515,7 +1518,8 @@ result:double | cluster:keyword
 ;
 
 // A one-to-one on(...) over raw operands pairs with an aggregate naming its labels on those label columns: neither side
-// keys the match by a label container.
+// keys the match by a label container. The rows are Prometheus' own: the aggregate is a max, which the two values of
+// region in prod do not change, and the result keeps region, so a row of prod is there once per region.
 one_to_one_on_match_group_left_aggregate
 required_capability: promql_command_v0
 required_capability: promql_vector_matching_v0
@@ -1540,6 +1544,7 @@ result:double | cluster:keyword | pod:keyword | region:keyword
 ;
 
 // The same under default matching, the inner match pairing an aggregate naming its labels with one keeping a label container.
+// The rows are Prometheus' own: every aggregate is a max, which the two values of region in prod do not change.
 one_to_one_on_match_plus_aggregate
 required_capability: promql_command_v0
 required_capability: promql_vector_matching_v0

@@ -891,6 +891,7 @@ emp_no:integer | language_name:keyword | tag:keyword
 ;
 
 mmrAfterLeftOuterJoinSubqueryWithLimitBefore
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
 required_capability: join_on_subquery
 required_capability: mmr_v2
 required_capability: subquery_main_query_checks_scope_fix

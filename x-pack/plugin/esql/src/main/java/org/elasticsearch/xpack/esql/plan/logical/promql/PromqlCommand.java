@@ -459,7 +459,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         // Validate entire plan
         // UNION set operators that form a contiguous chain from the root (e.g. `(a or b) or c`) are all
         // considered "top-level": they are flattened into a single UnionAll during translation.
-        Set<VectorBinarySet> topLevelUnions = flattensUnion(containerFunctions) ? collectTopLevelUnionChain(p) : Set.of();
+        Set<VectorBinarySet> topLevelUnions = flattensUnion(containerFunctions)
+            ? collectTopLevelUnionChain(p, containerFunctions)
+            : Set.of();
         if (topLevelUnions.isEmpty() == false) {
             // A connected chain of U union nodes has U+1 leaf operands (branches), which the translator combines
             // into a single UnionAll. Reject chains exceeding the UnionAll branch limit with a clear message here
@@ -1021,20 +1023,24 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * Collects the {@link VectorBinarySet} UNION nodes that form a contiguous chain starting at the plan root.
      * PromQL {@code or} is left-associative, so {@code a or b or c} parses to {@code (a or b) or c}; explicit
      * parentheses can also produce right-nested chains. All such union nodes are flattened into a single
-     * {@code UnionAll} during translation, so the verifier treats them all as top-level.
+     * {@code UnionAll} during translation, so the verifier treats them all as top-level. With the label container functions
+     * an {@code or} with matching modifiers is a branch of its own and ends the chain. Without them it is rejected where it
+     * stands and the chain goes on through it, as it did before they existed: the nodes below it are no problem of their own.
      */
-    private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p) {
+    private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p, boolean containerFunctions) {
         // By identity: an or equal to one of the chain, below a function, is no part of it and is not flattened.
         Set<VectorBinarySet> chain = Collections.newSetFromMap(new IdentityHashMap<>());
-        collectTopLevelUnionChain(p, chain);
+        collectTopLevelUnionChain(p, containerFunctions, chain);
         return chain;
     }
 
-    private static void collectTopLevelUnionChain(LogicalPlan p, Set<VectorBinarySet> chain) {
-        if (p instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION && setOp.match() == VectorMatch.NONE) {
+    private static void collectTopLevelUnionChain(LogicalPlan p, boolean containerFunctions, Set<VectorBinarySet> chain) {
+        if (p instanceof VectorBinarySet setOp
+            && setOp.op() == VectorBinarySet.SetOp.UNION
+            && (containerFunctions == false || setOp.match() == VectorMatch.NONE)) {
             chain.add(setOp);
-            collectTopLevelUnionChain(setOp.left(), chain);
-            collectTopLevelUnionChain(setOp.right(), chain);
+            collectTopLevelUnionChain(setOp.left(), containerFunctions, chain);
+            collectTopLevelUnionChain(setOp.right(), containerFunctions, chain);
         }
     }
 

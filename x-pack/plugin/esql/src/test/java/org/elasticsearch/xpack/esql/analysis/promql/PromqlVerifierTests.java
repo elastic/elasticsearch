@@ -234,6 +234,25 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * Without the label container functions an {@code or} with matching modifiers is rejected where it stands, and the
+     * {@code or} chain below it still counts as top-level, as it did before the functions existed: one problem, not one more
+     * for each {@code or} of the chain.
+     */
+    public void testMatchedUnionOverUnionChainIsOneProblem() {
+        TestAnalyzer oldNodes = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
+        for (String modifier : List.of("on (pod)", "ignoring (pod)")) {
+            oldNodes.error(
+                "PROMQL index=test step=5m network.bytes_in or "
+                    + modifier
+                    + " (network.bytes_out or network.connections or network.bytes_in)",
+                allOf(containsString("Found 1 problem"), containsString("set operator [or] with on/ignoring is not supported at this time"))
+            );
+        }
+    }
+
     public void testUnionBranchLimit() {
         // A union chain becomes one UnionAll, capped by the cluster max_branch_count_per_merge when no pragma is set.
         int maxOperands = EsqlFlags.ESQL_MAX_BRANCH_COUNT_PER_MERGE.getDefault(Settings.EMPTY);

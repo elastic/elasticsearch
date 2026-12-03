@@ -1737,6 +1737,36 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         assertPromqlValue(index, "count(label_replace(max_over_time(tx[5m]), \"tier\", \"$1\", \"cluster\", \"(.*)\"))", 2.0);
     }
 
+    /**
+     * A histogram function directly over a relabel keeps the label the relabel wrote, and two bucket series the relabel leaves
+     * with one label set still fail the query, as in Prometheus.
+     */
+    public void testPromqlHistogramOverRelabel() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-histogram-relabel";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "le", "1", "tx", 1.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "le", "+Inf", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "le", "1", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "le", "+Inf", "tx", 2.0);
+        refresh(index);
+
+        // The median of host a is the bound of its first bucket, the one of host b half way into it.
+        assertPromqlColumns(
+            index,
+            "histogram_quantile(0.5, label_replace(tx, \"tier\", \"t-$1\", \"host\", \"(.*)\"))",
+            "tier",
+            List.of(List.of(0.5, "t-b"), List.of(1.0, "t-a"))
+        );
+        for (String merging : List.of(
+            "histogram_quantile(0.5, label_replace(tx, \"host\", \"x\", \"\", \"\"))",
+            "histogram_fraction(0, 1, label_join(tx, \"host\", \"\", \"region\"))"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, merging)));
+            assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+    }
+
     /** A relabel over an aggregated result keeps its series, whether or not the regex matches, and composes under operators. */
     public void testPromqlLabelReplaceOverAggregatesKeepsSeries() {
         assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());

@@ -269,3 +269,20 @@ result:double | step:datetime            | _timeseries:keyword
 0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
 0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
 ;
+
+// histogram_fraction directly above a relabel: the label the relabel writes stays a label of the result. The fractions are
+// the ones of histogram_fraction_rate_by_job.
+histogram_fraction_over_label_join_of_a_without_aggregate
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, label_join(sum without (instance) (rate(request_duration_seconds_bucket[5m])), "team", "-", "job")), 0.001))
+| KEEP result, step, team
+| SORT team;
+
+result:double | step:datetime            | team:keyword
+0.333         | 2024-05-10T00:10:00.000Z | api
+0.1           | 2024-05-10T00:10:00.000Z | repair
+0.417         | 2024-05-10T00:10:00.000Z | worker
+;

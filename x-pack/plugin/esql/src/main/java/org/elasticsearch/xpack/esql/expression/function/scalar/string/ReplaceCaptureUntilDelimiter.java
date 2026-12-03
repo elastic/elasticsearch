@@ -634,7 +634,7 @@ final class ReplaceCaptureUntilDelimiter {
     static boolean provablyHasNoLineTerminators(BytesRefBlock block) {
         BytesRefVector vector = block.asVector();
         if (vector instanceof BytesRefArrayVector arrayVector) {
-            return arrayVector.anyByteRun(ReplaceCaptureUntilDelimiter::runMayHaveLineTerminator) == false;
+            return arrayVector.anyBackingRun(ReplaceCaptureUntilDelimiter::runMayHaveLineTerminator) == false;
         }
         return false;
     }

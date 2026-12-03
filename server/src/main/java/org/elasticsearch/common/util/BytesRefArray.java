@@ -354,26 +354,32 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
     }
 
     /**
-     * Tests a contiguous run of value bytes. See {@link #anyByteRun}.
+     * A question about one contiguous slice of this array's backing storage, {@code bytes[offset, offset + length)}.
+     * The slice is the data under test, not a pattern to search for. What is being looked for is fixed by the
+     * implementation (for example "does the slice contain a line-terminator lead byte?"). The slice is shared
+     * storage, so the implementation must not modify it or keep a reference to it. See {@link #anyBackingRun}.
      */
     @FunctionalInterface
-    public interface ByteRunPredicate {
+    public interface BackingRunPredicate {
+        /**
+         * @return {@code true} if the slice has the property being looked for
+         */
         boolean test(byte[] bytes, int offset, int length);
     }
 
     /**
-     * Returns {@code true} as soon as {@code predicate} accepts one of the contiguous runs of bytes that
-     * back this array's values, otherwise {@code false}. Lets a caller answer a question about <em>every</em>
-     * value at once (for example "does any value contain this byte?") with a few long, predictable scans
-     * rather than one short scan per value.
-     * <p>
-     * The runs are the underlying storage pages, so a value can be split across two runs and the runs do
-     * not respect value boundaries. The predicate must therefore only ask questions whose answer for a
+     * Returns {@code true} as soon as {@code predicate} returns {@code true} for one of the contiguous runs of
+     * bytes that back this array's values, otherwise {@code false}. Lets a caller answer a question about
+     * <em>every</em> value at once (for example "does any value contain a line-terminator lead byte?") with a
+     * few long, predictable scans rather than one short scan per value.
+     *
+     * <p> The runs are the underlying storage pages, so a value can be split across two runs and the runs
+     * do not respect value boundaries. The predicate must therefore only ask questions whose answer for a
      * whole run can't be changed by where the values begin and end, such as "is this byte present". Every
      * byte of every value is covered by exactly one run; no other bytes are.
      */
-    public boolean anyByteRun(ByteRunPredicate predicate) {
-        return bytes.anyRun(predicate);
+    public boolean anyBackingRun(BackingRunPredicate predicate) {
+        return bytes.anyBackingRun(predicate);
     }
 
     public boolean bytesEqual(long id, BytesRef other) {
@@ -824,7 +830,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             }
         }
 
-        boolean anyRun(ByteRunPredicate predicate) {
+        boolean anyBackingRun(BackingRunPredicate predicate) {
             long remaining = size();
             for (int p = 0; p < pageCount && remaining > 0; p++) {
                 int chunk = (int) Math.min(remaining, pages[p].length);

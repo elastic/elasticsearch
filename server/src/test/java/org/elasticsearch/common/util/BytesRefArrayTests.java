@@ -153,10 +153,10 @@ public class BytesRefArrayTests extends ESTestCase {
     }
 
     /**
-     * {@link BytesRefArray#anyByteRun} must see every value byte exactly once (and nothing else), however
+     * {@link BytesRefArray#anyBackingRun} must see every value byte exactly once (and nothing else), however
      * the values are laid out across the storage pages, and must stop at the first accepting run.
      */
-    public void testAnyByteRunCoversExactlyTheValueBytes() {
+    public void testAnyBackingRunCoversExactlyTheValueBytes() {
         List<BytesRef> values = new ArrayList<>();
         int target = between(0, PageCacheRecycler.PAGE_SIZE_IN_BYTES * 5);
         int used = 0;
@@ -172,14 +172,14 @@ public class BytesRefArrayTests extends ESTestCase {
                 expected.write(v.bytes, v.offset, v.length);
             }
             ByteArrayOutputStream seen = new ByteArrayOutputStream();
-            assertFalse(array.anyByteRun((bytes, offset, length) -> {
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> {
                 seen.write(bytes, offset, length);
                 return false;
             }));
             assertArrayEquals(expected.toByteArray(), seen.toByteArray());
 
             int[] calls = new int[1];
-            assertEquals(used > 0, array.anyByteRun((bytes, offset, length) -> {
+            assertEquals(used > 0, array.anyBackingRun((bytes, offset, length) -> {
                 calls[0]++;
                 return true;
             }));
@@ -187,7 +187,7 @@ public class BytesRefArrayTests extends ESTestCase {
         }
     }
 
-    public void testAnyByteRunFindsASingleMarkerByteAnywhere() {
+    public void testAnyBackingRunFindsASingleMarkerByteAnywhere() {
         int total = PageCacheRecycler.PAGE_SIZE_IN_BYTES * between(1, 4) + between(0, 1000);
         byte marker = (byte) 0xE2;
         int markerAt = between(0, total - 1);
@@ -203,7 +203,7 @@ public class BytesRefArrayTests extends ESTestCase {
                 array.append(new BytesRef(b));
                 written += len;
             }
-            assertTrue(array.anyByteRun((bytes, offset, length) -> {
+            assertTrue(array.anyBackingRun((bytes, offset, length) -> {
                 for (int i = offset; i < offset + length; i++) {
                     if (bytes[i] == marker) {
                         return true;

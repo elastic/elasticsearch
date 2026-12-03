@@ -69,11 +69,7 @@ On {{ech}}:
 
 ::::{applies-item} serverless: ga
 
-On {{serverless-full}}:
-
-| Index version | Model | Runs on |
-| --- | --- | --- |
-| There are no versions on {{serverless-short}} project types. Indices created earlier can still contain embeddings from other models. For details, refer to [potential issues when mixing embedding models across indices](#default-endpoint-considerations). | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
+On {{serverless-full}}, the default is `.jina-embeddings-v5-text-small`, which runs on [EIS](docs-content://explore-analyze/elastic-inference/eis.md). {{serverless-short}} projects aren't versioned, but indices created earlier can still contain embeddings from other models. For details, refer to [potential issues when mixing embedding models across indices](#default-endpoint-considerations).
 
 ::::
 

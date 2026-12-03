@@ -1766,7 +1766,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         // IndicesService can close the shard without clearing the ticket, treat like ABORT
         final Shard shard = indicesService.getShardOrNull(shardRouting.shardId());
         if (shard != null && shard.state() == IndexShardState.CLOSED) {
-            pendingAllocationStates.remove(key, inFlightTicket);
+            pendingAllocationStates.replace(
+                key,
+                inFlightTicket,
+                new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+            );
             logger.debug("{} ignoring recovery failure, shard already closed concurrently", key);
             return;
         }

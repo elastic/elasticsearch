@@ -450,7 +450,7 @@ public class DatafeedUpdateTests extends AbstractXContentSerializingTestCase<Dat
         DatafeedConfig updated = update.apply(datafeed, Collections.emptyMap(), clusterState);
 
         assertThat(updated.getQueryDelay(), equalTo(TimeValue.timeValueMinutes(3)));
-        assertThat(updated.getEsqlQuery(), equalTo(datafeed.getEsqlQuery()));
+        assertThat(new DatafeedConfig.Builder(updated).setQueryDelay(datafeed.getQueryDelay()).build(), equalTo(datafeed));
     }
 
     public void testApplyStoredShapeValuesWithOperationalSettingShouldChangeOnlyOperationalSetting() {

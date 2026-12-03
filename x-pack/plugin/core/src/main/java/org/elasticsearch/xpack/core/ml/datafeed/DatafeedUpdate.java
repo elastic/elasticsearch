@@ -486,7 +486,8 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         if (indicesOptions != null) {
             builder.setIndicesOptions(indicesOptions);
         }
-        if (runtimeMappings != null) {
+        // An ES|QL datafeed only gets here with unchanged runtime mappings, so keep the stored value instead of an empty map.
+        if (runtimeMappings != null && datafeedConfig.getEsqlQuery() == null) {
             builder.setRuntimeMappings(runtimeMappings);
         }
         if (projectRouting != null) {

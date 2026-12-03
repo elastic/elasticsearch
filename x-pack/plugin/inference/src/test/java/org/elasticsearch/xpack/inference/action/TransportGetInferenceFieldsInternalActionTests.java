@@ -23,10 +23,10 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
-import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.inference.MinimalServiceSettings;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.tasks.Task;
@@ -78,7 +78,7 @@ public class TransportGetInferenceFieldsInternalActionTests extends ESTestCase {
         );
 
         CheckedBiConsumer<SimilarityMeasure, Double, Exception> assertCombined = (similarity, expectedValue) -> {
-            EndpointClusterState endpoint = new EndpointClusterState(
+            MinimalServiceSettings endpoint = new MinimalServiceSettings(
                 null,
                 TaskType.EMBEDDING,
                 2,
@@ -110,7 +110,7 @@ public class TransportGetInferenceFieldsInternalActionTests extends ESTestCase {
             List.of(new EmbeddingByteResults.Embedding(new byte[] { 1, 2 }), new EmbeddingByteResults.Embedding(new byte[] { 3, 4 }))
         );
 
-        EndpointClusterState endpoint = new EndpointClusterState(
+        MinimalServiceSettings endpoint = new MinimalServiceSettings(
             null,
             TaskType.EMBEDDING,
             2,
@@ -145,7 +145,7 @@ public class TransportGetInferenceFieldsInternalActionTests extends ESTestCase {
      */
     private PlainActionFuture<GetInferenceFieldsInternalAction.Response> execute(
         String inferenceId,
-        EndpointClusterState endpoint,
+        MinimalServiceSettings endpoint,
         InferenceServiceResults results
     ) {
         final String index = randomAlphaOfLength(8);
@@ -168,7 +168,7 @@ public class TransportGetInferenceFieldsInternalActionTests extends ESTestCase {
         when(clusterService.state()).thenReturn(clusterState);
 
         // The input does not affect the canned results
-        Map<String, EndpointClusterState> endpoints = Map.of(inferenceId, endpoint);
+        Map<String, MinimalServiceSettings> endpoints = Map.of(inferenceId, endpoint);
         MockInferenceGenerator generator = new MockInferenceGenerator(endpoints) {
             @Override
             public InferenceServiceResults generateServiceResults(String requestedInferenceId, String input) {

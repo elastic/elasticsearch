@@ -9,9 +9,9 @@ package org.elasticsearch.xpack.inference.vectors;
 
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
-import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.inference.MinimalServiceSettings;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.WeightedToken;
@@ -117,9 +117,9 @@ public class EmbeddingQueryVectorBuilderFailureTests extends ESTestCase {
      * results.
      */
     private PlainActionFuture<float[]> buildVectorWithResults(String inferenceId, InferenceServiceResults results) {
-        Map<String, EndpointClusterState> endpoints = Map.of(
+        Map<String, MinimalServiceSettings> endpoints = Map.of(
             inferenceId,
-            new EndpointClusterState(
+            new MinimalServiceSettings(
                 null,
                 TaskType.EMBEDDING,
                 2,

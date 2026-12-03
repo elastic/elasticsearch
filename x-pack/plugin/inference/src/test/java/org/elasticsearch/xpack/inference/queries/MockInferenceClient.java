@@ -47,7 +47,7 @@ public class MockInferenceClient extends NoOpClient {
 
     public MockInferenceClient(
         ThreadPool threadPool,
-        Map<String, EndpointClusterState> inferenceEndpoints,
+        Map<String, MinimalServiceSettings> inferenceEndpoints,
         Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs,
         MockInferenceGenerator inferenceGenerator
     ) {

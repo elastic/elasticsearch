@@ -25,11 +25,11 @@ import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.TermsQueryBuilder;
 import org.elasticsearch.inference.DataFormat;
 import org.elasticsearch.inference.DataType;
-import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.inference.MinimalServiceSettings;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.plugins.Plugin;
@@ -538,7 +538,7 @@ public class InterceptedInferenceKnnVectorQueryBuilderTests extends AbstractInte
         );
 
         CheckedBiConsumer<SimilarityMeasure, Double, Exception> assertCombined = (similarity, expectedValue) -> {
-            EndpointClusterState endpoint = new EndpointClusterState(
+            MinimalServiceSettings endpoint = new MinimalServiceSettings(
                 null,
                 TaskType.EMBEDDING,
                 2,
@@ -574,7 +574,7 @@ public class InterceptedInferenceKnnVectorQueryBuilderTests extends AbstractInte
             List.of(new EmbeddingByteResults.Embedding(new byte[] { 1, 2 }), new EmbeddingByteResults.Embedding(new byte[] { 3, 4 }))
         );
 
-        EndpointClusterState endpoint = new EndpointClusterState(
+        MinimalServiceSettings endpoint = new MinimalServiceSettings(
             null,
             TaskType.EMBEDDING,
             2,
@@ -625,8 +625,12 @@ public class InterceptedInferenceKnnVectorQueryBuilderTests extends AbstractInte
      * Performs a coordinator node rewrite of a knn query over an inference field backed by an embedding endpoint with the given
      * settings, where the endpoint responds to every request with the given results.
      */
-    private QueryBuilder coordinatorRewriteWithResults(String inferenceId, EndpointClusterState endpoint, InferenceServiceResults results) {
-        Map<String, EndpointClusterState> endpoints = Map.of(inferenceId, endpoint);
+    private QueryBuilder coordinatorRewriteWithResults(
+        String inferenceId,
+        MinimalServiceSettings endpoint,
+        InferenceServiceResults results
+    ) {
+        Map<String, MinimalServiceSettings> endpoints = Map.of(inferenceId, endpoint);
         MockInferenceGenerator generator = new MockInferenceGenerator(endpoints) {
             @Override
             public InferenceServiceResults generateServiceResults(String requestedInferenceId, String input) {

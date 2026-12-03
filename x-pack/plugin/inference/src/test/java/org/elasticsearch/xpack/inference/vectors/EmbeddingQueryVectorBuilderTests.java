@@ -14,10 +14,10 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
-import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.InferenceStringGroupTests;
+import org.elasticsearch.inference.MinimalServiceSettings;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.plugins.SearchPlugin;
@@ -109,9 +109,9 @@ public class EmbeddingQueryVectorBuilderTests extends AbstractQueryVectorBuilder
         try (var threadPool = createThreadPool()) {
             BiConsumer<SimilarityMeasure, float[]> assertBuiltVector = (similarity, expected) -> {
                 String randomInferenceId = randomAlphaOfLength(8);
-                Map<String, EndpointClusterState> endpoints = Map.of(
+                Map<String, MinimalServiceSettings> endpoints = Map.of(
                     randomInferenceId,
-                    new EndpointClusterState(null, TaskType.EMBEDDING, 2, similarity, DenseVectorFieldMapper.ElementType.FLOAT)
+                    new MinimalServiceSettings(null, TaskType.EMBEDDING, 2, similarity, DenseVectorFieldMapper.ElementType.FLOAT)
                 );
 
                 // The input does not affect dense results, so return the same embeddings for every input

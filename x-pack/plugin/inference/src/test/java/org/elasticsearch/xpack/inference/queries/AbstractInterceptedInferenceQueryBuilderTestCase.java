@@ -461,7 +461,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
         final String remoteClusterAlias = randomAlphaOfLength(8);
 
         // The generator below fails every request, so the settings of the endpoint don't matter
-        Map<String, EndpointClusterState> remoteEndpoints = Map.of(inferenceId, EMBEDDING_INFERENCE_ID_SETTINGS);
+        Map<String, MinimalServiceSettings> remoteEndpoints = Map.of(inferenceId, EMBEDDING_INFERENCE_ID_SETTINGS);
         var remoteConfig = new MockInferenceRemoteClusterClient.RemoteClusterConfig(
             remoteEndpoints,
             List.of(new MockInferenceRemoteClusterClient.RemoteIndexConfig(randomAlphaOfLength(8), Map.of(field, inferenceId))),

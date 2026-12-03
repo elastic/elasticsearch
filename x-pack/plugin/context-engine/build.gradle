@@ -21,14 +21,18 @@ base {
 
 dependencies {
   compileOnly project(path: xpackModule('core'))
+  testImplementation(testArtifact(project(xpackModule('core'))))
   clusterModules project(':modules:data-streams')
   // Required to support semantic_text fields in defined templates
   clusterModules project(xpackModule('inference'))
+  // Recall ranks session memories with the RRF retriever
+  clusterModules project(xpackModule('rank-rrf'))
+  clusterPlugins project(':x-pack:plugin:inference:qa:test-service-plugin')
 }
 
 restResources {
   restApi {
-    include '_common', 'cluster', 'indices', 'index'
+    include '_common', 'bulk', 'cluster', 'context_engine', 'indices', 'index', 'inference', 'search'
   }
 }
 

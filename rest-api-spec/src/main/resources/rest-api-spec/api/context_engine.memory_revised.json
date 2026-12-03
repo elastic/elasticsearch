@@ -1,0 +1,51 @@
+{
+  "context_engine.memory_revised": {
+    "documentation": {
+      "url": null,
+      "description": "Reads the Context Engine session memories of an AI index that were remembered or revised since a time. Designed for indirect use by Kibana, direct use is not supported."
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/memory/_revised",
+          "methods": [
+            "GET"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "space": {
+        "type": "string",
+        "description": "The Kibana space to read in",
+        "required": true
+      },
+      "ai_index_id": {
+        "type": "string",
+        "description": "Only documents that list this AI index",
+        "required": true
+      },
+      "since": {
+        "type": "string",
+        "description": "An ISO 8601 date: reads what was written after it",
+        "required": true
+      },
+      "after": {
+        "type": "string",
+        "description": "The id of the last memory read at `since`: continues after it"
+      },
+      "size": {
+        "type": "int",
+        "description": "The most revisions one read looks at",
+        "default": 500
+      }
+    }
+  }
+}

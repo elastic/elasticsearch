@@ -1,0 +1,52 @@
+{
+  "context_engine.memory_turn": {
+    "documentation": {
+      "url": null,
+      "description": "Returns the Context Engine session events of one turn. Designed for indirect use by Kibana, direct use is not supported."
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/memory/_turn",
+          "methods": [
+            "GET"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "space": {
+        "type": "string",
+        "description": "The Kibana space to read in",
+        "required": true
+      },
+      "ai_index_id": {
+        "type": "string",
+        "description": "Only documents that list this AI index",
+        "required": true
+      },
+      "session_id": {
+        "type": "string",
+        "description": "The session the turn belongs to",
+        "required": true
+      },
+      "turn_id": {
+        "type": "string",
+        "description": "The turn to return",
+        "required": true
+      },
+      "size": {
+        "type": "int",
+        "description": "The most events one call reads",
+        "default": 1000
+      }
+    }
+  }
+}

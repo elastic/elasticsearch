@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.core.application.LogsDBFeatureSetUsage;
 import org.elasticsearch.xpack.core.application.ProfilingUsage;
 import org.elasticsearch.xpack.core.archive.ArchiveFeatureSetUsage;
 import org.elasticsearch.xpack.core.ccr.AutoFollowMetadata;
+import org.elasticsearch.xpack.core.contextengine.ContextEngineFeatureSetUsage;
 import org.elasticsearch.xpack.core.datastreams.DataStreamFeatureSetUsage;
 import org.elasticsearch.xpack.core.datastreams.DataStreamLifecycleFeatureSetUsage;
 import org.elasticsearch.xpack.core.datatiers.DataTiersFeatureSetUsage;
@@ -344,6 +345,7 @@ public class XPackClientPlugin extends Plugin implements ActionPlugin, SearchPlu
                     SecurityMigrationTaskParams::new
                 ),
                 new NamedWriteableRegistry.Entry(XPackFeatureUsage.class, XPackField.LOGSDB, LogsDBFeatureSetUsage::new),
+                new NamedWriteableRegistry.Entry(XPackFeatureUsage.class, XPackField.CONTEXT_ENGINE, ContextEngineFeatureSetUsage::new),
                 new NamedWriteableRegistry.Entry(XPackFeatureUsage.class, XPackField.LOGSDB_COLUMNAR, LogsDBColumnarFeatureSetUsage::new),
                 new NamedWriteableRegistry.Entry(
                     XPackFeatureUsage.class,

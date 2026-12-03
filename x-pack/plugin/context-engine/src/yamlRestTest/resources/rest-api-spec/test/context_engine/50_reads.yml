@@ -1,0 +1,480 @@
+setup:
+  - do:
+      inference.put:
+        task_type: sparse_embedding
+        inference_id: context-engine-test-inference
+        body: >
+          {
+            "service": "test_service",
+            "service_settings": {
+              "model": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+            }
+          }
+
+---
+teardown:
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-inference
+        force: true
+        ignore: 404
+
+---
+"Exists tells whether a user saved a memory for an AI index, forgotten ones included":
+  - do:
+      context_engine.memory_exists:
+        space: "reads-exists"
+        user_id: "reads-user-1"
+        ai_index_id: "ops-memory"
+
+  - match: { exists: false }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-exists"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "A memory for the ops AI index."
+
+  - set: { id: memory_id }
+
+  - do:
+      context_engine.memory_exists:
+        space: "reads-exists"
+        user_id: "reads-user-1"
+        ai_index_id: "ops-memory"
+
+  - match: { exists: true }
+
+  - do:
+      context_engine.memory_exists:
+        space: "reads-exists"
+        user_id: "reads-user-2"
+        ai_index_id: "ops-memory"
+
+  - match: { exists: false }
+
+  - do:
+      context_engine.memory_exists:
+        space: "reads-exists"
+        user_id: "reads-user-1"
+        ai_index_id: "docs-memory"
+
+  - match: { exists: false }
+
+  - do:
+      context_engine.forget:
+        refresh: true
+        body:
+          space: "reads-exists"
+          user_id: "reads-user-1"
+          ids: [ $memory_id ]
+
+  - do:
+      context_engine.memory_exists:
+        space: "reads-exists"
+        user_id: "reads-user-1"
+        ai_index_id: "ops-memory"
+
+  - match: { exists: true }
+
+  - do:
+      catch: bad_request
+      context_engine.memory_exists:
+        space: "reads-exists"
+        user_id: " "
+        ai_index_id: "ops-memory"
+
+  - match: { error.reason: "Validation Failed: 1: [user_id] must not be blank;" }
+
+---
+"Revised reads the latest revision of each memory of an AI index across users":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-revised"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The first memory."
+          attributes: { incident: "INC-4211" }
+
+  - set: { id: first_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-revised"
+          user_id: "reads-user-2"
+          session_id: "session-2"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The second memory, which is forgotten."
+
+  - set: { id: second_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-revised"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "docs-memory" ]
+          content: "A memory of another AI index."
+
+  - do:
+      context_engine.forget:
+        refresh: true
+        body:
+          space: "reads-revised"
+          user_id: "reads-user-2"
+          ids: [ $second_id ]
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          id: $first_id
+          space: "reads-revised"
+          user_id: "reads-user-1"
+          session_id: "session-3"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The first memory, revised."
+          attributes: { incident: "INC-4211" }
+
+  - do:
+      context_engine.memory_revised:
+        space: "reads-revised"
+        ai_index_id: "ops-memory"
+        since: "2000-01-01T00:00:00.000Z"
+
+  - match: { count: 1 }
+  - match: { results.0.id: $first_id }
+  - match: { results.0.session_id: "session-3" }
+  - match: { results.0.user_id: "reads-user-1" }
+  - match: { results.0.ai_index_ids: [ "ops-memory" ] }
+  - match: { results.0.content: "The first memory, revised." }
+  - match: { results.0.attributes: { incident: "INC-4211" } }
+  - is_true: results.0.revised_at
+  - is_false: next
+
+  # Two candidates fill the read, so it says where it stopped. The first memory was revised past that point, so the next read returns it.
+  - do:
+      context_engine.memory_revised:
+        space: "reads-revised"
+        ai_index_id: "ops-memory"
+        since: "2000-01-01T00:00:00.000Z"
+        size: 2
+
+  - match: { count: 0 }
+  - match: { next.id: $second_id }
+  - set: { next.revised_at: resume_from }
+
+  - do:
+      context_engine.memory_revised:
+        space: "reads-revised"
+        ai_index_id: "ops-memory"
+        since: $resume_from
+        after: $second_id
+        size: 10
+
+  - match: { count: 1 }
+  - match: { results.0.id: $first_id }
+  - is_false: next
+
+  - do:
+      context_engine.memory_revised:
+        space: "another-space"
+        ai_index_id: "ops-memory"
+        since: "2000-01-01T00:00:00.000Z"
+
+  - match: { count: 0 }
+  - match: { results: [ ] }
+
+  - do:
+      catch: bad_request
+      context_engine.memory_revised:
+        space: "reads-revised"
+        ai_index_id: "ops-memory"
+        since: "yesterday"
+        size: 1001
+
+  - match: { error.reason: "Validation Failed: 1: [since] must be an ISO 8601 date;2: [size] must be between 1 and 1000;" }
+
+---
+"Events lists the events of an AI index saved in a window, and continues after an event":
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "reads-events"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          events:
+            - { id: "evt-003", type: "meta", turn_id: "turn-2", event_at: "2026-11-16T09:58:03.000Z" }
+            - { id: "evt-001", type: "meta", turn_id: "turn-1", event_at: "2026-11-16T09:58:01.000Z" }
+            - { id: "evt-002", type: "meta", turn_id: "turn-1", event_at: "2026-11-16T09:58:02.000Z" }
+
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "reads-events"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "docs-memory" ]
+          events:
+            - { id: "evt-004", type: "meta", turn_id: "turn-1", event_at: "2026-11-16T09:58:04.000Z" }
+
+  - do:
+      context_engine.memory_events:
+        space: "reads-events"
+        ai_index_id: "ops-memory"
+        since: "2000-01-01T00:00:00.000Z"
+        until: "2100-01-01T00:00:00.000Z"
+
+  - match: { count: 3 }
+  - is_true: results.0.saved_at
+  - match: { results.0.session_id: "session-1" }
+  - match: { results.0.event_id: "evt-001" }
+  - match: { results.0.turn_id: "turn-1" }
+  - match: { results.1.event_id: "evt-002" }
+  - match: { results.2.event_id: "evt-003" }
+  - match: { results.2.turn_id: "turn-2" }
+  - set: { results.1.saved_at: saved_at }
+
+  - do:
+      context_engine.memory_events:
+        space: "reads-events"
+        ai_index_id: "ops-memory"
+        since: $saved_at
+        until: "2100-01-01T00:00:00.000Z"
+        after_session_id: "session-1"
+        after_event_id: "evt-002"
+
+  - match: { count: 1 }
+  - match: { results.0.event_id: "evt-003" }
+
+  - do:
+      context_engine.memory_events:
+        space: "reads-events"
+        ai_index_id: "ops-memory"
+        since: $saved_at
+        until: "2100-01-01T00:00:00.000Z"
+
+  - match: { count: 0 }
+
+  - do:
+      context_engine.memory_events:
+        space: "reads-events"
+        ai_index_id: "ops-memory"
+        since: "2000-01-01T00:00:00.000Z"
+        until: "2100-01-01T00:00:00.000Z"
+        size: 2
+
+  - match: { count: 2 }
+
+  - do:
+      catch: bad_request
+      context_engine.memory_events:
+        space: "reads-events"
+        ai_index_id: "ops-memory"
+        since: "2000-01-01T00:00:00.000Z"
+        until: "2100-01-01T00:00:00.000Z"
+        after_event_id: "evt-002"
+
+  - match: { error.reason: "Validation Failed: 1: [after_session_id] and [after_event_id] must be set together;" }
+
+---
+"Turn returns the stored events of one turn without resent copies, in the order the agent created them":
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "reads-turn"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          events:
+            - id: "evt-002"
+              type: "tool"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:02.000Z"
+              seq: 2
+              tool_call_id: "call-1"
+              tool_name: "search_logs"
+              result: "Search timed out after 30 seconds"
+            - id: "evt-001"
+              type: "assistant"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:01.000Z"
+              seq: 1
+              tool_calls:
+                - { id: "call-1", name: "search_logs" }
+            - id: "evt-003"
+              type: "meta"
+              turn_id: "turn-2"
+              event_at: "2026-11-16T09:58:03.000Z"
+              seq: 3
+
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "reads-turn"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          events:
+            - id: "evt-001"
+              type: "assistant"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:01.000Z"
+              seq: 1
+              tool_calls:
+                - { id: "call-1", name: "search_logs" }
+
+  - do:
+      context_engine.memory_turn:
+        space: "reads-turn"
+        ai_index_id: "ops-memory"
+        session_id: "session-1"
+        turn_id: "turn-1"
+
+  - match: { count: 2 }
+  - match: { results.0.id: "evt-001" }
+  - match: { results.0.type: "assistant" }
+  - match: { results.0.tool_name: [ "search_logs" ] }
+  - match: { results.0.space: "reads-turn" }
+  - match: { results.0.user_id: "reads-user-1" }
+  - match: { results.0.ai_index_id: [ "ops-memory" ] }
+  - is_true: results.0.@timestamp
+  - match: { results.0.raw.tool_calls.0.name: "search_logs" }
+  - match: { results.1.id: "evt-002" }
+  - match: { results.1.status: "unknown" }
+  - match: { results.1.raw.result: "Search timed out after 30 seconds" }
+
+  - do:
+      context_engine.memory_turn:
+        space: "reads-turn"
+        ai_index_id: "ops-memory"
+        session_id: "session-1"
+        turn_id: "no-such-turn"
+
+  - match: { count: 0 }
+
+  - do:
+      catch: bad_request
+      context_engine.memory_turn:
+        space: "reads-turn"
+        ai_index_id: "ops-memory"
+        session_id: "session-1"
+        turn_id: "turn-1"
+        size: 0
+
+  - match: { error.reason: "Validation Failed: 1: [size] must be between 1 and 10000;" }
+
+---
+"Mget reads memories of an AI index by id in the order given":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The first memory."
+
+  - set: { id: first_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-2"
+          session_id: "session-2"
+          ai_index_ids: [ "ops-memory" ]
+          content: "The second memory."
+          attributes: { incident: "INC-4211" }
+
+  - set: { id: second_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "A memory that is forgotten."
+
+  - set: { id: forgotten_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "docs-memory" ]
+          content: "A memory of another AI index."
+
+  - set: { id: other_index_id }
+
+  - do:
+      context_engine.forget:
+        refresh: true
+        body:
+          space: "reads-mget"
+          user_id: "reads-user-1"
+          ids: [ $forgotten_id ]
+
+  - do:
+      context_engine.memory_mget:
+        body:
+          space: "reads-mget"
+          ai_index_id: "ops-memory"
+          ids: [ $second_id, $forgotten_id, $other_index_id, "no-such-memory", $first_id, $second_id ]
+
+  - match: { count: 2 }
+  - match: { results.0.id: $second_id }
+  - match: { results.0.session_id: "session-2" }
+  - match: { results.0.user_id: "reads-user-2" }
+  - match: { results.0.ai_index_ids: [ "ops-memory" ] }
+  - match: { results.0.content: "The second memory." }
+  - match: { results.0.attributes: { incident: "INC-4211" } }
+  - is_true: results.0.revised_at
+  - match: { results.1.id: $first_id }
+  - is_false: next
+
+  - do:
+      context_engine.memory_mget:
+        body:
+          space: "another-space"
+          ai_index_id: "ops-memory"
+          ids: [ $first_id ]
+
+  - match: { count: 0 }
+
+  - do:
+      catch: bad_request
+      context_engine.memory_mget:
+        body:
+          space: "reads-mget"
+          ai_index_id: "ops-memory"
+          ids: [ ]
+
+  - match: { error.reason: "Validation Failed: 1: [ids] must name at least one memory;" }

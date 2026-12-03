@@ -29,6 +29,10 @@ tasks.named("yamlRestTest").configure {
     // Writes to `.ai-index-*` reach ShardBulkInferenceActionFilter (semantic_text fields), which is not yet
     // project-aware and throws MultiProjectPendingException before the mapper can reject the unmapped field.
     '^ai-index/10_ai_index_templates/Elastic-managed AI index rejects unmapped fields',
+    // The Context Engine memory APIs write to and search data streams with semantic_text fields. Those requests reach
+    // ShardBulkInferenceActionFilter and the inference endpoint registry, which are not yet project-aware and throw
+    // MultiProjectPendingException. The plugin's own tests also need the inference test service, which this cluster does not have.
+    '^context_engine/*/*',
     // These analytics tests work in MP mode, they just don't work with security enabled.
     '^analytics/boxplot/*',
     '^analytics/histogram/*',

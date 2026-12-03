@@ -14,12 +14,15 @@ import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.ClientHelper;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasEntry;
 
 public class ContextEnginePluginTests extends ESTestCase {
@@ -47,6 +50,24 @@ public class ContextEnginePluginTests extends ESTestCase {
         );
     }
 
+    public void testContextEngineDataStreamsAreInternal() {
+        for (SystemDataStreamDescriptor descriptor : new ContextEnginePlugin(Settings.EMPTY).getSystemDataStreamDescriptors()) {
+            assertFalse(descriptor.isExternal());
+            assertThat(descriptor.getAllowedElasticProductOrigins(), empty());
+            assertThat(descriptor.getOrigin(), equalTo(ClientHelper.CONTEXT_ENGINE_ORIGIN));
+            assertNull(descriptor.getComposableIndexTemplate().template().settings().get("index.semantic_text.default_inference_id"));
+        }
+    }
+
+    public void testMemoryInferenceIdOverridesTheSemanticTextDefault() {
+        Settings settings = Settings.builder().put(ContextEnginePlugin.MEMORY_INFERENCE_ID.getKey(), "my-endpoint").build();
+        for (SystemDataStreamDescriptor descriptor : new ContextEnginePlugin(settings).getSystemDataStreamDescriptors()) {
+            Settings templateSettings = descriptor.getComposableIndexTemplate().template().settings();
+            assertThat(templateSettings.get("index.semantic_text.default_inference_id"), equalTo("my-endpoint"));
+            assertThat(templateSettings.get("index.hidden"), equalTo("true"));
+        }
+    }
+
     public void testNoSystemIndexPatternCoversRegisteredDataStreams() {
         var indexDescriptors = new ContextEnginePlugin(Settings.EMPTY).getSystemIndexDescriptors(Settings.EMPTY);
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-events")));
@@ -60,7 +81,6 @@ public class ContextEnginePluginTests extends ESTestCase {
         assertFalse(ContextEnginePlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-events"));
     }
 
-    /** Kibana writes these fields and nothing in Elasticsearch reads them, so only this test would catch a change that drops one. */
     public void testContextEngineSessionEventsMapsKibanaFields() {
         Map<String, Object> properties = mappedProperties(ContextEnginePlugin.CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME);
         assertThat(
@@ -86,10 +106,6 @@ public class ContextEnginePluginTests extends ESTestCase {
         assertThat(properties, hasEntry("raw", Map.of("type", "object", "enabled", false)));
     }
 
-    /**
-     * Kibana writes these fields and filters every read and delete on {@code space} and {@code user_id}; nothing in
-     * Elasticsearch reads them, so only this test would catch a change that drops one.
-     */
     public void testContextEngineSessionMemoryMapsKibanaFields() {
         Map<String, Object> properties = mappedProperties(ContextEnginePlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
         assertThat(

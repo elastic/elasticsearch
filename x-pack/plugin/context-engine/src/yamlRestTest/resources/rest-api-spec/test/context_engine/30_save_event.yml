@@ -1,0 +1,116 @@
+setup:
+  - do:
+      inference.put:
+        task_type: sparse_embedding
+        inference_id: context-engine-test-inference
+        body: >
+          {
+            "service": "test_service",
+            "service_settings": {
+              "model": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+            }
+          }
+
+---
+teardown:
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-inference
+        force: true
+        ignore: 404
+
+---
+"Save event stores each event and reports one result per event":
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "events-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          events:
+            - id: "evt-001"
+              type: "user"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:00.000Z"
+              seq: 1
+              content: "Why is checkout latency up since this morning?"
+            - id: "evt-002"
+              type: "assistant"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:02.000Z"
+              seq: 2
+              tool_calls:
+                - id: "call-1"
+                  name: "search_logs"
+                  args: { index: "logs-checkout*", since: "now-6h" }
+            - id: "evt-003"
+              type: "tool"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:32.000Z"
+              seq: 3
+              tool_call_id: "call-1"
+              tool_name: "search_logs"
+              status: "failed"
+              result: "Search timed out after 30 seconds"
+              duration_ms: 30000
+            - id: "evt-004"
+              type: "reasoning"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:33.000Z"
+              content: "The search timed out, so retry with a shorter window."
+            - id: "evt-005"
+              type: "meta"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:34.000Z"
+              harness: "test"
+
+  - length: { results: 5 }
+  - match: { results.0: { id: "evt-001", result: "created" } }
+  - match: { results.1: { id: "evt-002", result: "created" } }
+  - match: { results.2: { id: "evt-003", result: "created" } }
+  - match: { results.3: { id: "evt-004", result: "created" } }
+  - match: { results.4: { id: "evt-005", result: "created" } }
+
+---
+"Save event rejects the whole request when an event is invalid":
+  - do:
+      catch: bad_request
+      context_engine.save_event:
+        body:
+          space: "default"
+          user_id: "events-user-2"
+          session_id: "session-1"
+          events:
+            - id: "evt-001"
+              type: "user"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:00.000Z"
+              content: "A valid event."
+            - id: "evt-002"
+              type: "tool"
+              turn_id: "turn-1"
+              event_at: "not a date"
+              tool_name: "search_logs"
+              status: "maybe"
+
+  - match: { error.type: "action_request_validation_exception" }
+  - match:
+      error.reason: "Validation Failed: 1: [events][1][event_at] must be an ISO 8601 date;2: [events][1][tool_call_id] must not be blank;3: [events][1][status] must be one of [successful, failed] or null;"
+
+---
+"Save event rejects a request without events":
+  - do:
+      catch: bad_request
+      context_engine.save_event:
+        body:
+          space: "default"
+          user_id: "events-user-3"
+          session_id: "session-1"
+          events: [ ]
+
+  - match: { error.reason: "Validation Failed: 1: [events] must have at least one event;" }

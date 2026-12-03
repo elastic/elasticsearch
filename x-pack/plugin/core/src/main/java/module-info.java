@@ -48,6 +48,7 @@ module org.elasticsearch.xcore {
     exports org.elasticsearch.xpack.core.analytics.mapper;
     exports org.elasticsearch.xpack.core.api.filtering;
     exports org.elasticsearch.xpack.core.application;
+    exports org.elasticsearch.xpack.core.contextengine;
     exports org.elasticsearch.xpack.core.archive;
     exports org.elasticsearch.xpack.core.async;
     exports org.elasticsearch.xpack.core.ccr.action;

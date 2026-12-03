@@ -1,0 +1,42 @@
+{
+  "context_engine.memory_exists": {
+    "documentation": {
+      "url": null,
+      "description": "Tells whether a user saved a Context Engine session memory for an AI index. Designed for indirect use by Kibana, direct use is not supported."
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/memory/_exists",
+          "methods": [
+            "GET"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "space": {
+        "type": "string",
+        "description": "The Kibana space to read in",
+        "required": true
+      },
+      "user_id": {
+        "type": "string",
+        "description": "The user whose memories are read",
+        "required": true
+      },
+      "ai_index_id": {
+        "type": "string",
+        "description": "Only documents that list this AI index",
+        "required": true
+      }
+    }
+  }
+}

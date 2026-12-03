@@ -2724,6 +2724,7 @@ required_capability: promql_command_v0
 required_capability: promql_set_operator_union
 required_capability: fix_promql_time_bucket_v2
 required_capability: promql_timeseries_metadata_functions
+required_capability: promql_set_operator_matching
 PROMQL index=k8s step=1h set_union=(network.total_bytes_in{cluster="prod"} or max by (cluster) (network.total_bytes_in{cluster="qa"}))
 | SORT cluster, _timeseries;
 

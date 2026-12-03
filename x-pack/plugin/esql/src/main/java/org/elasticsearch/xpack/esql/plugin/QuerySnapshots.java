@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
@@ -28,6 +29,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.Scheduler;
 
 import java.util.function.Supplier;
@@ -65,12 +67,13 @@ final class QuerySnapshots {
     }
 
     /**
-     * Opens the point in time as a child of the query's task, and renews it until it's closed. It's closed if the task is
-     * cancelled, otherwise the caller must {@link #close} it: it doesn't expire while it's renewed.
+     * Opens the point in time as a child of the query's task, and renews it until it's closed. The caller closes it when the
+     * query ends. Otherwise it's closed when the task is cancelled, or at the first renewal after the task ends.
      */
     static void open(
         Client client,
         NamedWriteableRegistry registry,
+        TaskManager taskManager,
         String localNodeId,
         CancellableTask task,
         OpenPointInTimeRequest request,
@@ -83,12 +86,15 @@ final class QuerySnapshots {
             request,
             listener.delegateFailureAndWrap((l, response) -> {
                 SearchContextId id = SearchContextId.decode(registry, response.getPointInTimeId());
-                Scheduler.Cancellable renewal = client.threadPool()
-                    .scheduleWithFixedDelay(
-                        () -> renew(client, owner, parent, new RenewPointInTimeRequest(response.getPointInTimeId(), request.keepAlive())),
-                        renewalInterval(request.keepAlive()),
-                        client.threadPool().generic()
-                    );
+                SetOnce<QuerySnapshot> opened = new SetOnce<>();
+                RenewPointInTimeRequest renewRequest = new RenewPointInTimeRequest(response.getPointInTimeId(), request.keepAlive());
+                Scheduler.Cancellable renewal = client.threadPool().scheduleWithFixedDelay(() -> {
+                    if (taskManager.getTask(task.getId()) == task) {
+                        renew(client, owner, parent, renewRequest);
+                    } else {
+                        close(client, opened.get());
+                    }
+                }, renewalInterval(request.keepAlive()), client.threadPool().generic());
                 QuerySnapshot snapshot = new QuerySnapshot(
                     response.getPointInTimeId(),
                     id.shards(),
@@ -97,6 +103,7 @@ final class QuerySnapshots {
                     owner,
                     renewal
                 );
+                opened.set(snapshot);
                 task.addListener(() -> close(client, snapshot));
                 if (task.notifyIfCancelled(l) == false) {
                     l.onResponse(snapshot);

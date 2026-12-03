@@ -202,6 +202,7 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
             QuerySnapshots.open(
                 client(),
                 internalCluster().getInstance(NamedWriteableRegistry.class, node),
+                transportService.getTaskManager(),
                 transportService.getLocalNode().getId(),
                 task,
                 QuerySnapshots.openRequest(

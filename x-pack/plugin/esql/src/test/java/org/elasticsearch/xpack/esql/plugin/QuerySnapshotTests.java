@@ -31,22 +31,27 @@ import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.Scheduler;
+import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.TargetShards;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -168,7 +173,8 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     /**
-     * An open snapshot is renewed every third of its keep-alive with the same keep-alive, and no more once it's closed.
+     * An open snapshot is renewed every third of its keep-alive with the same keep-alive, until it's closed, its task is
+     * cancelled, or its task ends.
      */
     public void testRenewedUntilClosed() {
         DeterministicTaskQueue tasks = new DeterministicTaskQueue();
@@ -195,10 +201,11 @@ public class QuerySnapshotTests extends ESTestCase {
                 }
             }
         };
-        CancellableTask task = new CancellableTask(1, "test", "test", "", TaskId.EMPTY_TASK_ID, Map.of());
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
         OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").keepAlive(TimeValue.timeValueSeconds(60));
         PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
-        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), "node", task, request, opened);
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
         QuerySnapshot snapshot = opened.actionGet();
 
         long start = tasks.getCurrentTimeMillis();
@@ -212,13 +219,17 @@ public class QuerySnapshotTests extends ESTestCase {
             assertThat(renewal.getParentTask(), equalTo(new TaskId("node", task.getId())));
         }
 
-        if (randomBoolean()) {
+        int end = between(0, 2);
+        if (end == 0) {
             QuerySnapshots.close(client, snapshot);
-        } else {
+        } else if (end == 1) {
             TaskCancelHelper.cancel(task, "test");
+        } else {
+            // a query that ends without closing its snapshot
+            taskManager.unregister(task);
         }
-        assertThat(closes.get(), equalTo(1));
         tasks.runAllTasksInTimeOrder();
+        assertThat(closes.get(), equalTo(1));
         assertThat("no renewal once closed", renewals.size(), equalTo(3));
     }
 
@@ -232,6 +243,13 @@ public class QuerySnapshotTests extends ESTestCase {
 
     private static SearchContextIdForNode reader(DiscoveryNode node, String searcherId) {
         return new SearchContextIdForNode(null, node.getId(), new ShardSearchContextId("session", randomNonNegativeLong(), searcherId));
+    }
+
+    private static final class QueryRequest extends AbstractTransportRequest {
+        @Override
+        public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+            return new CancellableTask(id, type, action, "a test query", parentTaskId, headers);
+        }
     }
 
     private static QuerySnapshot snapshot(Map<ShardId, SearchContextIdForNode> shards) {

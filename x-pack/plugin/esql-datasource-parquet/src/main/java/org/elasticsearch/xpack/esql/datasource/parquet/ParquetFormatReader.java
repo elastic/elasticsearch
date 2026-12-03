@@ -2922,13 +2922,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             String createdBy = fileMetaData.getCreatedBy();
             boolean hasRecordFilter = forceBaselinePath || FilterCompat.isFilteringRequired(recordFilter);
             recordPerColumnMaterialization(projectedAttributes, useOptimized, counters);
+            // A row limit counts rows after the filter, and a source residual drops rows after the reader has read them, so the
+            // residual applies the limit instead of the reader
+            boolean sourceResidual = pushedExpressions != null && pushedExpressions.sourceResidual().isEmpty() == false;
+            int readerLimit = sourceResidual ? NO_LIMIT : rowLimit;
+            CloseableIterator<Page> pages;
             if (useOptimized) {
-                return createOptimizedIterator(
+                pages = createOptimizedIterator(
                     reader,
                     projectedSchema,
                     projectedAttributes,
                     batchSize,
-                    rowLimit,
+                    readerLimit,
                     createdBy,
                     object,
                     parquetInputFile,
@@ -2941,26 +2946,28 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     sharedErrorBudget,
                     counters
                 );
+            } else {
+                pages = new ParquetColumnIterator(
+                    reader,
+                    projectedSchema,
+                    projectedAttributes,
+                    batchSize,
+                    blockFactory,
+                    readerLimit,
+                    createdBy,
+                    // Messages and logs are the only readers of the iterator's location, so it is redacted here.
+                    safeObjectName(object.path()),
+                    hasRecordFilter,
+                    rangeBlockGlobalOffsets,
+                    counters,
+                    declaredDateFormats,
+                    declaredTypeColumns,
+                    errorPolicy,
+                    warningSink,
+                    sharedErrorBudget
+                );
             }
-            return new ParquetColumnIterator(
-                reader,
-                projectedSchema,
-                projectedAttributes,
-                batchSize,
-                blockFactory,
-                rowLimit,
-                createdBy,
-                // Messages and logs are the only readers of the iterator's location, so it is redacted here.
-                safeObjectName(object.path()),
-                hasRecordFilter,
-                rangeBlockGlobalOffsets,
-                counters,
-                declaredDateFormats,
-                declaredTypeColumns,
-                errorPolicy,
-                warningSink,
-                sharedErrorBudget
-            );
+            return SourceResidualPages.wrap(pages, pushedExpressions, projectedAttributes, blockFactory, rowLimit, warningSink);
         } catch (Throwable t) {
             reader.close();
             throw t;
@@ -3793,6 +3800,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 if (included.contains(predCol) == false && attributeMap.containsKey(predCol)) {
                     result.add(attributeMap.get(predCol));
                     included.add(predCol);
+                }
+            }
+            // Residual columns stay out of the predicate set, so late materialization decodes them for survivors only.
+            for (String residualCol : pushedExpressions.residualColumnNames()) {
+                if (included.contains(residualCol) == false && attributeMap.containsKey(residualCol)) {
+                    result.add(attributeMap.get(residualCol));
+                    included.add(residualCol);
                 }
             }
         }

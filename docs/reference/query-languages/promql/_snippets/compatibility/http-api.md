@@ -53,7 +53,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 65 | `start` and `end` more than one day apart in series, label names, and `__name__` label values queries {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `GET /api/v1/series?match[]=up&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z` | Only the most recent day of the range is read. {applies_to}`serverless: unavailable` The `esql.query.metrics_info_max_time_range` cluster setting changes the limit | The whole range is read | - |
+| 65 | `start` and `end` more than one day apart in series, label names, and `__name__` label values queries {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `GET /api/v1/series?match[]=up&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z` | Only the most recent day of the range is read. {applies_to}`serverless: unavailable` The `esql.query.metrics_info_max_time_range` cluster setting changes the limit | `start` and `end` are approximate bounds, including for ranges longer than one day | - |
 :::
 
 ### Querying metric metadata [prometheus-compatibility-querying-metric-metadata]

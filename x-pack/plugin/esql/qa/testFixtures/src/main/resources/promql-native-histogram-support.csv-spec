@@ -362,6 +362,15 @@ PROMQL index=exp_histo_sample time="2025-09-25T00:02:00.000Z" result=(sort(respo
 result:double | step:datetime | _timeseries:keyword
 ;
 
+// Below the top level too: nothing is left for the aggregate to count.
+sort_native_histogram_below_aggregate_returns_empty
+required_capability: promql_sort_below_top_level
+required_capability: promql_instant_query
+PROMQL index=exp_histo_sample time="2025-09-25T00:02:00.000Z" result=(count(sort(responseTime)));
+
+result:double | step:datetime
+;
+
 ///////////////////////////////////////////////////////////////////////////////
 // absent on exponential histograms
 ///////////////////////////////////////////////////////////////////////////////

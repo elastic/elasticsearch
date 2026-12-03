@@ -1220,7 +1220,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * Instant queries extend that window to at least the Prometheus lookback delta.
      */
     public Duration sourceFilterWindow() {
-        Duration window = maxRangeSelectorWindow();
+        return sourceFilterWindow(promqlPlan());
+    }
+
+    /** Returns the source-side timestamp lookback window of one {@code branch}, see {@link #sourceFilterWindow()}. */
+    public Duration sourceFilterWindow(LogicalPlan branch) {
+        Duration window = maxRangeSelectorWindow(branch);
         if (isInstantQuery() && DEFAULT_LOOKBACK.compareTo(window) > 0) {
             window = DEFAULT_LOOKBACK;
         }
@@ -1255,7 +1260,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * DEFAULT_LOOKBACK.
      */
     public Duration resolveInstantQueryWindow() {
-        Duration window = maxRangeSelectorWindow();
+        return resolveInstantQueryWindow(promqlPlan());
+    }
+
+    /** Returns the TSTEP bucket step of one {@code branch} of an instant query, see {@link #resolveInstantQueryWindow()}. */
+    public Duration resolveInstantQueryWindow(LogicalPlan branch) {
+        Duration window = maxRangeSelectorWindow(branch);
         return window.isZero() ? DEFAULT_LOOKBACK : window;
     }
 
@@ -1284,9 +1294,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         return Literal.timeDuration(source(), DEFAULT_LOOKBACK);
     }
 
-    private Duration maxRangeSelectorWindow() {
+    private Duration maxRangeSelectorWindow(LogicalPlan plan) {
         Duration window = Duration.ZERO;
-        for (var selector : promqlPlan().collect(RangeSelector.class)) {
+        for (var selector : plan.collect(RangeSelector.class)) {
             var r = selector.range();
             Duration local;
             if (isImplicitRangePlaceholder(r)) {

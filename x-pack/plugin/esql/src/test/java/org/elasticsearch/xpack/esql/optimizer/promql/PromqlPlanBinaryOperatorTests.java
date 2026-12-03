@@ -428,6 +428,60 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(e.getMessage(), containsString("binary expressions with nested aggregations are not supported at this time"));
     }
 
+    /**
+     * Prometheus evaluates each operand on its own, so in an instant query an instant selector looks back the lookback
+     * delta whatever range the other operand reads. With the label container functions operands reading different windows
+     * are pipelines of their own, each bucketed by its own window; without them they share one aggregate, bucketed by the
+     * range.
+     */
+    public void testInstantQueryOperandsReadTheirOwnWindows() {
+        var plan = planPromql(
+            "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" result=(network.eth0.tx - max_over_time(network.eth0.tx[10m]))"
+        );
+        if (containerFunctions()) {
+            assertThat(plan.collect(HashJoin.class), hasSize(1));
+            assertThat(instantBuckets(plan), containsInAnyOrder(PromqlCommand.DEFAULT_LOOKBACK, Duration.ofMinutes(10)));
+        } else {
+            assertThat(plan.collect(HashJoin.class), hasSize(0));
+            assertThat(instantBuckets(plan), equalTo(List.of(Duration.ofMinutes(10))));
+        }
+    }
+
+    /** Operands joined for their different offsets read their own windows too, here one shorter than the lookback delta. */
+    public void testInstantQueryOffsetOperandsReadTheirOwnWindows() {
+        String query = "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" "
+            + "result=(network.eth0.tx - max_over_time(network.eth0.tx[2m] offset 4m))";
+        if (containerFunctions()) {
+            var plan = planPromql(query);
+            assertThat(plan.collect(HashJoin.class), hasSize(1));
+            assertThat(instantBuckets(plan), containsInAnyOrder(PromqlCommand.DEFAULT_LOOKBACK, Duration.ofMinutes(2)));
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
+        assertThat(e.getMessage(), containsString("binary expressions with different offsets are not supported at this time"));
+    }
+
+    /** Operands reading one window fold into one aggregate, and a range query buckets by its step whatever the windows. */
+    public void testOperandsOfOneBucketShareAnAggregate() {
+        String instant = "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" ";
+        for (String query : List.of(
+            instant + "result=(max_over_time(network.eth0.tx[10m]) - min_over_time(network.eth0.tx[10m]))",
+            instant + "result=(network.eth0.tx - network.eth0.rx)",
+            "PROMQL index=k8s step=1m result=(network.eth0.tx - max_over_time(network.eth0.tx[10m]))"
+        )) {
+            var plan = planPromql(query);
+            assertThat(query, plan.collect(HashJoin.class), hasSize(0));
+            assertThat(query, plan.collect(TimeSeriesAggregate.class), hasSize(1));
+        }
+    }
+
+    private static List<Duration> instantBuckets(LogicalPlan plan) {
+        return plan.collect(TimeSeriesAggregate.class)
+            .stream()
+            .map(aggregate -> (Duration) aggregate.timeBucket().buckets().fold(FoldContext.small()))
+            .toList();
+    }
+
     public void testNestedBinaryAggregationsWithScalar() {
         // Pattern: (agg op agg) op scalar
         var plan = planPromql("PROMQL index=k8s step=1m result=(sum(network.total_bytes_in) / max(network.total_bytes_in) * 100)");

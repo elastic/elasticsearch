@@ -246,7 +246,7 @@ public record TranslationContext(
     /** Translates one merge branch with its own step bucket and evaluation time. */
     public IntermediateResult translateIntermediate(LogicalPlan branch, NameId stepId, NameId valueId) {
         Expression branchTime = cmd.collectEvaluationTimestampForBranch(branch);
-        Alias step = canCreateStepBucket() ? emitStepBucketExpression(stepId, branchTime) : null;
+        Alias step = canCreateStepBucket() ? emitStepBucketExpression(stepId, branchTime, branch) : null;
         var run = new TranslationContext(cmd, analyzer, step, required, branchTime, roots);
         return run.translateIntermediate(branch, valueId);
     }
@@ -991,7 +991,7 @@ public record TranslationContext(
         var source = cmd.source();
         var offset = cmd.collectFirstOffsetForBranch(branch);
         var timestamp = cmd.timestamp();
-        var window = cmd.sourceFilterWindow();
+        var window = cmd.sourceFilterWindow(windowed(branch));
         var lo = new Sub(source, cmd.start(), Literal.timeDuration(source, window.plus(offset)), configuration());
         var hi = new Sub(source, cmd.end(), Literal.timeDuration(source, offset), configuration());
         return new And(source, new GreaterThanOrEqual(source, timestamp, lo), new LessThanOrEqual(source, timestamp, hi));
@@ -1036,13 +1036,14 @@ public record TranslationContext(
      * The {@code step} bucket for a branch: the {@link TStep} grouping key shared across all aggregation groupings,
      * derived from the (possibly offset-shifted) evaluation timestamp - so an {@code offset} shifts which samples
      * fall into each fixed output bucket without moving the buckets. {@code stepId} names the synthetic column.
+     * The bucket of an instant query is the window the selectors of {@link #windowed} read.
      */
-    private Alias emitStepBucketExpression(NameId stepId, Expression time) {
+    private Alias emitStepBucketExpression(NameId stepId, Expression time, LogicalPlan branch) {
         Expression size;
         Expression start;
         Expression end;
         if (cmd.isInstantQuery()) {
-            size = Literal.timeDuration(cmd.source(), cmd.resolveInstantQueryWindow());
+            size = Literal.timeDuration(cmd.source(), cmd.resolveInstantQueryWindow(windowed(branch)));
             start = new Sub(cmd.source(), cmd.start(), size, configuration());
             end = cmd.end();
         } else {
@@ -1052,6 +1053,15 @@ public record TranslationContext(
         }
         var tstep = new TStep(size.source(), size, start, end, time, configuration());
         return new Alias(tstep.source(), cmd.stepColumnName(), tstep, stepId);
+    }
+
+    /**
+     * The plan whose selectors give the window a {@code branch} reads. With the label container functions an instant query
+     * evaluates every branch on its own, as Prometheus does: a range selector of one operand neither widens nor narrows what
+     * another looks back for. Otherwise the branches share the widest window of the command.
+     */
+    private LogicalPlan windowed(LogicalPlan branch) {
+        return cmd.isInstantQuery() && enableTsMetaFunctions() ? branch : cmd.promqlPlan();
     }
 
     private boolean canCreateStepBucket() {

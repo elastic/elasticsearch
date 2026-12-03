@@ -356,9 +356,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /**
      * Whether the operands cannot fold into one shared aggregate, which the verifier rejects without the label container
      * functions: a source-backed scalar, which broadcasts on the step; operands disagreeing on {@code offset}, as one
-     * aggregate has one evaluation time; an operand aggregated across series beside a raw one, or nested aggregations,
-     * which no single aggregate computes; a {@code topk}-like reduction, which ranks after its own aggregate; and operands
-     * reading different metrics stored as separate series, which never share a series.
+     * aggregate has one evaluation time, or in an instant query on the window they read, as it has one bucket; an operand
+     * aggregated across series beside a raw one, or nested aggregations, which no single aggregate computes; a
+     * {@code topk}-like reduction, which ranks after its own aggregate; and operands reading different metrics stored as
+     * separate series, which never share a series.
      */
     private boolean requiresIndependentPipelines(TranslationContext context) {
         boolean leftScalar = PromqlPlan.returnsScalar(left());
@@ -379,6 +380,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return false;
         }
         return PromqlCommand.collectAllOffsetsForBranch(left()).equals(PromqlCommand.collectAllOffsetsForBranch(right())) == false
+            || readsDifferentWindows(context.cmd())
             || aggregatesAcrossSeries(left()) != aggregatesAcrossSeries(right())
             || nestsAggregations(left())
             || nestsAggregations(right())
@@ -388,6 +390,15 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     private static boolean hasSourceBackedExpression(LogicalPlan plan) {
         return plan.anyMatch(p -> p instanceof Selector && (p instanceof LiteralSelector) == false);
+    }
+
+    /**
+     * Whether the operands of an instant query read different windows. The bucket of an instant query is the window its
+     * selectors read, the lookback of an instant selector or the range of a range selector, so operands sharing an aggregate
+     * would share one window; a range query buckets by its step whatever the windows.
+     */
+    private boolean readsDifferentWindows(PromqlCommand cmd) {
+        return cmd.isInstantQuery() && cmd.resolveInstantQueryWindow(left()).equals(cmd.resolveInstantQueryWindow(right())) == false;
     }
 
     /** Whether the operands select different metrics, each its own set. */

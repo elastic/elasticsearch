@@ -15,6 +15,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -31,6 +32,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.test.AnyOperatorTestCase;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -47,6 +49,9 @@ import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Hits;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence;
+import org.elasticsearch.xpack.eql.execution.payload.EventPayload;
+import org.elasticsearch.xpack.eql.session.Results;
+import org.elasticsearch.xpack.eql.util.SearchHitUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -743,6 +748,32 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         assertFalse(executionInfo.isPartial());
         assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
         assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
+    }
+
+    public void testSkippedSearchClusterSurvivesEqlConversion() {
+        SearchResponse.Cluster skipped = new SearchResponse.Cluster.Builder(new SearchResponse.Cluster("linked", "logs", true, null))
+            .setStatus(SearchResponse.Cluster.Status.SKIPPED)
+            .setFailures(List.of(new ShardSearchFailure(new IllegalStateException("linked search unavailable"))))
+            .build();
+        SearchResponse searchResponse = SearchResponseUtils.response()
+            .clusters(new SearchResponse.Clusters(Map.of("linked", skipped), false))
+            .build();
+        try {
+            Results results = Results.fromPayload(new EventPayload(searchResponse, SearchHitUtils.shardFailures(searchResponse)));
+            EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "linked");
+            pullEventPage(
+                executionInfo,
+                eqlRequestOn("logs"),
+                results.timedOut(),
+                results.shardFailures().toArray(ShardSearchFailure[]::new)
+            );
+            assertTrue(executionInfo.isPartial());
+            assertEquals(EsqlExecutionInfo.Cluster.Status.PARTIAL, executionInfo.getCluster("linked").getStatus());
+            assertEquals(1, executionInfo.getCluster("linked").getFailures().size());
+            assertTrue(executionInfo.getCluster(LOCAL).getFailures().isEmpty());
+        } finally {
+            searchResponse.decRef();
+        }
     }
 
     public void testLostShardsAreListedOnceUpToALimit() {

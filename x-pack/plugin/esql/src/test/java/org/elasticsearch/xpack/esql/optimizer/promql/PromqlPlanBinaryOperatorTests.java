@@ -1172,12 +1172,10 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * A query that reads a metric no index maps, or holds a constant vector, is not matched on label containers yet: a join
-     * cannot take an operand over an unmapped metric as its build side, and a constant vector folds into the aggregate of
-     * the operand beside it as a scalar does. With the label container functions such a query keeps the limits it has
-     * without them.
+     * A query that reads a metric no index maps, or holds a constant vector, matches on label containers like any other: it
+     * plans its joins, and each binds its fields. Without the label container functions it keeps the limits it has on main.
      */
-    public void testQueryOverUnmappedMetricOrConstantVectorKeepsItsLimits() {
+    public void testQueryOverUnmappedMetricOrConstantVectorMatchesOnContainers() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String concreteLabels = "vector matching requires operands with concrete label sets";
         String without = "binary expressions with WITHOUT are not supported at this time";
@@ -1199,15 +1197,37 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
         for (var limit : limits.entrySet()) {
             String query = "PROMQL index=k8s step=5m result=(" + limit.getKey() + ")";
-            VerificationException e = assertThrows(query, VerificationException.class, () -> planPromql(query));
-            assertThat(query, e.getMessage(), containsString(limit.getValue()));
+            if (containerFunctions()) {
+                assertJoinsBound(query, planPromql(query, false), true);
+                assertJoinsBound(query, planPromql(query, true), false);
+            } else {
+                VerificationException e = assertThrows(query, VerificationException.class, () -> planPromql(query));
+                assertThat(query, e.getMessage(), containsString(limit.getValue()));
+            }
         }
         String promql = "node_memory_MemAvailable_bytes / nonexistent_metric";
-        VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
-        assertThat(
-            e.getMessage(),
-            containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
-        );
+        if (containerFunctions()) {
+            assertJoinsBound(promql, planPrometheusLayout(promql), false);
+        } else {
+            VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
+            assertThat(
+                e.getMessage(),
+                containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
+            );
+        }
+    }
+
+    /** Every join of {@code plan} binds its fields; {@code planned} where the plan must hold one. */
+    private static void assertJoinsBound(String query, LogicalPlan plan, boolean planned) {
+        List<HashJoin> joins = plan.collect(HashJoin.class);
+        if (planned) {
+            assertThat(query, joins.isEmpty(), equalTo(false));
+        }
+        for (HashJoin join : joins) {
+            assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
+            assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
+            assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+        }
     }
 
     public void testVectorMatchOpaqueWithoutOperand() {

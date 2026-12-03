@@ -84,6 +84,7 @@ import org.mockito.stubbing.Stubbing;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -2045,6 +2046,157 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
 
         latch.await();
         assertThat(sentToMaster, contains(stillNeeded));
+    }
+
+    private static final CompressedXContent NEEDED_UPDATE = compressed("""
+        {"_doc":{"properties":{"field":{"type":"keyword"}}}}
+        """);
+
+    private static CompressedXContent compressed(String source) {
+        try {
+            return new CompressedXContent(source);
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Executes an item whose document needs a dynamic mapping update, against mappings that the update was made from, and returns the
+     * response of the item. The shard returns the results in order, the last one being returned from then on.
+     */
+    private BulkItemResponse performItemNeedingMappingUpdate(
+        MapperService mapperService,
+        MappingUpdatePerformer mappingUpdater,
+        Engine.IndexResult... results
+    ) throws Exception {
+        IndexShard shard = mockShard(null, mapperService);
+        when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
+            results[0],
+            Arrays.copyOfRange(results, 1, results.length)
+        );
+        when(shard.routingEntry()).thenReturn(newShardRouting(ShardRouting.Role.DEFAULT));
+
+        UpdateHelper updateHelper = mock(UpdateHelper.class);
+        when(updateHelper.prepare(any(), eq(shard), any(), any(), any())).thenReturn(
+            new UpdateHelper.Result(
+                new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE, "field", "value"),
+                randomBoolean() ? DocWriteResponse.Result.CREATED : DocWriteResponse.Result.UPDATED,
+                Collections.singletonMap("field", "value"),
+                Requests.INDEX_CONTENT_TYPE
+            )
+        );
+
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new UpdateRequest("index", "id").doc(Requests.INDEX_CONTENT_TYPE, "field", "value")) };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
+
+        final BulkItemResponse[] response = new BulkItemResponse[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        TransportShardBulkAction.performOnPrimary(
+            bulkShardRequest,
+            shard,
+            updateHelper,
+            threadPool::absoluteTimeInMillis,
+            mappingUpdater,
+            (listener, mappingVersion) -> listener.onResponse(null),
+            new LatchedActionListener<>(
+                ActionTestUtils.assertNoFailureListener(result -> response[0] = result.replicaRequest().items()[0].getPrimaryResponse()),
+                latch
+            ),
+            threadPool.executor(Names.WRITE)
+        );
+        latch.await();
+        return response[0];
+    }
+
+    private static Engine.IndexResult neededUpdateAgainst(MappingLookup mappings) {
+        return new Engine.IndexResult(new DynamicMappingUpdate(NEEDED_UPDATE, mappings.cacheKey()), "id");
+    }
+
+    private static Engine.IndexResult successfulIndexResult() {
+        return new FakeIndexResult(1, 1, 10, true, new Translog.Location(42, 42, 42), "id");
+    }
+
+    public void testUpdateThatFailsStrictValidationFailsTheItemWithoutContactingTheMaster() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+        when(mapperService.validateDynamicMappingUpdate(NEEDED_UPDATE)).thenThrow(new MapperParsingException("rejected by the primary"));
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> fail("the master should not be contacted for an update that fails validation"),
+            neededUpdateAgainst(mappings)
+        );
+
+        assertTrue(response.isFailed());
+        assertThat(response.getFailure().getCause(), instanceOf(MapperParsingException.class));
+        verify(mapperService, never()).onDynamicMappingUpdateRejected();
+    }
+
+    public void testUpdateThatStrictValidationFindsToChangeNothingIsRetriedWithoutContactingTheMaster() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+        when(mapperService.validateDynamicMappingUpdate(NEEDED_UPDATE)).thenReturn(true);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> fail("the master should not be contacted for an update that changes nothing"),
+            neededUpdateAgainst(mappings),
+            successfulIndexResult()
+        );
+
+        assertFalse(response.isFailed());
+    }
+
+    public void testMasterRejectingAnUpdateSwitchesOnStrictValidation() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+        Exception rejection = randomFrom(new IllegalArgumentException("conflict"), new MapperParsingException("invalid"));
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> listener.onFailure(rejection),
+            neededUpdateAgainst(mappings)
+        );
+
+        assertTrue(response.isFailed());
+        verify(mapperService).onDynamicMappingUpdateRejected();
+        verify(mapperService, never()).onDynamicMappingUpdateAccepted();
+    }
+
+    public void testFailureToReachTheMasterDoesNotSwitchOnStrictValidation() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> listener.onFailure(new ElasticsearchException("no master")),
+            neededUpdateAgainst(mappings)
+        );
+
+        assertTrue(response.isFailed());
+        verify(mapperService, never()).onDynamicMappingUpdateRejected();
+    }
+
+    public void testMasterAcceptingAnUpdateSwitchesOffStrictValidation() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> listener.onResponse(null),
+            neededUpdateAgainst(mappings),
+            successfulIndexResult()
+        );
+
+        assertFalse(response.isFailed());
+        verify(mapperService).onDynamicMappingUpdateAccepted();
+        verify(mapperService, never()).onDynamicMappingUpdateRejected();
     }
 
     private IndexShard mockShard(IndexSettings indexSettings, MapperService mapperService) {

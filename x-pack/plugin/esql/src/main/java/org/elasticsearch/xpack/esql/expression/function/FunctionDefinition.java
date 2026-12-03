@@ -13,9 +13,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
 
@@ -127,9 +129,12 @@ public class FunctionDefinition {
          * functions. If the capability applies across ES|QL generally, or touches many functions
          * at once, add it to {@link org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap}
          * instead.
+         *
+         * <p>Calling it more than once adds to the capabilities of the earlier calls, so each change can keep its own
+         * call and comment.
          */
         public Builder<T> capabilities(String... capabilities) {
-            this.capabilities = List.of(capabilities);
+            this.capabilities = Stream.concat(this.capabilities.stream(), Arrays.stream(capabilities)).toList();
             return this;
         }
 

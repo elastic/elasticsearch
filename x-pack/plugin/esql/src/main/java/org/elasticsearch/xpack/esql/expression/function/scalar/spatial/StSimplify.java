@@ -57,9 +57,11 @@ public class StSimplify extends SpatialDocValuesFunction implements AnyNullIsNul
         StSimplify::new
     );
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(StSimplify.class)
-        .binary(StSimplify::new)
         // Non-constant inputs are quantized to the Lucene grid, matching the coordinates of shape fields simplified from doc values
         .capabilities("quantized")
+        .binary(StSimplify::new)
+        // Multi-valued shape fields are combined into a collection of all their values, not of the first value repeated
+        .capabilities("multi_value_fix")
         .name("st_simplify");
     /** Used for constant geometries, which are not quantized, and for doc-values geometries, which already are. */
     private static final SpatialGeometryBlockProcessor processor = new SpatialGeometryBlockProcessor(

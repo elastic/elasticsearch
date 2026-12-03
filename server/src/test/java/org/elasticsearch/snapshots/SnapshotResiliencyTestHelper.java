@@ -705,9 +705,10 @@ public class SnapshotResiliencyTestHelper {
 
                     @Override
                     protected void execute(Runnable runnable) {
-                        final Runnable wrappedRunnable = onNode(runnable);
-                        if (maybeExecuteTransportRunnable(wrappedRunnable) == false) {
-                            deterministicTaskQueue.scheduleNow(wrappedRunnable);
+                        if (shouldExecuteTransportRunnableInline(runnable)) {
+                            onNode(runnable).run();
+                        } else {
+                            scheduleNow(runnable);
                         }
                     }
 
@@ -1309,11 +1310,11 @@ public class SnapshotResiliencyTestHelper {
             }
 
             /**
-             * Maybe execute the given transport runnable inline. If executed, return true, else return false to schedule it.
-             * @param runnable The transport layer runnable, i.e. request and response.
-             * @return true if executed, false to schedule it.
+             * Whether the given transport runnable (request/response delivery) should run inline instead of being
+             * scheduled on the deterministic task queue. Used when deferred delivery would deadlock a blocking wait
+             * under the single-threaded DTQ model.
              */
-            protected boolean maybeExecuteTransportRunnable(Runnable runnable) {
+            protected boolean shouldExecuteTransportRunnableInline(Runnable runnable) {
                 return false;
             }
 

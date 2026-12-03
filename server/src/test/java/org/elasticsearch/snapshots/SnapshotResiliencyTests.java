@@ -1794,7 +1794,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                         .execute(listeners.acquire(createRepoResponse -> {}));
 
                     for (final var index : indices) {
-                        deterministicTaskQueue.scheduleNow(
+                        testClusterNodes.scheduleNow(
                             // wrapped in another scheduleNow() to randomize creation order
                             ActionRunnable.<CreateIndexResponse>wrap(
                                 listeners.acquire(createIndexResponse -> {}),
@@ -2038,7 +2038,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
 
     protected RepositoryData getRepositoryData(Repository repository) {
         final PlainActionFuture<RepositoryData> res = new PlainActionFuture<>();
-        repository.getRepositoryData(deterministicTaskQueue::scheduleNow, res);
+        repository.getRepositoryData(testClusterNodes::scheduleNow, res);
         deterministicTaskQueue.runAllRunnableTasks();
         assertTrue(res.isDone());
         return res.actionGet();

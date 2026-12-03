@@ -1293,6 +1293,43 @@ public class TransportReplicationActionTests extends ESTestCase {
         }
     }
 
+    public void testShardNotAvailableAfterPrimaryOperationStartedIsNotReportedAsNotExecuted() throws Exception {
+        final String index = "test";
+        final ShardId shardId = new ShardId(index, "_na_", 0);
+        final ClusterState state = state(index, true, ShardRoutingState.STARTED);
+        setState(clusterService, state);
+        final ShardRouting primaryShard = state.routingTable().shardRoutingTable(shardId).primaryShard();
+        final long primaryTerm = state.metadata().getProject().index(index).primaryTerm(shardId.id());
+        final boolean throwExceptionOnRun = randomBoolean();
+        final IndexShardClosedException shardClosed = new IndexShardClosedException(shardId);
+        PlainActionFuture<TestResponse> listener = new PlainActionFuture<>();
+
+        new TestAction(Settings.EMPTY, "internal:testAction2", transportService, clusterService, shardStateAction, threadPool) {
+            @Override
+            protected boolean reportUnavailablePrimaryAsNotExecuted() {
+                return true;
+            }
+
+            @Override
+            protected void shardOperationOnPrimary(
+                Request shardRequest,
+                IndexShard primary,
+                ActionListener<PrimaryResult<Request, TestResponse>> listener
+            ) {
+                if (throwExceptionOnRun) {
+                    throw shardClosed;
+                }
+                listener.onFailure(shardClosed);
+            }
+        }.new AsyncPrimaryAction(
+            new TransportReplicationAction.ConcreteShardRequest<>(new Request(shardId), primaryShard.allocationId().getId(), primaryTerm),
+            listener, maybeTask()
+        ).run();
+
+        assertTrue(listener.isDone());
+        assertSame(shardClosed, expectThrows(IndexShardClosedException.class, listener::actionGet));
+    }
+
     public void testReplicasCounter() {
         final ShardId shardId = new ShardId("test", "_na_", 0);
         final ClusterState state = state(shardId.getIndexName(), true, ShardRoutingState.STARTED, ShardRoutingState.STARTED);

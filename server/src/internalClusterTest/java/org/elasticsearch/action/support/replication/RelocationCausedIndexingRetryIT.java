@@ -146,7 +146,8 @@ public class RelocationCausedIndexingRetryIT extends ESIntegTestCase {
         logger.info("==> Updated allocation tag, waiting for hand off...");
         safeAwait(handOffReceivedLatch);
         logger.info("==> sending some indexing requests");
-        final var useBulk = randomBoolean();
+        // a bulk always has requests without an id, which are the only ones that reveal an incorrectly marked retry
+        final var useBulk = targetHasStaleClusterState || randomBoolean();
         final var indexRequestUsesId = randomBoolean();
         final var indexRequestsWithId = useBulk ? randomIntBetween(1, 10) : indexRequestUsesId ? 1 : 0;
         final var indexRequestsWithoutId = useBulk ? randomIntBetween(1, 10) : indexRequestUsesId ? 0 : 1;

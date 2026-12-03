@@ -131,6 +131,18 @@ public class TransportUpdateActionTests extends ESTestCase {
 
     private static UpdateResponse RESPONSE = new UpdateResponse(new ShardId("index", "index_uuid", 0), "id", -2, 0, 0, NOT_FOUND);
 
+    /**
+     * The shard the update targets. The handler looks the shard up by this id, but no check depends on the particular value. The
+     * response has to carry it through from the bulk's reply.
+     */
+    private final ShardId shardId = new ShardId(randomIndexName(), randomUUID(), between(0, 10));
+
+    /**
+     * The id of the document the update targets. No check depends on the particular value, but the response has to carry it through
+     * from the bulk's reply.
+     */
+    private final String docId = randomIdentifier();
+
     class TestTransportUpdateAction extends TransportUpdateAction {
         TestTransportUpdateAction() {
             this(new MyResolver());
@@ -477,6 +489,141 @@ public class TransportUpdateActionTests extends ESTestCase {
         assertThat(transport.capturedRequests().length, equalTo(0));
     }
 
+    /**
+     * When an update doesn't ask for {@code _source}, the source map should no longer be reachable while the nested bulk is held.
+     */
+    public void testUpdateWithoutSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(updateRequest(), () -> updatedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithIndex(bulk);
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
+     * When an update asks for an unfiltered {@code _source: true}, the source map should no longer be reachable while the nested
+     * bulk is held, and the response source should be the bytes the update sent to the bulk.
+     */
+    public void testUnfilteredSourceUpdateReturnsIndexedBytesWithoutRetainingTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = updateRequest().fetchSource(true);
+        final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithIndex(bulk);
+
+        assertThat(update.awaitResponse().getGetResult().internalSourceRef(), equalTo(document.bytes()));
+    }
+
+    /**
+     * When an update asks for a filtered {@code _source}, the source map should no longer be reachable while the nested bulk is held. The
+     * response source should match the filter applied to the original document even though the bulk replaced the item's source before
+     * completing.
+     */
+    public void testFilteredUpdateReturnsPreBulkSourceWithoutRetainingTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = filteredUpdateRequest(document);
+        final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        final IndexRequest bulkItem = (IndexRequest) bulk.request().requests().get(0);
+        bulkItem.source(sourceBytes(Map.of("rewritten_by_bulk", randomAlphaOfLength(8)), contentType), contentType);
+        update.completeWithIndex(bulk);
+
+        final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
+        assertThat("the filter should leave something to compare", expected.isEmpty(), equalTo(false));
+        assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
+    }
+
+    /**
+     * When a delete doesn't ask for {@code _source}, the source map should no longer be reachable while the nested bulk is held, and the
+     * response should have no get result.
+     */
+    public void testDeleteWithoutSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(updateRequest(), () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithDelete(bulk);
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
+     * When a delete turns {@code _source} off but still carries includes or excludes, the source map should no longer be reachable
+     * while the nested bulk is held, and the response should have no get result.
+     */
+    public void testDeleteWithSourceDisabledAndIncludesDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = filteredUpdateRequest(document).fetchSource(false);
+        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithDelete(bulk);
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
+     * When a delete asks for an unfiltered {@code _source: true}, the source map should no longer be reachable while the nested bulk is
+     * held, and the response should have a get result with no source.
+     */
+    public void testDeleteWithUnfilteredSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(
+            updateRequest().fetchSource(true),
+            () -> deletedResult(document, contentType, reachabilityChecker)
+        );
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithDelete(bulk);
+
+        final GetResult getResult = update.awaitResponse().getGetResult();
+        assertNotNull(getResult);
+        assertNull(getResult.internalSourceRef());
+    }
+
+    /**
+     * When a delete asks for a filtered {@code _source}, the source map should still be reachable while the nested bulk is held.
+     * The response source should match the filter applied to the original document, and the map should no longer be
+     * reachable after the response is built.
+     */
+    public void testFilteredDeleteKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = filteredUpdateRequest(document);
+        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.checkReachable();
+        update.completeWithDelete(bulk);
+
+        final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
+        assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
+        reachabilityChecker.ensureUnreachable();
+    }
+
     private static IllegalIndexShardStateException shardRecoveringException(ShardId shardId) {
         return new IllegalIndexShardStateException(shardId, IndexShardState.RECOVERING, "operation only allowed when started");
     }
@@ -524,154 +671,13 @@ public class TransportUpdateActionTests extends ESTestCase {
             .build();
     }
 
-    /**
-     * When an update doesn't ask for {@code _source}, the source map is no longer reachable while the nested bulk is held, and the
-     * response has no get result.
-     */
-    public void testUpdateWithoutSourceDoesNotRetainTheMap() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final InFlightUpdate update = startUpdate(updateRequest(), () -> updatedResult(document, contentType, reachabilityChecker));
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
-        update.completeWithIndex(bulk);
-
-        assertNull(update.awaitResponse().getGetResult());
-    }
-
-    /**
-     * When an update asks for an unfiltered {@code _source: true}, the source map is no longer reachable while the nested bulk is held,
-     * and the response source is the bytes the update sent to the bulk.
-     */
-    public void testUnfilteredSourceUpdateReturnsIndexedBytesWithoutRetainingTheMap() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final UpdateRequest request = updateRequest().fetchSource(true);
-        final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
-        update.completeWithIndex(bulk);
-
-        assertThat(update.awaitResponse().getGetResult().internalSourceRef(), equalTo(document.bytes()));
-    }
-
-    /**
-     * When an update asks for a filtered {@code _source}, the source map is no longer reachable while the nested bulk is held. The
-     * response source matches the filter applied to the original document even though the bulk replaced the item's source before
-     * completing (and the filter leaves something to compare).
-     */
-    public void testFilteredUpdateReturnsPreBulkSourceWithoutRetainingTheMap() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final UpdateRequest request = filteredUpdateRequest(document);
-        final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
-        final IndexRequest bulkItem = (IndexRequest) bulk.request().requests().get(0);
-        bulkItem.source(sourceBytes(Map.of("rewritten_by_bulk", randomAlphaOfLength(8)), contentType), contentType);
-        update.completeWithIndex(bulk);
-
-        final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
-        assertThat("the filter should leave something to compare", expected.isEmpty(), equalTo(false));
-        assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
-    }
-
-    /**
-     * When a delete doesn't ask for {@code _source}, the source map is no longer reachable while the nested bulk is held, and the
-     * response has no get result.
-     */
-    public void testDeleteWithoutSourceDoesNotRetainTheMap() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final InFlightUpdate update = startUpdate(updateRequest(), () -> deletedResult(document, contentType, reachabilityChecker));
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
-        update.completeWithDelete(bulk);
-
-        assertNull(update.awaitResponse().getGetResult());
-    }
-
-    /**
-     * When a delete turns {@code _source} off but still carries includes or excludes, the source map is no longer reachable while the
-     * nested bulk is held, and the response has no get result.
-     */
-    public void testDeleteWithSourceDisabledAndIncludesDoesNotRetainTheMap() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final UpdateRequest request = filteredUpdateRequest(document).fetchSource(false);
-        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
-        update.completeWithDelete(bulk);
-
-        assertNull(update.awaitResponse().getGetResult());
-    }
-
-    /**
-     * When a delete asks for an unfiltered {@code _source: true}, the source map is no longer reachable while the nested bulk is held,
-     * and the response has a get result with no source.
-     */
-    public void testDeleteWithUnfilteredSourceDoesNotRetainTheMap() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final InFlightUpdate update = startUpdate(
-            updateRequest().fetchSource(true),
-            () -> deletedResult(document, contentType, reachabilityChecker)
-        );
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.ensureUnreachable();
-        update.completeWithDelete(bulk);
-
-        final GetResult getResult = update.awaitResponse().getGetResult();
-        assertNotNull(getResult);
-        assertNull(getResult.internalSourceRef());
-    }
-
-    /**
-     * When a delete asks for a filtered {@code _source}, the source map is still reachable while the nested bulk is held. A delete request
-     * carries no source, so the map is the only copy of the document. The response source matches the filter applied to the original
-     * document, and the map is no longer reachable after the response is built.
-     */
-    public void testFilteredDeleteKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
-        final XContentType contentType = randomContentType();
-        final SampleDocument document = new SampleDocument(contentType);
-        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
-        final UpdateRequest request = filteredUpdateRequest(document);
-        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
-
-        final InFlightBulk bulk = update.awaitBulk();
-        reachabilityChecker.checkReachable();
-        update.completeWithDelete(bulk);
-
-        final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
-        assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
-        reachabilityChecker.ensureUnreachable();
-    }
-
-    // The handler looks the shard up by shardId, but no check depends on the particular values. The response has to carry both through
-    // from the bulk's reply.
-    private final ShardId shardId = new ShardId(randomIndexName(), randomUUID(), between(0, 10));
-    private final String docId = randomIdentifier();
-
     private static XContentType randomContentType() {
         return randomFrom(XContentType.JSON, XContentType.SMILE, XContentType.CBOR, XContentType.YAML);
     }
 
     /**
      * An update request as the coordinating step would send it to the shard-level handler. These tests call the handler directly, so
-     * nothing has resolved the concrete index or picked the shard, and this sets both by hand. The handler looks up the index service and
+     * nothing has resolved the concrete index or picked the shard, and this sets both directly. The handler looks up the index service and
      * shard by the shard id, and names the response's get result after the concrete index.
      */
     private UpdateRequest updateRequest() {
@@ -681,8 +687,12 @@ public class TransportUpdateActionTests extends ESTestCase {
         return request;
     }
 
+    /**
+     * An update request asking for a filtered {@code _source}, with includes, excludes or both picked at random from the document's
+     * top-level fields. Any of the three is a filtered {@code _source} and none changes what the tests expect. The filter always leaves
+     * at least one field, so the filtered source is never empty.
+     */
     private UpdateRequest filteredUpdateRequest(SampleDocument document) {
-        // Includes only, excludes only or both. Each is a filtered _source and none changes what the tests expect.
         final boolean withIncludes = randomBoolean();
         final boolean withExcludes = withIncludes == false || randomBoolean();
         final String[] includes = withIncludes ? document.randomIncludes() : Strings.EMPTY_ARRAY;
@@ -701,9 +711,12 @@ public class TransportUpdateActionTests extends ESTestCase {
         return XContentHelper.convertToMap(source, true, contentType).v2();
     }
 
+    /**
+     * The {@code _source} a filtered response should carry, which is {@code request}'s filter applied to the original document by the
+     * same {@link UpdateHelper#extractGetResult} the action uses. It builds a new copy of the document, so the test never holds the map
+     * the action is working on. Only the source is read from the result, so the seq no, primary term and version don't matter.
+     */
     private BytesReference expectedFilteredSource(UpdateRequest request, SampleDocument document, XContentType contentType) {
-        // Built from a new copy of the document so the test never holds the map the action is working on. Only the source is read from
-        // the result, so the seq no, primary term and version are arbitrary.
         return UpdateHelper.extractGetResult(
             request,
             shardId.getIndexName(),

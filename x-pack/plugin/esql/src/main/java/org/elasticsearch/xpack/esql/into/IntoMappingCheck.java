@@ -395,8 +395,9 @@ public final class IntoMappingCheck {
      * malformed values accepts a value it cannot parse, so such a pair is left to the destination.
      */
     static Compatibility compatibility(DataType type, MappedField field) {
-        if (keepsValuesWithoutParsing(field) && IntoValueKind.of(type) != IntoValueKind.SOURCE) {
-            return Compatibility.OK;
+        if (keepsValuesWithoutParsing(field)) {
+            // An object is flattened into mapped sub-fields or left unread by the mapper, which only the destination knows
+            return IntoValueKind.of(type) == IntoValueKind.SOURCE ? Compatibility.RUNTIME : Compatibility.OK;
         }
         Compatibility compatibility = compatibilityIfMalformedValuesFail(type, field);
         boolean dropsMalformed = ignoresMalformed(field) && IntoValueKind.of(type) != IntoValueKind.SOURCE;

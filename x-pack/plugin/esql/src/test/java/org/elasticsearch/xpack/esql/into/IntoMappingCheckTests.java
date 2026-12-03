@@ -202,14 +202,19 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(mapping, column("b", LONG)), empty());
     }
 
-    // The boolean mapper leaves the object unread, which the document parser cannot take
-    public void testObjectIntoBooleanFieldWithoutIndexDocValuesAndStoreIsRejected() {
+    // Whether the object is flattened into mapped sub-fields or left unread by the mapper is up to the destination
+    public void testObjectIntoBooleanFieldWithoutIndexDocValuesAndStoreIsLeftToTheDestination() {
         IntoDestinationMapping mapping = mapping("""
             {"properties": {"b": {"type": "boolean", "index": false, "doc_values": false}}}""");
-        assertThat(
-            failures(mapping, column("b", SOURCE)),
-            contains("INTO cannot write column [b] of type [_source] to field [b] of type [boolean] in [dest]")
-        );
+        assertThat(failures(mapping, column("b", SOURCE)), empty());
+    }
+
+    // A prefix of a columnar index is not an object: a leaf of the same name can sit next to its sub-fields
+    public void testScalarNamedAsAPrefixOfAStrictColumnarIndexIsAllowed() {
+        Settings columnar = Settings.builder().put("index.mode", "columnar").build();
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "true"}}}""", columnar);
+        assertThat(failures(mapping, column("a", LONG)), empty());
     }
 
     public void testPrefixPropertiesOfAStrictColumnarIndexSetTheDynamicOfTheirColumns() {

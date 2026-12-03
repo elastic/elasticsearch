@@ -77,6 +77,8 @@ public final class IntoDestinationMapping {
     private final Map<String, MappedField> fields;
     private final Set<String> multiFieldPaths;
     private final Map<String, ObjectInfo> objectPaths;
+    /** The paths in {@link #objectPaths} that only carry settings: a leaf of the same name may sit next to their sub-fields. */
+    private final Set<String> prefixPaths;
     private final Set<String> runtimeFields;
     private final boolean dataStream;
 
@@ -84,12 +86,14 @@ public final class IntoDestinationMapping {
         Map<String, MappedField> fields,
         Set<String> multiFieldPaths,
         Map<String, ObjectInfo> objectPaths,
+        Set<String> prefixPaths,
         Set<String> runtimeFields,
         boolean dataStream
     ) {
         this.fields = Map.copyOf(fields);
         this.multiFieldPaths = Set.copyOf(multiFieldPaths);
         this.objectPaths = Map.copyOf(objectPaths);
+        this.prefixPaths = Set.copyOf(prefixPaths);
         this.runtimeFields = Set.copyOf(runtimeFields);
         this.dataStream = dataStream;
     }
@@ -135,7 +139,7 @@ public final class IntoDestinationMapping {
                 }
             });
         }
-        return new IntoDestinationMapping(walk.fields, walk.multiFields, walk.objects, walk.runtimeFields, dataStream);
+        return new IntoDestinationMapping(walk.fields, walk.multiFields, walk.objects, walk.prefixPaths, walk.runtimeFields, dataStream);
     }
 
     /** The mapped leaf at {@code path}, or {@code null} when there is none. */
@@ -149,7 +153,7 @@ public final class IntoDestinationMapping {
     }
 
     public boolean isObject(String path) {
-        return objectPaths.containsKey(path);
+        return objectPaths.containsKey(path) && prefixPaths.contains(path) == false;
     }
 
     public boolean isRuntimeField(String path) {
@@ -250,6 +254,7 @@ public final class IntoDestinationMapping {
         final Map<String, MappedField> fields = new LinkedHashMap<>();
         final Set<String> multiFields = new HashSet<>();
         final Map<String, ObjectInfo> objects = new HashMap<>();
+        final Set<String> prefixPaths = new HashSet<>();
         final Set<String> runtimeFields = new HashSet<>();
         private final Map<String, Object> defaults;
 
@@ -266,6 +271,7 @@ public final class IntoDestinationMapping {
                 String prefix = entry.getKey().toString();
                 if (entry.getValue() instanceof Map<?, ?> facets) {
                     ObjectInfo enclosing = enclosing(prefix);
+                    prefixPaths.add(prefix);
                     Object dynamic = facets.get("dynamic");
                     objects.put(
                         prefix,

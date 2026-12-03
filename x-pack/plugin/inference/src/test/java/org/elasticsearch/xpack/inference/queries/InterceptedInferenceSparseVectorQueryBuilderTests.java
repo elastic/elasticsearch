@@ -49,11 +49,11 @@ public class InterceptedInferenceSparseVectorQueryBuilderTests extends AbstractI
     }
 
     @Override
-    protected SparseVectorQueryBuilder createQueryBuilder(String field) {
+    protected SparseVectorQueryBuilder createQueryBuilder(String field, boolean explicitInferenceId) {
         return new SparseVectorQueryBuilder(
             field,
             null,
-            SPARSE_INFERENCE_ID,
+            explicitInferenceId ? SPARSE_INFERENCE_ID : null,
             "foo",
             randomBoolean(),
             TokenPruningConfigTests.testInstance()

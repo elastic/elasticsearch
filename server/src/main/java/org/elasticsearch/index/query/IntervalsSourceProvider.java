@@ -700,20 +700,15 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             if (sized.stream().noneMatch(SizedSource::grouped)) {
                 return false;
             }
-            Set<IntervalsSource> seen = new HashSet<>();
-            for (SizedSource sub : sized) {
-                IntervalsSource ungrouped;
-                try {
-                    ungrouped = sub.ungrouped();
-                } catch (IllegalArgumentException e) {
-                    // too many disjunctions to expand: this can only be built with grouping, so there is nothing to keep
-                    return false;
-                }
-                if (seen.add(ungrouped) == false) {
-                    return true;
-                }
+            List<IntervalsSource> ungrouped;
+            try {
+                // build all of them before looking for equal ones, so that the outcome does not depend on their order
+                ungrouped = SizedSource.ungrouped(sized);
+            } catch (IllegalArgumentException e) {
+                // too many disjunctions to expand: this can only be built with grouping, so there is nothing to keep
+                return false;
             }
-            return false;
+            return new HashSet<>(ungrouped).size() < ungrouped.size();
         }
 
         @Override

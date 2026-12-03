@@ -1558,6 +1558,30 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         assertMatches(unordered, "green apple red x red pear red", 1);
     }
 
+    /**
+     * A sub-source that can only be built with grouping, because it has too many combinations to expand without, keeps
+     * its siblings grouped too, wherever it is among them.
+     */
+    public void testEqualSubSourcesNextToUnexpandableSubSource() throws IOException {
+        IntervalsSourceProvider abOrCd = new IntervalsSourceProvider.Disjunction(List.of(phrase("a b"), phrase("c d")), null);
+        IntervalsSourceProvider efOrGh = new IntervalsSourceProvider.Disjunction(List.of(phrase("e f"), phrase("g h")), null);
+        IntervalsSourceProvider unexpandable = new IntervalsSourceProvider.Combine(List.of(abOrCd, efOrGh), true, 0, null);
+        IntervalsSourceProvider x = phrase("x");
+        int maxClauseCount = IndexSearcher.getMaxClauseCount();
+        IndexSearcher.setMaxClauseCount(3);
+        try {
+            SearchExecutionContext context = createSearchExecutionContext();
+            TextFamilyFieldType fieldType = textFieldType(context);
+            expectThrows(IllegalArgumentException.class, () -> unexpandable.getUngroupedSource(context, fieldType));
+            for (List<IntervalsSourceProvider> clauses : List.of(List.of(x, x, unexpandable), List.of(unexpandable, x, x))) {
+                IntervalsSourceProvider combined = new IntervalsSourceProvider.Combine(clauses, false, randomIntBetween(-1, 5), null);
+                assertNotNull(combined.getSource(context, fieldType));
+            }
+        } finally {
+            IndexSearcher.setMaxClauseCount(maxClauseCount);
+        }
+    }
+
     private static IntervalsSourceProvider phrase(String text) {
         return new IntervalsSourceProvider.Match(text, 0, true, null, null, null);
     }

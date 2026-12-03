@@ -1744,6 +1744,50 @@ result:double | cluster:keyword | pod:keyword
 284616.0      | staging         | two
 ;
 
+// An operand multiplied by a scalar() of a vector still names its labels and no __name__, so a match on __name__ beside it
+// is the one on cluster alone. The rows are Prometheus' own: every aggregate is a max, which the two values of region in
+// prod do not change.
+match_on_metric_name_beside_scalar_of_vector
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) / on (__name__, cluster) (max by (cluster) (last_over_time(network.eth0.rx[5m])) * scalar(max(last_over_time(network.cost[5m])))))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+0.074364      | 2024-05-10T00:10:00.000Z | prod
+0.094746      | 2024-05-10T00:20:00.000Z | prod
+0.088802      | 2024-05-10T00:10:00.000Z | qa
+0.121726      | 2024-05-10T00:20:00.000Z | qa
+0.06262       | 2024-05-10T00:10:00.000Z | staging
+0.110758      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// So does a without over an aggregate that names its labels: it regroups them as columns. The rows are Prometheus' own,
+// as above.
+match_on_metric_name_beside_without_over_aggregate
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max without (pod) (max by (cluster, pod) (last_over_time(network.eth0.tx[5m]))) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+0.929545      | 2024-05-10T00:10:00.000Z | prod
+1.054054      | 2024-05-10T00:20:00.000Z | prod
+1.110024      | 2024-05-10T00:10:00.000Z | qa
+1.3542        | 2024-05-10T00:20:00.000Z | qa
+0.782753      | 2024-05-10T00:10:00.000Z | staging
+1.232181      | 2024-05-10T00:20:00.000Z | staging
+;
+
 // A one-to-one on(...) names every label of its result, so it carries no label container: a without over it regroups the
 // labels that remain as columns. The rows are Prometheus' own: the sum is over the pods and keeps region, so prod, whose
 // series hold region as two values here and are two series each in Prometheus, has this value there once per region.

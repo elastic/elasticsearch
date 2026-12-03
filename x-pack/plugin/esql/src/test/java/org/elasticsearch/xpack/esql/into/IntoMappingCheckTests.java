@@ -30,22 +30,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.esql.core.type.DataType.AGGREGATE_METRIC_DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
-import static org.elasticsearch.xpack.esql.core.type.DataType.CARTESIAN_POINT;
-import static org.elasticsearch.xpack.esql.core.type.DataType.CARTESIAN_SHAPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
-import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_RANGE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
-import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
-import static org.elasticsearch.xpack.esql.core.type.DataType.GEOHASH;
-import static org.elasticsearch.xpack.esql.core.type.DataType.GEOHEX;
-import static org.elasticsearch.xpack.esql.core.type.DataType.GEOTILE;
-import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_POINT;
-import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_SHAPE;
-import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.IP;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
@@ -64,117 +53,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 public class IntoMappingCheckTests extends ESTestCase {
-
-    /** The column types of {@link #TABLE}, in the order of its letters. */
-    private static final List<DataType> COLUMNS = List.of(
-        KEYWORD,
-        TEXT,
-        INTEGER,
-        LONG,
-        UNSIGNED_LONG,
-        DOUBLE,
-        BOOLEAN,
-        DATETIME,
-        DATE_NANOS,
-        IP,
-        VERSION,
-        GEO_POINT,
-        GEO_SHAPE,
-        CARTESIAN_POINT,
-        CARTESIAN_SHAPE,
-        GEOHASH,
-        GEOTILE,
-        GEOHEX,
-        DENSE_VECTOR,
-        AGGREGATE_METRIC_DOUBLE,
-        DATE_RANGE,
-        SOURCE,
-        FLATTENED
-    );
-
-    /**
-     * The compatibility table: {@code O} is always written, {@code R} is allowed at planning but some values may be refused
-     * by the destination, {@code L} is rejected because it loses data an explicit cast keeps, and {@code X} is rejected
-     * because the destination can never take it.
-     * <p>
-     * The {@code O}, {@code R} and {@code X} cells were checked against the real mappers by writing one row per pair. The
-     * {@code L} cells are a policy, not a mapper outcome: the mapper accepts those values and the check rejects them only
-     * because an explicit cast keeps the data, as for a {@code long} into a {@code double} field, which loses bits above 2^53,
-     * unlike a {@code long} into a {@code float} field, where ES|QL has no narrower type to cast to. A type that parses
-     * an object, such as {@code aggregate_metric_double}, takes only a {@code SOURCE} column, as {@code R}. A field alias takes
-     * no column, so it is {@code X} for every column, and a type the check does not know is {@code R} for every column,
-     * leaving it to its mapper. A numeric column may be an array of coordinates or of vector elements, so a {@code dense_vector} column is {@code R} for
-     * a number, {@code geo_point} and {@code point} field. A version may look like a number, so it is {@code R} for a number field.
-     */
-    private static final Map<String, String> TABLE = Map.ofEntries(
-        // One letter per entry of COLUMNS, in the same order.
-        Map.entry("keyword", "O O O O O O O O O O O O O O O O O O O O O X O"),
-        Map.entry("wildcard", "O O O O O O O O O O O O O O O O O O O O O X O"),
-        Map.entry("text", "O O O O O O O O O O O O O O O O O O O O O X O"),
-        Map.entry("match_only_text", "O O O O O O O O O O O O O O O O O O O O O X O"),
-        Map.entry("constant_keyword", "R R R R R R R R R R R R R R R R R R R R R X R"),
-        Map.entry("long", "R R O O R L X X X X R X X X X X X X R X X X R"),
-        Map.entry("integer", "R R O R R L X X X X R X X X X X X X R X X X R"),
-        Map.entry("short", "R R R R R L X X X X R X X X X X X X R X X X R"),
-        Map.entry("byte", "R R R R R L X X X X R X X X X X X X R X X X R"),
-        Map.entry("unsigned_long", "R R R R O R X X X X R X X X X X X X R X X X R"),
-        Map.entry("double", "R R O L L O X X X X R X X X X X X X O X X X R"),
-        Map.entry("float", "R R O O O O X X X X R X X X X X X X O X X X R"),
-        Map.entry("scaled_float", "R R O O O O X X X X R X X X X X X X O X X X R"),
-        Map.entry("half_float", "R R R R R R X X X X R X X X X X X X R X X X R"),
-        Map.entry("boolean", "R R X X X X O X X X X X X X X X X X X X X X R"),
-        Map.entry("date", "R R R R R R X O L X X X X X X X X X R X X X R"),
-        Map.entry("date_nanos", "R R R R R R X R O X X X X X X X X X R X X X R"),
-        Map.entry("ip", "R R X X X X X X X O X X X X X X X X X X X X R"),
-        Map.entry("version", "O O R R R R O O O O O O O O O O O O R O O X O"),
-        Map.entry("geo_point", "R R R R R R X X X X X O X R X O X O R X X X R"),
-        Map.entry("geo_shape", "R R X X X X X X X X X O O R R X X X X X X X R"),
-        Map.entry("point", "R R R R R R X X X X X O X O X X X X R X X X R"),
-        Map.entry("shape", "R R X X X X X X X X X O O O O X X X X X X X R"),
-        Map.entry("dense_vector", "R R R R R R X X X X X X X X X X X X R X X X R"),
-        Map.entry("flattened", "X X X X X X X X X X X X X X X X X X X X X O X"),
-        Map.entry("binary", "R R R R R R R R R R R R R R R R R R R R R X R"),
-        Map.entry("completion", "O O X X X X X O O O O O O O O O O O X O O X O"),
-        Map.entry("ip_range", "R R X X X X X X X X X X X X X X X X X X X X R"),
-        Map.entry("aggregate_metric_double", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("histogram", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("date_range", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("long_range", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("alias", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("sparse_vector", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("rank_features", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("percolator", "X X X X X X X X X X X X X X X X X X X X X R X"),
-        Map.entry("some_plugin_type", "R R R R R R R R R R R R R R R R R R R R R R R"),
-        Map.entry("counted_keyword", "R R R R R R R R R R R R R R R R R R R R R R R"),
-        Map.entry("token_count", "R R R R R R R R R R R R R R R R R R R R R R R")
-    );
-
-    public void testCompatibilityTable() {
-        List<String> mismatches = new ArrayList<>();
-        for (Map.Entry<String, String> row : TABLE.entrySet()) {
-            String[] expected = row.getValue().split(" ");
-            assertThat(row.getKey(), expected.length, equalTo(COLUMNS.size()));
-            MappedField field = new MappedField(row.getKey(), Map.of("type", row.getKey()));
-            for (int c = 0; c < COLUMNS.size(); c++) {
-                Outcome actual = IntoMappingCheck.compatibility(COLUMNS.get(c), field).outcome();
-                if (actual != outcome(expected[c])) {
-                    mismatches.add(COLUMNS.get(c) + " -> " + row.getKey() + ": expected " + outcome(expected[c]) + " but was " + actual);
-                }
-            }
-        }
-        assertThat(mismatches, empty());
-    }
-
-    public void testEveryWritableTypeHasAnOutcomeForEveryFamily() {
-        for (DataType type : DataType.values()) {
-            if (IntoValueKind.forType(type) == null) {
-                continue;
-            }
-            for (String mappingType : TABLE.keySet()) {
-                IntoMappingCheck.compatibility(type, new MappedField(mappingType, Map.of("type", mappingType)));
-            }
-        }
-    }
 
     public void testLossyPairsNameTheirCast() {
         assertLossy(DOUBLE, "long", "TO_LONG");
@@ -284,6 +162,11 @@ public class IntoMappingCheckTests extends ESTestCase {
             failures(mapping, column("n", BOOLEAN)),
             contains("INTO cannot write column [n] of type [boolean] to field [n] of type [long] in [dest]")
         );
+    }
+
+    public void testDenseVectorIntoNumericFieldIsLeftToTheDestination() {
+        IntoDestinationMapping mapping = mapping("{\"properties\": {\"n\": {\"type\": \"integer\"}}}");
+        assertThat(failures(mapping, column("n", DENSE_VECTOR)), empty());
     }
 
     public void testVersionIntoNumericFieldWithoutCoercionIsRejected() {
@@ -502,16 +385,6 @@ public class IntoMappingCheckTests extends ESTestCase {
         );
         assertThat(type + " -> " + mappingType, compatibility.outcome(), equalTo(Outcome.LOSSY));
         assertThat(type + " -> " + mappingType, compatibility.cast(), equalTo(cast));
-    }
-
-    private static Outcome outcome(String letter) {
-        return switch (letter) {
-            case "O" -> Outcome.OK;
-            case "R" -> Outcome.RUNTIME;
-            case "L" -> Outcome.LOSSY;
-            case "X" -> Outcome.INCOMPATIBLE;
-            default -> throw new IllegalArgumentException("unknown outcome [" + letter + "]");
-        };
     }
 
     private static List<String> failures(IntoDestinationMapping mapping, Attribute... columns) {

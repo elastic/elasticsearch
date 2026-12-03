@@ -206,7 +206,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
         IOSupplier<NumericColumnReader> prefetchColumn = metadata.numDocsWithField() == 0
             ? null
             : () -> new NumericColumnReader(metadata, inputs.cloneInputs());
-        return new ColumnarNumericBinaryDocValues(reader, iterator, maxDoc, metadata.skipper(), skipIndex, prefetchColumn);
+        return new ColumnarNumericBinaryDocValues(reader, iterator, maxDoc, metadata.skipper(), skipIndex, prefetchColumn, predicateCache);
     }
 
     @Override

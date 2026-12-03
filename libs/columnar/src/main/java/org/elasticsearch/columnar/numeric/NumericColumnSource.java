@@ -11,6 +11,8 @@ package org.elasticsearch.columnar.numeric;
 
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 
@@ -30,6 +32,12 @@ public interface NumericColumnSource {
      * cannot answer the range itself and the caller has to read the values.
      */
     DocIdSetIterator rangeIterator(long lowerValue, long upperValue) throws IOException;
+
+    /** What a segment remembers of the queries run on its columns, or null when it remembers nothing. */
+    @Nullable
+    default BlockPredicateCache predicateCache() {
+        return null;
+    }
 
     /** A new skipper over the column's values, or {@code null} if the column has no skip index. */
     DocValuesSkipper skipper() throws IOException;

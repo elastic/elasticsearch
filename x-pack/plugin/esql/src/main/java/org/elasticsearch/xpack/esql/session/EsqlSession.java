@@ -23,6 +23,7 @@ import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
+import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -1502,6 +1503,20 @@ public class EsqlSession {
         );
     }
 
+    /**
+     * Records the names of the datasets a query resolved, and of their data sources, for the query log. Called once the datasets are
+     * resolved, and so before analysis, so that a query that fails later in planning still has them.
+     */
+    static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
+        plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
+            String name = relation.datasetName();
+            // null for a relation that was not resolved from a dataset
+            if (name != null) {
+                executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
+            }
+        });
+    }
+
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {
         boolean anchorPinnedFirstFileWins = ExternalSourceResolver.isAnchorPinnedFirstFileWins(
             relation.sourcePath(),
@@ -2239,6 +2254,7 @@ public class EsqlSession {
             planningCpu.meteredCpu(
                 markExternalSourceOnClosedRefusal(logicalPlanListener, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
+                    recordDatasetNames(rewritten, projectMetadata, executionInfo);
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
                     // filter, and a ROW source needs no index privilege that would stop the caller first.

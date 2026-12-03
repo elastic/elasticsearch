@@ -164,6 +164,14 @@
                   "type": "keyword",
                   "ignore_above": 2048
                 },
+                "datasets": {
+                  "type": "keyword",
+                  "ignore_above": 2048
+                },
+                "data_sources": {
+                  "type": "keyword",
+                  "ignore_above": 2048
+                },
                 "is_remote": {
                   "type": "boolean",
                   "index": false

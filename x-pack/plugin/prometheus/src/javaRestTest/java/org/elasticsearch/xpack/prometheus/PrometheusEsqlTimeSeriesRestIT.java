@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -184,6 +185,80 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
         assertThat(kept.evaluate("columns.0.name"), equalTo("status"));
         List<List<Object>> rows = kept.evaluate("values");
         assertThat(rows.stream().distinct().toList(), equalTo(List.of(List.of("ok", 3.0))));
+    }
+
+    /**
+     * The label a metric shadows, see {@link #testLabelNamedLikeAMetric}, through the nodes that name a label, and the
+     * metric selected next to it. Every result is what Prometheus answers over the same samples.
+     */
+    public void testLabelNamedLikeAMetricReadsAsInPrometheus() throws Exception {
+        long timestamp = System.currentTimeMillis();
+        sendRemoteWrite("status", Map.of("job", "node"), 1.0, timestamp);
+        sendRemoteWrite("status", Map.of("job", "api"), 10.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "node", "status", "ok"), 3.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "node", "status", "err"), 5.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "api", "status", "ok"), 11.0, timestamp);
+        Map<String, String> nodeOk = Map.of("__name__", "http_requests", "job", "node", "status", "ok");
+        Map<String, String> nodeErr = Map.of("__name__", "http_requests", "job", "node", "status", "err");
+        Map<String, String> apiOk = Map.of("__name__", "http_requests", "job", "api", "status", "ok");
+        Map<Map<String, String>, Double> byStatus = Map.of(Map.of("status", "ok"), 14.0, Map.of("status", "err"), 5.0);
+
+        assertSeries("sum without (job) (http_requests)", timestamp, byStatus);
+        assertSeries("sum without (status) (http_requests)", timestamp, Map.of(Map.of("job", "node"), 8.0, Map.of("job", "api"), 11.0));
+        assertSeries(
+            "max by (status) (sum by (status, job) (http_requests))",
+            timestamp,
+            Map.of(Map.of("status", "ok"), 11.0, Map.of("status", "err"), 5.0)
+        );
+        assertSeries("http_requests{status!=\"ok\"}", timestamp, Map.of(nodeErr, 5.0));
+        assertSeries("http_requests{status=~\"o.*\"}", timestamp, Map.of(nodeOk, 3.0, apiOk, 11.0));
+        assertSeries("http_requests{status!~\"o.*\"}", timestamp, Map.of(nodeErr, 5.0));
+        assertSeries("topk by (status) (1, http_requests)", timestamp, Map.of(apiOk, 11.0, nodeErr, 5.0));
+        assertSeries(
+            "sum by (status) (http_requests) + sum by (status) (http_requests)",
+            timestamp,
+            Map.of(Map.of("status", "ok"), 28.0, Map.of("status", "err"), 10.0)
+        );
+        assertSeries(
+            "sum by (job, status) (http_requests) / on (job) group_left sum by (job) (status)",
+            timestamp,
+            Map.of(
+                Map.of("job", "node", "status", "ok"),
+                3.0,
+                Map.of("job", "node", "status", "err"),
+                5.0,
+                Map.of("job", "api", "status", "ok"),
+                1.1
+            )
+        );
+        assertSeries(
+            "count_values by (status) (\"v\", http_requests)",
+            timestamp,
+            Map.of(Map.of("status", "ok", "v", "3"), 1.0, Map.of("status", "ok", "v", "11"), 1.0, Map.of("status", "err", "v", "5"), 1.0)
+        );
+
+        // the metric named like the label carries no such label
+        assertSeries(
+            "status{status=\"\"}",
+            timestamp,
+            Map.of(Map.of("__name__", "status", "job", "node"), 1.0, Map.of("__name__", "status", "job", "api"), 10.0)
+        );
+        assertSeries("status{status!=\"\"}", timestamp, Map.of());
+        assertSeries("sum by (status) (status)", timestamp, Map.of(Map.of(), 11.0));
+    }
+
+    /** Asserts the series of a range query around {@code timestamp}: the labels and the last value of each. */
+    private void assertSeries(String query, long timestamp, Map<Map<String, String>, Double> expected) throws IOException {
+        List<Map<String, Object>> result = rangeQuery(query, timestamp).evaluate("data.result");
+        Map<Map<String, String>, Double> actual = new HashMap<>();
+        for (Map<String, Object> seriesResult : result) {
+            @SuppressWarnings("unchecked")
+            Map<String, String> metric = (Map<String, String>) seriesResult.get("metric");
+            @SuppressWarnings("unchecked")
+            List<List<Object>> values = (List<List<Object>>) seriesResult.get("values");
+            actual.put(metric, Double.parseDouble((String) values.getLast().get(1)));
+        }
+        assertThat(query, actual, equalTo(expected));
     }
 
     private static Map<String, String> series(String cluster, String pod, String region) {

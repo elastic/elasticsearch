@@ -86,6 +86,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 import static org.apache.lucene.codecs.perfield.PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY;
+import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -111,6 +112,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
     private static final long REFERENCE_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
     private static final long ARRAY_HEADER_BYTES = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER;
     private static final long HASH_MAP_NODE_BYTES = shallowSizeOf("java.util.HashMap$Node");
+    private static final long HASH_MAP_TREE_NODE_BYTES = shallowSizeOf("java.util.HashMap$TreeNode");
     private static final long TREE_MAP_ENTRY_BYTES = shallowSizeOf("java.util.TreeMap$Entry");
     private static final long BYTES_REF_BYTES = RamUsageEstimator.shallowSizeOfInstance(BytesRef.class);
     private static final long FST_OBJECT_BYTES = RamUsageEstimator.shallowSizeOfInstance(FST.class) + RamUsageEstimator
@@ -152,6 +154,25 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             assertThat(measurement.loadedSuggesters(), equalTo(0));
             assertEstimateMatchesRetainedHeap(measurement);
         }
+    }
+
+    public void testCollidingFieldNamesAreUndercountedByTheTreeNodeExcess() throws IOException {
+        // NOTE: a HashMap treeifies a bucket only once its table has 64 slots, which takes eleven colliding entries.
+        int numFields = NUM_FIELDS;
+        List<String> names = collidingFieldNames(numFields);
+        assertThat(names.stream().map(String::hashCode).distinct().count(), equalTo(1L));
+        List<Document> documents = new ArrayList<>(2);
+        for (int doc = 0; doc < 2; doc++) {
+            documents.add(suggestFieldsDocument(names, "_" + doc));
+        }
+        Measurement measurement = measure(new Completion104PostingsFormat(), documents);
+        assertThat(measurement.treeNodes(), equalTo(numFields));
+        long treeNodeExcess = numFields * (HASH_MAP_TREE_NODE_BYTES - HASH_MAP_NODE_BYTES);
+        assertThat(
+            "the estimate charges a plain node per field, so tree nodes are undercounted by their extra references",
+            measurement.perSegmentBytes() - treeNodeExcess,
+            both(greaterThanOrEqualTo(0L)).and(lessThanOrEqualTo(PER_SEGMENT_SLACK_BYTES_PER_FORMAT * measurement.formats()))
+        );
     }
 
     public void testCompletionFormatWithLoadedSuggesters() throws IOException {
@@ -571,6 +592,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         int rootCodeFields,
         int singleTermFields,
         int loadedSuggesters,
+        int treeNodes,
         long largestByteArrayBytes,
         long estimate,
         long retained,
@@ -692,6 +714,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             rootCodeFields,
             singleTermFields,
             accumulator.loadedSuggesters,
+            accumulator.treeNodes,
             byteArrays.largest,
             PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader) + termBytes,
             retained,
@@ -800,11 +823,32 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
     }
 
     private static Document suggestFieldsDocument(int numFields, String valueSuffix) {
-        Document document = new Document();
+        List<String> names = new ArrayList<>(numFields);
         for (int field = 0; field < numFields; field++) {
-            document.add(new SuggestField("field_" + field, randomValue(field, valueSuffix), 1));
+            names.add("field_" + field);
+        }
+        return suggestFieldsDocument(names, valueSuffix);
+    }
+
+    private static Document suggestFieldsDocument(List<String> names, String valueSuffix) {
+        Document document = new Document();
+        for (int field = 0; field < names.size(); field++) {
+            document.add(new SuggestField(names.get(field), randomValue(field, valueSuffix), 1));
         }
         return document;
+    }
+
+    // NOTE: "Aa" and "BB" have the same String hash, so every combination of eight of them lands in one HashMap bucket.
+    private static List<String> collidingFieldNames(int numFields) {
+        List<String> names = new ArrayList<>(numFields);
+        for (int field = 0; field < numFields; field++) {
+            StringBuilder name = new StringBuilder();
+            for (int bit = 0; bit < 8; bit++) {
+                name.append((field >> bit & 1) == 0 ? "Aa" : "BB");
+            }
+            names.add(name.toString());
+        }
+        return names;
     }
 
     private static IndexableField indexedField(PostingsFormat format, String name, String value) {
@@ -885,6 +929,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
 
         private final ByteArrays byteArrays;
         private int loadedSuggesters;
+        private int treeNodes;
 
         PostingsReaderAccumulator(ByteArrays byteArrays) {
             this.byteArrays = byteArrays;
@@ -917,7 +962,14 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                 return shallowSize;
             }
             if (array instanceof HashMap<?, ?> map) {
-                return shallowSize - 2 * ARRAY_HEADER_BYTES + map.size() * HASH_MAP_NODE_BYTES + hashMapTableBytes(map.size());
+                long entryBytes = 0;
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    entryBytes += RamUsageEstimator.shallowSizeOf(entry);
+                    if (entry.getClass().getName().equals("java.util.HashMap$TreeNode")) {
+                        treeNodes++;
+                    }
+                }
+                return shallowSize - 2 * ARRAY_HEADER_BYTES + entryBytes + hashMapTableBytes(map.size());
             }
             if (array instanceof TreeMap<?, ?> map) {
                 return shallowSize - 2 * ARRAY_HEADER_BYTES + map.size() * TREE_MAP_ENTRY_BYTES;

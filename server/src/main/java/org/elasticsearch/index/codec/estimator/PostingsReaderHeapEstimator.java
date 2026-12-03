@@ -77,6 +77,8 @@ public final class PostingsReaderHeapEstimator {
         /**
          * A {@code HashMap} entry: the node with its {@code int} hash and the key, value and next references, plus its share of
          * the table, which is sized to the power of two above size / 0.75 and so holds between 1.3 and 2.7 references per entry.
+         * A bucket that collects eight entries with colliding hashes turns them into tree nodes, which carry four more
+         * references each; field names whose hashes collide are not charged that difference.
          */
         static final long HASH_MAP_ENTRY_BYTES = objectBytes(Integer.BYTES + 3 * REFERENCE_BYTES) + 3 * REFERENCE_BYTES;
         /** A {@code TreeMap} entry: the key, value, left, right and parent references and the {@code boolean} color. */

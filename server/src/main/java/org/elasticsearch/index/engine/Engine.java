@@ -340,6 +340,8 @@ public abstract class Engine implements Closeable {
         try {
             return PostingsReaderHeapEstimator.estimateBytes(segmentReader);
         } catch (IOException e) {
+            // NOTE: the estimate only touches what the readers keep on heap, so an IOException means a reader broke that
+            // contract. Failing the refresh is preferred to reporting zero for the segment.
             throw new UncheckedIOException("failed to estimate postings heap of segment [" + segmentReader.getSegmentName() + "]", e);
         }
     }

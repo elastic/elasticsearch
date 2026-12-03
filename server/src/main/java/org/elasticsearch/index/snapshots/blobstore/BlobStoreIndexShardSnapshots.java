@@ -28,7 +28,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -170,7 +169,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
 
         final List<FileInfo> reusableFiles = new ArrayList<>();
 
-        for (FileInfo candidate: files.values()) {
+        for (FileInfo candidate : files.values()) {
             final String name = candidate.physicalName();
             final StoreFileMetadata currentFile = remainingFilesByName.get(name);
             if (currentFile != null && candidate.isSame(currentFile)) {

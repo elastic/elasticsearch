@@ -62,11 +62,17 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_VALUES_LENGTH = new FormatVersion(2);
 
+    /**
+     * The integration drops nulls before they reach the codec, so a string column holds no null slot and its metadata records
+     * no null count. A merge into this version drops the null slots of older inputs.
+     */
+    public static final FormatVersion VERSION_NO_NULL_SLOTS = new FormatVersion(3);
+
     /** The length a reader reports for a part whose length the metadata of its format version does not record. */
     public static final long UNKNOWN_LENGTH = -1;
 
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_VALUES_LENGTH;
+    public static final FormatVersion CURRENT = VERSION_NO_NULL_SLOTS;
 
     public FormatVersion {
         if (version < 0) {

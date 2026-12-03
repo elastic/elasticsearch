@@ -46,32 +46,44 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
     }
 
     public void testWriteVersionFollowsTheIndexVersionCreated() {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
-        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(justBefore));
-        assertEquals(
-            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
-            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
-        );
-        final IndexVersion justBeforeValuesLength = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH);
-        assertEquals(
-            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, justBeforeValuesLength)
-            )
-        );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH));
-        assertEquals(
-            FormatVersion.CURRENT,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_VALUES_LENGTH, IndexVersion.current())
-            )
-        );
+        final IndexVersion justBeforeNoNullSlots = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(mode, justBefore));
         assertEquals(
             FormatVersion.BASELINE,
             ColumnarDocValuesFormatSelector.writeVersion(
+                mode,
                 IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
             )
         );
+        assertEquals(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            ColumnarDocValuesFormatSelector.writeVersion(mode, IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
+        );
+        assertEquals(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                mode,
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, justBeforeNoNullSlots)
+            )
+        );
+    }
+
+    public void testWriteVersionDropsNullSlotsFromTheNullDroppingIndexVersion() {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        assertEquals(
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            ColumnarDocValuesFormatSelector.writeVersion(mode, IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+        );
+        assertEquals(
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                mode,
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS, IndexVersion.current())
+            )
+        );
+        assertEquals(FormatVersion.CURRENT, FormatVersion.VERSION_NO_NULL_SLOTS);
     }
 
     private static IndexVersion randomEligibleVersion() {

@@ -253,6 +253,43 @@ result:double | step:datetime
 6674.0        | 2024-05-10T00:20:00.000Z
 ;
 
+// An operand that joins operands of its own for the windows they read shares no aggregate with the other operand, so the
+// operator joins the two. Each selector still reads its own window: prod/three and qa/two, last sampled more than 5m before
+// 00:26, are no elements of the instant selector and so none of the result.
+instant_binary_operand_beside_operands_reading_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster, pod) (max_over_time(network.eth0.tx[10m]) - (network.eth0.tx + min_over_time(network.eth0.tx[10m])))
+)
+| SORT cluster, pod;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+-787.0        | 2024-05-10T00:26:00.000Z | prod            | one
+-570.0        | 2024-05-10T00:26:00.000Z | prod            | two
+-966.0        | 2024-05-10T00:26:00.000Z | qa              | one
+-1014.0       | 2024-05-10T00:26:00.000Z | qa              | three
+-536.0        | 2024-05-10T00:26:00.000Z | staging         | one
+-1050.0       | 2024-05-10T00:26:00.000Z | staging         | three
+-700.0        | 2024-05-10T00:26:00.000Z | staging         | two
+;
+
+// A vector without labels matches no vector with labels, so the operand holding the pair is empty, and so is the operator
+// over it and a vector that still reads its series.
+instant_binary_operand_beside_constant_vector_match
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(network.eth0.tx * (network.eth0.tx + vector(1)))
+| KEEP result, step;
+
+result:double | step:datetime
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

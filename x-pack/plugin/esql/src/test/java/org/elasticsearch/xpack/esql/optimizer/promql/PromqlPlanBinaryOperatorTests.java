@@ -561,6 +561,29 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(plan.collect(HashJoin.class), hasSize(0));
     }
 
+    /**
+     * An operand that joins operands of its own, for a constant vector beside labels or for the windows they read, shares no
+     * aggregate with an operand that still reads its series: the operator joins the two as well. A scalar reading no source
+     * stays an expression over the join.
+     */
+    public void testOperandBesideJoinedOperandsJoins() {
+        for (String query : List.of(
+            "network.eth0.tx * (network.eth0.tx + vector(1))",
+            "(network.eth0.tx + vector(1)) * network.eth0.tx",
+            "abs(network.eth0.tx + vector(1)) * max_over_time(network.eth0.tx[5m])"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(containerFunctions() ? 2 : 0));
+        }
+        var plan = planPromql(
+            "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" "
+                + "result=(max_over_time(network.eth0.tx[10m]) - (network.eth0.tx + min_over_time(network.eth0.tx[10m])))"
+        );
+        assertThat(plan.collect(HashJoin.class), hasSize(containerFunctions() ? 2 : 0));
+        plan = planPromql("PROMQL index=k8s step=1m result=((network.eth0.tx + vector(1)) * 2)");
+        assertThat(plan.collect(HashJoin.class), hasSize(containerFunctions() ? 1 : 0));
+    }
+
     private static List<Duration> instantBuckets(LogicalPlan plan) {
         return plan.collect(TimeSeriesAggregate.class)
             .stream()

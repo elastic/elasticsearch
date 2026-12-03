@@ -753,6 +753,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             }
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
+        } else if (outer.enableTsMetaFunctions() && joinsBesideSeries(left, right)) {
+            // A join of operands of its own shares no aggregate with an operand that still reads its series either.
+            return translateContainerJoin(outer);
         } else {
             plan = left.kind().afterInitialAggregation ? left.plan() : right.plan();
             filter = combineAndNullable(Arrays.asList(left.pendingFilter(), right.pendingFilter()));
@@ -763,6 +766,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             : Kind.BEFORE_INITIAL_AGGREGATE;
         IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
         return dropMetricName ? context.withoutMetricName(result) : result;
+    }
+
+    /** Whether an operand joins operands of its own while both operands read the source. */
+    private boolean joinsBesideSeries(IntermediateResult left, IntermediateResult right) {
+        return (combines(left) || combines(right)) && hasSourceBackedExpression(left()) && hasSourceBackedExpression(right());
     }
 
     /**

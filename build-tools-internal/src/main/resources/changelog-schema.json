@@ -58,6 +58,7 @@
             "Infra/CLI",
             "Infra/Circuit Breakers",
             "Infra/Core",
+            "Infra/Entitlements",
             "Infra/Logging",
             "Infra/Node Lifecycle",
             "Infra/Plugins",

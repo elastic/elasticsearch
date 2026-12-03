@@ -1,4 +1,4 @@
-area: Infra/Plugins
+area: Infra/Entitlements
 issues: []
 pr: 168527
 summary: Add an entitlement for private access to the JDK

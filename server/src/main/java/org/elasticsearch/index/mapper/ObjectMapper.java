@@ -597,8 +597,8 @@ public class ObjectMapper extends Mapper {
                     "the value of [" + Mapper.SYNTHETIC_SOURCE_KEEP_PARAM + "] is [ " + sourceKeepMode.get() + " ]"
                 );
             }
-            // In strict columnar mode, enabled:false objects are allowed; the prefix is captured in
-            // enabledByPrefix and the subtree is dropped at index time (same as dynamic:false).
+            // In strict columnar mode, enabled:false objects are allowed only for indices below COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS;
+            // the prefix is captured in enabledByPrefix and the subtree is dropped at index time (same as dynamic:false).
             if (enabled.value() == false && context.isStrictColumnar() == false) {
                 throwAutoFlatteningException(
                     fullName,

@@ -318,7 +318,14 @@ public class BlobCacheSnapshotService {
         }
 
         private void finish() {
-            final int missingRegions = countMissingRegions();
+            final int missingRegions;
+            try {
+                missingRegions = countMissingRegions();
+            } catch (Exception e) {
+                // finish runs as the last reference is released, where an exception would be logged and the listener never completed
+                listener.onFailure(e);
+                return;
+            }
             if (failedRanges.get() > 0 || missingRegions > 0) {
                 listener.onFailure(
                     new ElasticsearchException(
@@ -338,7 +345,7 @@ public class BlobCacheSnapshotService {
         }
 
         private int countMissingRegions() {
-            final CacheManifest<FileCacheKey> current = cacheService.captureManifest(key -> true);
+            final CacheManifest<FileCacheKey> current = cacheService.captureManifest(manifest.regions()::containsKey);
             int missing = 0;
             for (var keyRegions : manifest.regions().entrySet()) {
                 for (var regionEntry : keyRegions.getValue().entrySet()) {

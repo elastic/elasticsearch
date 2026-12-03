@@ -352,7 +352,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             ? SnapshotLifecycleTask.WriteJobStatus.success(
                 projectId,
                 policyId,
-                initiatingSnap,
+                initiatingSnap.getName(),
                 randomLong(),
                 randomLong(),
                 SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY
@@ -360,7 +360,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             : SnapshotLifecycleTask.WriteJobStatus.failure(
                 projectId,
                 policyId,
-                initiatingSnap,
+                initiatingSnap.getName(),
                 randomLong(),
                 SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY,
                 new RuntimeException(),
@@ -394,7 +394,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             ? SnapshotLifecycleTask.WriteJobStatus.success(
                 projectId,
                 policyId,
-                initiatingSnap,
+                initiatingSnap.getName(),
                 randomLong(),
                 randomLong(),
                 SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY
@@ -402,7 +402,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             : SnapshotLifecycleTask.WriteJobStatus.failure(
                 projectId,
                 policyId,
-                initiatingSnap,
+                initiatingSnap.getName(),
                 randomLong(),
                 SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY,
                 new RuntimeException(),
@@ -431,7 +431,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             ? SnapshotLifecycleTask.WriteJobStatus.success(
                 projectId,
                 policyId,
-                initiatingSnap,
+                initiatingSnap.getName(),
                 randomLong(),
                 randomLong(),
                 SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY
@@ -439,7 +439,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             : SnapshotLifecycleTask.WriteJobStatus.failure(
                 projectId,
                 policyId,
-                initiatingSnap,
+                initiatingSnap.getName(),
                 randomLong(),
                 SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY,
                 new RuntimeException(),
@@ -489,7 +489,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         var writeJobTask = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            initiatingSnapshot,
+            initiatingSnapshot.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
@@ -526,6 +526,68 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         assertEquals(List.of(stillRunning), newRegisteredSnapIds);
     }
 
+    /**
+     * The master assigns the uuid of the snapshot that SLM creates, so SLM must recognise its registered snapshot by name alone.
+     */
+    public void testInitiatingSnapshotMatchedByNameOnSuccess() throws Exception {
+        final String policyId = randomAlphaOfLength(10);
+        final SnapshotId registeredByMaster = randSnapshotId();
+        var clusterState = buildClusterState(projectId, List.of(policyId), Map.of(policyId, List.of(registeredByMaster)), Map.of());
+
+        var writeJobTask = SnapshotLifecycleTask.WriteJobStatus.success(
+            projectId,
+            policyId,
+            registeredByMaster.getName(),
+            randomLong(),
+            randomLong(),
+            SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY
+        );
+        ClusterState newClusterState = writeJobTask.execute(clusterState);
+
+        SnapshotLifecycleMetadata newSlmMetadata = newClusterState.metadata().getProject(projectId).custom(SnapshotLifecycleMetadata.TYPE);
+        SnapshotLifecycleStats.SnapshotPolicyStats stats = newSlmMetadata.getStats().getMetrics().get(policyId);
+        assertEquals(1, stats.getSnapshotTakenCount());
+        assertEquals(0, stats.getSnapshotFailedCount());
+        assertEquals(
+            registeredByMaster.getName(),
+            newSlmMetadata.getSnapshotConfigurations().get(policyId).getLastSuccess().getSnapshotName()
+        );
+        RegisteredPolicySnapshots newRegistered = newClusterState.metadata().getProject(projectId).custom(RegisteredPolicySnapshots.TYPE);
+        assertEquals(List.of(), newRegistered.getSnapshotsByPolicy(policyId));
+    }
+
+    /**
+     * A failed create response does not tell SLM the uuid either: a snapshot registered under the same name was registered by this
+     * job, so its failure is recorded once and it leaves the registered set.
+     */
+    public void testInitiatingSnapshotMatchedByNameOnFailure() throws Exception {
+        final String policyId = randomAlphaOfLength(10);
+        final SnapshotId registeredByMaster = randSnapshotId();
+        var clusterState = buildClusterState(projectId, List.of(policyId), Map.of(policyId, List.of(registeredByMaster)), Map.of());
+
+        var writeJobTask = SnapshotLifecycleTask.WriteJobStatus.failure(
+            projectId,
+            policyId,
+            registeredByMaster.getName(),
+            randomLong(),
+            SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY,
+            new RuntimeException(),
+            false
+        );
+        ClusterState newClusterState = writeJobTask.execute(clusterState);
+
+        SnapshotLifecycleMetadata newSlmMetadata = newClusterState.metadata().getProject(projectId).custom(SnapshotLifecycleMetadata.TYPE);
+        SnapshotLifecycleStats.SnapshotPolicyStats stats = newSlmMetadata.getStats().getMetrics().get(policyId);
+        assertEquals(0, stats.getSnapshotTakenCount());
+        assertEquals(1, stats.getSnapshotFailedCount());
+        assertEquals(
+            registeredByMaster.getName(),
+            newSlmMetadata.getSnapshotConfigurations().get(policyId).getLastFailure().getSnapshotName()
+        );
+        RegisteredPolicySnapshots newRegistered = newClusterState.metadata().getProject(projectId).custom(RegisteredPolicySnapshots.TYPE);
+        assertEquals(List.of(), newRegistered.getSnapshotsByPolicy(policyId));
+    }
+
     public void testCleanUpRegisteredInitiatedByFailure() throws Exception {
         final String policyId = randomAlphaOfLength(10);
         final SnapshotId initiatingSnapshot = randSnapshotId();
@@ -553,7 +615,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         var writeJobTask = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            initiatingSnapshot,
+            initiatingSnapshot.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
                 Set.of(
@@ -618,7 +680,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         var writeJobTask = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            snapshotA,
+            snapshotA.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotA), List.of())
@@ -659,7 +721,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState newClusterState = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            snapshotA,
+            snapshotA.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotA), List.of()),
             new RuntimeException("initiating snapshot failed"),
@@ -704,7 +766,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState afterA = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            snapshotA,
+            snapshotA.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotB), List.of(snapshotInfoB))
@@ -726,7 +788,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState afterB = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            snapshotB,
+            snapshotB.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotA, snapshotB), List.of(snapshotInfoA))
@@ -760,7 +822,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState newClusterState = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            initiatingSnapshot,
+            initiatingSnapshot.getName(),
             randomLong(),
             SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY,
             new RuntimeException("no such index"),
@@ -802,7 +864,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState afterA = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            snapshotA,
+            snapshotA.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotB), List.of(snapshotInfoB))
@@ -824,7 +886,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState afterB = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            snapshotB,
+            snapshotB.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotA), List.of(snapshotInfoA)),
             new RuntimeException("failed to create snapshot successfully"),
@@ -862,7 +924,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState afterA = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            snapshotA,
+            snapshotA.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
                 Set.of(snapshotB),
@@ -895,7 +957,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState afterB = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            snapshotB,
+            snapshotB.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
                 Set.of(snapshotA),
@@ -948,7 +1010,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState state = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            first,
+            first.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
                 Set.copyOf(allSnapshots),
@@ -983,7 +1045,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             state = SnapshotLifecycleTask.WriteJobStatus.failure(
                 projectId,
                 policyId,
-                snapshotId,
+                snapshotId.getName(),
                 randomLong(),
                 new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
                     Set.copyOf(allSnapshots),
@@ -1032,7 +1094,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState newClusterState = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            initiatingSnapshot,
+            initiatingSnapshot.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(initiatingSnapshot, inferredFailureSnapshot), List.of())
@@ -1078,7 +1140,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState newClusterState = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            initiatingSnapshot,
+            initiatingSnapshot.getName(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(staleSuccess), List.of(staleSuccessInfo)),
             new RuntimeException("no such index"),
@@ -1122,7 +1184,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState newClusterState = SnapshotLifecycleTask.WriteJobStatus.failure(
             projectId,
             policyId,
-            initiatingSnapshot,
+            initiatingSnapshot.getName(),
             randomLong(),
             SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos.EMPTY,
             new RuntimeException("no such index"),
@@ -1171,7 +1233,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
         ClusterState state = SnapshotLifecycleTask.WriteJobStatus.success(
             projectId,
             policyId,
-            first,
+            first.getName(),
             randomLong(),
             randomLong(),
             new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
@@ -1204,7 +1266,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             state = SnapshotLifecycleTask.WriteJobStatus.success(
                 projectId,
                 policyId,
-                snapshotId,
+                snapshotId.getName(),
                 randomLong(),
                 randomLong(),
                 new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(
@@ -1244,7 +1306,7 @@ public class SnapshotLifecycleTaskTests extends ESTestCase {
             () -> SnapshotLifecycleTask.WriteJobStatus.failure(
                 projectId,
                 randomAlphaOfLength(10),
-                snapshotId,
+                snapshotId.getName(),
                 randomLong(),
                 new SnapshotLifecycleTask.CompletedRegisteredSnapshotInfos(Set.of(snapshotId), List.of()),
                 new RuntimeException("failed"),

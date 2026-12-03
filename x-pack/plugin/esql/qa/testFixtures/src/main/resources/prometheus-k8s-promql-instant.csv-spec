@@ -171,6 +171,64 @@ result:double | step:datetime            | cluster:keyword
 3.0           | 2024-05-10T00:26:00.000Z | staging
 ;
 
+// time() in an operand translated on its own reads the step of that operand: 1715300400 at 00:20, added to the last
+// sample of each series before the sample of 5m earlier is taken off.
+instant_binary_time_in_offset_operand
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: promql_time
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) ((network.eth0.tx + time()) - network.eth0.tx offset 5m)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.715300757E9 | 2024-05-10T00:20:00.000Z | prod
+1.715300953E9 | 2024-05-10T00:20:00.000Z | qa
+1.715300698E9 | 2024-05-10T00:20:00.000Z | staging
+;
+
+instant_binary_time_in_matched_operand
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: promql_time
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) ((network.eth0.tx + time()) - on(cluster, pod, region) network.eth0.tx offset 5m)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.715300757E9 | 2024-05-10T00:20:00.000Z | prod
+1.715300953E9 | 2024-05-10T00:20:00.000Z | qa
+1.715300698E9 | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The left branch is qa/one, 1248 + 1715300400; the right one adds qa/two as it is.
+instant_union_time_in_branch
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_set_operator_union
+required_capability: promql_time
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  (network.eth0.tx{cluster="qa", pod="one"} + time()) or network.eth0.tx{cluster="qa", pod="two"}
+)
+| KEEP result, step
+| SORT result;
+
+result:double | step:datetime
+1709.0        | 2024-05-10T00:20:00.000Z
+1.715301648E9 | 2024-05-10T00:20:00.000Z
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

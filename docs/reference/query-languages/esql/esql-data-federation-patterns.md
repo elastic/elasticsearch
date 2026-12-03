@@ -71,12 +71,14 @@ When objects sit in Hive `key=value` folders, write each partition level as `key
 
 `s3://logs/vpc/year=*/month=*/day=*/hour=*/*.parquet`
 
-{{es}} walks those folders and lists only the ones that match the query's filters. Integer and
-boolean partition values are matched by type, so `WHERE month == 6` keeps both `month=6` and
-`month=06`.
+{{es}} walks those folders and lists only the ones that match the query's filters, unless the walk
+hits [`esql.external.max_directory_listings`](esql-data-federation-cluster-settings.md#esql-external-max-directory-listings)
+and falls back to the prefix. Integer and boolean partition values are matched by type, so
+`WHERE month == 6` keeps both `month=6` and `month=06`.
 
-`**` also walks, but it is wider: it can match extra directory levels. Prefer `key=*` when the
-layout is a fixed Hive tree.
+`**` also walks, but it is wider: it can match extra directory levels and can stop at an unfiltered
+level, so filtering only `month` can still list every year. Prefer `key=*` when the layout is a
+fixed Hive tree.
 
 A resource of bare `*` segments such as `s3://logs/vpc/*/*/*/*/*.parquet` is not a walk. {{es}}
 lists every object under the prefix. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
@@ -85,9 +87,10 @@ An integer or boolean `==` or `IN` filter still drops non-matching files before
 so the query can succeed when the matching files fit the cap. Listing cost stays the whole prefix.
 Write `key=*` when you care about how many objects the query lists.
 
-For date folders that are not Hive `key=value`, use a [`partition_path`](#define-partition-paths)
-template and a `*` per placeholder. A fixed-depth template such as
-`AWSLogs/*/vpcflowlogs/*/*/*/*/*.log.gz` with
+For date folders that are not Hive `key=value`, set [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
+to `template`, use a [`partition_path`](#define-partition-paths) template, and a `*` per placeholder.
+Leaving detection at `auto` can infer columns from `partition_path` without walking those folders.
+A fixed-depth template such as `AWSLogs/*/vpcflowlogs/*/*/*/*/*.log.gz` with
 `partition_path: {account}/vpcflowlogs/{region}/{year}/{month}/{day}` walks matching folders. A
 numeric account folder stays `*` in the glob and still walks. For AWS log recipes, refer to
 [](esql-data-federation-aws-logs.md). For which filters shrink the listing, refer to

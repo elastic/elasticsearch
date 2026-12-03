@@ -105,19 +105,21 @@ The following table separates listing cost from the kept-file cap. Prefer a `key
 
 | Glob or filter | Listing cost | Files counted toward `max_discovered_files` |
 |---|---|---|
-| `key=*` Hive path (`.../year=*/month=*/day=*/hour=*/*.parquet`) or a leading `**` | Matching folders. Integer and boolean values match by type, so `6` and `06` are both kept. | Files kept after listing filters. |
+| `key=*` Hive path (`.../year=*/month=*/day=*/hour=*/*.parquet`) or a leading `**` | Matching folders when the walk completes. If the walk hits [`esql.external.max_directory_listings`](esql-data-federation-cluster-settings.md#esql-external-max-directory-listings), it can fall back to the prefix. Integer and boolean values match by type, so `6` and `06` are both kept. | Files kept after listing filters. |
 | Some `key=` segments, not leading (`data/*/month=*/...`) | Whole prefix. No folder walk. | Integer and boolean `==`/`IN` drop before the cap. |
 | Bare `*` (`vpc/*/*/*/*/*.parquet`) | Every object. Not a walk. | {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Integer and boolean `==`/`IN` drop before the cap. The same filter on `key=*` also skips folders. |
-| Fixed-depth template (`AWSLogs/{account}/vpcflowlogs/{region}/{yyyy}/{MM}/{dd}`) | Matching folders. A numeric `{account}` stays `*` and still walks. | Files kept after listing filters. |
-| `==`, `IN`, or a single range on a partition or `@timestamp` column | Matching folders on a walkable glob. | Files kept after listing filters. |
+| Fixed-depth template (`AWSLogs/{account}/vpcflowlogs/{region}/{yyyy}/{MM}/{dd}`) | Matching folders when [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection) is `template`. A numeric `{account}` stays `*` and still walks. | Files kept after listing filters. |
+| `==`, `IN`, or a single range on a partition key | Matching folders on a walkable glob. | Files kept after listing filters. |
+| `==`, `IN`, or a range on `@timestamp` | Matching folders only when [`partition_spec`](esql-data-federation-partition-spec.md) binds `@timestamp` to the path. Without that spec, a file-column filter does not skip folders. | Files kept after listing filters. |
 | OR of `==`/`IN` on partition columns {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Matching folders. | Files kept after listing filters. |
-| OR of ranges or two `@timestamp` windows {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Folders that overlap either window, not the gap between them. | Files kept after listing filters. |
+| OR of ranges on a partition key {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Outer bounds of the ranges, including hours between them. | Files kept after listing filters. |
+| OR of two `@timestamp` windows with a temporal [`partition_spec`](esql-data-federation-partition-spec.md) {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | Folders that overlap either window, not the gap. | Files kept after listing filters. |
 | Wraparound (`hour >= 22 OR hour <= 1`) | No listing narrowing. The OR has no combined upper and lower bound, so Elasticsearch lists the superset. | Can still trip the cap. |
 | Case-sensitive `_file.name` / `_file.path` LIKE | Does not shrink `max_listed_objects`. | Yes, before the cap. |
-| [`FORK`](/reference/query-languages/esql/commands/fork.md) branches and [`FROM` subqueries](esql-from-subquery.md) | One shared listing. Narrows only on filters identical in every branch. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` An empty bounded sample stays bounded. | Shared cap. A wide shared filter can still trip it. |
+| [`FORK`](/reference/query-languages/esql/commands/fork.md) branches and [`FROM` subqueries](esql-from-subquery.md) | Repeated references to the same dataset path share one listing at resolution. Narrows only on filters identical in every branch. Subqueries over different datasets list separately. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` An empty bounded sample stays bounded. | Shared cap on that listing. A wide shared filter can still trip it. |
 | Comma-separated resources | N globs = N listings. {applies_to}`stack: preview 9.7+` They share one directory-listing ceiling. | Shared kept-files cap. |
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When a listing hits `max_discovered_files` or `max_listed_objects`, the error names partition keys that had no filter and why a folder walk stopped.
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When a listing hits `max_discovered_files` or `max_listed_objects`, the error names partition keys that had no filter. Why a folder walk stopped is included only when a walk ran.
 
 :::{note}
 :applies_to: { "stack": "preview =9.6" }
@@ -259,14 +261,14 @@ Unexpected nulls in query results
     Complex Parquet types MAP, nested LIST, and VARIANT also return null, because they are not currently supported.
 
 Slow queries
-:   Add [`KEEP`](/reference/query-languages/esql/commands/keep.md) to select only the columns you need, add a [`WHERE`](/reference/query-languages/esql/commands/where.md) filter, and add a [`LIMIT`](/reference/query-languages/esql/commands/limit.md). For Parquet datasets, these push down to the reader and can significantly reduce the amount of data read from storage. Check the number of files your dataset's resource path resolves to. Large file counts increase query planning time. Write Hive folders as `key=*` so partition filters skip folders instead of listing the whole prefix. Refer to [Filters that narrow the listing](#filters-that-narrow-the-listing).
+:   Add [`KEEP`](/reference/query-languages/esql/commands/keep.md) to select only the columns you need, add a [`WHERE`](/reference/query-languages/esql/commands/where.md) filter, and add a [`LIMIT`](/reference/query-languages/esql/commands/limit.md). For Parquet datasets, these push down to the reader and can significantly reduce the amount of data read from storage. Check the number of files your dataset's resource path resolves to. Large file counts increase query planning time. Refer to [Write the resource for a partitioned dataset](esql-data-federation-patterns.md#write-the-resource-for-a-partitioned-dataset) and [Filters that narrow the listing](#filters-that-narrow-the-listing).
 
     {applies_to}`elasticsearch: preview` If you expect an increase in federated query load, increase [Minimum Search VCUs](docs-content://deploy-manage/deploy/elastic-cloud/project-settings.md#minimum-search-vcus) in your project settings to pre-scale the Search tier ahead of it.
 
     {applies_to}`stack: preview 9.6+, experimental =9.5` {applies_to}`serverless: preview` To end a long query against a dataset and get the rows produced so far, run it as an [async query](/reference/query-languages/esql/esql-rest.md#esql-rest-async-query) and stop it with the async stop API. The response returns those rows with `is_partial: true`. If the query already finished, the response has `is_partial: false`.
 
 `Glob pattern discovered too many files` or `Glob pattern listed too many objects`
-:   Narrow the resource to `key=*` Hive folders or a fixed-depth template, and filter every partition key you can. Put those filters before `LIMIT`, `SORT`, or `STATS`. A wraparound such as `hour >= 22 OR hour <= 1` does not narrow the listing. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` The error names partition keys that had no filter and why a folder walk stopped. Refer to [Filters that narrow the listing](#filters-that-narrow-the-listing).
+:   Narrow the resource to `key=*` Hive folders or a fixed-depth template with [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection) set to `template`, and filter every partition key you can. Put those filters before `LIMIT`, `SORT`, or `STATS`. A wraparound such as `hour >= 22 OR hour <= 1` does not narrow the listing. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` The error names partition keys that had no filter. Why a folder walk stopped is included only when a walk ran. Refer to [Filters that narrow the listing](#filters-that-narrow-the-listing).
 
 503 error when creating a data source with credentials
 :   {{es}} encrypts credentials before storing them. If the cluster state encryption key is not available, the request returns `503 SERVICE_UNAVAILABLE`. Refer to [credential encryption](esql-data-federation-security.md#credential-encryption) for details.

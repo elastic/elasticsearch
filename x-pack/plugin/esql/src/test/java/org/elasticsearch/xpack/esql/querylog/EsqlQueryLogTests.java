@@ -376,6 +376,19 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
     }
 
+    /** Each split discovery field is omitted by its own zero, not by the other's. */
+    public void testProducerOmitsEachZeroSplitDiscoveryFieldIndependently() {
+        long value = randomLongBetween(1, 1_000_000);
+
+        ESLogMessage onlyTime = logPlanningAndSplitDiscovery(1, value, 0);
+        assertThat(onlyTime.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), equalTo(Long.toString(value)));
+        assertThat(onlyTime.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
+
+        ESLogMessage onlyCpu = logPlanningAndSplitDiscovery(1, 0, value);
+        assertThat(onlyCpu.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), nullValue());
+        assertThat(onlyCpu.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), equalTo(Long.toString(value)));
+    }
+
     private static ESLogMessage logPlanningAndSplitDiscovery(long planningCpu, long splitDiscovery, long splitDiscoveryCpu) {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         executionInfo.queryProfile().planningCpuNanos(planningCpu);

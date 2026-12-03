@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -150,7 +149,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             if (isLimitRatio) {
                 // A constant vector's empty label set is a valid identity: sample it directly with an
                 // empty key set, without introducing an aggregation.
-                LogicalPlan sampled = emitLimitRatioFilter(childResult);
+                LogicalPlan sampled = emitLimitRatioFilter(context, childResult);
                 return childResult.with(sampled, childResult.schema(), childResult.value());
             }
             return childResult;
@@ -162,7 +161,9 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         IntermediateResult aggregated = childResult.kind().afterInitialAggregation
             ? context.regroup(childResult, schema, false, childResult.value())
             : context.collapse(childResult, schema, childResult.value());
-        LogicalPlan result = isLimitRatio ? emitLimitRatioFilter(aggregated) : emitTopNBy(context, aggregated, partitions, promqlCtx);
+        LogicalPlan result = isLimitRatio
+            ? emitLimitRatioFilter(context, aggregated)
+            : emitTopNBy(context, aggregated, partitions, promqlCtx);
         return aggregated.with(result, aggregated.schema(), aggregated.value());
     }
 
@@ -190,14 +191,15 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
      * Outer {@code by} partition labels are neither hashed nor materialized as null columns. The filter sits
      * above the aggregation producing its keys, which the optimizer cannot push past.
      */
-    private LogicalPlan emitLimitRatioFilter(IntermediateResult table) {
+    private LogicalPlan emitLimitRatioFilter(TranslationContext context, IntermediateResult table) {
         // The sampling key is the input identity from below. At series grain that is the
         // _timeseries blob; over an aggregated input the rows are groups, so their own grain
         // labels are the key (for example pod and cluster groups for limit_ratio over sum by).
         // With no key columns every row shares one identity, so a single-series result is kept
-        // or dropped deterministically.
+        // or dropped deterministically. The series blob is the packing of every label: a label
+        // container that leaves labels out is named _timeseries too, and is one of the groups below.
         List<Expression> keys = new ArrayList<>();
-        Attribute series = table.plan().output().stream().filter(MetadataAttribute::isTimeSeriesAttribute).findFirst().orElse(null);
+        Attribute series = context.packed(table, Set.of());
         if (series != null) {
             addIfMissing(keys, series);
         } else {
@@ -207,7 +209,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             // the step, so the identity is stable across steps.
             var resolvedSkips = new ArrayList<Set<String>>();
             for (Set<String> skip : TranslationContext.finestFirst(table.schema().skips())) {
-                Attribute packing = table.packed(skip);
+                Attribute packing = context.packed(table, skip);
                 if (packing != null) {
                     addIfMissing(keys, packing);
                     resolvedSkips.add(skip);

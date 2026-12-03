@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.contains;
-import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasEntry;
 
 public class KibanaPluginTests extends ESTestCase {
@@ -47,9 +46,7 @@ public class KibanaPluginTests extends ESTestCase {
                 KibanaPlugin.WORKFLOWS_EVENTS_DATA_STREAM_NAME,
                 KibanaPlugin.WORKFLOWS_EXECUTION_LOGS_DATA_STREAM_NAME,
                 KibanaPlugin.CHANGE_HISTORY_DATA_STREAM_NAME,
-                KibanaPlugin.NOTIFICATION_CENTER_DATA_STREAM_NAME,
-                KibanaPlugin.CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME,
-                KibanaPlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME
+                KibanaPlugin.NOTIFICATION_CENTER_DATA_STREAM_NAME
             )
         );
     }
@@ -61,47 +58,6 @@ public class KibanaPluginTests extends ESTestCase {
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".kibana_change_history")));
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".kibana_change_history-000001")));
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".kibana-notifications")));
-        assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-events")));
-        assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-memory")));
-    }
-
-    /** Kibana writes these fields and nothing in Elasticsearch reads them, so only this test would catch a change that drops one. */
-    public void testContextEngineSessionEventsMapsKibanaFields() {
-        Map<String, Object> properties = mappedProperties(KibanaPlugin.CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME);
-        assertThat(
-            properties.keySet(),
-            containsInAnyOrder(
-                "@timestamp",
-                "event_at",
-                "id",
-                "seq",
-                "space",
-                "ai_index_id",
-                "session_id",
-                "turn_id",
-                "user_id",
-                "type",
-                "content",
-                "tool_name",
-                "status",
-                "raw"
-            )
-        );
-        assertThat(asMap(asMap(properties.get("content")).get("fields")), hasEntry("semantic_text", Map.of("type", "semantic_text")));
-        assertThat(properties, hasEntry("raw", Map.of("type", "object", "enabled", false)));
-    }
-
-    /**
-     * Kibana writes these fields and filters every read and delete on {@code space} and {@code user_id}; nothing in
-     * Elasticsearch reads them, so only this test would catch a change that drops one.
-     */
-    public void testContextEngineSessionMemoryMapsKibanaFields() {
-        Map<String, Object> properties = mappedProperties(KibanaPlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
-        assertThat(
-            properties.keySet(),
-            containsInAnyOrder("@timestamp", "id", "space", "ai_index_id", "session_id", "user_id", "content", "attributes", "deleted_at")
-        );
-        assertThat(asMap(asMap(properties.get("content")).get("fields")), hasEntry("semantic_text", Map.of("type", "semantic_text")));
     }
 
     public void testWorkflowsSystemIndexDescriptorCoversOtherWorkflowsIndices() {

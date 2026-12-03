@@ -6,12 +6,15 @@
  */
 package org.elasticsearch.xpack.encryption;
 
+import org.elasticsearch.cluster.coordination.JoinValidationService;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.monitor.StatusInfo;
+import org.elasticsearch.node.Node;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.InternalTestCluster;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -19,13 +22,19 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
- * A data node that can't persist the cluster's key leaves the cluster, and joins again once it has a password. Passwords are added with a
- * secure settings reload rather than at startup, so that the master can install a key while the data node has none.
+ * A node that is admitted to a cluster with a key although it can't persist the key leaves the cluster, and joins again once it has a
+ * password. The master validates the join against a state it cached before the key was installed, which is how such a node gets in.
+ * Passwords are added with a secure settings reload rather than at startup, so that a restart drops them.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, autoManageMasterNodes = false)
 public class NodeWithoutPasswordIT extends ESIntegTestCase {
+
+    private static final Settings STALE_JOIN_VALIDATION = Settings.builder()
+        .put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "10m")
+        .build();
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -34,40 +43,61 @@ public class NodeWithoutPasswordIT extends ESIntegTestCase {
         return plugins;
     }
 
-    public void testNodeWithoutPasswordLeavesUntilItHasOne() throws Exception {
+    public void testDataNodeAdmittedWithoutPasswordLeavesUntilItHasOne() throws Exception {
         internalCluster().setBootstrapMasterNodeIndex(0);
-        String master = internalCluster().startMasterOnlyNode();
+        String master = internalCluster().startMasterOnlyNode(STALE_JOIN_VALIDATION);
         String dataNode = internalCluster().startDataOnlyNode();
         ensureStableCluster(2);
 
-        reload(master);
-        assertBusy(() -> {
-            assertEquals(1, internalCluster().clusterService(master).state().nodes().size());
-            assertUnhealthy(dataNode);
-        }, 30, TimeUnit.SECONDS);
-
-        reload(dataNode);
-        ensureStableCluster(2);
+        assertAdmittedWithoutPasswordLeavesUntilItHasOne(master, dataNode, List.of(master), 2);
     }
 
-    public void testMasterEligibleNodeWithoutPasswordLeavesUntilItHasOne() throws Exception {
+    public void testMasterEligibleNodeAdmittedWithoutPasswordLeavesUntilItHasOne() throws Exception {
         internalCluster().setBootstrapMasterNodeIndex(2);
-        List<String> masters = internalCluster().startMasterOnlyNodes(3);
-        ensureStableCluster(3);
+        List<String> masters = internalCluster().startMasterOnlyNodes(3, STALE_JOIN_VALIDATION);
+        // joins during the election aren't validated, so this one fills the master's cache with a state from before the key
+        // the test teardown serializes every node's cluster state for disk
+        reload(internalCluster().startCoordinatingOnlyNode(Settings.EMPTY));
+        ensureStableCluster(4);
         String elected = internalCluster().getMasterName();
-        List<String> others = masters.stream().filter(node -> node.equals(elected) == false).toList();
-        String withPassword = others.get(0);
-        String withoutPassword = others.get(1);
+        String node = masters.stream().filter(name -> name.equals(elected) == false).findFirst().orElseThrow();
+        List<String> others = masters.stream().filter(name -> name.equals(node) == false).toList();
 
-        reload(withPassword);
-        reload(elected);
+        assertAdmittedWithoutPasswordLeavesUntilItHasOne(elected, node, others, 4);
+    }
+
+    private void assertAdmittedWithoutPasswordLeavesUntilItHasOne(
+        String master,
+        String node,
+        List<String> nodesWithPassword,
+        int clusterSize
+    ) throws Exception {
+        internalCluster().restartNode(node, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) throws Exception {
+                nodesWithPassword.forEach(NodeWithoutPasswordIT::reload);
+                assertBusy(() -> assertThat(key(master), notNullValue()), 30, TimeUnit.SECONDS);
+                // a master-eligible node that rejects every cluster state would otherwise wait this long to start
+                return Settings.builder().put(Node.INITIAL_STATE_TIMEOUT_SETTING.getKey(), "0s").build();
+            }
+
+            @Override
+            public boolean validateClusterForming() {
+                return false;
+            }
+        });
+
         assertBusy(() -> {
-            assertEquals(2, internalCluster().clusterService(elected).state().nodes().size());
-            assertUnhealthy(withoutPassword);
+            assertEquals(clusterSize - 1, internalCluster().clusterService(master).state().nodes().size());
+            assertUnhealthy(node);
         }, 30, TimeUnit.SECONDS);
 
-        reload(withoutPassword);
-        ensureStableCluster(3);
+        reload(node);
+        ensureStableCluster(clusterSize);
+    }
+
+    private static ProjectEncryptionKeyMetadata key(String node) {
+        return internalCluster().clusterService(node).state().metadata().getSingleProjectCustom(ProjectEncryptionKeyMetadata.TYPE);
     }
 
     private static void assertUnhealthy(String node) {

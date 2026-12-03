@@ -94,7 +94,9 @@ If the automatic security setup doesn't run, [configure the password on every no
 
 A master-eligible node without the password rejects cluster state updates but doesn't log an error itself. Instead, the elected master or another master-eligible node logs an error that names the affected node and contains `cannot wrap PEK for disk`. A data-only node logs the error itself. If most master-eligible nodes are affected, the cluster has no elected master, and the `cluster_state_encryption` health indicator reports an `unknown` status on every node.
 
-1. Find the nodes missing the password by running `bin/elasticsearch-keystore list` on each node, or by checking the logs for the node names in `cannot wrap PEK for disk` errors.
+Starting with {{es}} 9.5.8 and 9.6.1, a node that can't save the key logs a warning containing `this node cannot persist the cluster state encryption key` and leaves the cluster. The elected master logs that it removed the node with the reason `health check failed`. Until you change the node's secure settings, by reloading them or restarting the node, the node doesn't rejoin the cluster or take part in elections, and it logs `this node is unhealthy` every 10 seconds.
+
+1. Find the nodes missing the password by running `bin/elasticsearch-keystore list` on each node, or by checking the logs for `this node cannot persist the cluster state encryption key` warnings or for the node names in `cannot wrap PEK for disk` errors.
 2. Add `cluster.state.encryption.password.<id>` and `cluster.state.encryption.active_password_id` to the keystore of each affected node. Any password works.
 3. Reload secure settings:
 

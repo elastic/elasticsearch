@@ -101,6 +101,8 @@ public final class SearchCapabilities {
     private static final String KNN_REQUIRES_SLICE_SELECTION = "knn_requires_slice_selection";
     /** The {@code _slice} of a {@code pit} object scopes multi search and the search templates as it does search. */
     private static final String POINT_IN_TIME_SLICE_IN_EVERY_SEARCH = "point_in_time_slice_in_every_search";
+    /** Any search of a slice-enabled index is rejected unless the request names the slices to search. */
+    private static final String SLICE_REQUIRED_TO_SEARCH = "slice_required_to_search";
     /** A composite aggregation with a non-positive {@code size} is rejected with a 400 instead of failing with an NPE. */
     private static final String COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE = "composite_agg_rejects_non_positive_size";
     /** A numeric value script that returns {@code null} treats that value as missing. */
@@ -109,6 +111,8 @@ public final class SearchCapabilities {
     private static final String DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT = "doc_lookup_enumeration_illegal_argument";
     /** The response reports failures that are not bound to a shard and did not fail the search in {@code phase_failures}. */
     private static final String SEARCH_PHASE_FAILURES = "search_phase_failures";
+    /** A {@code distance_feature} query on a field without doc values is rejected with a 400 instead of a 500. */
+    private static final String DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST = "distance_feature_no_doc_values_bad_request";
 
     public static final Set<String> CAPABILITIES;
     static {
@@ -157,10 +161,12 @@ public final class SearchCapabilities {
         capabilities.add(RANGE_FIELD_DV_QUERY_DESCRIPTION_HAS_FIELD);
         capabilities.add(KNN_REQUIRES_SLICE_SELECTION);
         capabilities.add(POINT_IN_TIME_SLICE_IN_EVERY_SEARCH);
+        capabilities.add(SLICE_REQUIRED_TO_SEARCH);
         capabilities.add(COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE);
         capabilities.add(NUMERIC_VALUE_SCRIPT_NULL_IS_MISSING);
         capabilities.add(DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT);
         capabilities.add(SEARCH_PHASE_FAILURES);
+        capabilities.add(DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST);
         CAPABILITIES = Set.copyOf(capabilities);
     }
 }

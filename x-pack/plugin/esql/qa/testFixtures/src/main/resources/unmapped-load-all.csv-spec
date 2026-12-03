@@ -9055,6 +9055,7 @@ loadAllMetricsInfo
 required_capability: optional_fields_load_all_single_source_column
 required_capability: metrics_info_command
 required_capability: optional_fields_load_all_ts
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 SET unmapped_fields="LOAD_ALL"\;
 TS k8s
@@ -9073,6 +9074,7 @@ loadAllMetricsInfoOverAnIndexWithUnmappedFields
 required_capability: optional_fields_load_all_single_source_column
 required_capability: metrics_info_command
 required_capability: optional_fields_load_all_ts
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 SET unmapped_fields="LOAD_ALL"\;
 TS k8s_unmapped
@@ -9091,6 +9093,7 @@ loadAllTsInfo
 required_capability: optional_fields_load_all_single_source_column
 required_capability: ts_info_command
 required_capability: optional_fields_load_all_ts
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 SET unmapped_fields="LOAD_ALL"\;
 TS k8s

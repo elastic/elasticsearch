@@ -134,7 +134,7 @@ public final class Messages {
             + "wait for the cluster to finish upgrading and try again.";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
         "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit of {2,number,#} rows. "
-            + "The datafeed could not split the window any further, so rows beyond the limit were not retrieved. "
+            + "The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
             + "To avoid this in later windows, recreate the datafeed with a different query. "
             + "Add a WHERE filter to reduce the rows per chunk. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "

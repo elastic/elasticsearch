@@ -10,6 +10,7 @@
 package org.elasticsearch.index.query;
 
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
+import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.IndexReader;
@@ -23,6 +24,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
@@ -1332,6 +1334,57 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             )
         );
         assertEquals(expectedQuery(TEXT_FIELD_NAME, expected), builder.toQuery(context));
+    }
+
+    /**
+     * A nested {@code any_of} must build the same source as the flat one, so that an unordered {@code all_of} over
+     * both deduplicates them and needs two intervals, as it did before alternatives were grouped by width.
+     */
+    public void testNestedFixedWidthAlternativesAreFlattened() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": false,
+                    "intervals": [
+                      { "any_of": { "intervals": [
+                        { "match": { "query": "red apple", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "green pear", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "blue plum", "max_gaps": 0, "ordered": true } } ] } },
+                      { "any_of": { "intervals": [
+                        { "any_of": { "intervals": [
+                          { "match": { "query": "red apple", "max_gaps": 0, "ordered": true } },
+                          { "match": { "query": "green pear", "max_gaps": 0, "ordered": true } } ] } },
+                        { "match": { "query": "blue plum", "max_gaps": 0, "ordered": true } } ] } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        SearchExecutionContext context = createSearchExecutionContext();
+        TextFamilyFieldType fieldType = textFieldType(context);
+        IntervalsSourceProvider.Combine combine = (IntervalsSourceProvider.Combine) builder.getSourceProvider();
+        assertEquals(
+            combine.getSubSources().get(0).getSource(context, fieldType),
+            combine.getSubSources().get(1).getSource(context, fieldType)
+        );
+
+        IntervalsSource source = combine.getSource(context, fieldType);
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
+                for (String text : List.of("red apple", "red apple green pear", "red apple red apple")) {
+                    Document doc = new Document();
+                    doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
+                    iw.addDocument(doc);
+                }
+                try (IndexReader reader = iw.getReader()) {
+                    // a single occurrence of "red apple" cannot match both clauses
+                    assertEquals(2, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                }
+            }
+        }
     }
 
     public void testSizedSourceWidths() throws IOException {

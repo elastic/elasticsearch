@@ -385,14 +385,30 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
         @Override
         SizedSource getSizedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
             List<SizedSource> sources = new ArrayList<>(subSources.size());
-            for (IntervalsSourceProvider provider : subSources) {
-                sources.add(provider.getSizedSource(ctx, fieldType));
-            }
+            collectAlternatives(ctx, fieldType, sources);
             SizedSource source = groupByWidth(sources);
             if (filter == null) {
                 return source;
             }
             return SizedSource.variable(filter.filter(source.source(), ctx, fieldType));
+        }
+
+        /**
+         * Collects the alternatives of this disjunction, flattening nested disjunctions without a filter into it.
+         * Lucene flattens nested disjunctions itself, but not the width groups built by {@link #groupByWidth}, so
+         * without this {@code any_of(P, Q, R)} and {@code any_of(any_of(P, Q), R)} would build unequal sources. An
+         * unordered source deduplicates equal sub-sources so that each needs its own interval, and with unequal
+         * sources a single occurrence of {@code P} could satisfy both.
+         */
+        private void collectAlternatives(SearchExecutionContext ctx, TextFamilyFieldType fieldType, List<SizedSource> alternatives)
+            throws IOException {
+            for (IntervalsSourceProvider provider : subSources) {
+                if (provider instanceof Disjunction nested && nested.filter == null) {
+                    nested.collectAlternatives(ctx, fieldType, alternatives);
+                } else {
+                    alternatives.add(provider.getSizedSource(ctx, fieldType));
+                }
+            }
         }
 
         /**

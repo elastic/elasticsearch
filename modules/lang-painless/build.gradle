@@ -8,6 +8,7 @@
  */
 
 import org.elasticsearch.gradle.internal.antlr.PostProcessAntlrSourcesTask
+import org.elasticsearch.gradle.testclusters.DefaultTestClustersTask;
 
 apply plugin: 'elasticsearch.validate-rest-spec'
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
@@ -88,6 +89,54 @@ dependencies {
     docImplementation project(':modules:lang-painless')
     docImplementation 'com.github.javaparser:javaparser-core:3.18.0'
     docImplementation 'org.jsoup:jsoup:1.13.1'
+}
+
+def generateContextCluster = testClusters.register("generateContextCluster") {
+    testDistribution = 'DEFAULT'
+}
+
+interface InjectedExec {
+    @Inject
+    ExecOperations getExecOps()
+}
+def injectedExec = objects.newInstance(InjectedExec)
+
+tasks.register("generateContextDoc", DefaultTestClustersTask) {
+    dependsOn sourceSets.doc.runtimeClasspath
+    useCluster generateContextCluster
+    def docClasspath = sourceSets.doc.runtimeClasspath
+    def execOps = injectedExec.execOps
+    doFirst {
+        execOps.javaexec {
+            mainClass = 'org.elasticsearch.painless.ContextDocGenerator'
+            classpath = docClasspath
+            systemProperty "cluster.uri", "${-> generateContextCluster.get().singleNode().getAllHttpSocketURI().get(0)}"
+        }
+    }
+}
+/**********************************************
+ *           Context JSON Generation          *
+ **********************************************/
+def generateContextApiSpecCluster = testClusters.register("generateContextApiSpecCluster") {
+    testDistribution = 'DEFAULT'
+}
+
+tasks.register("generateContextApiSpec", DefaultTestClustersTask) {
+    dependsOn sourceSets.doc.runtimeClasspath
+    useCluster generateContextApiSpecCluster
+    def docClasspath = sourceSets.doc.runtimeClasspath
+    def execOps = injectedExec.execOps
+    def jdksrc = providers.systemProperty("jdksrc")
+    def packageSources = providers.systemProperty("packageSources")
+    doFirst {
+        execOps.javaexec {
+            mainClass = 'org.elasticsearch.painless.ContextApiSpecGenerator'
+            classpath = docClasspath
+            systemProperty "cluster.uri", "${-> generateContextApiSpecCluster.get().singleNode().getAllHttpSocketURI().get(0)}"
+            systemProperty "jdksrc", jdksrc.getOrNull()
+            systemProperty "packageSources", packageSources.getOrNull()
+        }
+    }
 }
 
 /**********************************************

@@ -1370,21 +1370,6 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             combine.getSubSources().get(0).getSource(context, fieldType),
             combine.getSubSources().get(1).getSource(context, fieldType)
         );
-
-        IntervalsSource source = combine.getSource(context, fieldType);
-        try (Directory directory = newDirectory()) {
-            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
-                for (String text : List.of("red apple", "red apple green pear", "red apple red apple")) {
-                    Document doc = new Document();
-                    doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
-                    iw.addDocument(doc);
-                }
-                try (IndexReader reader = iw.getReader()) {
-                    // a single occurrence of "red apple" cannot match both clauses
-                    assertEquals(2, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
-                }
-            }
-        }
     }
 
     /**

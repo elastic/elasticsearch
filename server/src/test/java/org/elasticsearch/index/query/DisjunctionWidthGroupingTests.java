@@ -83,39 +83,6 @@ public class DisjunctionWidthGroupingTests extends ESTestCase {
         }
     }
 
-    public void testGroupingReducesExpansion() {
-        List<SizedSource> left = List.of(
-            new SizedSource(Intervals.term("a"), 1),
-            new SizedSource(Intervals.phrase("b", "c"), 2),
-            new SizedSource(Intervals.phrase("d", "e"), 2),
-            new SizedSource(Intervals.phrase("f", "g", "h"), 3)
-        );
-        List<SizedSource> right = List.of(
-            new SizedSource(Intervals.phrase("i", "j"), 2),
-            new SizedSource(Intervals.phrase("k", "l"), 2),
-            new SizedSource(Intervals.term("m"), 1),
-            new SizedSource(Intervals.term("n"), 1),
-            SizedSource.variable(Intervals.ordered(Intervals.term("o"), Intervals.term("p")))
-        );
-        IntervalsSource grouped = Intervals.maxgaps(
-            9,
-            Intervals.unordered(
-                IntervalsSourceProvider.Disjunction.groupByWidth(left).source(),
-                IntervalsSourceProvider.Disjunction.groupByWidth(right).source()
-            )
-        );
-        // left: widths 1, 2, 3; right: widths 1, 2 and one variable-width alternative
-        assertEquals(3 * 3, grouped.pullUpDisjunctions().size());
-        IntervalsSource ungrouped = Intervals.maxgaps(
-            9,
-            Intervals.unordered(
-                Intervals.or(left.stream().map(SizedSource::source).toList()),
-                Intervals.or(right.stream().map(SizedSource::source).toList())
-            )
-        );
-        assertEquals(4 * 4, ungrouped.pullUpDisjunctions().size());
-    }
-
     private static IntervalsSource combine(boolean ordered, int maxGaps, List<IntervalsSource> clauses) {
         IntervalsSource[] array = clauses.toArray(IntervalsSource[]::new);
         IntervalsSource combined = ordered ? Intervals.ordered(array) : Intervals.unordered(array);

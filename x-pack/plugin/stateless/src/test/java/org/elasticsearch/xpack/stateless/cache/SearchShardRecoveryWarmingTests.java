@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.cache;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
@@ -26,6 +27,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
@@ -492,6 +494,115 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         assertSearchRecoveryAttributes(
             warm,
+            SearchRecoveryWaitOutcome.TIMEOUT,
+            TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
+            "<=100MiB"
+        );
+        Measurement wait = assertSingleDurationMeasurementAtLeast(
+            meterRegistry,
+            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            waitMillis
+        );
+        assertSearchRecoveryAttributes(
+            wait,
+            SearchRecoveryWaitOutcome.TIMEOUT,
+            TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
+            "<=100MiB"
+        );
+    }
+
+    /**
+     * Warming finishes, but the timeout fires before warming gets to end the recovery wait, so the timeout wins. The warm duration is
+     * measured before the timeout fired, yet it must be attributed to the timeout like the wait duration.
+     */
+    public void testWarmDurationTakesOutcomeOfTimeoutThatWinsAfterWarmingFinished() {
+        final var meterRegistry = new RecordingMeterRegistry();
+        final long waitMillis = randomLongBetween(1, 10);
+        final var settings = Settings.builder()
+            .put(
+                SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING.getKey(),
+                TimeValue.timeValueMillis(waitMillis)
+            )
+            .build();
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            final var scheduledTimeout = threadPool.scheduledCommand;
+            final var clusterSettings = newClusterSettings(settings);
+            final var cacheService = Mockito.mock(StatelessSharedBlobCacheService.class);
+            final var service = new SharedBlobCacheWarmingService(
+                cacheService,
+                threadPool,
+                telemetryProvider(meterRegistry),
+                clusterSettings,
+                new SearchRecoveryTimeoutCalculationService(
+                    cacheService,
+                    threadPool,
+                    clusterSettings,
+                    onlyRole(DiscoveryNodeRole.SEARCH_ROLE),
+                    ByteSizeValue.ZERO,
+                    TelemetryProvider.NOOP
+                )
+            ) {
+                @Override
+                protected void warmCacheAndTimeIt(
+                    Type type,
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    WarmingRatioProvider warmingRatioProvider,
+                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    boolean preWarmForIdLookup,
+                    SubscribableListener<Map<String, Object>> warmDurationAttributes,
+                    ActionListener<Void> listener
+                ) {
+                    super.warmCacheAndTimeIt(
+                        type,
+                        indexShard,
+                        commit,
+                        directory,
+                        warmingRatioProvider,
+                        endTargetsToWarm,
+                        preWarmForIdLookup,
+                        warmDurationAttributes,
+                        ActionListener.runBefore(listener, () -> scheduledTimeout.get().run())
+                    );
+                }
+
+                @Override
+                protected void warmCache(
+                    Type type,
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    WarmingRatioProvider warmingRatioProvider,
+                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    boolean preWarmForIdLookup,
+                    ActionListener<Void> listener
+                ) {
+                    listener.onResponse(null);
+                }
+            };
+            ClusterState state = clusterStateInitializingSearchReplicaWithActivePeer("idx");
+            ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+            PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            service.warmCacheForSearchShardRecovery(
+                () -> state,
+                mockIndexShard(initializingSearchReplica(state, shardId)),
+                null,
+                mockDirectory(),
+                mock(WarmingRatioProvider.class),
+                Map.of(new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)), new WarmTarget(1L, 1L, 1L)),
+                SourceShardWarmingInfo.NOT_REQUESTED,
+                resume
+            );
+            safeGet(resume);
+        }
+        final List<Measurement> warm = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+        assertThat(warm, hasSize(1));
+        // measured when warming finished, before the timeout advanced the simulated time
+        assertThat(warm.getFirst().getDouble(), equalTo(0.0D));
+        assertSearchRecoveryAttributes(
+            warm.getFirst(),
             SearchRecoveryWaitOutcome.TIMEOUT,
             TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
             "<=100MiB"
@@ -1366,6 +1477,70 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         assertSearchRecoveryAttributes(measurements.getFirst(), SearchRecoveryWaitOutcome.TIMEOUT, extension.timeoutContext(), "<=100MiB");
     }
 
+    /// Warming ends the wait while a re-evaluation is still computing the next plan, and that re-evaluation then extends the wait with
+    /// another timeout context anyway. The recorded context must be the one of the plan the wait was on when warming ended it.
+    public void testWarmingEndingWaitDuringReevaluationKeepsContextOfPlanWaitedOn() {
+        final var settings = Settings.builder()
+            .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING.getKey(), TimeValue.timeValueSeconds(10))
+            .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING.getKey(), true)
+            .put(
+                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING.getKey(),
+                TimeValue.timeValueMillis(50)
+            )
+            .build();
+        final var initialPlan = new SearchRecoveryTimeout(
+            TimeValue.timeValueMillis(300),
+            TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_NO_CLUSTER_SHUTDOWN
+        );
+        final var extension = new SearchRecoveryTimeout(
+            TimeValue.timeValueMillis(200),
+            TimeoutContext.RELOCATION_SOURCE_SHUTTING_DOWN_EQUAL_SHARE,
+            1_000.0
+        );
+        final var extensionAfterWaitEnded = new SearchRecoveryTimeout(
+            TimeValue.timeValueMillis(200),
+            TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY
+        );
+        final var warmingListener = new AtomicReference<ActionListener<Void>>();
+        final var reevaluations = new AtomicInteger();
+        final var meterRegistry = new RecordingMeterRegistry();
+
+        try (var threadPool = new ReevaluationThreadPool(getTestName())) {
+            final var service = newReevaluatingService(threadPool, settings, telemetryProvider(meterRegistry), (bytesToWarm, previous) -> {
+                if (reevaluations.getAndIncrement() == 0) {
+                    return extension;
+                }
+                warmingListener.get().onResponse(null);
+                return extensionAfterWaitEnded;
+            });
+            final var resume = new PlainActionFuture<Void>();
+            warmingListener.set(
+                service.searchRecoveryWarmingListener(
+                    initialPlan,
+                    () -> null, // unused in this test case
+                    randomMockIndexShard(),
+                    mockDirectory(),
+                    0L,
+                    resume
+                )
+            );
+
+            threadPool.drainTask().run();
+            assertThat(resume.isDone(), is(false));
+            threadPool.drainTask().run();
+            safeGet(resume);
+        }
+        final List<Measurement> measurements = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+        assertThat(measurements, hasSize(1));
+        assertSearchRecoveryAttributes(
+            measurements.getFirst(),
+            SearchRecoveryWaitOutcome.WARMING_COMPLETE,
+            extension.timeoutContext(),
+            "<=100MiB"
+        );
+    }
+
     /// The timeout branch reports how much of the shard was warmed before the deadline: the shard's data set size, the bytes offline
     /// warming was targeting, and the bytes actually warmed since the listener was built. It also reports the other shards awaiting
     /// warming and the node uptime.
@@ -1381,7 +1556,13 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final var uptimeBeforeRecovery = TimeValue.timeValueSeconds(10);
         final var uptimeAtTimeout = TimeValue.timeValueMillis(uptimeBeforeRecovery.millis() + timeout.millis());
 
-        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+        // the JVM starts at the origin of the simulated time, so the node uptime only advances with the simulated time
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName()) {
+            @Override
+            public long absoluteTimeInMillis() {
+                return JvmInfo.jvmInfo().getStartTime() + relativeTimeInMillis();
+            }
+        }) {
             final var service = newWarmingService(threadPool);
             for (int i = 0; i < otherShardsAwaitingWarming; i++) {
                 service.shardsAwaitingRecoveryWarming.add(randomMockIndexShard());

@@ -401,8 +401,6 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * {@code max_gaps} source. Lucene already keeps alternatives of width one together. See
          * {@link IntervalsSourceProvider#getSizedSource}.
          */
-        // TODO: remove the width tracking once we upgrade to Lucene 11, whose disjunctions group alternatives by
-        // IntervalsSource#maxExtent themselves (apache/lucene#17084)
         static SizedSource groupByWidth(List<SizedSource> alternatives) {
             Map<Integer, List<IntervalsSource>> fixedByWidth = new LinkedHashMap<>();
             List<IntervalsSource> others = new ArrayList<>();

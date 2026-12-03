@@ -303,7 +303,8 @@ public class ReplicationOperationTests extends ESTestCase {
 
         assertThat(attempts.get(), equalTo(2));
         assertTrue("retry sent a released request", referencedWhileSending.get());
-        assertFalse("retry leaked a reference", request.hasReferences());
+        // The retry thread releases its reference after completing the listener.
+        assertBusy(() -> assertFalse("retry leaked a reference", request.hasReferences()));
     }
 
     private void addTrackingInfo(

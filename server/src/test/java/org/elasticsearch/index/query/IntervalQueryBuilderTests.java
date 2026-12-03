@@ -1425,6 +1425,104 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         }
     }
 
+    /**
+     * Under {@code max_gaps}, a sub-source with a variable width counts its own gaps as width, so the shorter
+     * interval that grouping keeps can have more gaps than a longer one it hides. The alternatives are not grouped.
+     */
+    public void testMaxGapsWithVariableWidthSiblingIsNotGrouped() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": false,
+                    "max_gaps": 2,
+                    "intervals": [
+                      { "any_of": { "intervals": [
+                        { "match": { "query": "red apple", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "green pear", "max_gaps": 0, "ordered": true } } ] } },
+                      { "match": { "query": "pie" } },
+                      { "match": { "query": "fresh baked", "ordered": true } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        SearchExecutionContext context = createSearchExecutionContext();
+        IntervalsSource source = builder.getSourceProvider().getSource(context, textFieldType(context));
+        IntervalsSource expected = Intervals.maxgaps(
+            2,
+            Intervals.unordered(
+                Intervals.or(Intervals.phrase("red", "apple"), Intervals.phrase("green", "pear")),
+                Intervals.term("pie"),
+                Intervals.ordered(Intervals.term("fresh"), Intervals.term("baked"))
+            )
+        );
+        assertEquals(expected, source);
+
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
+                Document doc = new Document();
+                // "red apple" + "fresh ... baked" + "pie" is [0,10] with 2 gaps, "green pear" + "fresh baked" + "pie"
+                // is [3,10] with 3 gaps
+                doc.add(new TextField(TEXT_FIELD_NAME, "red apple fresh green pear with some baked fresh baked pie", Field.Store.NO));
+                iw.addDocument(doc);
+                try (IndexReader reader = iw.getReader()) {
+                    assertEquals(1, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                }
+            }
+        }
+    }
+
+    /**
+     * Groups nested anywhere in the sub-sources of an {@code all_of} with {@code max_gaps} and a variable-width
+     * sub-source are not grouped either, see {@link #testMaxGapsWithVariableWidthSiblingIsNotGrouped}.
+     */
+    public void testMaxGapsWithVariableWidthSiblingDoesNotGroupNestedAlternatives() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        TextFamilyFieldType fieldType = textFieldType(context);
+        List<IntervalsSourceProvider> alternatives = List.of(
+            new IntervalsSourceProvider.Match("red apple", 0, true, null, null, null),
+            new IntervalsSourceProvider.Match("green pear", 0, true, null, null, null)
+        );
+        IntervalsSourceProvider group = new IntervalsSourceProvider.Disjunction(alternatives, null);
+        IntervalsSourceProvider pie = new IntervalsSourceProvider.Match("pie", -1, false, null, null, null);
+        IntervalsSourceProvider fixedSibling = new IntervalsSourceProvider.Match("fresh", -1, false, null, null, null);
+        IntervalsSourceProvider variableSibling = new IntervalsSourceProvider.Match("fresh baked", -1, true, null, null, null);
+        IntervalsSourceProvider.IntervalFilter filter = new IntervalsSourceProvider.IntervalFilter(pie, "not_containing");
+        List<IntervalsSourceProvider> clauses = List.of(
+            group,
+            // in a phrase
+            new IntervalsSourceProvider.Combine(List.of(group, pie), true, 0, null),
+            // filtered
+            new IntervalsSourceProvider.Disjunction(alternatives, filter),
+            // in an all_of without max_gaps
+            new IntervalsSourceProvider.Combine(List.of(group, pie), false, -1, null)
+        );
+        for (IntervalsSourceProvider clause : clauses) {
+            IntervalsSourceProvider withVariableSibling = new IntervalsSourceProvider.Combine(
+                List.of(clause, variableSibling),
+                randomBoolean(),
+                randomIntBetween(1, 5),
+                null
+            );
+            assertEquals(
+                clause.toString(),
+                withVariableSibling.getUngroupedSource(context, fieldType),
+                withVariableSibling.getSource(context, fieldType)
+            );
+        }
+        // with only fixed-width pieces, the alternatives stay grouped
+        IntervalsSourceProvider withFixedSibling = new IntervalsSourceProvider.Combine(
+            List.of(clauses.get(1), fixedSibling),
+            false,
+            3,
+            null
+        );
+        assertNotEquals(withFixedSibling.getUngroupedSource(context, fieldType), withFixedSibling.getSource(context, fieldType));
+    }
+
     public void testSizedSourceWidths() throws IOException {
         int variable = IntervalsSourceProvider.SizedSource.VARIABLE_WIDTH;
         assertEquals(1, width(new IntervalsSourceProvider.Match("hello", -1, false, null, null, null)));

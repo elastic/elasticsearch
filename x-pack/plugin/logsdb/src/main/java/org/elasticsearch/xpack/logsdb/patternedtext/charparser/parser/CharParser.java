@@ -874,11 +874,15 @@ public final class CharParser implements Parser {
                                             bufferedSubTokenStartIndexes[i],
                                             bufferedSubTokenLengths[i]
                                         );
-                                        case HEX -> new HexadecimalArgument(
-                                            rawMessage,
-                                            bufferedSubTokenStartIndexes[i],
-                                            bufferedSubTokenLengths[i]
-                                        );
+                                        // A hex value must contain a digit. Without this, words and level letters spelled only with
+                                        // a-f ("added", "a", "bad", "D") became variables; letters-only sub-tokens stay literal.
+                                        case HEX -> bufferedSubTokenContainsDigits[i]
+                                            ? new HexadecimalArgument(
+                                                rawMessage,
+                                                bufferedSubTokenStartIndexes[i],
+                                                bufferedSubTokenLengths[i]
+                                            )
+                                            : null;
                                         default -> null;
                                     };
                                 } catch (IllegalArgumentException e) {

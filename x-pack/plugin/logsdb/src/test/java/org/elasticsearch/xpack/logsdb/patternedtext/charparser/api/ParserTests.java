@@ -203,6 +203,28 @@ public class ParserTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new UUIDArgument("id 123e4567 ok", 3, 8));
     }
 
+    public void testLettersOnlyWordsAreNotHex() throws ParseException {
+        // words and level letters spelled only with a-f must stay literal; in the loghub samples 67% of all %H arguments were
+        // such words ("C", "D", "added", "a", "be", ...)
+        String message = "we added a bad cafe";
+        List<Argument<?>> parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        assertEquals("we added a bad cafe", patternedMessage.toString());
+        assertEquals(0, parsedArguments.size());
+
+        message = "03-17 16:13:38.811  1702  2395 D WindowManager: deadbeef";
+        parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        assertEquals("%I-%I %I:%I:%I.%I  %I  %I D WindowManager: deadbeef", patternedMessage.toString());
+    }
+
+    public void testHexNeedsADigit() throws ParseException {
+        String message = "id a1 hash 3fa2b9c0 tail ab.1e.cd";
+        List<Argument<?>> parsedArguments = parser.parse(message);
+        Parser.constructPattern(message, parsedArguments, patternedMessage, true);
+        assertEquals("id %H hash %H tail ab.%H.cd", patternedMessage.toString());
+    }
+
     public void testUndecodableValueBecomesKeyword() throws ParseException {
         // "-1e" matches the hex sub-token shape, sign included, but a sign is not a hex digit, so its value cannot be decoded.
         // A value that cannot be decoded becomes a keyword over the same text instead of a wrong value or a failed message.

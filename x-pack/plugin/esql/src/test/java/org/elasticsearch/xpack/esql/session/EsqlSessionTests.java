@@ -124,6 +124,22 @@ import static org.hamcrest.Matchers.sameInstance;
 
 public class EsqlSessionTests extends ESTestCase {
 
+    private static final ProjectMetadata PROJECT = ProjectMetadata.builder(ProjectId.DEFAULT)
+        .putCustom(
+            DatasetMetadata.TYPE,
+            new DatasetMetadata(
+                Map.of(
+                    "sales",
+                    new Dataset("sales", new DataSourceReference("s3_main"), "*", null, Map.of()),
+                    "returns",
+                    new Dataset("returns", new DataSourceReference("s3_main"), "*", null, Map.of()),
+                    "clicks",
+                    new Dataset("clicks", new DataSourceReference("gcs_web"), "*", null, Map.of())
+                )
+            )
+        )
+        .build();
+
     public void testUnknownFirstFileWinsRenamePreservesNativeCacheStats() throws Exception {
         assertPinnedRenamePreservesNativeCacheStats(false, false);
     }
@@ -1901,22 +1917,6 @@ public class EsqlSessionTests extends ESTestCase {
             datasetName
         );
     }
-
-    private static final ProjectMetadata PROJECT = ProjectMetadata.builder(ProjectId.DEFAULT)
-        .putCustom(
-            DatasetMetadata.TYPE,
-            new DatasetMetadata(
-                Map.of(
-                    "sales",
-                    new Dataset("sales", new DataSourceReference("s3_main"), "*", null, Map.of()),
-                    "returns",
-                    new Dataset("returns", new DataSourceReference("s3_main"), "*", null, Map.of()),
-                    "clicks",
-                    new Dataset("clicks", new DataSourceReference("gcs_web"), "*", null, Map.of())
-                )
-            )
-        )
-        .build();
 
     /** Each dataset the plan resolved is recorded once, with its data source, and a relation from no dataset is not. */
     public void testDatasetsAndTheirDataSourcesAreRecorded() {

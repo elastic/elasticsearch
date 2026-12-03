@@ -305,7 +305,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     /** @return the datasets the query resolved */
     public Set<String> datasets() {
-        return dataSourceByDataset.keySet();
+        return Set.copyOf(dataSourceByDataset.keySet());
     }
 
     /** @return the data sources of the datasets the query resolved */

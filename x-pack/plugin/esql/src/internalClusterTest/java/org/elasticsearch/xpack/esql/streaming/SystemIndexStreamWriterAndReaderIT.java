@@ -77,7 +77,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         var capacity = new CountDownLatch(1);
         writer.onCapacity(capacity::countDown);
         safeAwait(capacity);
@@ -111,7 +111,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
         writer.markComplete(false, 10, 0, 0);
         awaitCapacity(writer);
@@ -139,7 +139,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         writer.markCanceled();
         awaitCapacity(writer);
 
@@ -157,7 +157,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
         Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
         ZoneId zoneId = randomZone();
-        String storedStreamId = writer.createStarted(taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        String storedStreamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
         awaitCapacity(writer);
         assertMetadata(storedStreamId, StreamMetadata.started(storedStreamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
         String streamId = randomIdentifier();
@@ -183,7 +183,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
         writer.createStarted(
-            new TaskId(randomIdentifier(), randomNonNegativeLong()),
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             randomZone(),
             List.of(),
@@ -213,7 +213,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(failingClient, TransportVersion.current(), failure::onResponse);
         writer.createStarted(
-            new TaskId(randomIdentifier(), randomNonNegativeLong()),
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             randomZone(),
             List.of(),

@@ -1084,6 +1084,49 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    private static XContentBuilder objectTemplateMapping(boolean withNameSnippet) throws IOException {
+        return topMapping(b -> {
+            b.startArray("dynamic_templates");
+            b.startObject().startObject("obj_template");
+            b.field("match_mapping_type", "object");
+            b.startObject("mapping");
+            b.field("type", "object");
+            b.field("enabled", false);
+            if (withNameSnippet) {
+                b.startObject("properties").startObject("child").field("type", "keyword").field("copy_to", "{name}_copy").endObject();
+                b.endObject();
+            }
+            b.endObject();
+            b.endObject().endObject();
+            b.endArray();
+        });
+    }
+
+    public void testStrictColumnarRejectsEnabledFalseInDynamicTemplate() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            // A {name} snippet elsewhere in the template skips the full validation, but the literal must still be rejected up front.
+            for (boolean withNameSnippet : new boolean[] { false, true }) {
+                MapperParsingException e = expectThrows(
+                    MapperParsingException.class,
+                    () -> createMapperService(settings, objectTemplateMapping(withNameSnippet))
+                );
+                assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object in dynamic template"));
+            }
+        }
+    }
+
+    public void testStrictColumnarBeforeGateAcceptsEnabledFalseInDynamicTemplate() throws IOException {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            createMapperService(beforeEnabledFalseRejection(), settings, objectTemplateMapping(true));
+        }
+    }
+
+    public void testNonColumnarAcceptsEnabledFalseInDynamicTemplate() throws IOException {
+        createMapperService(objectTemplateMapping(true));
+    }
+
     public void testColumnarRejectsRootEnabledFalse() {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();

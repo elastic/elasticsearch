@@ -16,6 +16,7 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
@@ -523,6 +524,8 @@ public class RootObjectMapper extends ObjectMapper {
 
     private static void validateDynamicTemplate(MappingParserContext parserContext, DynamicTemplate template) {
 
+        validateTemplateForEnabledFalse(parserContext, template);
+
         if (containsSnippet(template.getMapping(), "{name}")) {
             // Can't validate template, because field names can't be guessed up front.
             return;
@@ -575,6 +578,44 @@ public class RootObjectMapper extends ObjectMapper {
                     message,
                     lastError.getMessage()
                 );
+            }
+        }
+    }
+
+    private static void validateTemplateForEnabledFalse(MappingParserContext parserContext, DynamicTemplate template) {
+        // This check only looks at literals, so it also runs for templates containing {name}, which are skipped by the
+        // full validation below. Otherwise the error would only surface when the first document matches the template.
+        if (template.isRuntimeMapping() == false
+            && parserContext.getIndexSettings().getMode().isStrictColumnar()
+            && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS)) {
+            rejectLiteralEnabledFalse(template, parserContext.getIndexSettings().getMode(), template.getMapping());
+        }
+    }
+
+    /**
+     * Rejects a literal {@code enabled: false} on an object (or nested) mapping of a dynamic template, recursing into
+     * {@code properties}. Mappings whose {@code type} is not an object type, or is itself templated, are left alone.
+     */
+    private static void rejectLiteralEnabledFalse(DynamicTemplate template, IndexMode mode, Map<?, ?> mapping) {
+        Object type = mapping.get("type");
+        boolean objectLike = type == null || "object".equals(type) || "nested".equals(type);
+        if (objectLike) {
+            Object enabled = mapping.get("enabled");
+            if (Boolean.FALSE.equals(enabled) || "false".equals(enabled)) {
+                throw new MapperParsingException(
+                    "parameter [enabled] cannot be [false] on object in dynamic template ["
+                        + template.name()
+                        + "] in index using ["
+                        + mode
+                        + "] index mode"
+                );
+            }
+        }
+        if (mapping.get("properties") instanceof Map<?, ?> properties) {
+            for (Object child : properties.values()) {
+                if (child instanceof Map<?, ?> childMapping) {
+                    rejectLiteralEnabledFalse(template, mode, childMapping);
+                }
             }
         }
     }

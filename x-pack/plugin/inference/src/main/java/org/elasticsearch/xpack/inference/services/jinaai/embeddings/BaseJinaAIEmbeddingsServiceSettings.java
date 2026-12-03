@@ -37,6 +37,9 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.MAX_INPUT
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
+import static org.elasticsearch.xpack.inference.services.ServiceUtils.invalidUrlErrorMsg;
+import static org.elasticsearch.xpack.inference.services.SettingsScope.SERVICE_SETTINGS;
+import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
 
 /**
  * Abstract base for the JinaAI embeddings service settings. Extends {@link JinaAIServiceSettings} and adds the embeddings-specific
@@ -46,8 +49,6 @@ import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
 public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceSettings {
 
     static final TransportVersion JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED = TransportVersion.fromName("jina_ai_embedding_type_support_added");
-
-    static final TransportVersion JINA_AI_CUSTOM_URL_SUPPORT_ADDED = TransportVersion.fromName("jina_ai_custom_url_support_added");
 
     static final TransportVersion JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED = TransportVersion.fromName(
         "jina_ai_embedding_dimensions_support_added"
@@ -92,6 +93,22 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             return value;
         }, new ParseField(MAX_INPUT_TOKENS), ObjectParser.ValueType.INT_OR_NULL);
         return parser;
+    }
+
+    /**
+     * Parses {@code url} and requires it to be an absolute http or https url with a host, so that unusable values (empty strings,
+     * relative paths, other schemes) are rejected as invalid settings rather than failing later in the HTTP sender.
+     */
+    static URI validateUrl(String url) {
+        var uri = createUri(url, URL);
+        var scheme = uri.getScheme();
+        var isHttpOrHttps = scheme != null && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"));
+        if (isHttpOrHttps == false || uri.getHost() == null || uri.getHost().isEmpty()) {
+            throw new IllegalArgumentException(
+                invalidUrlErrorMsg(url, URL, SERVICE_SETTINGS, "the url must be an absolute http or https url that includes a host")
+            );
+        }
+        return uri;
     }
 
     static JinaAIEmbeddingType parseEmbeddingType(String value) {
@@ -366,7 +383,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         }
 
         public void setUrl(String url) {
-            this.url = createUri(url, URL);
+            this.url = validateUrl(url);
         }
 
         protected abstract T construct(

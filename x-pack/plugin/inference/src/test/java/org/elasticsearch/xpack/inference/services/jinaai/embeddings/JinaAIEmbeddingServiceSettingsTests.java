@@ -48,7 +48,7 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.MAX_INPUT
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MULTIMODAL_MODEL;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
-import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
+import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED;
 import static org.hamcrest.Matchers.containsString;
@@ -467,6 +467,38 @@ public class JinaAIEmbeddingServiceSettingsTests extends AbstractJinaAIServiceSe
         );
 
         assertThat(ExceptionsHelper.stackTrace(exception), containsString("^^^"));
+    }
+
+    public void testFromMap_UrlThatIsNotAbsoluteHttpOrHttpsWithHost_ThrowsError() {
+        for (var invalidUrl : List.of(
+            "",
+            "/v1/embeddings",
+            "my-host.example.com/v1/embeddings",
+            "ftp://my-host.example.com/v1",
+            "https:///v1"
+        )) {
+            var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, invalidUrl));
+
+            var exception = expectThrows(
+                Exception.class,
+                () -> JinaAIEmbeddingServiceSettings.fromMap(settingsMap, ConfigurationParseContext.REQUEST)
+            );
+
+            assertThat(
+                "url [" + invalidUrl + "]",
+                ExceptionsHelper.stackTrace(exception),
+                containsString("the url must be an absolute http or https url that includes a host")
+            );
+        }
+    }
+
+    public void testFromMap_HttpUrl_IsAccepted() {
+        var url = "http://localhost:8080/v1/embeddings";
+        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, url));
+
+        var serviceSettings = JinaAIEmbeddingServiceSettings.fromMap(settingsMap, ConfigurationParseContext.REQUEST);
+
+        assertThat(serviceSettings.url(), is(URI.create(url)));
     }
 
     public void testUpdateServiceSettings_Url_IsImmutable() {

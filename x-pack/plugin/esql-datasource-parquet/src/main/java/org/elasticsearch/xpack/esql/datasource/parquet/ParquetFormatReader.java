@@ -3550,8 +3550,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Bloom pages are a single range, so spanning two chunks is not a cover.
      */
     private static boolean chunkCovers(NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks, long pos, int length) {
-        Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = preWarmedChunks.floorEntry(pos);
-        return entry != null && pos + (long) length <= entry.getValue().offset() + entry.getValue().length();
+        return ColumnChunkPrefetcher.findCoveringChunk(preWarmedChunks, pos, length) != null;
     }
 
     /**

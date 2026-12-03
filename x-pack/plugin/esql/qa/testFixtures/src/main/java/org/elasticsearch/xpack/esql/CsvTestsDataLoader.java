@@ -562,7 +562,8 @@ public class CsvTestsDataLoader {
         new TestDataset("auth-events-2026-q4", "mapping-app-events.json"),
         new TestDataset("nginx-access-2026", "mapping-web-access.json"),
         new TestDataset("apache-access-2026", "mapping-web-access.json"),
-        new TestDataset("cdn-events-2026", "mapping-app-events.json")
+        new TestDataset("cdn-events-2026", "mapping-app-events.json"),
+        new TestDataset("service_teams").withSetting("lookup-settings.json")
     ).collect(toMap(TestDataset::indexName, Function.identity()));
 
     // Developer flags for faster iteration when debugging specific csv-spec tests:
@@ -672,7 +673,12 @@ public class CsvTestsDataLoader {
         new ViewConfig("app_tier"),
         new ViewConfig("web_tier"),
         new ViewConfig("all_logs"),
-        new ViewConfig("error_summary")
+        new ViewConfig("error_summary"),
+        new ViewConfig("errors_by_team"),
+        new ViewConfig("all_issues"),
+        new ViewConfig("all_tiers", List.of(EsqlCapabilities.Cap.SET_IN_VIEW_DEFINITIONS)),
+        new ViewConfig("error_hotspots"),
+        new ViewConfig("hot_services", List.of(WHERE_IN_SUBQUERY_WITH_VIEW))
     ).collect(toMap(ViewConfig::name, Function.identity()));
 
     /**

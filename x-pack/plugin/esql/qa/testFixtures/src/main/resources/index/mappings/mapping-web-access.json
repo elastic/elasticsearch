@@ -3,8 +3,16 @@
     "@timestamp": {
       "type": "date"
     },
-    "status": {
-      "type": "long"
+    "http": {
+      "properties": {
+        "response": {
+          "properties": {
+            "status_code": {
+              "type": "long"
+            }
+          }
+        }
+      }
     },
     "msg": {
       "type": "keyword"

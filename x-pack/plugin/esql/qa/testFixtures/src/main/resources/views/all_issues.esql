@@ -1,0 +1,2 @@
+FROM app_tier, web_tier, cdn-events-*
+| WHERE level != "INFO"

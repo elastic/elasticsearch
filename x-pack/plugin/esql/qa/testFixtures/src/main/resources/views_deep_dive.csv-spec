@@ -7,7 +7,7 @@
 //
 //   * app-events-2026-01 .. app-events-2026-11   monthly    @timestamp, level, msg, service
 //   * auth-events-2026-q1 .. auth-events-2026-q4  quarterly  same schema, all auth-api
-//   * nginx-access-2026                           yearly     @timestamp, status, msg, service (web-frontend)
+//   * nginx-access-2026                           yearly     @timestamp, http.response.status_code, msg, service (web-frontend)
 //   * apache-access-2026                          yearly     same schema (web-backend)
 //   * cdn-events-2026                             yearly     level/msg/service schema (cdn-edge)
 //
@@ -51,9 +51,9 @@ count:long | level:keyword
 ;
 
 
-// web_tier is the schema-normalizing view: the source has "status" (long),
+// web_tier is the schema-normalizing view: the source has http.response.status_code (long),
 // but the view exposes "level" derived via EVAL+CASE. Callers query it just
-// like an index without knowing about the underlying status field.
+// like an index without knowing about the underlying status code field.
 schemaNormalizingView
 required_capability: views_with_no_branching
 required_capability: views_crud_as_index_actions
@@ -180,4 +180,161 @@ FROM all_logs, cdn-events-2026
 
 count:long
 16948
+;
+
+
+// errors_by_team nests error_summary and enriches it with LOOKUP JOIN against the
+// service_teams lookup index, then rolls the errors up by owning team.
+lookupJoinInsideView
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: join_lookup_v12
+
+FROM errors_by_team
+| SORT errors DESC
+;
+
+errors:long | team:keyword
+549         | identity
+394         | web
+386         | edge
+176         | commerce
+102         | payments
+;
+
+
+// all_issues has a processing command (WHERE) after its branches, so compaction
+// cannot collapse its branches into a caller's branches. Tech preview (9.4) only
+// allowed such a view when nothing else in the query branched.
+commandsAfterBranchesInsideView
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+
+FROM all_issues
+| STATS issues = COUNT() BY service
+| SORT issues DESC
+;
+
+issues:long | service:keyword
+978         | auth-api
+694         | cdn-edge
+612         | web-backend
+517         | web-frontend
+331         | orders-api
+219         | billing-api
+;
+
+
+// Two views that each branch internally, combined in one FROM. This needs more than
+// one branch point, which tech preview (9.4) rejected.
+nestedBranchingViewsCombined
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: where_in_subquery_with_view
+
+FROM all_issues, hot_services
+| STATS rows = COUNT()
+;
+
+rows:long
+12708
+;
+
+
+// all_tiers sets wildcards_match_views inside its own definition, so its FROM *_tier
+// matches the app_tier and web_tier views. A caller's setting would not reach inside.
+wildcardMatchesViewsInsideView
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: set_in_view_definitions
+
+FROM all_tiers
+| STATS count = COUNT()
+;
+
+count:long
+11374
+;
+
+
+// error_hotspots runs FORK over the nested all_logs view: one branch finds the
+// three worst days, the other the three noisiest services. The days are the three
+// injected incidents.
+forkInsideView
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: fork_v9
+
+FROM error_hotspots
+| KEEP _fork, errors, day, service
+| SORT _fork, errors DESC
+;
+
+_fork:keyword | errors:long | day:datetime             | service:keyword
+fork1         | 62          | 2026-10-21T00:00:00.000Z | null
+fork1         | 48          | 2026-07-08T00:00:00.000Z | null
+fork1         | 44          | 2026-03-17T00:00:00.000Z | null
+fork2         | 549         | null                     | auth-api
+fork2         | 386         | null                     | cdn-edge
+fork2         | 209         | null                     | web-backend
+;
+
+
+// hot_services uses an IN subquery over the error_summary view to keep only the
+// logs of services with more than 200 errors.
+inSubqueryInsideView
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: where_in_subquery_with_view
+
+FROM hot_services
+| STATS count = COUNT() BY service
+| SORT service
+;
+
+count:long | service:keyword
+3687        | auth-api
+2787        | cdn-edge
+2883        | web-backend
+;
+
+
+// Incident triage on 2026-10-21: the CDN origin failure and the 503s it caused on
+// the web frontend.
+triageOriginFailure
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+
+FROM all_issues
+| WHERE level == "ERROR" AND @timestamp >= "2026-10-21" AND @timestamp < "2026-10-22"
+| STATS errors = COUNT() BY service
+| SORT errors DESC, service
+;
+
+errors:long | service:keyword
+33          | cdn-edge
+25          | web-frontend
+1           | auth-api
+1           | billing-api
+1           | orders-api
+1           | web-backend
+;
+
+
+// METADATA _class and _name tell the caller which view or index each row came from,
+// without the view definitions declaring anything.
+viewIdentityMetadata
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+required_capability: metadata_class_and_name
+
+FROM app_tier, web_tier, cdn-events-2026 METADATA _class, _name
+| STATS rows = COUNT() BY _class, _name
+| SORT _name
+;
+
+rows:long | _class:keyword | _name:keyword
+5757      | view           | app_tier
+2787      | index          | cdn-events-2026
+5617      | view           | web_tier
 ;

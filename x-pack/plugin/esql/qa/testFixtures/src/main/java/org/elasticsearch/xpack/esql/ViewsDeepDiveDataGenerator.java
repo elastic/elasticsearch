@@ -28,7 +28,7 @@ import java.util.function.Function;
  * Generates the randomized log data behind {@code views_deep_dive.csv-spec} and the logical views blog series.
  * <p>
  * The data models a platform team's mixed logs for 2026-01-01 to 2026-11-30: application and auth events with a
- * {@code level} field, and web access logs with an HTTP {@code status} field instead, so that views have a schema
+ * {@code level} field, and web access logs with an ECS-style HTTP {@code http.response.status_code} field instead, so that views have a schema
  * to normalize. Each source gets 2 to 15 events per day, plus a few injected incidents that give charts and triage
  * queries something to find. A fixed seed keeps the output identical across runs, so test expectations stay exact.
  * <p>
@@ -52,7 +52,7 @@ public final class ViewsDeepDiveDataGenerator {
     private static final int MAX_EVENTS_PER_DAY = 15;
 
     private static final String EVENT_HEADER = "@timestamp:date,level:keyword,msg:keyword,service:keyword";
-    private static final String ACCESS_HEADER = "@timestamp:date,status:long,msg:keyword,service:keyword";
+    private static final String ACCESS_HEADER = "@timestamp:date,http.response.status_code:long,msg:keyword,service:keyword";
     private static final DateTimeFormatter TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT);
 
     /** One generated row, before formatting. {@code value} is either a level or an HTTP status. */

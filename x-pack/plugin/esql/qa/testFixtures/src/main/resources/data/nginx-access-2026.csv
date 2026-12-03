@@ -1,4 +1,4 @@
-@timestamp:date,status:long,msg:keyword,service:keyword
+@timestamp:date,http.response.status_code:long,msg:keyword,service:keyword
 2026-01-01T00:51:15.000Z,404,GET /missing,web-frontend
 2026-01-01T02:25:42.000Z,301,GET /home,web-frontend
 2026-01-01T09:06:55.000Z,200,GET /,web-frontend

@@ -34,7 +34,10 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "plain");
 
-        assertThat(mapping.field("k"), equalTo(new MappedField("keyword", Map.of("type", "keyword"))));
+        assertThat(
+            mapping.field("k"),
+            equalTo(new MappedField("keyword", Map.of("type", "keyword", "ignore_malformed", false, "coerce", true)))
+        );
         assertThat(mapping.field("l").type(), equalTo("long"));
         assertThat(mapping.field("missing"), nullValue());
         assertThat(mapping.dataStream(), equalTo(false));

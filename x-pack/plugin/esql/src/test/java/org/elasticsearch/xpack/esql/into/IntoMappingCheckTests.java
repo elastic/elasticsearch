@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
@@ -167,6 +168,47 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(
             failures(mapping, column("n", BOOLEAN)),
             contains("INTO cannot write column [n] of type [boolean] to field [n] of type [long] in [dest]")
+        );
+    }
+
+    public void testIndexSettingIsTheDefaultOfIgnoringMalformedValues() {
+        Settings ignoring = Settings.builder().put("index.mapping.ignore_malformed", true).build();
+        IntoDestinationMapping inherited = mapping("{\"properties\": {\"n\": {\"type\": \"long\"}}}", ignoring);
+        assertThat(failures(inherited, column("n", IP)), empty());
+        IntoDestinationMapping overridden = mapping(
+            "{\"properties\": {\"n\": {\"type\": \"long\", \"ignore_malformed\": false}}}",
+            ignoring
+        );
+        assertThat(
+            failures(overridden, column("n", IP)),
+            contains("INTO cannot write column [n] of type [ip] to field [n] of type [long] in [dest]")
+        );
+        // A boolean field has no such parameter, whatever the index says
+        assertThat(
+            failures(mapping("{\"properties\": {\"n\": {\"type\": \"boolean\"}}}", ignoring), column("n", LONG)),
+            contains("INTO cannot write column [n] of type [long] to field [n] of type [boolean] in [dest]")
+        );
+    }
+
+    public void testIgnoredMalformedDateIsLeftToTheDestinationWhateverItsFormat() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"d": {"type": "date", "format": "epoch_millis", "ignore_malformed": true}}}""");
+        assertThat(failures(mapping, column("d", DATETIME)), empty());
+    }
+
+    public void testVersionIntoDateIpAndGeoFieldsIsLeftToTheDestination() {
+        for (String type : List.of("date", "date_nanos", "ip", "geo_point", "geo_shape", "point", "shape")) {
+            assertThat(type, failures(mapping("{\"properties\": {\"f\": {\"type\": \"" + type + "\"}}}"), column("f", VERSION)), empty());
+        }
+    }
+
+    public void testSourceIntoFieldsThatParseObjectsIsLeftToTheDestination() {
+        for (String type : List.of("ip_range", "completion", "geo_point", "geo_shape", "point", "shape")) {
+            assertThat(type, failures(mapping("{\"properties\": {\"f\": {\"type\": \"" + type + "\"}}}"), column("f", SOURCE)), empty());
+        }
+        assertThat(
+            failures(mapping("{\"properties\": {\"f\": {\"type\": \"ip\"}}}"), column("f", SOURCE)),
+            contains("INTO cannot write column [f] of type [_source] to field [f] of type [ip] in [dest]")
         );
     }
 
@@ -425,8 +467,12 @@ public class IntoMappingCheckTests extends ESTestCase {
     }
 
     private static IntoDestinationMapping mapping(String json) {
+        return mapping(json, Settings.EMPTY);
+    }
+
+    private static IntoDestinationMapping mapping(String json, Settings indexSettings) {
         IndexMetadata.Builder index = IndexMetadata.builder("dest")
-            .settings(settings(IndexVersion.current()))
+            .settings(settings(IndexVersion.current()).put(indexSettings))
             .numberOfShards(1)
             .numberOfReplicas(0)
             .putMapping(json);

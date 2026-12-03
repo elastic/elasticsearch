@@ -315,7 +315,8 @@ public final class IntoMappingCheck {
      */
     private static void checkDateFormat(Into into, Attribute at, Attribute column, MappedField field, Failures failures) {
         Object format = field.params().get("format");
-        if (format == null || column.dataType() != DataType.DATETIME) {
+        if (format == null || column.dataType() != DataType.DATETIME || ignoresMalformed(field)) {
+            // A field that ignores malformed values accepts a date its format cannot parse, and drops it.
             return;
         }
         String sample = dateTimeToString(SAMPLE_EPOCH_MILLIS);
@@ -365,8 +366,17 @@ public final class IntoMappingCheck {
         };
     }
 
+    /** Whether {@code field} drops a value it cannot parse. Only the types that parse a value have the parameter, which the index may default. */
     private static boolean ignoresMalformed(MappedField field) {
-        return isExplicitlyTrue(field.params().get("ignore_malformed"));
+        Family family = FAMILIES.get(field.type());
+        boolean parses = switch (family) {
+            case LONG, INTEGER, SHORT, UNSIGNED_LONG, DOUBLE, FLOAT, HALF_FLOAT, DATE, DATE_NANOS, IP, GEO_POINT, GEO_SHAPE, POINT, SHAPE ->
+                true;
+            case null -> false;
+            case KEYWORD, TEXT, CONSTANT_KEYWORD, BOOLEAN, VERSION, DENSE_VECTOR, FLATTENED, BINARY, COMPLETION, IP_RANGE, OBJECT_VALUED,
+                ALIAS -> false;
+        };
+        return parses && isExplicitlyTrue(field.params().get("ignore_malformed"));
     }
 
     /**
@@ -464,18 +474,18 @@ public final class IntoMappingCheck {
             // Cartesian coordinates may be out of the latitude and longitude range.
             case GEO_POINT -> isNumeric(kind)
                 ? Compatibility.RUNTIME
-                : stringTarget(
+                : stringOrObjectTarget(
                     kind,
                     parsedFrom(type, Set.of(DataType.GEO_POINT, DataType.GEOHASH, DataType.GEOHEX), Set.of(DataType.CARTESIAN_POINT))
                 );
-            case GEO_SHAPE -> stringTarget(
+            case GEO_SHAPE -> stringOrObjectTarget(
                 kind,
                 parsedFrom(type, Set.of(DataType.GEO_POINT, DataType.GEO_SHAPE), Set.of(DataType.CARTESIAN_POINT, DataType.CARTESIAN_SHAPE))
             );
             case POINT -> isNumeric(kind)
                 ? Compatibility.RUNTIME
-                : stringTarget(kind, parsedFrom(type, Set.of(DataType.GEO_POINT, DataType.CARTESIAN_POINT), Set.of()));
-            case SHAPE -> stringTarget(
+                : stringOrObjectTarget(kind, parsedFrom(type, Set.of(DataType.GEO_POINT, DataType.CARTESIAN_POINT), Set.of()));
+            case SHAPE -> stringOrObjectTarget(
                 kind,
                 parsedFrom(
                     type,
@@ -492,12 +502,16 @@ public final class IntoMappingCheck {
             case FLATTENED -> kind == IntoValueKind.SOURCE ? Compatibility.OK : Compatibility.INCOMPATIBLE;
             // A binary field without doc values or store keeps any value without parsing it; otherwise it must be base64.
             case BINARY -> kind == IntoValueKind.SOURCE ? Compatibility.INCOMPATIBLE : Compatibility.RUNTIME;
+            // A completion field also parses an object with its input, weight and contexts.
             case COMPLETION -> switch (kind) {
                 case KEYWORD, STRINGIFIED -> Compatibility.OK;
-                case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
+                case SOURCE -> Compatibility.RUNTIME;
+                case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, BOOLEAN -> Compatibility.INCOMPATIBLE;
             };
-            // An ip_range parses a CIDR string.
-            case IP_RANGE -> kind == IntoValueKind.KEYWORD ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
+            // An ip_range parses a CIDR string, or an object with its bounds.
+            case IP_RANGE -> kind == IntoValueKind.KEYWORD || kind == IntoValueKind.SOURCE
+                ? Compatibility.RUNTIME
+                : Compatibility.INCOMPATIBLE;
             // The object of a SOURCE column is what these fields parse, and the members decide. Nothing else is an object.
             case OBJECT_VALUED -> kind == IntoValueKind.SOURCE ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
             case ALIAS -> Compatibility.INCOMPATIBLE;
@@ -529,7 +543,13 @@ public final class IntoMappingCheck {
         if (always.contains(type)) {
             return Compatibility.OK;
         }
-        return sometimes.contains(type) ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
+        // A version keeps the string it was made from, which may be anything, such as 1 or 1.2.3.4.
+        return sometimes.contains(type) || type == DataType.VERSION ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
+    }
+
+    /** Like {@link #stringTarget}, for a field that also parses an object, which is what a {@code SOURCE} column is. */
+    private static Compatibility stringOrObjectTarget(IntoValueKind kind, Compatibility stringified) {
+        return kind == IntoValueKind.SOURCE ? Compatibility.RUNTIME : stringTarget(kind, stringified);
     }
 
     private static Compatibility stringTarget(IntoValueKind kind, Compatibility stringified) {

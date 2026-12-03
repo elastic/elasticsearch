@@ -12,8 +12,11 @@ import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.NumberFieldMapper;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -100,7 +103,15 @@ public final class IntoDestinationMapping {
 
     /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
     static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
-        Walk walk = new Walk();
+        return fromMapping(root, dataStream, Map.of());
+    }
+
+    /**
+     * Builds the mapping of a parsed mapping source, where every field takes the parameters of {@code defaults} that it does
+     * not set itself: the index-level defaults for parameters such as {@code ignore_malformed}, which a mapping source omits.
+     */
+    static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream, Map<String, Object> defaults) {
+        Walk walk = new Walk(defaults);
         walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true, true), false);
         if (root.get(RUNTIME) instanceof Map<?, ?> runtime) {
             runtime.keySet().forEach(name -> walk.runtimeFields.add(name.toString()));
@@ -188,7 +199,14 @@ public final class IntoDestinationMapping {
         MappingMetadata mapping = index == null ? null : index.mapping();
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
         boolean dataStream = abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null;
-        return fromMapping(source, dataStream);
+        Settings settings = index.getSettings();
+        Map<String, Object> defaults = Map.of(
+            "ignore_malformed",
+            FieldMapper.IGNORE_MALFORMED_SETTING.get(settings),
+            "coerce",
+            NumberFieldMapper.COERCE_SETTING.get(settings)
+        );
+        return fromMapping(source, dataStream, defaults);
     }
 
     /** Whether a mapping parameter says {@code false}, as either a boolean or a string, which the mapper accepts alike. */
@@ -206,6 +224,11 @@ public final class IntoDestinationMapping {
         final Set<String> multiFields = new HashSet<>();
         final Map<String, ObjectInfo> objects = new HashMap<>();
         final Set<String> runtimeFields = new HashSet<>();
+        private final Map<String, Object> defaults;
+
+        Walk(Map<String, Object> defaults) {
+            this.defaults = defaults;
+        }
 
         @SuppressWarnings("unchecked")
         void object(String path, Map<String, Object> object, ObjectInfo enclosing, boolean passthrough) {
@@ -231,7 +254,9 @@ public final class IntoDestinationMapping {
                 object(path, field, enclosing, PASSTHROUGH.equals(type));
                 return;
             }
-            fields.put(path, new MappedField(type.toString(), field));
+            Map<String, Object> params = new HashMap<>(defaults);
+            params.putAll(field);
+            fields.put(path, new MappedField(type.toString(), params));
             if (field.get("fields") instanceof Map<?, ?> subFields) {
                 for (String subField : ((Map<String, Object>) subFields).keySet()) {
                     multiFields.add(path + "." + subField);

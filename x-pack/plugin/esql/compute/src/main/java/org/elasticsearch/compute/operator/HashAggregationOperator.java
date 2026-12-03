@@ -169,8 +169,8 @@ public class HashAggregationOperator implements Operator {
 
     public static final int DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD = 100_000;
     public static final double DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD = 0.1;
-    public static final long DEFAULT_PARTITIONING_MEMORY_THRESHOLD = 16L * 1024 * 1024;
-    public static final int DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD = 400_000;
+    public static final long DEFAULT_PARTITIONING_MEMORY_THRESHOLD = 16 * 1024 * 1024L;
+    public static final int DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD = 100_000;
 
     // TODO: Push down LIMIT only
     public record TopAggregation(int aggregatorIndex, boolean asc, int limit) {}

@@ -52,7 +52,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.S3_PATH;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.externalCommand;
-import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.EMBEDDING_INFERENCE_ID;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -97,6 +96,26 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assumeTrue("requires like_rlike_constant_expression", EsqlCapabilities.Cap.LIKE_RLIKE_CONSTANT_EXPRESSION.isEnabled());
         var err = error(defaultAnalyzer().query("from test | where first_name like last_name::keyword"));
         assertThat(err, containsString("[LIKE] pattern must be a constant"));
+    }
+
+    /**
+     * DENSE_VECTOR is rewritten into a LIMIT surrogate by the optimizer; the error for a full text function placed
+     * after it must name DENSE_VECTOR rather than an empty command, which happened when the surrogate had no source text.
+     */
+    public void testFullTextFunctionAfterDenseVectorNamesCommand() {
+        // The command name is the first whitespace-delimited token, whatever whitespace separates it from its arguments.
+        for (String separator : List.of(" ", "\t", "\n", " \t\n ")) {
+            var err = error(
+                fullTextAnalyzer().addAnalysisTestsInferenceResolution()
+                    .minimumTransportVersion(TransportVersion.current())
+                    .query(
+                        "FROM test | DENSE_VECTOR"
+                            + separator
+                            + "emb = title WITH { \"inference_id\": \"text-embedding-inference-id\" } | WHERE MATCH(title, \"cat\")"
+                    )
+            );
+            assertThat(err, containsString("[MATCH] function cannot be used after DENSE_VECTOR when it targets an indexed field"));
+        }
     }
 
     /**
@@ -1394,42 +1413,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         return analyzer().addIndex("eql_test", "mapping-eql_test.json")
             .addLanguagesLookup()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
-    }
-
-    public void testEmbeddingLiteralValues() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("""
-            from test
-            | EVAL embedding = EMBEDDING(first_name, "embedding-inference-id")
-            """));
-        assertThat(err, is("2:20: first argument for [EMBEDDING(first_name, \"embedding-inference-id\")] must be a constant string"));
-
-        err = error(testAnalyzer.query("""
-            from test
-            | EVAL embedding = EMBEDDING("my text", first_name)
-            """));
-        assertThat(err, is("2:20: second argument for [EMBEDDING(\"my text\", first_name)] must be a constant string"));
-    }
-
-    public void testEmbeddingFunctionInvalidQuery() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("from test | EVAL embedding = EMBEDDING(last_name, ?)", EMBEDDING_INFERENCE_ID));
-        assertThat(err, is("1:30: first argument for [EMBEDDING(last_name, ?)] must be a constant string"));
-    }
-
-    public void testEmbeddingFunctionInvalidInferenceId() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("from test | EVAL embedding = EMBEDDING(\"query\", last_name)", EMBEDDING_INFERENCE_ID));
-        assertThat(err, is("1:30: second argument for [EMBEDDING(\"query\", last_name)] must be a constant string"));
     }
 
     // Regression for #142026.

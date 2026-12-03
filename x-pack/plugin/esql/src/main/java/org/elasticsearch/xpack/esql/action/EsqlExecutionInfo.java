@@ -99,6 +99,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public final ConcurrentMap<String, Cluster> clusterInfo;
     // Is the clusterInfo map initialization in progress? If so, we should not try to serialize it.
     private transient volatile boolean clusterInfoInitializing;
+    private transient volatile Map<String, Cluster.Status> planningClusterStatuses;
+    private final transient Set<String> clustersReturningEvents = ConcurrentHashMap.newKeySet();
     // Are we doing subplans? No need to serialize this because it is only relevant for the coordinator node.
     private transient boolean inSubplan = false;
     // Is the current subplan a subquery-join (IN-subquery) subplan? Used to distinguish from INLINE STATS subplans.
@@ -150,6 +152,13 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
+    /**
+     * The index expression each source pattern contributed to a cluster, one entry per pattern. {@link Cluster#getIndexExpression()}
+     * joins them with commas for display, which loses where one pattern ends and the next starts. Exclusions only apply within
+     * their own pattern, so checking whether a cluster was asked for a concrete index needs them apart. Coordinator-only, not
+     * serialized.
+     */
+    private final transient Map<String, List<String>> indexExpressionsByCluster = new ConcurrentHashMap<>();
 
     private final EsqlQueryProfile queryProfile;
 
@@ -252,6 +261,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return queryProfile.total().timeTook();
     }
 
+    /**
+     * The {@link #overallTook()} of a query that has ended, or the time since it started for one that has not reached
+     * {@link #markEndQuery()}, such as a query that failed during planning. Used where a duration is needed on every outcome.
+     */
+    public TimeValue tookOrElapsed() {
+        TimeValue took = overallTook();
+        return took != null ? took : queryProfile.total().timeSinceStarted();
+    }
+
     public Set<String> clusterAliases() {
         return clusterInfo.keySet();
     }
@@ -289,10 +307,12 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             work.valuesLoaded(),
             work.rowsEmitted(),
             work.bytesRead(),
+            work.externalBytesRead(),
             work.readNanos(),
             work.readCpuNanos(),
             work.cpuNanos(),
             work.driverNanos(),
+            work.searchLoad(),
             List.of(),
             List.of(),
             Map.of(),
@@ -347,8 +367,41 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             || (isPartial && clusterInfo.values().stream().anyMatch(c -> c.getFailures().isEmpty() == false));
     }
 
+    /**
+     * Forgets every cluster and the index expressions registered for them, so the clusters can be registered again from scratch.
+     */
+    public void clearClusters() {
+        clusterInfo.clear();
+        indexExpressionsByCluster.clear();
+    }
+
     public Cluster getCluster(String clusterAlias) {
         return clusterInfo.get(clusterAlias);
+    }
+
+    public void capturePlanningClusterStatuses(Map<String, Cluster.Status> statuses) {
+        planningClusterStatuses = Map.copyOf(statuses);
+    }
+
+    public void clearClustersReturningEvents() {
+        clustersReturningEvents.clear();
+    }
+
+    public boolean hasPlanningClusterStatuses() {
+        return planningClusterStatuses != null;
+    }
+
+    public Cluster.Status planningClusterStatus(String clusterAlias) {
+        Map<String, Cluster.Status> snapshot = planningClusterStatuses;
+        return snapshot == null ? null : snapshot.get(clusterAlias);
+    }
+
+    public void noteClusterReturnedEvents(String clusterAlias) {
+        clustersReturningEvents.add(clusterAlias);
+    }
+
+    public boolean clusterReturnedEvents(String clusterAlias) {
+        return clustersReturningEvents.contains(clusterAlias);
     }
 
     public Map<String, Cluster> getClusters() {
@@ -359,6 +412,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * This creates an initial Cluster object with indexExpression and skipUnavailable.
      */
     public void initCluster(String clusterAlias, String localCusterName, String indexExpression) {
+        if (Strings.isNullOrBlank(indexExpression) == false) {
+            indexExpressionsByCluster.computeIfAbsent(clusterAlias, k -> new CopyOnWriteArrayList<>()).add(indexExpression);
+        }
         swapCluster(clusterAlias, (ca, previous) -> {
             var expr = indexExpression;
             if (previous != null) {
@@ -369,6 +425,19 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             var displayClusterAlias = Objects.equals(clusterAlias, RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) ? localCusterName : null;
             return new Cluster(clusterAlias, displayClusterAlias, expr);
         });
+    }
+
+    /**
+     * The index expressions registered for the cluster through {@link #initCluster}, one per source pattern, or the cluster's
+     * joined {@link Cluster#getIndexExpression()} when none were registered on this instance (for example after deserialization).
+     */
+    public List<String> getIndexExpressions(String clusterAlias) {
+        List<String> expressions = indexExpressionsByCluster.get(clusterAlias);
+        if (expressions != null) {
+            return List.copyOf(expressions);
+        }
+        Cluster cluster = clusterInfo.get(clusterAlias);
+        return cluster == null || Strings.isNullOrBlank(cluster.getIndexExpression()) ? List.of() : List.of(cluster.getIndexExpression());
     }
 
     /**

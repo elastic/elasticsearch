@@ -30,6 +30,10 @@ public final class AwsProxyConfiguration {
             return null;
         }
         return ProxyConfiguration.builder()
+            // by default the SDK fills in anything not set here (non-proxy hosts, credentials) from JVM system properties and
+            // environment variables; disable that so the proxy is configured by the inference proxy settings only
+            .useSystemPropertyValues(false)
+            .useEnvironmentVariableValues(false)
             .scheme(HttpSettings.ProxySettings.SCHEME)
             .host(proxySettings.host())
             .port(proxySettings.port())

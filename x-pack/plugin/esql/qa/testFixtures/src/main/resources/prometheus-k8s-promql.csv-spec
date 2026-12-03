@@ -3142,3 +3142,35 @@ result:double | _timeseries:keyword
 346.0         | "{""labels"":{""cluster"":""staging"",""pod"":""one""}}"
 472.0         | "{""labels"":{""cluster"":""staging"",""pod"":""two""}}"
 ;
+
+// A filter comparison of a constant vector against a scalar() read from the source reads only the joined scalar. The
+// vector's value passes where the comparison holds, and nothing does where the scalar() has no element, as at 00:00.
+comparison_filtering_constant_vector_against_scalar_of_vector
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(vector(5) < scalar(sum(network.eth0.tx)))
+| SORT step;
+
+result:double | step:datetime
+5.0           | 2024-05-10T00:10:00.000Z
+5.0           | 2024-05-10T00:20:00.000Z
+;
+
+comparison_filtering_constant_vector_against_scalar_of_vector_out
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(vector(5) > scalar(sum(network.eth0.tx)))
+| SORT step;
+
+result:double | step:datetime
+;

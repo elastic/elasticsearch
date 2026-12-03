@@ -86,6 +86,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
@@ -1352,7 +1353,34 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
         List<Attribute> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema);
-        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
+        return new SimpleSourceMetadata(
+            schema,
+            formatName(),
+            object.path().toString(),
+            statistics,
+            null,
+            describeNestedColumns(parquetSchema),
+            null
+        );
+    }
+
+    /**
+     * The file's lists of structs, as the record its source metadata carries under {@link NestedColumns#KEY}; an empty
+     * map for a file with none. Each field visited inside an element is charged to the breaker by its dotted path, as the
+     * column walk charges a column, and a list whose element holds more than the field cap is recorded as unreadable.
+     */
+    private Map<String, Object> describeNestedColumns(MessageType parquetSchema) {
+        try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
+            List<NestedColumns.NestedColumn> columns = new ArrayList<>();
+            for (ParquetCollections.Collection collection : ParquetCollections.describe(parquetSchema, budget::add, schemaMaxFields)) {
+                Map<String, DataType> leaves = new HashMap<>();
+                for (ParquetCollections.Leaf leaf : collection.leaves()) {
+                    leaves.put(leaf.name(), leaf.type());
+                }
+                columns.add(new NestedColumns.NestedColumn(collection.path(), leaves, collection.unreadable()));
+            }
+            return NestedColumns.of(columns).writeTo(null);
+        }
     }
 
     /**
@@ -4191,7 +4219,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
-    private static DataType convertParquetTypeToEsql(Type parquetType) {
+    static DataType convertParquetTypeToEsql(Type parquetType) {
         if (parquetType.isPrimitive() == false) {
             return convertGroupTypeToEsql(parquetType.asGroupType());
         }
@@ -4277,18 +4305,26 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * everything else (MAP, VARIANT, LIST&lt;STRUCT&gt;, UNION) is UNSUPPORTED.
      */
     private static DataType convertGroupTypeToEsql(GroupType groupType) {
-        LogicalTypeAnnotation logical = groupType.getLogicalTypeAnnotation();
-        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
-            Type repeatedType = groupType.getType(0);
-            if (repeatedType.isRepetition(Type.Repetition.REPEATED) == false) {
-                return DataType.UNSUPPORTED;
-            }
-            Type elementType = isListElementType(repeatedType, groupType.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
-            if (elementType.isPrimitive()) {
-                return convertParquetTypeToEsql(elementType);
-            }
+        Type elementType = listElementOf(groupType);
+        if (elementType != null && elementType.isPrimitive()) {
+            return convertParquetTypeToEsql(elementType);
         }
         return DataType.UNSUPPORTED;
+    }
+
+    /**
+     * The element type of a {@code LIST} group, by Parquet's backward-compatibility rules, or {@code null} when
+     * {@code group} is not a well-formed list. The one decision the column mapping and the collection description share.
+     */
+    @Nullable
+    static Type listElementOf(GroupType group) {
+        if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
+            || group.getFieldCount() != 1
+            || group.getType(0).isRepetition(Type.Repetition.REPEATED) == false) {
+            return null;
+        }
+        Type repeated = group.getType(0);
+        return isListElementType(repeated, group.getName()) ? repeated : repeated.asGroupType().getType(0);
     }
 
     /**

@@ -285,6 +285,143 @@ PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(network.eth0.tx * (netw
 result:double | step:datetime
 ;
 
+// A scalar() of a vector without an element is NaN for every series of the other operand, which the join keeps.
+instant_binary_scalar_of_empty_vector_is_nan
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) + scalar(network.eth0.tx{cluster="nope"})
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The same with the scalar on the left, of a metric no index maps.
+instant_binary_scalar_of_unmapped_metric_on_the_left
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  scalar(no_such_metric) - max by (cluster) (network.eth0.tx)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A scalar computed from two, one of them of a vector without an element, is NaN as well.
+instant_binary_scalar_arithmetic_over_empty_vector_is_nan
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) * (scalar(max(network.eth0.tx)) - scalar(max(network.eth0.tx{cluster="nope"})))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The other operand joins operands of its own, for their offsets. The scalar is 439, the maximum at 00:05, and the
+// differences are 605, 801 and 669.
+instant_binary_scalar_beside_joined_operands
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  (max by (cluster) (network.eth0.tx) - max by (cluster) (network.eth0.tx offset 10m))
+    * scalar(max(network.eth0.tx offset 15m))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+265595.0      | 2024-05-10T00:20:00.000Z | prod
+351639.0      | 2024-05-10T00:20:00.000Z | qa
+293691.0      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The same operands beside a scalar() of a vector without an element.
+instant_binary_scalar_of_empty_vector_beside_joined_operands
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  (max by (cluster) (network.eth0.tx) - max by (cluster) (network.eth0.tx offset 10m))
+    * scalar(max(network.eth0.tx{cluster="nope"}))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A scalar computed from one of a metric no index maps broadcasts the same way.
+instant_binary_scalar_arithmetic_over_unmapped_metric_is_nan
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) + (scalar(no_such_metric) + 1)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A sum of NaN is NaN: the aggregate over the join sees the series the scalar has no value for.
+instant_binary_sum_over_scalar_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  sum by (cluster) (network.eth0.tx{cluster!="prod"} + scalar(no_such_metric))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// Two scalars, the left one of a metric no index maps.
+instant_binary_scalar_of_unmapped_metric_beside_scalar
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  scalar(no_such_metric) + scalar(max(network.eth0.tx))
+);
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

@@ -168,9 +168,9 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY) {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
             @Override
-            StorageOptions createStorageOptions(
+            protected StorageOptions createStorageOptions(
                 final GoogleCloudStorageClientSettings gcsClientSettings,
                 final HttpTransportOptions httpTransportOptions
             ) {
@@ -216,6 +216,12 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
                     .build();
             }
         };
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         httpServer.createContext("/token", new FakeOAuth2HttpHandler());

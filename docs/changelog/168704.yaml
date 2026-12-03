@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 168695
+pr: 168704
+summary: Escape backslash in tsv output
+type: bug

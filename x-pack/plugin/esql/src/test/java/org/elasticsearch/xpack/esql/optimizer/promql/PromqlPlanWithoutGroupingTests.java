@@ -61,6 +61,9 @@ import static org.hamcrest.Matchers.not;
 
 public class PromqlPlanWithoutGroupingTests extends AbstractPromqlPlanOptimizerTests {
 
+    private static final String WITHOUT_OVER_ANOTHER_PACKING =
+        "WITHOUT over topk, bottomk, limitk, limit_ratio or a histogram function is not supported at this time";
+
     public PromqlPlanWithoutGroupingTests(VersionMode versionMode) {
         super(versionMode);
     }
@@ -316,6 +319,107 @@ public class PromqlPlanWithoutGroupingTests extends AbstractPromqlPlanOptimizerT
                 () -> tsAnalyzer().minimumTransportVersion(old).query(query)
             );
             assertThat(query, e.getMessage(), containsString("nested WITHOUT over WITHOUT is not supported at this time"));
+        }
+    }
+
+    /**
+     * A reduction ranks whole series, so it keeps the packing of every label, and the without above it derives its own from
+     * that one after the per-series aggregate: the source loads one {@code _timeseries}. That takes the container functions.
+     */
+    public void testWithoutOverReduction() {
+        String query = "PROMQL index=k8s step=1h result=(sum without (pod) (topk(2, network.cost)))";
+        if (containerFunctions() == false) {
+            VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
+            assertThat(e.getMessage(), containsString(WITHOUT_OVER_ANOTHER_PACKING));
+            return;
+        }
+        LogicalPlan analyzed = planPromql(query, false);
+        EsRelation esRelation = analyzed.collect(EsRelation.class).getFirst();
+        var tsmaList = esRelation.expressions().stream().filter(field -> field instanceof TimeSeriesMetadataAttribute).toList();
+        assertThat(tsmaList, hasSize(1));
+        assertEquals(((TimeSeriesMetadataAttribute) tsmaList.getFirst()).excludedFields(), Set.of());
+        planPromql(query);
+    }
+
+    /**
+     * A node that predates the label container functions would have its source load two {@code _timeseries}, one for the
+     * reduction and one for the without, so the shape is rejected whatever the test's own version draws.
+     */
+    public void testWithoutOverReductionRejectedOnANodeWithoutTheContainerFunctions() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (String promql : List.of(
+            "sum without (pod) (topk(2, network.cost))",
+            "avg without (pod) (bottomk by (cluster) (2, network.cost))",
+            "count without (nope) (limitk(2, network.cost))",
+            "sum without (pod) (limit_ratio(0.5, network.cost))",
+            "sum without (pod) (limit_ratio without (cluster) (0.5, network.cost))",
+            "max without (pod, region) (abs(topk(2, max_over_time(network.cost[5m]))))",
+            "sum by (cluster) (sum without (pod) (topk(2, network.cost)))",
+            "topk(1, sum without (pod) (topk(2, network.cost)))"
+        )) {
+            for (String time : List.of("step=1h", "time=\"2024-05-10T00:10:00Z\"")) {
+                String query = "PROMQL index=k8s " + time + " result=(" + promql + ")";
+                VerificationException e = expectThrows(
+                    VerificationException.class,
+                    () -> tsAnalyzer().minimumTransportVersion(old).query(query)
+                );
+                assertThat(query, e.getMessage(), containsString(WITHOUT_OVER_ANOTHER_PACKING));
+            }
+        }
+        // a without leaves out the metric name a source stores, whatever it lists
+        for (String promql : List.of(
+            "sum without () (topk(1, node_memory_MemTotal_bytes))",
+            "sum without (instance) (limit_ratio(0.5, node_memory_MemTotal_bytes))"
+        )) {
+            VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql, old));
+            assertThat(promql, e.getMessage(), containsString(WITHOUT_OVER_ANOTHER_PACKING));
+        }
+    }
+
+    /**
+     * What plans on a node that predates the label container functions still plans there, through the optimizer: a without and
+     * a reduction that share one packing, or that have the labels as named columns between them.
+     */
+    public void testWithoutBesideReductionPlansOnANodeWithoutTheContainerFunctions() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (String promql : List.of(
+            "sum without (pod) (network.cost)",
+            "topk(2, sum without (pod) (network.cost))",
+            "limit_ratio(0.5, sum without (pod) (network.cost))",
+            "limit_ratio without (pod) (0.5, network.cost)",
+            "sum by (cluster) (topk(2, network.cost))",
+            "sum(topk(2, network.cost))",
+            "sum without (pod) (topk(2, sum by (pod, cluster) (network.cost)))",
+            "sum without (pod) (sum by (pod, cluster) (topk(2, network.cost)))",
+            "sum without (pod) (count_values(\"v\", topk(2, network.cost)))",
+            // the source stores no metric name, so this without leaves no label out of the reduction's packing
+            "sum without () (topk(2, network.cost))"
+        )) {
+            for (String time : List.of("step=1h", "time=\"2024-05-10T00:10:00Z\"")) {
+                String query = "PROMQL index=k8s " + time + " result=(" + promql + ")";
+                assertNotNull(query, logicalOptimizerWithLatestVersion.optimize(tsAnalyzer().minimumTransportVersion(old).query(query)));
+            }
+        }
+        for (String promql : List.of(
+            "sum without () (node_memory_MemTotal_bytes)",
+            "topk(1, sum without (instance) (node_memory_MemTotal_bytes))",
+            "sum by (job) (topk(1, node_memory_MemTotal_bytes))"
+        )) {
+            assertNotNull(promql, planPrometheusLayout(promql, old));
+        }
+        // rejections of their own keep their wording
+        for (var rejected : List.of(
+            List.of("topk without (pod) (1, network.cost)", "function [topk] is not yet supported with [WITHOUT]"),
+            List.of("sum without (pod) (topk without (cluster) (1, network.cost))", "function [topk] is not yet supported with [WITHOUT]"),
+            List.of("sum without (pod) (sort(network.cost))", "[sort] is only supported at the top-level at this time"),
+            List.of("sum without (region) (sum without (pod) (topk(2, network.cost)))", "nested WITHOUT over WITHOUT is not supported")
+        )) {
+            String query = "PROMQL index=k8s step=1h result=(" + rejected.getFirst() + ")";
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                () -> tsAnalyzer().minimumTransportVersion(old).query(query)
+            );
+            assertThat(query, e.getMessage(), containsString(rejected.getLast()));
         }
     }
 

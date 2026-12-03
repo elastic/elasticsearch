@@ -611,6 +611,109 @@ public class PromqlVerifierTests extends ESTestCase {
         }
     }
 
+    /**
+     * A {@code without} regroups series by the packing of every label but its own. A reduction below it ranks whole series and
+     * a classic histogram function regroups buckets by every label but {@code le}: another packing of the same series, which
+     * only the label container functions derive from the first. Without them the shape is a rejection rather than a plan that
+     * fails in the optimizer.
+     */
+    public void testWithoutOverReductionOrHistogramIsRejected() {
+        TestAnalyzer classicHistograms = analyzer().addIndex("prom_hist", "mapping-promql-classic-histogram.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
+        String rejection = "WITHOUT over topk, bottomk, limitk, limit_ratio or a histogram function is not supported at this time "
+            + "unless the input is first aggregated with BY";
+        for (String time : List.of("step=5m ", "time=\"2025-10-31T00:00:00Z\" ")) {
+            for (String without : List.of("sum without (host) (", "count without (nope) (", "quantile without (host) (0.5, ")) {
+                for (String reduced : List.of(
+                    "topk(3, network.connections)",
+                    "bottomk(3, network.connections)",
+                    "limitk(3, network.connections)",
+                    "limit_ratio(0.5, network.connections)",
+                    "topk by (host) (3, network.connections)",
+                    "bottomk by (nope) (3, network.connections)",
+                    "limitk by (host) (3, network.connections)",
+                    "limit_ratio by (host) (0.5, network.connections)",
+                    "limit_ratio without (host) (0.5, network.connections)",
+                    "abs(topk(3, network.connections))",
+                    "topk(3, network.connections) * 2",
+                    "topk(3, max_over_time(network.connections[5m]))",
+                    "topk(3, bottomk by (host) (5, network.connections))"
+                )) {
+                    String query = "PROMQL index=test " + time + without + reduced + ")";
+                    mixedTsdb.error(query, containsString(rejection + " [" + without + reduced + ")]"));
+                }
+            }
+            for (String query : List.of(
+                "sum without (instance) (histogram_quantile(0.9, request_duration_seconds_bucket))",
+                "avg without (instance) (histogram_fraction(0, 0.2, request_duration_seconds_bucket))",
+                "sum without (instance) (abs(histogram_quantile(0.9, request_duration_seconds_bucket)))",
+                "sum without (instance) (topk(1, histogram_quantile(0.9, request_duration_seconds_bucket)))"
+            )) {
+                classicHistograms.error("PROMQL index=prom_hist " + time + query, containsString(rejection + " [" + query + "]"));
+            }
+        }
+    }
+
+    /**
+     * What a {@code without} and a reduction or a histogram function answer without the label container functions stays
+     * answered: one packing serves both, or the labels are named columns between them.
+     */
+    public void testWithoutBesideReductionOrHistogramIsAccepted() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        TestAnalyzer classicHistograms = analyzer().addIndex("prom_hist", "mapping-promql-classic-histogram.json", IndexMode.TIME_SERIES)
+            .minimumTransportVersion(old);
+        TestAnalyzer nativeHistograms = analyzer().addIndex("exp_histo", "exp_histo_sample-mappings.json", IndexMode.TIME_SERIES)
+            .minimumTransportVersion(old);
+        for (String query : List.of(
+            "sum without (host) (network.connections)",
+            "topk(3, sum without (host) (network.connections))",
+            "limit_ratio(0.5, sum without (host) (network.connections))",
+            "limit_ratio without (host) (0.5, network.connections)",
+            "sum by (host) (topk(3, network.connections))",
+            "sum(topk(3, network.connections))",
+            // the labels are named columns below the reduction, or between it and the without
+            "sum without (host) (topk(3, sum by (host, metricset) (network.connections)))",
+            "sum without (host) (sum by (host, metricset) (topk(3, network.connections)))",
+            "sum without (host) (count_values(\"v\", topk(3, network.connections)))",
+            // the source stores no metric name, so this without leaves no label out of the reduction's packing
+            "sum without () (topk(3, network.connections))"
+        )) {
+            assertTrue(query, mixedTsdb.query("PROMQL index=test step=5m " + query).resolved());
+        }
+        for (String query : List.of(
+            "histogram_quantile(0.9, request_duration_seconds_bucket)",
+            "topk(1, histogram_quantile(0.9, request_duration_seconds_bucket))",
+            "sum by (job) (histogram_quantile(0.9, request_duration_seconds_bucket))",
+            "sum without (instance) (histogram_quantile(0.9, sum by (job, le, instance) (request_duration_seconds_bucket)))",
+            // every label but le is the histogram function's own packing
+            "sum without (le) (histogram_quantile(0.9, request_duration_seconds_bucket))"
+        )) {
+            assertTrue(query, classicHistograms.query("PROMQL index=prom_hist step=5m " + query).resolved());
+        }
+        // a native histogram has no buckets to regroup: the function reads each series as it is
+        String overNative = "sum without (instance) (histogram_quantile(0.5, responseTime))";
+        assertTrue(overNative, nativeHistograms.query("PROMQL index=exp_histo step=5m " + overNative).resolved());
+    }
+
+    /** With the label container functions the without derives its packing from the one below it. */
+    public void testWithoutOverReductionOrHistogramResolves() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .addIndex("prom_hist", "mapping-promql-classic-histogram.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "index=test step=5m sum without (host) (topk(3, network.connections))",
+            "index=test step=5m count without (nope) (limit_ratio by (host) (0.5, network.connections))",
+            "index=test time=\"2025-10-31T00:00:00Z\" quantile without (host) (0.5, bottomk(3, network.connections))",
+            "index=prom_hist step=5m sum without (instance) (histogram_quantile(0.9, request_duration_seconds_bucket))",
+            "index=prom_hist step=5m sum without (instance) (topk(1, histogram_quantile(0.9, request_duration_seconds_bucket)))"
+        )) {
+            assertTrue(query, analyzer.query("PROMQL " + query).resolved());
+        }
+    }
+
     public void testNestedComparisons() {
         tsdb.error(
             "PROMQL index=test step=5m avg(foo > 5)",

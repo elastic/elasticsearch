@@ -359,24 +359,35 @@ public final class IntoMappingCheck {
      */
     private static boolean neverParsesStrings(Family family, MappedField field) {
         return switch (family) {
-            case LONG, INTEGER, SHORT, UNSIGNED_LONG, DOUBLE, FLOAT, HALF_FLOAT -> isExplicitlyFalse(field.params().get("coerce"))
+            case LONG, INTEGER, SHORT, DOUBLE, FLOAT, HALF_FLOAT -> isExplicitlyFalse(field.params().get("coerce"))
                 && ignoresMalformed(field) == false;
             case KEYWORD, TEXT, CONSTANT_KEYWORD, BOOLEAN, DATE, DATE_NANOS, IP, VERSION, GEO_POINT, GEO_SHAPE, POINT, SHAPE, DENSE_VECTOR,
-                FLATTENED, BINARY, COMPLETION, IP_RANGE, OBJECT_VALUED, ALIAS -> false;
+                UNSIGNED_LONG, FLATTENED, BINARY, COMPLETION, IP_RANGE, OBJECT_VALUED, ALIAS -> false;
         };
     }
 
-    /** Whether {@code field} drops a value it cannot parse. Only the types that parse a value have the parameter, which the index may default. */
+    /**
+     * Whether {@code field} drops a value it cannot parse. Only the types that parse a value have the parameter, which the index
+     * may default.
+     */
     private static boolean ignoresMalformed(MappedField field) {
         Family family = FAMILIES.get(field.type());
         boolean parses = switch (family) {
-            case LONG, INTEGER, SHORT, UNSIGNED_LONG, DOUBLE, FLOAT, HALF_FLOAT, DATE, DATE_NANOS, IP, GEO_POINT, GEO_SHAPE, POINT, SHAPE ->
-                true;
+            case LONG, INTEGER, SHORT, UNSIGNED_LONG, DOUBLE, FLOAT, HALF_FLOAT, BOOLEAN, DATE, DATE_NANOS, IP, GEO_POINT, GEO_SHAPE, POINT,
+                SHAPE -> true;
             case null -> false;
-            case KEYWORD, TEXT, CONSTANT_KEYWORD, BOOLEAN, VERSION, DENSE_VECTOR, FLATTENED, BINARY, COMPLETION, IP_RANGE, OBJECT_VALUED,
-                ALIAS -> false;
+            case KEYWORD, TEXT, CONSTANT_KEYWORD, VERSION, DENSE_VECTOR, FLATTENED, BINARY, COMPLETION, IP_RANGE, OBJECT_VALUED, ALIAS ->
+                false;
         };
         return parses && isExplicitlyTrue(field.params().get("ignore_malformed"));
+    }
+
+    /** A boolean field with no index, doc values or stored field has nothing to parse a value for, and leaves it in {@code _source}. */
+    private static boolean keepsValuesWithoutParsing(MappedField field) {
+        return FAMILIES.get(field.type()) == Family.BOOLEAN
+            && isExplicitlyFalse(field.params().get("index"))
+            && isExplicitlyFalse(field.params().get("doc_values"))
+            && isExplicitlyTrue(field.params().get("store")) == false;
     }
 
     /**
@@ -384,6 +395,9 @@ public final class IntoMappingCheck {
      * malformed values accepts a value it cannot parse, so such a pair is left to the destination.
      */
     static Compatibility compatibility(DataType type, MappedField field) {
+        if (keepsValuesWithoutParsing(field)) {
+            return Compatibility.OK;
+        }
         Compatibility compatibility = compatibilityIfMalformedValuesFail(type, field);
         boolean dropsMalformed = ignoresMalformed(field) && IntoValueKind.of(type) != IntoValueKind.SOURCE;
         return dropsMalformed && compatibility.outcome() == Outcome.INCOMPATIBLE ? Compatibility.RUNTIME : compatibility;

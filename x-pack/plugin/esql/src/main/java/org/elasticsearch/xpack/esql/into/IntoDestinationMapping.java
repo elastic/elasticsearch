@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 
@@ -103,18 +104,31 @@ public final class IntoDestinationMapping {
 
     /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
     static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
-        return fromMapping(root, dataStream, Map.of());
+        return fromMapping(root, dataStream, Map.of(), false);
     }
 
     /**
      * Builds the mapping of a parsed mapping source, where every field takes the parameters of {@code defaults} that it does
      * not set itself: the index-level defaults for parameters such as {@code ignore_malformed}, which a mapping source omits.
+     * A {@code strictColumnar} index has {@code subobjects: false} at its root unless the mapping sets it.
      */
-    static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream, Map<String, Object> defaults) {
+    static IntoDestinationMapping fromMapping(
+        Map<String, Object> root,
+        boolean dataStream,
+        Map<String, Object> defaults,
+        boolean strictColumnar
+    ) {
         Walk walk = new Walk(defaults);
-        walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true, true), false);
+        // A strict columnar index does not nest a dotted name in objects unless the mapping says so, and that default is not in the mapping
+        walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true, strictColumnar == false), false);
         if (root.get(RUNTIME) instanceof Map<?, ?> runtime) {
-            runtime.keySet().forEach(name -> walk.runtimeFields.add(name.toString()));
+            runtime.forEach((name, definition) -> {
+                walk.runtimeFields.add(name.toString());
+                // A composite runtime field emits its sub-fields, which are runtime fields named below it
+                if (definition instanceof Map<?, ?> composite && composite.get("fields") instanceof Map<?, ?> subFields) {
+                    subFields.keySet().forEach(subField -> walk.runtimeFields.add(name + "." + subField));
+                }
+            });
         }
         return new IntoDestinationMapping(walk.fields, walk.multiFields, walk.objects, walk.runtimeFields, dataStream);
     }
@@ -186,7 +200,11 @@ public final class IntoDestinationMapping {
 
     @Nullable
     private static IntoDestinationMapping fromExisting(ProjectMetadata project, IndexAbstraction abstraction) {
-        if (abstraction instanceof DataStream stream && stream.rolloverOnWrite()) {
+        Index writtenIndex = abstraction.getWriteIndex();
+        IndexAbstraction written = writtenIndex == null ? null : project.getIndicesLookup().get(writtenIndex.getName());
+        // The data stream is the destination itself, or the one that an alias of it writes to
+        DataStream stream = abstraction instanceof DataStream self ? self : written == null ? null : written.getParentDataStream();
+        if (stream != null && stream.rolloverOnWrite()) {
             // The first write rolls the stream over, to a new backing index created from the current template, whose mapping is not
             // worth re-deriving here: the destination refuses what it cannot take at runtime.
             return null;
@@ -206,7 +224,8 @@ public final class IntoDestinationMapping {
             "coerce",
             NumberFieldMapper.COERCE_SETTING.get(settings)
         );
-        return fromMapping(source, dataStream, defaults);
+        IndexMode mode = index.getIndexMode();
+        return fromMapping(source, dataStream, defaults, mode != null && mode.isStrictColumnar());
     }
 
     /** Whether a mapping parameter says {@code false}, as either a boolean or a string, which the mapper accepts alike. */

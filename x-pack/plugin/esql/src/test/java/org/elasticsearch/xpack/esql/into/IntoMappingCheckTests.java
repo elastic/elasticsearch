@@ -183,11 +183,47 @@ public class IntoMappingCheckTests extends ESTestCase {
             failures(overridden, column("n", IP)),
             contains("INTO cannot write column [n] of type [ip] to field [n] of type [long] in [dest]")
         );
-        // A boolean field has no such parameter, whatever the index says
-        assertThat(
-            failures(mapping("{\"properties\": {\"n\": {\"type\": \"boolean\"}}}", ignoring), column("n", LONG)),
-            contains("INTO cannot write column [n] of type [long] to field [n] of type [boolean] in [dest]")
+    }
+
+    public void testScalarIntoBooleanFieldIsAllowedWhenItIgnoresMalformedValues() {
+        IntoDestinationMapping field = mapping("{\"properties\": {\"b\": {\"type\": \"boolean\", \"ignore_malformed\": true}}}");
+        assertThat(failures(field, column("b", LONG)), empty());
+        IntoDestinationMapping index = mapping(
+            "{\"properties\": {\"b\": {\"type\": \"boolean\"}}}",
+            Settings.builder().put("index.mapping.ignore_malformed", true).build()
         );
+        assertThat(failures(index, column("b", LONG)), empty());
+    }
+
+    // Such a field keeps its value in _source without parsing it
+    public void testBooleanFieldWithoutIndexDocValuesAndStoreTakesAnyValue() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"b": {"type": "boolean", "index": false, "doc_values": false}}}""");
+        assertThat(failures(mapping, column("b", LONG), column("b", SOURCE)), empty());
+    }
+
+    public void testUnsignedLongTakesNumericStringsWhateverTheIndexCoercion() {
+        Settings noCoercion = Settings.builder().put("index.mapping.coerce", false).build();
+        assertThat(
+            failures(mapping("{\"properties\": {\"n\": {\"type\": \"unsigned_long\"}}}", noCoercion), column("n", KEYWORD)),
+            empty()
+        );
+        assertThat(
+            failures(mapping("{\"properties\": {\"n\": {\"type\": \"long\"}}}", noCoercion), column("n", KEYWORD)),
+            contains("INTO cannot write column [n] of type [keyword] to field [n] of type [long] in [dest]")
+        );
+    }
+
+    public void testSubFieldOfALeafIsAllowedInAStrictColumnarIndex() {
+        Settings columnar = Settings.builder().put("index.mode", "columnar").build();
+        assertThat(failures(mapping("{\"properties\": {\"a\": {\"type\": \"long\"}}}", columnar), column("a.b", LONG)), empty());
+    }
+
+    public void testSubFieldOfACompositeRuntimeFieldIsMapped() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "strict", "subobjects": false, "runtime": {"rt": {"type": "composite", "script": "emit(1)",
+              "fields": {"value": {"type": "long"}}}}}""");
+        assertThat(failures(mapping, column("rt.value", LONG)), empty());
     }
 
     public void testIgnoredMalformedDateIsLeftToTheDestinationWhateverItsFormat() {

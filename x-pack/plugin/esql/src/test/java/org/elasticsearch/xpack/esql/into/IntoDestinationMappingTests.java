@@ -94,6 +94,21 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(IntoDestinationMapping.resolve(builder.build(), "logs-ds"), nullValue());
     }
 
+    public void testAliasOfADataStreamDueToRollOverDoesNotResolve() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        IndexMetadata backing = index(BACKING_INDEX, "{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}").build();
+        builder.put(backing, false);
+        builder.put(
+            DataStream.builder(
+                "logs-ds",
+                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+            ).build()
+        );
+        builder.put("logs-alias", "logs-ds", true, null);
+
+        assertThat(IntoDestinationMapping.resolve(builder.build(), "logs-alias"), nullValue());
+    }
+
     public void testNoMatchDoesNotResolve() {
         ProjectMetadata project = project(index("plain", "{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
 

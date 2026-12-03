@@ -678,6 +678,24 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * Matching on {@code __name__} is rejected with the label container functions, where operands can match on their label
+     * containers. Without them operands name their labels and match on those columns, which plans as it did before them.
+     */
+    public void testMatchingOnMetricNameIsRejectedWithTheLabelContainerFunctions() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        String query = "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) "
+            + "/ on (__name__, cluster) sum by (cluster) (network.eth0.rx))";
+        if (containerFunctions()) {
+            VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
+            assertThat(e.getMessage(), containsString("matching on __name__ is not supported at this time"));
+            return;
+        }
+        LogicalPlan plan = planPromql(query);
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", "cluster")));
+    }
+
     public void testVectorMatchOpaqueWithoutOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "

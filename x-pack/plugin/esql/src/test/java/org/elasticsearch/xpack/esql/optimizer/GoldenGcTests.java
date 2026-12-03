@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -17,6 +18,7 @@ import java.util.List;
 import static org.hamcrest.Matchers.equalTo;
 
 /** The source rewrites {@code -Dgolden.gc.fix} performs, on the shapes the golden suites actually use. */
+@LuceneTestCase.SuppressFileSystems("ExtrasFS") // ExtrasFS can add a directory to the ones a test creates, and it would count as stale.
 public class GoldenGcTests extends ESTestCase {
 
     public void testRemovesChainedCallsAndUnusedConstant() {
@@ -164,5 +166,28 @@ public class GoldenGcTests extends ESTestCase {
         assertTrue(Files.exists(alive.resolve("analysis.expected")));
         GoldenGc.deleteDirectoriesNamed(root, "before_x_version");
         GoldenGc.deleteDirectoriesNamed(root.resolve("missing"), "before_x_version");
+    }
+
+    /** Stands in for an abstract golden suite whose tests the concrete class inherits. */
+    public abstract static class ParentSuite {
+        public void testInherited() {}
+    }
+
+    public static class ChildSuite extends ParentSuite {
+        public void testDeclared() {}
+    }
+
+    public void testStaleTestDirectoriesNameNoMethodOfTheSuite() throws IOException {
+        Path root = createTempDir();
+        for (String dir : List.of("testDeclared", "testInherited", "testRenamedAway", "testRemoved")) {
+            Files.createDirectories(root.resolve(dir));
+            Files.writeString(root.resolve(dir).resolve("query.esql"), "FROM a");
+        }
+        Files.writeString(root.resolve("notes.txt"), "a file, not a test directory");
+        assertThat(
+            GoldenGc.staleTestDirectories(root, ChildSuite.class),
+            equalTo(List.of(root.resolve("testRemoved"), root.resolve("testRenamedAway")))
+        );
+        assertThat(GoldenGc.staleTestDirectories(root.resolve("missing"), ChildSuite.class), equalTo(List.of()));
     }
 }

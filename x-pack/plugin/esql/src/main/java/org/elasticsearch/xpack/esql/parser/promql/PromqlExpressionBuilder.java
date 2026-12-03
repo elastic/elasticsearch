@@ -11,6 +11,7 @@ import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ParseTree;
 import org.antlr.v4.runtime.tree.TerminalNode;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -51,6 +52,8 @@ import static org.elasticsearch.xpack.esql.parser.PromqlBaseParser.OffsetContext
 import static org.elasticsearch.xpack.esql.parser.PromqlBaseParser.ParenthesizedContext;
 import static org.elasticsearch.xpack.esql.parser.PromqlBaseParser.TimeValueContext;
 import static org.elasticsearch.xpack.esql.parser.PromqlBaseParser.ValueExpressionContext;
+import static org.elasticsearch.xpack.esql.parser.promql.PromqlParserUtils.NumberBase.DECIMAL;
+import static org.elasticsearch.xpack.esql.parser.promql.PromqlParserUtils.NumberBase.HEXADECIMAL;
 
 class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
 
@@ -64,16 +67,28 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
 
     private final Literal start, end;
     private final QueryParams params;
+    @Nullable
+    private final String anyParamValue;
 
-    PromqlExpressionBuilder(Literal start, Literal end, int startLine, int startColumn, QueryParams params) {
-        super(startLine, startColumn);
+    /**
+     * @param anyParamValue the reserved value of the enclosing ES|QL query, which a parameter can't have where PromQL reads it, or
+     *                      {@code null} if none is recognized
+     */
+    PromqlExpressionBuilder(Literal start, Literal end, QueryParams params, @Nullable String anyParamValue, @Nullable String viewName) {
+        super(viewName);
         this.start = start;
         this.end = end;
         this.params = params;
+        this.anyParamValue = anyParamValue;
     }
 
     protected QueryParams params() {
         return params;
+    }
+
+    @Nullable
+    protected String anyParamValue() {
+        return anyParamValue;
     }
 
     protected Expression expression(ParseTree ctx) {
@@ -106,8 +121,15 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
 
     @Override
     public String visitLabelListItem(LabelListItemContext ctx) {
-        if (ctx.labelName() != null) {
-            return visitLabelName(ctx.labelName());
+        if (ctx.groupingLabel() != null) {
+            return ctx.groupingLabel().getText();
+        }
+        if (ctx.STRING() != null) {
+            String label = string(ctx.STRING());
+            if (label.isEmpty()) {
+                throw new ParsingException(source(ctx), "Invalid label name for grouping [{}]", label);
+            }
+            return label;
         }
 
         TerminalNode paramNode = ctx.NAMED_OR_POSITIONAL_DOUBLE_PARAMS();
@@ -116,6 +138,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         if (param == null) {
             throw new ParsingException(paramSource, "Parameter [{}] value not found", paramNode.getText());
         }
+        ExpressionBuilder.rejectAnyParam(params, anyParamValue, param, paramSource, paramNode.getText());
         if (param.classification() == PATTERN) {
             throw new ParsingException(
                 paramSource,
@@ -141,9 +164,8 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         if (ctx.STRING() != null) {
             return string(ctx.STRING());
         }
-        if (ctx.number() != null) {
-            Literal l = typedParsing(this, ctx.number(), Literal.class);
-            return String.valueOf(l.value());
+        if (ctx.INF_OR_NAN() != null) {
+            return ctx.INF_OR_NAN().getText();
         }
         throw new ParsingException(source(ctx), "Expected label name, got [{}]", source(ctx).text());
     }
@@ -189,7 +211,13 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         OffsetContext offsetContext = ctx.offset();
         if (offsetContext != null) {
             // an offset may be zero or negative (`offset (5s - 8)`); a range may not
-            offset = duration(offsetContext.duration(), false);
+            TimeValueContext timeValue = offsetContext.timeValue();
+            if (timeValue == null) {
+                offset = duration(offsetContext.duration().expression(), false);
+            } else {
+                // like Prometheus, a number of seconds truncates to the millisecond, where visitTimeValue rounds
+                offset = duration(timeValue.number() != null ? timeValue.number() : timeValue, false);
+            }
             // PromQL durations are unsigned magnitudes; the optional leading `-` (look ahead) is a separate token.
             // Fold the sign into a single signed duration literal, mirroring how the `@` modifier is handled above.
             if (offsetContext.MINUS() != null && offset.value() instanceof Duration d) {
@@ -202,14 +230,11 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
     /** A range or resolution: a duration greater than zero. */
     @Override
     public Literal visitDuration(DurationContext ctx) {
-        return duration(ctx, true);
+        return ctx == null ? Literal.NULL : duration(ctx.expression(), true);
     }
 
-    private Literal duration(DurationContext ctx, boolean positive) {
-        if (ctx == null) {
-            return Literal.NULL;
-        }
-        Object o = visit(ctx.expression());
+    private Literal duration(ParserRuleContext ctx, boolean positive) {
+        Object o = visit(ctx);
 
         // unwrap expressions to get the underlying value
         o = switch (o) {
@@ -320,25 +345,13 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
             }
             return Duration.ofSeconds(longValue);
         }
-        String timeString = null;
-        Source source;
-        var timeCtx = ctx.TIME_VALUE_WITH_COLON();
-        if (timeCtx != null) {
-            // drop leading :
-            timeString = timeCtx.getText().substring(1).trim();
-        } else {
-            timeCtx = ctx.TIME_VALUE();
-            timeString = timeCtx.getText();
-        }
-        source = source(timeCtx);
-
-        return parseTimeValue(source, timeString);
+        return parseTimeValue(source(ctx.TIME_VALUE()), ctx.TIME_VALUE().getText());
     }
 
     @Override
     public Literal visitDecimalLiteral(DecimalLiteralContext ctx) {
         Source source = source(ctx);
-        String text = ctx.getText();
+        String text = PromqlParserUtils.stripDigitSeparators(source, ctx.getText(), DECIMAL);
 
         try {
             double value;
@@ -359,7 +372,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
     @Override
     public Literal visitIntegerLiteral(IntegerLiteralContext ctx) {
         Source source = source(ctx);
-        String text = ctx.getText();
+        String text = PromqlParserUtils.stripDigitSeparators(source, ctx.getText(), DECIMAL);
 
         Number value;
 
@@ -382,7 +395,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
     @Override
     public Literal visitHexLiteral(HexLiteralContext ctx) {
         Source source = source(ctx);
-        String text = ctx.getText();
+        String text = PromqlParserUtils.stripDigitSeparators(source, ctx.getText(), HEXADECIMAL);
 
         DataType type = DataType.LONG;
         Object val;
@@ -390,7 +403,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         // remove leading 0x
         long value;
         try {
-            value = Long.parseLong(text.substring(2), 16);
+            value = Long.parseLong(text.substring(2), HEXADECIMAL.radix());
         } catch (NumberFormatException e) {
             throw new ParsingException(source, "Cannot parse hexadecimal expression [{}]", text);
         }
@@ -443,6 +456,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         if (param == null) {
             throw new ParsingException(source, "No value found for parameter [{}]", node.getText());
         }
+        ExpressionBuilder.rejectAnyParam(params, anyParamValue, param, source, node.getText());
         if (param.type() != DataType.KEYWORD && param.type() != DataType.TEXT) {
             throw new ParsingException(
                 source,

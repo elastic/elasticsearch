@@ -39,6 +39,7 @@ import io.opentelemetry.sdk.resources.Resource;
 
 import org.apache.http.entity.ByteArrayEntity;
 import org.apache.http.entity.ContentType;
+import org.elasticsearch.Build;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.common.hash.BufferedMurmur3Hasher;
 import org.elasticsearch.test.rest.ObjectPath;
@@ -65,6 +66,8 @@ import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasEntry;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.isA;
 import static org.hamcrest.Matchers.not;
@@ -261,6 +264,44 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(path.toString(), path.evaluate("hits.total.value"), equalTo(2));
     }
 
+    /**
+     * A default or final pipeline on the target must run, whether or not the export would otherwise be batch indexed. The data
+     * stream is created upfront because batch indexing only applies to exports into an existing data stream.
+     */
+    public void testIngestPipeline() throws Exception {
+        String pipelineSetting = randomFrom("index.default_pipeline", "index.final_pipeline");
+        Request pipeline = new Request("PUT", "_ingest/pipeline/otlp-test-pipeline");
+        pipeline.setJsonEntity("""
+            {
+              "processors": [{ "set": { "field": "pipeline_marker", "value": "$SETTING" } }]
+            }""".replace("$SETTING", pipelineSetting));
+        assertOK(client().performRequest(pipeline));
+        assertOK(client().performRequest(new Request("PUT", "_data_stream/metrics-generic.otel-default")));
+        Request settings = new Request("PUT", "metrics-generic.otel-default/_settings");
+        settings.setJsonEntity("{\"" + pipelineSetting + "\": \"otlp-test-pipeline\"}");
+        assertOK(client().performRequest(settings));
+
+        Request request = new Request("POST", otlpEndpointPath());
+        request.setEntity(
+            new ByteArrayEntity(
+                marshalMetrics(
+                    List.of(createDoubleGauge(TEST_RESOURCE, Attributes.empty(), "gauge", 42.0, "By", Clock.getDefault().now()))
+                ),
+                ContentType.create("application/x-protobuf")
+            )
+        );
+        var response = client().performRequest(request);
+        assertOK(response);
+        assertThat(ExportMetricsServiceResponse.parseFrom(responseAsBytes(response).array()).hasPartialSuccess(), equalTo(false));
+
+        refreshMetricsIndices();
+        ObjectPath search = search("metrics-generic.otel-default");
+        assertThat(search.toString(), search.evaluate("hits.total.value"), equalTo(1));
+        var source = search.evaluate("hits.hits.0._source");
+        assertThat(evaluate(source, "pipeline_marker"), equalTo(pipelineSetting));
+        assertThat(ObjectPath.<Number>evaluate(source, "metrics.gauge").doubleValue(), equalTo(42.0));
+    }
+
     public void testGauge() throws Exception {
         long now = Clock.getDefault().now();
         export(
@@ -347,6 +388,81 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(exemplarMapping, "value.type"), equalTo("double"));
     }
 
+    /**
+     * The Prometheus {@code query_exemplars} endpoint returns OTLP exemplars, with the dimensions of their series as series labels, and
+     * their trace and span ids and filtered attributes as exemplar labels.
+     */
+    public void testPrometheusQueryExemplars() throws Exception {
+        // the query_exemplars endpoint is behind a feature flag that is enabled in snapshot builds only
+        assumeTrue("requires a snapshot build", Build.current().isSnapshot());
+        long dataPointTimestamp = Clock.getDefault().now();
+        long exemplarTimestamp = dataPointTimestamp - TimeUnit.MILLISECONDS.toNanos(1);
+        SpanContext spanContext = SpanContext.create(
+            "00112233445566778899aabbccddeeff",
+            "0011223344556677",
+            TraceFlags.getSampled(),
+            TraceState.getDefault()
+        );
+        MetricData metric = ImmutableMetricData.createDoubleGauge(
+            Resource.create(Attributes.of(stringKey("service.name"), "checkout-service")),
+            InstrumentationScopeInfo.create("io.opentelemetry.http"),
+            "request.duration",
+            "",
+            "s",
+            ImmutableGaugeData.create(
+                List.of(
+                    ImmutableDoublePointData.create(
+                        dataPointTimestamp,
+                        dataPointTimestamp,
+                        Attributes.of(stringKey("route"), "/checkout"),
+                        1.0,
+                        List.of(
+                            ImmutableDoubleExemplarData.create(
+                                Attributes.of(AttributeKey.longKey("thread.id"), 42L),
+                                exemplarTimestamp,
+                                spanContext,
+                                0.42
+                            )
+                        )
+                    ),
+                    ImmutableDoublePointData.create(
+                        dataPointTimestamp,
+                        dataPointTimestamp,
+                        Attributes.of(stringKey("route"), "/cart"),
+                        2.0,
+                        List.of(ImmutableDoubleExemplarData.create(Attributes.empty(), exemplarTimestamp, spanContext, 0.84))
+                    )
+                )
+            )
+        );
+        export(List.of(metric));
+        assertOK(client().performRequest(new Request("GET", "metrics-*,exemplars-*/_refresh")));
+
+        Request request = new Request("GET", "/_prometheus/api/v1/query_exemplars");
+        request.addParameter("query", "request.duration{route=\"/checkout\"}");
+        request.addParameter("start", Instant.ofEpochMilli(TimeUnit.NANOSECONDS.toMillis(exemplarTimestamp) - 60_000).toString());
+        request.addParameter("end", Instant.ofEpochMilli(TimeUnit.NANOSECONDS.toMillis(exemplarTimestamp) + 60_000).toString());
+        ObjectPath response = ObjectPath.createFromResponse(client().performRequest(request));
+
+        assertThat(response.evaluate("status"), equalTo("success"));
+        assertThat(response.evaluate("data"), hasSize(1));
+        Map<String, Object> seriesLabels = response.evaluate("data.0.seriesLabels");
+        assertThat(seriesLabels, hasEntry("__name__", "request.duration"));
+        assertThat(seriesLabels, hasEntry("attributes.route", "/checkout"));
+        assertThat(seriesLabels, hasEntry("resource.attributes.service.name", "checkout-service"));
+        assertThat(seriesLabels, hasEntry("unit", "s"));
+        assertThat(response.evaluate("data.0.exemplars"), hasSize(1));
+        assertThat(
+            response.evaluate("data.0.exemplars.0.labels"),
+            equalTo(Map.of("trace_id", "00112233445566778899aabbccddeeff", "span_id", "0011223344556677", "thread.id", "42"))
+        );
+        assertThat(response.evaluate("data.0.exemplars.0.value"), equalTo("0.42"));
+        assertThat(
+            ObjectPath.<Number>evaluate(response.evaluate("data.0.exemplars.0"), "timestamp").doubleValue(),
+            closeTo(TimeUnit.NANOSECONDS.toMillis(exemplarTimestamp) / 1000.0, 0.0005)
+        );
+    }
+
     public void testCounterTemporality() throws Exception {
         long now = Clock.getDefault().now();
         long interval = TimeUnit.SECONDS.toNanos(10);
@@ -378,11 +494,13 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "delta_counter.type"), equalTo("long"));
         assertThat(evaluate(metrics, "delta_counter.time_series_metric"), equalTo("counter"));
 
-        // Verify temporality is stored as a TSID dimension
+        // Verify temporality is stored as a TSID dimension. TS_INFO warns if the request has no time range, as it then only reads
+        // the most recent day.
         Request tsInfoRequest = new Request("POST", "/_query");
         tsInfoRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath tsInfoResponse = ObjectPath.createFromResponse(client().performRequest(tsInfoRequest));
@@ -425,10 +543,12 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "up_down_counter_delta.type"), equalTo("long"));
         assertThat(evaluate(metrics, "up_down_counter_delta.time_series_metric"), equalTo("gauge"));
 
+        // TS_INFO warns if the request has no time range, as it then only reads the most recent day
         Request esqlRequest = new Request("POST", "/_query");
         esqlRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath esqlResponse = ObjectPath.createFromResponse(client().performRequest(esqlRequest));

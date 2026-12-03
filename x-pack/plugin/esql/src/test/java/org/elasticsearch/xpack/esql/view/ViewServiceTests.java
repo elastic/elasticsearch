@@ -35,18 +35,24 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
+import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.After;
 import org.junit.Before;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
@@ -66,7 +72,10 @@ public class ViewServiceTests extends ESTestCase {
             threadPool,
             ProjectId.DEFAULT,
             Settings.EMPTY,
-            Set.of(ViewService.MAX_VIEWS_COUNT_SETTING, ViewService.MAX_VIEW_LENGTH_SETTING, EsqlFlags.ESQL_MAX_COMMAND_COUNT)
+            Stream.concat(
+                Stream.of(ViewService.MAX_VIEWS_COUNT_SETTING, ViewService.MAX_VIEW_LENGTH_SETTING),
+                EsqlFlags.ALL_ESQL_FLAGS_SETTINGS.stream()
+            ).collect(Collectors.toSet())
         );
         // The default test publisher never acknowledges, so acked tasks would not complete their listeners.
         var publisher = ClusterServiceUtils.createClusterStatePublisher(clusterService.getClusterApplierService());
@@ -241,6 +250,32 @@ public class ViewServiceTests extends ESTestCase {
         assertThat(viewService.get(ProjectId.DEFAULT, "reserved-view").query(), equalTo("FROM other-index"));
     }
 
+    public void testPutViewRejectsSecondForkOnOnePipeline() {
+        var view = new View("fork-view", "FROM a | FORK (WHERE x > 0) (WHERE x < 0) | FORK (WHERE y > 0) (WHERE y < 0)", null, false);
+        var future = new PlainActionFuture<AcknowledgedResponse>();
+        viewService.putView(ProjectId.DEFAULT, new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, view), future);
+
+        expectThrows(
+            VerificationException.class,
+            containsString("Only a single FORK command is supported, but found multiple"),
+            () -> future.actionGet(10, TimeUnit.SECONDS)
+        );
+        assertThat(viewService.get(ProjectId.DEFAULT, "fork-view"), nullValue());
+    }
+
+    public void testPutViewRejectsNestedForkInForkBranch() {
+        var view = new View("fork-view", "FROM a | FORK (FORK (WHERE x > 0) (WHERE x < 0)) (WHERE y > 0)", null, false);
+        var future = new PlainActionFuture<AcknowledgedResponse>();
+        viewService.putView(ProjectId.DEFAULT, new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, view), future);
+
+        expectThrows(
+            VerificationException.class,
+            containsString("Only a single FORK command is supported, but found multiple"),
+            () -> future.actionGet(10, TimeUnit.SECONDS)
+        );
+        assertThat(viewService.get(ProjectId.DEFAULT, "fork-view"), nullValue());
+    }
+
     public void testAcceptsTsWithStats() {
         validatePutView("ts-view", "TS metrics | STATS max(rate(requests)) BY host");
         validatePutView("ts-view", "TS metrics | WHERE cpu > 1 | STATS max(cpu) | KEEP `max(cpu)`");
@@ -263,10 +298,83 @@ public class ViewServiceTests extends ESTestCase {
         validatePutView("promql-view", "PROMQL index=metrics step=1m cpu_avg=(avg(cpu))");
         validatePutView("promql-view", "PROMQL index=metrics step=1m cpu_avg=(avg(cpu)) | WHERE cpu_avg > 1 | KEEP cpu_avg");
         validatePutView("promql-view", "PROMQL index=metrics step=1m cpu_avg=(avg(cpu)) | STATS max(cpu_avg)");
+        validatePutView("promql-view", "PROMQL index=metrics step=1m cpu");
     }
 
     public void testIgnoresTsInSubquery() {
         validatePutView("subquery-view", "FROM (TS metrics | KEEP cpu), (FROM other)");
+    }
+
+    public void testAcceptsLet() {
+        // Not referencing a named subquery is worth a warning, see testValidateViewWarnsOnUnreferencedLet, and no reason to reject
+        validatePutView("let-view", "LET unused = (FROM metrics); FROM other");
+        validatePutView("let-view", "LET a = (FROM metrics | KEEP cpu); LET b = (FROM a | WHERE cpu > 1); FROM b");
+        validatePutView("let-view", "LET a = (FROM metrics | KEEP host); FROM other | WHERE host IN (FROM a)");
+    }
+
+    /**
+     * Named subquery errors depend only on the definition, so the view is rejected when it is stored, and not only when it is queried.
+     */
+    public void testRejectsLetErrors() {
+        expectThrows(
+            ParsingException.class,
+            containsString("Subqueries are not supported in LOOKUP JOIN"),
+            () -> validatePutView("let-view", "LET b = (FROM metrics); FROM other | LOOKUP JOIN b ON host")
+        );
+        expectThrows(
+            ParsingException.class,
+            containsString("Subqueries are not supported in TS command"),
+            () -> validatePutView("let-view", "LET b = (FROM metrics); TS b | STATS c = COUNT(*)")
+        );
+        expectThrows(
+            VerificationException.class,
+            containsString("Forward reference in LET subqueries: [b] cannot be referenced before its declaration"),
+            () -> validatePutView("let-view", "LET a = (FROM b); LET b = (FROM metrics); FROM a")
+        );
+    }
+
+    public void testValidateViewFailsOnLetErrors() {
+        var e = expectThrows(
+            ParsingException.class,
+            () -> validateView(viewService, new View("let-view", "LET b = (FROM metrics); TS b | STATS c = COUNT(*)", null, false))
+        );
+        assertThat(e.getMessage(), containsString("Subqueries are not supported in TS command"));
+        assertThat(viewService.get(ProjectId.DEFAULT, "let-view"), nullValue());
+    }
+
+    public void testValidateViewWarnsOnUnreferencedLet() {
+        View view = new View("let-view", "LET a = (FROM metrics);\nLET b = (FROM metrics); FROM other", null, false);
+        assertThat(
+            validateView(viewService, view),
+            contains(
+                "Line 1:5 (in view [let-view]): LET subquery [a] is declared but never referenced",
+                "Line 2:5 (in view [let-view]): LET subquery [b] is declared but never referenced"
+            )
+        );
+        assertThat(viewService.get(ProjectId.DEFAULT, "let-view"), nullValue());
+    }
+
+    /**
+     * The analysis is handed the whole definition, named subqueries included, so that it covers the unreferenced ones too. What
+     * it finds in them is reported next to the warning about not referencing them.
+     */
+    public void testValidateViewWarnsOnUnreferencedLetThatIsNotValid() {
+        var analyzed = new AtomicReference<EsqlStatement>();
+        var service = new ViewService(clusterService, TEST_PARSER, (statement, viewName, listener) -> {
+            analyzed.set(statement);
+            listener.onFailure(new VerificationException("Found 1 problem\nline 1:20: Unknown index [missing]"));
+        });
+
+        var warnings = validateView(service, new View("let-view", "LET unused = (FROM missing); FROM other", null, false));
+
+        assertThat(analyzed.get().letBindings().stream().map(LetBinding::name).toList(), contains("unused"));
+        assertThat(
+            warnings,
+            contains(
+                "Line 1:5 (in view [let-view]): LET subquery [unused] is declared but never referenced",
+                "view [let-view] query is not valid: Found 1 problem line 1:20: Unknown index [missing]"
+            )
+        );
     }
 
     private void validatePutView(String name, String query) {
@@ -296,12 +404,37 @@ public class ViewServiceTests extends ESTestCase {
         viewService.validatePutView(project, view);
     }
 
+    /**
+     * A PUT request carries no pragmas, and the parser applies only its fixed branch ceiling to the FORKs of the definition; the
+     * configured {@code max_branch_count} is enforced when the view is used in a query.
+     */
+    public void testPutViewValidatesAgainstFixedParserBranchLimit() {
+        View within = new View("forky-view", nestedForkBody(3), null);
+        View beyond = new View("forky-view", nestedForkBody(6), null);
+        var project = clusterService.state().metadata().getProject(ProjectId.DEFAULT);
+
+        viewService.validatePutView(project, within);
+        expectThrows(
+            VerificationException.class,
+            containsString("exceeding the limit of 128"),
+            () -> viewService.validatePutView(project, beyond)
+        );
+    }
+
+    private static String nestedForkBody(int depth) {
+        String body = "FROM some-index | FORK (WHERE a > 0) (WHERE a < 0)";
+        for (int i = 0; i < depth; i++) {
+            body = "FROM (" + body + "), some-index | FORK (WHERE a > 0) (WHERE a < 0)";
+        }
+        return body;
+    }
+
     public void testValidateViewWarnsWhenQueryIsNotValid() {
         var service = viewServiceFailingAnalysisWith(new VerificationException("Found 1 problem\nline 1:6: Unknown index [missing]"));
 
-        validateView(service, new View("v", "FROM missing", null, false));
+        var warning = validateView(service, new View("v", "FROM missing", null, false));
 
-        assertWarnings("view [v] query is not valid: Found 1 problem line 1:6: Unknown index [missing]");
+        assertThat(warning, contains("view [v] query is not valid: Found 1 problem line 1:6: Unknown index [missing]"));
         assertThat(service.get(ProjectId.DEFAULT, "v"), nullValue());
     }
 
@@ -316,14 +449,12 @@ public class ViewServiceTests extends ESTestCase {
             new ElasticsearchSecurityException("not allowed", RestStatus.FORBIDDEN),
             new ElasticsearchStatusException("something broke", RestStatus.INTERNAL_SERVER_ERROR)
         )) {
-            validateView(viewServiceFailingAnalysisWith(failure), new View("v", "FROM missing", null, false));
-            ensureNoWarnings();
+            assertThat(validateView(viewServiceFailingAnalysisWith(failure), new View("v", "FROM missing", null, false)), empty());
         }
     }
 
     public void testValidateViewDoesNotWarnWhenQueryIsValid() {
-        validateView(viewService, new View("v", "FROM some-index", null, false));
-        ensureNoWarnings();
+        assertThat(validateView(viewService, new View("v", "FROM some-index", null, false)), empty());
     }
 
     public void testPutViewDoesNotAnalyze() {
@@ -338,10 +469,10 @@ public class ViewServiceTests extends ESTestCase {
         return new ViewService(clusterService, TEST_PARSER, (statement, viewName, listener) -> listener.onFailure(failure));
     }
 
-    private void validateView(ViewService service, View view) {
-        var future = new PlainActionFuture<Void>();
+    private List<String> validateView(ViewService service, View view) {
+        var future = new PlainActionFuture<List<String>>();
         service.validateView(ProjectId.DEFAULT, view, future);
-        future.actionGet(10, TimeUnit.SECONDS);
+        return future.actionGet(10, TimeUnit.SECONDS);
     }
 
     private PlainActionFuture<AcknowledgedResponse> ensureReservedViewExists(String name, String query, String description) {

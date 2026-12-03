@@ -14,6 +14,7 @@ import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.index.IndexSettings;
@@ -23,14 +24,19 @@ import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.index.mapper.ColumnGroupResolver.ColumnGroupLookup;
 import org.elasticsearch.index.mapper.ColumnGroupResolver.ColumnGroupResolution;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
-import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.mapper.flattened.UnmappedSinkFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.plugins.internal.DocumentParsingProvider;
+import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.IntPredicate;
 
 /**
@@ -46,10 +52,11 @@ import java.util.function.IntPredicate;
  *     outside the v1 support matrix — runtime fields, index-time scripts, dynamic mapping,
  *     unsupported mapper types, etc. — causes the method to return {@code null}, at which point
  *     {@link ShardBatchIndexer} falls back to the sequential path.</li>
- *     <li>{@link #mapColumnBatch(BulkItemRequest[], SourceBatch, IndexShard, int, int, BatchMapperResolution,
- *     Engine.Operation.Origin, Recycler)} runs per chunk. It invokes each mapper once for the whole chunk — attaching one Lucene
- *     column per batch-wide value (id, source, engine-assigned seq-no/version, ...) via {@link BatchMappingContext}, and assembles
- *     {@link Engine.Index} operations plus the resulting {@link EngineBatch}. After the per-leaf loop, each group mapper is dispatched via
+ *     <li>{@link #mapColumnBatch(BulkItemRequest[], SourceBatch, BatchMappingShardContext, int, int, BatchMapperResolution,
+ *     Engine.Operation.Origin, Recycler, DocumentParsingProvider)} runs per chunk. It meters the chunk under the provider's
+ *     metering model, then invokes each mapper once for the whole chunk — attaching one Lucene column per batch-wide value
+ *     (id, source, engine-assigned seq-no/version, ...) via {@link BatchMappingContext}, and assembles {@link Engine.Index}
+ *     operations plus the resulting {@link EngineBatch}. After the per-leaf loop, each group mapper is dispatched via
  *     {@link FieldMapper#mapColumnGroupBatch}.</li>
  * </ol>
  */
@@ -63,13 +70,16 @@ public final class ShardBatchMapper {
      * Result of {@link #resolveMappers(SourceSchema, MappingLookup, IndexSettings)}.
      *
      * <p>{@code columnMappers} holds one entry per schema leaf; a {@code null} entry means the column is
-     * silently ignored (nearest parent has {@code dynamic=false}) or the leaf is owned by a group mapper
-     * and will be dispatched via {@code columnGroups} instead.
+     * silently ignored (nearest parent has {@code dynamic=false}, or no document of the batch has a value in it) or the leaf is
+     * owned by a group mapper and will be dispatched via {@code columnGroups} instead.
      *
      * <p>{@code columnGroups} holds one entry per group mapper (e.g. {@code flattened}), ordered by the
      * first schema leaf that mapped to that group.
+     *
+     * <p>{@code leafHasValues} tells for each schema leaf whether a document of the batch has a value in it. A {@code nullability=false}
+     * field without such a leaf gets no mapper, so {@link #mapColumnBatch} does its check.
      */
-    public record BatchMapperResolution(FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups) {}
+    public record BatchMapperResolution(FieldMapper[] columnMappers, ColumnGroupResolution[] columnGroups, boolean[] leafHasValues) {}
 
     /**
      * Resolve each schema leaf to a {@link FieldMapper}. Returns {@code null} if any scenario
@@ -77,7 +87,15 @@ public final class ShardBatchMapper {
      * sequential path.
      */
     public static BatchMapperResolution resolveMappers(SourceBatch batch, MappingLookup lookup, IndexSettings indexSettings) {
-        return resolveMappers(batch.schema(), lookup, indexSettings, batch::isEmptyObjectColumn);
+        ColumnSupport columnSupport = batch instanceof EscfBatch escf
+            ? (mapper, leaf) -> mapper.supportsColumnKind(escf.column(leaf).kind())
+            : (mapper, leaf) -> true;
+        return resolveMappers(batch.schema(), lookup, indexSettings, batch::isEmptyObjectColumn, hasValues(batch), columnSupport);
+    }
+
+    /** Whether the column of a schema leaf has a value in at least one document of {@code batch}. */
+    private static IntPredicate hasValues(SourceBatch batch) {
+        return batch instanceof EscfBatch escf ? leaf -> escf.column(leaf).hasPresentDoc() : leaf -> true;
     }
 
     /**
@@ -85,14 +103,24 @@ public final class ShardBatchMapper {
      * cannot be detected and any unmapped leaf under a dynamic parent causes the usual fallback.
      */
     public static BatchMapperResolution resolveMappers(SourceSchema schema, MappingLookup lookup, IndexSettings indexSettings) {
-        return resolveMappers(schema, lookup, indexSettings, leaf -> false);
+        return resolveMappers(schema, lookup, indexSettings, leaf -> false, leaf -> true, (mapper, leaf) -> true);
+    }
+
+    /**
+     * Whether {@code mapper} takes the column of schema leaf {@code leaf}.
+     */
+    @FunctionalInterface
+    private interface ColumnSupport {
+        boolean test(FieldMapper mapper, int leaf);
     }
 
     private static BatchMapperResolution resolveMappers(
         SourceSchema schema,
         MappingLookup lookup,
         IndexSettings indexSettings,
-        IntPredicate isEmptyObjectColumn
+        IntPredicate isEmptyObjectColumn,
+        IntPredicate hasValues,
+        ColumnSupport columnSupport
     ) {
         // Runtime fields or index-time scripts anywhere in the mapping would require the normal
         // parsing flow; the batch path does not support them.
@@ -148,8 +176,18 @@ public final class ShardBatchMapper {
         // Full paths of leaves bound to a per-leaf mapper, used to detect dotted/nested aliasing. Allocated lazily
         // because most batches resolve every leaf to a group or to nothing at all.
         HashSet<String> mappedPaths = null;
+        // Owner path → the one schema object a group that needs a single source object takes its leaves from.
+        HashMap<String, Integer> groupObjects = null;
+        final boolean[] leafHasValues = new boolean[leafCount];
 
         for (int leaf = 0; leaf < leafCount; leaf++) {
+            // The shards of a bulk share one schema, so a column can have values only in documents of other shards. It has the default
+            // kind and says nothing about the documents of this shard, so no check below applies to it and no mapper gets it.
+            if (hasValues.test(leaf) == false) {
+                columnMappers[leaf] = null;
+                continue;
+            }
+            leafHasValues[leaf] = true;
             final String fullPath = schema.getFullPath(leaf);
             if (hasBlankPathSegment(fullPath)) {
                 logger.debug("batch indexing disabled: malformed field name [{}]", fullPath);
@@ -169,9 +207,9 @@ public final class ShardBatchMapper {
                 // every flattened batch is incorrectly classified as containing a runtime-field shadow.
                 final ColumnGroupLookup group = ColumnGroupResolver.findColumnGroup(fullPath, lookup);
                 if (group instanceof ColumnGroupLookup.Conflict(FieldMapper mapper, String ownerPath)) {
-                    // The document nests values beneath a leaf field. The sequential path reports this as a document
-                    // parsing error, so fall back and let it do so rather than treating the leaf as unmapped, which
-                    // under a dynamic=false prefix would silently drop the value.
+                    // The document nests values beneath a leaf field. The sequential path reports this as a document parsing error or,
+                    // with subobjects disabled, flattens the object into dotted fields. Fall back and let it do either rather than
+                    // treating the leaf as unmapped, which could silently drop the value.
                     logger.debug(
                         "batch indexing disabled: leaf [{}] nests under the [{}] field mapper at [{}]",
                         fullPath,
@@ -181,18 +219,41 @@ public final class ShardBatchMapper {
                     return null;
                 }
                 if (group instanceof ColumnGroupLookup.Owned owned) {
-                    if (owned.mapper().supportsColumnarParse(indexSettings) == false) {
-                        logger.debug(
-                            "columnar batch mapping disabled: group mapper at [{}] of type [{}] does not support columnar parsing",
-                            owned.ownerPath(),
-                            owned.mapper().typeName()
-                        );
-                        return null;
+                    // Whether the group mapper supports columnar parse is checked once all of its keys are known, below.
+                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(
+                        schema,
+                        leaf,
+                        fullPath.length(),
+                        owned.ownerPath()
+                    );
+                    if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT) {
+                        final int ownerObject = groupLeaf.ownerObject();
+                        if (ownerObject < 0) {
+                            logger.debug(
+                                "batch indexing disabled: leaf [{}] is not in an object at the [{}] group mapper's path [{}]",
+                                fullPath,
+                                owned.mapper().typeName(),
+                                owned.ownerPath()
+                            );
+                            return null;
+                        }
+                        if (groupObjects == null) {
+                            groupObjects = new HashMap<>();
+                        }
+                        final Integer groupObject = groupObjects.putIfAbsent(owned.ownerPath(), ownerObject);
+                        if (groupObject != null && groupObject != ownerObject) {
+                            logger.debug(
+                                "batch indexing disabled: the [{}] group mapper at [{}] is spelled as more than one object in this batch",
+                                owned.mapper().typeName(),
+                                owned.ownerPath()
+                            );
+                            return null;
+                        }
                     }
                     if (groupBuilder == null) {
                         groupBuilder = new ColumnGroupResolver.Builder();
                     }
-                    groupBuilder.add(owned, leaf);
+                    groupBuilder.add(owned, leaf, groupLeaf.relativePath());
                     // leaf is owned by the group mapper; no individual column mapper
                     columnMappers[leaf] = null;
                     continue;
@@ -205,6 +266,14 @@ public final class ShardBatchMapper {
                 }
                 final ObjectMapper.Dynamic parentDynamic = findNearestParentDynamic(fullPath, lookup);
                 if (parentDynamic == ObjectMapper.Dynamic.FALSE) {
+                    // In strict-columnar modes an enabled: false prefix resolves to dynamic: false too, and the sequential path can keep
+                    // values here that the batch path cannot see. An array of objects is packed into one column named after the array, so
+                    // {"obj":[{"field":1}]} arrives as the unmapped leaf [obj] and dropping it would lose a mapped obj.field. With
+                    // subobjects disabled an object-matching dynamic template can also still map the value.
+                    if (indexSettings.getMode().isStrictColumnar()) {
+                        logger.debug("batch indexing disabled: unmapped leaf [{}] under dynamic=false", fullPath);
+                        return null;
+                    }
                     // The sequential path rejects an unmapped field that matches routing_path rather than dropping it,
                     // so fall back and let it raise the error with its own token location.
                     if (matchesRoutingPath(fullPath, indexSettings)) {
@@ -215,7 +284,7 @@ public final class ShardBatchMapper {
                     // records ignored source for this index at all, so that synthetic source still returns it. The batch path writes no
                     // such entry, so
                     // dropping the leaf here would lose the value; leave those batches to the sequential path. Where it does not
-                    // capture (stored source, strict-columnar modes), the value stays in _source and dropping the leaf is correct.
+                    // capture (stored source), the value stays in _source and dropping the leaf is correct.
                     if (sequentialPathCapturesDynamicFalseLeaves(lookup, indexSettings)) {
                         logger.debug(
                             "batch indexing disabled: unmapped leaf [{}] under dynamic=false is kept in _ignored_source",
@@ -227,7 +296,7 @@ public final class ShardBatchMapper {
                     continue;
                 }
                 if (parentDynamic == ObjectMapper.Dynamic.FLATTENED) {
-                    final FieldMapper sink = unmappedSink(lookup);
+                    final FieldMapper sink = unmappedSink(lookup, indexSettings);
                     if (sink == null) {
                         return null;
                     }
@@ -236,7 +305,11 @@ public final class ShardBatchMapper {
                     }
                     // The sink is keyed by the leaf's full dotted path, matching UnmappedSinkFieldMapper.absorb,
                     // which calls indexValueAtPath with context.path().pathAsText(name).
-                    groupBuilder.add(new ColumnGroupLookup.Owned(sink, FlattenedFieldMapper.UNMAPPED_SINK_NAME, fullPath), leaf);
+                    groupBuilder.add(
+                        new ColumnGroupLookup.Owned(sink, FlattenedFieldMapper.UNMAPPED_SINK_NAME),
+                        leaf,
+                        ColumnGroupResolver.locate(schema, leaf, fullPath.length(), "").relativePath()
+                    );
                     columnMappers[leaf] = null;
                     continue;
                 }
@@ -260,12 +333,16 @@ public final class ShardBatchMapper {
                 logger.debug("batch indexing disabled: field [{}] is a mapped as a multi-field", fullPath);
                 return null;
             }
-            if (fieldMapper.supportsColumnarParse(indexSettings) == false) {
+            if (fieldMapper.supportsColumnarParse(indexSettings, Set.of()) == false) {
                 logger.debug(
                     "columnar batch mapping disabled: mapper at [{}] of type [{}] does not support columnar parsing",
                     fullPath,
                     fieldMapper.typeName()
                 );
+                return null;
+            }
+            if (columnSupport.test(fieldMapper, leaf) == false) {
+                logger.debug("columnar batch mapping disabled: mapper at [{}] does not take this batch's column kind", fullPath);
                 return null;
             }
             // Two schema leaves can share a full path when a batch mixes the dotted and nested spellings of the same
@@ -285,7 +362,21 @@ public final class ShardBatchMapper {
         }
 
         final ColumnGroupResolution[] columnGroups = groupBuilder != null ? groupBuilder.build() : ColumnGroupResolver.EMPTY;
-        return new BatchMapperResolution(columnMappers, columnGroups);
+        for (ColumnGroupResolution columnGroup : columnGroups) {
+            final FieldMapper mapper = columnGroup.mapper();
+            // The unmapped sink is not a group mapper of its own; unmappedSink already checked that it can absorb leaves.
+            if (mapper.resolvesColumnGroup() != FieldMapper.ColumnGroup.NONE
+                && mapper.supportsColumnarParse(indexSettings, Set.copyOf(Arrays.asList(columnGroup.relativePaths()))) == false) {
+                logger.debug(
+                    "columnar batch mapping disabled: group mapper at [{}] of type [{}] does not support columnar parsing of paths {}",
+                    mapper.fullPath(),
+                    mapper.typeName(),
+                    columnGroup.relativePaths()
+                );
+                return null;
+            }
+        }
+        return new BatchMapperResolution(columnMappers, columnGroups, leafHasValues);
     }
 
     /**
@@ -311,9 +402,7 @@ public final class ShardBatchMapper {
         // RootObjectMapper. resolveDynamic() consults those when prefixProperties is non-empty,
         // and returns the fallback unchanged when it is empty (non-COLUMNAR path).
         //
-        // The root fallback must come from getRootDynamic rather than the raw root setting: an unset root
-        // dynamic resolves to FLATTENED, not TRUE, whenever the implicit _unmapped sink is present. This is
-        // the same value the sequential path seeds its root context with.
+        // The root fallback comes from getRootDynamic, the same value the sequential path seeds its root context with.
         final ObjectMapper.Dynamic rootFallback = ObjectMapper.Dynamic.getRootDynamic(lookup);
         return lookup.getMapping().getRoot().resolveDynamic(leafPath, rootFallback);
     }
@@ -333,7 +422,7 @@ public final class ShardBatchMapper {
      * Returns the implicit flattened {@code _unmapped} sink that absorbs unmapped leaves under
      * {@link ObjectMapper.Dynamic#FLATTENED}, or {@code null} if the batch cannot use it and must fall back.
      */
-    private static FieldMapper unmappedSink(MappingLookup lookup) {
+    private static FieldMapper unmappedSink(MappingLookup lookup, IndexSettings indexSettings) {
         // Dynamic templates are tried before the sink on the sequential path
         // (DynamicFieldsBuilder#createDynamicFieldFromValue), and a match creates a concrete field instead of
         // absorbing the value. The batch path cannot evaluate templates, so it cannot tell which leaves would
@@ -342,9 +431,16 @@ public final class ShardBatchMapper {
             logger.debug("batch indexing disabled: dynamic templates may pre-empt the [{}] sink", FlattenedFieldMapper.UNMAPPED_SINK_NAME);
             return null;
         }
-        // The sink's columnar support was already checked with every other metadata mapper above, so a sink that cannot batch never
-        // reaches this point.
-        return lookup.getMapping().getMetadataMapperByName(FlattenedFieldMapper.UNMAPPED_SINK_NAME);
+        // Asked here rather than with the other metadata mappers, so that a sink that cannot batch only turns off batches that absorb.
+        UnmappedSinkFieldMapper sink = lookup.getMapping().getMetadataMapperByClass(UnmappedSinkFieldMapper.class);
+        if (sink.supportsColumnarAbsorb(indexSettings) == false) {
+            logger.debug(
+                "batch indexing disabled: the [{}] sink does not support columnar parsing",
+                FlattenedFieldMapper.UNMAPPED_SINK_NAME
+            );
+            return null;
+        }
+        return sink;
     }
 
     /**
@@ -455,24 +551,35 @@ public final class ShardBatchMapper {
     public static EngineBatch mapColumnBatch(
         BulkItemRequest[] items,
         SourceBatch batch,
-        IndexShard shard,
+        BatchMappingShardContext shard,
         int chunkStart,
         int chunkEnd,
         BatchMapperResolution resolution,
         Engine.Operation.Origin origin,
-        Recycler<BytesRef> recycler
+        Recycler<BytesRef> recycler,
+        DocumentParsingProvider documentParsingProvider
     ) {
         final MappingLookup mappingLookup = shard.mapperService().mappingLookup();
         final MetadataFieldMapper[] metadataMappers = mappingLookup.getMapping().getSortedMetadataMappers();
 
+        final SourceBatch chunkSource = batch.slice(chunkStart, chunkEnd);
+        final long[] normalizedSizes;
+        try {
+            normalizedSizes = meterRows(documentParsingProvider, chunkSource);
+        } catch (Exception e) {
+            logger.warn("metering columnar batch failed on [{}], falling back", origin, e);
+            return null;
+        }
         final IndexOperationBatch indexBatch = IndexOperationBatch.initFromBulk(
             items,
             chunkStart,
             chunkEnd,
-            batch.slice(chunkStart, chunkEnd),
+            chunkSource,
+            shard.indexSettings().getMode(),
             origin,
             shard.getOperationPrimaryTerm(),
-            shard.getRelativeTimeInNanos()
+            shard.getRelativeTimeInNanos(),
+            normalizedSizes
         );
         final BatchMappingContext context = new BatchMappingContext(indexBatch, mappingLookup, shard.indexSettings(), recycler);
 
@@ -497,7 +604,7 @@ public final class ShardBatchMapper {
                     for (int i = 0; i < leafIndexes.length; i++) {
                         groupColumns[i] = escfChunk.column(leafIndexes[i]);
                     }
-                    group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativeKeys());
+                    group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativePaths());
                 }
                 // Enforce nullability=false for fields absent from the ESCF schema. Fields that
                 // are present in the schema but carry null/absent values are checked by
@@ -506,8 +613,13 @@ public final class ShardBatchMapper {
                 if (mappingLookup.hasRequiredFields()) {
                     final SourceSchema escfSchema = escfChunk.schema();
                     final HashSet<String> schemaLeafPaths = new HashSet<>(escfSchema.leafCount() * 2);
+                    // A column without values in the shard's batch got no mapper in resolveMappers, so it counts as absent. This is
+                    // per batch, not per chunk: a column with values in other chunks only has a mapper, which does the check.
+                    final boolean[] leafHasValues = resolution.leafHasValues();
                     for (int c = 0; c < escfSchema.leafCount(); c++) {
-                        schemaLeafPaths.add(escfSchema.getFullPath(c));
+                        if (leafHasValues[c]) {
+                            schemaLeafPaths.add(escfSchema.getFullPath(c));
+                        }
                     }
                     final int batchDocCount = chunkEnd - chunkStart;
                     // TODO: requiredFields("") returns only top-level required fields. This is
@@ -515,8 +627,13 @@ public final class ShardBatchMapper {
                     // contains nested fields, so nested batches never reach this code. When batch
                     // support is extended to nested fields, this will need to handle nested required
                     // fields as well.
+                    // The mapping is that of this chunk, not that of resolveMappers: an update can add a required field between chunks.
                     for (String fieldName : mappingLookup.requiredFields("")) {
-                        if (schemaLeafPaths.contains(fieldName) == false) {
+                        // A multi-field has no column of its own: it is mapped from its parent's, so it is present whenever the parent is.
+                        final String sourcePath = isMultiFieldSubField(fieldName, mappingLookup)
+                            ? fieldName.substring(0, fieldName.lastIndexOf('.'))
+                            : fieldName;
+                        if (schemaLeafPaths.contains(sourcePath) == false) {
                             final Mapper m = mappingLookup.getMapper(fieldName);
                             assert m instanceof FieldMapper : "required field [" + fieldName + "] must be a FieldMapper";
                             final FieldMapper fieldMapper = (FieldMapper) m;
@@ -538,6 +655,8 @@ public final class ShardBatchMapper {
             for (MetadataFieldMapper metadataMapper : metadataMappers) {
                 metadataMapper.postColumnarParse(context);
             }
+            // the engine's DocumentSizeReporter sees the metered sizes while columns can still be attached; a no-op without a reporter
+            shard.onBatchParsingCompleted(context);
         } catch (Exception e) {
             logger.warn("columnar batch mapping failed on [{}], falling back", origin, e);
             context.close();
@@ -545,5 +664,17 @@ public final class ShardBatchMapper {
         }
 
         return new EngineBatch(indexBatch, context.columns(), context);
+    }
+
+    /**
+     * Meters every row of {@code chunkSource} the way {@link DocumentParser} meters a row-parsed document, in one sweep over the
+     * batch's columns under the provider's {@link MeteringModel}. The model charges values only and excludes whole root
+     * fields. Returns {@code null} when documents are not metered.
+     */
+    @Nullable
+    private static long[] meterRows(DocumentParsingProvider documentParsingProvider, SourceBatch chunkSource) {
+        assert chunkSource instanceof EscfBatch : "Only ESCF batches are supported for metering on batch indexing";
+        final MeteringModel model = documentParsingProvider.newMeteringModel();
+        return model == null ? null : chunkSource.meteredRowSizes(model);
     }
 }

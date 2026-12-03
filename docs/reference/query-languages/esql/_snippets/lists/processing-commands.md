@@ -2,10 +2,12 @@
 * [`COMPLETION`](/reference/query-languages/esql/commands/completion.md) {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
 * [`DEDUP`](/reference/query-languages/esql/commands/dedup.md) {applies_to}`stack: preview 9.6` {applies_to}`serverless: preview`
 * [`DENSE_VECTOR`](/reference/query-languages/esql/commands/dense-vector.md) {applies_to}`stack: preview 9.6` {applies_to}`serverless: preview`
+* [`DESCRIBE`](/reference/query-languages/esql/commands/describe.md) {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga`
 * [`DISSECT`](/reference/query-languages/esql/commands/dissect.md)
 * [`DROP`](/reference/query-languages/esql/commands/drop.md)
 * [`ENRICH`](/reference/query-languages/esql/commands/enrich.md)
 * [`EVAL`](/reference/query-languages/esql/commands/eval.md)
+* [`FILLNULL`](/reference/query-languages/esql/commands/fillnull.md) {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga`
 * [`GROK`](/reference/query-languages/esql/commands/grok.md)
 * [`FORK`](/reference/query-languages/esql/commands/fork.md) {applies_to}`stack: preview 9.1-9.3` {applies_to}`stack: ga 9.4`
 * [`FUSE`](/reference/query-languages/esql/commands/fuse.md) {applies_to}`stack: preview 9.2-9.4` {applies_to}`stack: ga 9.5`

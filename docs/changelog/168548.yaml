@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 168548
+summary: "[Encryption] Remove nodes that cannot persist the encryption key"
+type: bug

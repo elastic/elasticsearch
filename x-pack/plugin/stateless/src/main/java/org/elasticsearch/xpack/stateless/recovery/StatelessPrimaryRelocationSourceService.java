@@ -375,7 +375,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         // in the queue are uploaded before we acquire the permits. NB the flush has force=false so may do nothing.
         final var preFlushStep = new SubscribableListener<Engine.FlushResult>();
         if (preFlushEngine instanceof IndexEngine indexEngine) {
-            SubscribableListener.<Void>newForked(indexEngine::waitForCurrentCommitDurability).<Engine.FlushResult>andThen(
+            SubscribableListener.newForked(indexEngine::waitForCurrentCommitDurability).<Engine.FlushResult>andThen(
                 recoveryExecutor,
                 threadContext,
                 (l, unused) -> {

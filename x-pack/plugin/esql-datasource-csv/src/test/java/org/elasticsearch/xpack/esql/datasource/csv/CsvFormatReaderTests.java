@@ -6453,6 +6453,8 @@ public class CsvFormatReaderTests extends ESTestCase {
             "2024-05-12 14:30:45.12Z",
             "2024-05-12 14:30:45,123",
             "2024-05-12 14:30:45.123456",
+            // One of the two shapes, on a day February lacks.
+            "2024-02-30 10:00:00",
             // A full-width digit.
             "\uFF12024-05-12T14:30:45Z",
             "not-a-date",
@@ -6469,7 +6471,28 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     private static long tryParseIsoDate(String cell, boolean nanos) {
         byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
-        return CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos);
+        long epoch = CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos);
+        assertEquals("input left as it was", cell, new String(utf8, StandardCharsets.UTF_8));
+        // The pre-check must not turn away a cell the parse takes.
+        assertTrue(cell, epoch == DateFormatter.DECLINED || CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), nanos));
+        return epoch;
+    }
+
+    public void testIsoDateShapeSparesKnownMisses() {
+        for (String cell : List.of(
+            "1715524245000",
+            "2024-05-12 14:30:45.123456",
+            "2024-05-12t14:30:45Z",
+            "2024-05-12T14:30",
+            "2024-05-12T14:30:45.1234567890+02:00",
+            "2024-05",
+            ""
+        )) {
+            assertFalse(cell, CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), false));
+        }
+        assertFalse(CsvFormatReader.isIsoDateShaped("2024-05-12 14:30:45".toCharArray(), 0, 19, true));
+        // A range inside a larger buffer.
+        assertTrue(CsvFormatReader.isIsoDateShaped("ab,2024-05-12T14:30:45Z,cd".toCharArray(), 3, 20, true));
     }
 
     public void testDatetimeImpossibleDayUnderFailFastFailsNamingTheValue() throws IOException {

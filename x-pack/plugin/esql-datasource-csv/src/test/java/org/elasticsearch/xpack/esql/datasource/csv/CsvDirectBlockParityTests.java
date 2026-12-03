@@ -531,8 +531,14 @@ public class CsvDirectBlockParityTests extends ESTestCase {
             String cell = randomDateCell(tsv);
             cells.add(cell);
             byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
-            nanosTaken += CsvFormatReader.tryParseIsoDate(utf8, utf8.length, true) == DateFormatter.DECLINED ? 0 : 1;
-            millisTaken += CsvFormatReader.tryParseIsoDate(utf8, utf8.length, false) == DateFormatter.DECLINED ? 0 : 1;
+            for (boolean nanos : List.of(true, false)) {
+                if (CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos) != DateFormatter.DECLINED) {
+                    // The reader's pre-check must not turn away a cell the parse takes.
+                    assertTrue("cell [" + cell + "]", CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), nanos));
+                    nanosTaken += nanos ? 1 : 0;
+                    millisTaken += nanos ? 0 : 1;
+                }
+            }
             String padded = randomBoolean() ? cell : " " + cell + "  ";
             content.append(i).append(delimiter).append(padded).append(delimiter).append(padded).append(delimiter);
             // A quoted field sends the row, date cells included, through the quoted walker.

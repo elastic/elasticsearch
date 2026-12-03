@@ -422,16 +422,31 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * Allocation-free parse of a UTF-8 ISO-8601 date cell to the epoch millis or nanos the String path
      * ({@code tryParseDatetime} / {@code tryParseDateNanos}) yields for a column without a format;
      * {@link DateFormatter#DECLINED} defers to that path.
-     * Millis also take the {@link #tryParseSpaceSeparatedDatetimeMillis} shapes, by overwriting the space in {@code b}.
+     * Millis also take the {@link #tryParseSpaceSeparatedDatetimeMillis} shapes, with the space in {@code b} swapped
+     * for a {@code T} during the parse only.
      */
     static long tryParseIsoDate(byte[] b, int len, boolean nanos) {
         if (nanos) {
             return EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER.tryParseNanos(b, 0, len);
         }
-        if ((len == 19 || (len == 23 && b[19] == '.' && b[22] >= '0' && b[22] <= '9')) && b[10] == ' ') {
+        boolean space = (len == 19 || (len == 23 && b[19] == '.' && b[22] >= '0' && b[22] <= '9')) && b[10] == ' ';
+        if (space) {
             b[10] = 'T';
         }
-        return ISO_DATETIME_FAST_FORMATTER.tryParseMillis(b, 0, len);
+        long millis = ISO_DATETIME_FAST_FORMATTER.tryParseMillis(b, 0, len);
+        if (space) {
+            b[10] = ' ';
+        }
+        return millis;
+    }
+
+    /** Cheap necessary condition for {@link #tryParseIsoDate} to take a cell; one failing it is spared the UTF-8 copy. */
+    static boolean isIsoDateShaped(char[] buf, int start, int len, boolean nanos) {
+        return len >= 10
+            && len <= MAX_ISO_DATE_LENGTH
+            && buf[start + 4] == '-'
+            && (len == 10
+                || (len >= 19 && (buf[start + 10] == 'T' || (nanos == false && buf[start + 10] == ' ' && (len == 19 || len == 23)))));
     }
 
     static final String CONFIG_DELIMITER = "delimiter";
@@ -7229,13 +7244,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 }
                 case DATETIME, DATE_NANOS -> {
                     // An ISO-8601 cell of a column without a format parses with no String; the rest keeps the String path.
-                    if (len >= 10
-                        && len <= MAX_ISO_DATE_LENGTH
-                        && buf[start + 4] == '-'
-                        && datetimeFormatter == null
-                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)) {
+                    boolean nanos = dt == DataType.DATE_NANOS;
+                    if (datetimeFormatter == null
+                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)
+                        && isIsoDateShaped(buf, start, len, nanos)) {
                         BytesRef utf8 = keywordRef(bufIdx, buf, start, len);
-                        long epoch = tryParseIsoDate(utf8.bytes, utf8.length, dt == DataType.DATE_NANOS);
+                        long epoch = tryParseIsoDate(utf8.bytes, utf8.length, nanos);
                         if (epoch != DateFormatter.DECLINED) {
                             stageLongValue(bufIdx, epoch);
                             return true;

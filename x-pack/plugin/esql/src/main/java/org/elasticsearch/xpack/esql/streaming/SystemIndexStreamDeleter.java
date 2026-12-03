@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteResponse;
@@ -14,11 +16,11 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.delete.DeleteRequest;
+import org.elasticsearch.action.delete.DeleteResponse;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
-import org.elasticsearch.logging.LogManager;
-import org.elasticsearch.logging.Logger;
+import org.elasticsearch.rest.RestStatus;
 
 import java.util.Objects;
 
@@ -26,26 +28,18 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
- * Deletes the documents of a stored ES|QL stream from the system index of {@link EsqlStreamResultsIndexDescriptor}. The counterpart of
- * what {@code AsyncTaskIndexService} does for the delete of an async result. The metadata of a stream is read with
- * {@link SystemIndexMetadataReader}.
- * <p>
- * A stream is one metadata document, whose id is the stream id, and one document per page, whose id is the stream id followed by the
- * sequence number of the page, as {@link SystemIndexStreamWriter} writes them. All of them are routed by the stream id, so every request
- * here carries that routing.
+ * Deletes the documents of a stored ES|QL stream from the system index of {@link EsqlStreamResultsIndexDescriptor}: one metadata
+ * document and one document per page, all deleted by id and routed by the stream id.
  */
 public class SystemIndexStreamDeleter {
 
-    private static final Logger logger = LogManager.getLogger(SystemIndexStreamDeleter.class);
-
-    /** The most pages one bulk deletes. A stream with more pages is deleted with several bulks, one after the other. */
+    /** The most pages one bulk deletes. */
     static final int DELETE_BATCH_SIZE = 1000;
     private final Client storeClient;
     private final int deleteBatchSize;
 
     /**
-     * @param storeClient the client that sends the deletes. As for {@link SystemIndexStreamWriter} and {@link SystemIndexMetadataReader},
-     *                    it must be scoped to the project that owns the stream and set the ESQL origin, see
+     * @param storeClient scoped to the project that owns the stream and the ESQL origin, see
      *                    {@link EsqlStreamResultsIndexDescriptor#createSystemIndexClient}.
      */
     public SystemIndexStreamDeleter(Client storeClient) {
@@ -58,50 +52,70 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Deletes the documents of a stream: its metadata document first, with a request of its own, and then its pages. No page is deleted
-     * unless the metadata went, so a stream is never left readable with pages missing.
+     * Deletes the metadata document first, in a request of its own, and the pages only once it is gone, so a stream is never readable
+     * with pages missing. The listener gets {@code true} if this call deleted the metadata and {@code false} if it was already gone. It
+     * fails if the metadata could not be deleted, or if some pages could not be deleted, in which case the metadata is already gone.
      * <p>
-     * The listener gets {@code true} when this call deleted the metadata document and {@code false} when it was already gone, as for the
-     * second of two concurrent deletes. A page that cannot be deleted is logged and does not fail the delete.
+     * A {@link StreamMetadata.Status#RUNNING} stream is rejected with {@link RestStatus#CONFLICT} unless {@code force} is set: its
+     * writer may still add pages, and its final status would bring the metadata back. {@code force} is for streams stuck in
+     * {@code RUNNING}; the caller makes sure nothing writes them anymore.
      * <p>
-     * The caller makes sure that nothing writes the stream anymore: the final status of a running stream would create the metadata
-     * document again. The stored status does not tell, so a stream that is still marked as running is deleted like any other.
-     * <p>
-     * TODO: pages can be left in the index, and nothing finds them afterwards: a page holds no expiration time, and the metadata document
-     *  that names its stream is gone. Two things are left to do:
+     * TODO: pages left behind are never found again: they have no expiration time and their metadata is gone.
      * <ul>
-     *     <li>Store the number of pages with every final status, not only with a completed stream, so the pages of a failed or cancelled
-     *     stream are deleted too. Whatever removes expired streams with this class needs the same.</li>
-     *     <li>Make the pages that a failed delete left behind findable, for a retry or for the cleanup of expired streams.</li>
+     *     <li>Store the number of pages with every final status, so the pages of failed and cancelled streams are deleted too.</li>
+     *     <li>When the number of pages is unknown, as for a forced delete of a running stream, find the pages with a refresh and a
+     *     search.</li>
+     *     <li>Make pages left behind by a failed delete findable, for a retry or for the cleanup of expired streams.</li>
      * </ul>
      *
-     * @param metadata the metadata of the stream as it was last read, which names the stream and the number of its pages.
+     * @param metadata    the stream as last read: its id, status and number of pages.
+     * @param forceDelete whether to delete the stream even if it is {@link StreamMetadata.Status#RUNNING}.
      */
-    public void delete(StreamMetadata metadata, ActionListener<Boolean> listener) {
+    public void delete(StreamMetadata metadata, boolean forceDelete, ActionListener<Boolean> listener) {
         String streamId = metadata.streamId();
+        if (forceDelete == false && metadata.status() == StreamMetadata.Status.RUNNING) {
+            listener.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
+            return;
+        }
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         long pages = completion != null && completion.pages() != null ? completion.pages() : 0;
 
-        storeClient.delete(new DeleteRequest(INDEX).id(streamId).routing(streamId), ActionListener.wrap(response -> {
+        ActionListener<DeleteResponse> afterMetadata = listener.delegateFailureAndWrap((l, response) -> {
             boolean deleted = response.getResult() == DocWriteResponse.Result.DELETED;
-            deletePages(streamId, 0, pages, () -> listener.onResponse(deleted));
-        }, e -> {
+            deletePages(streamId, 0, pages, 0, null, l.map(ignored -> deleted));
+        });
+        storeClient.delete(new DeleteRequest(INDEX).id(streamId).routing(streamId), afterMetadata.delegateResponse((l, e) -> {
             // nothing is stored where the index does not exist
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onResponse(false);
             } else {
-                listener.onFailure(e);
+                l.onFailure(e);
             }
         }));
     }
 
     /**
-     * Deletes the pages from {@code from} on, one bulk after the other, and then runs {@code onDone}. The metadata is gone by now,
-     * so a failure is logged and does not stop the delete from being answered.
+     * Deletes the pages from {@code from} on, one bulk after the other.
+     * <p>
+     * Failed pages do not stop the next bulks and are reported at the end. That includes a bulk where every page failed, which is how a
+     * bulk comes back when the shard holding the stream fails: a later bulk may still go through, for example once a relocating shard is
+     * back, and a page left behind cannot be found again. A bulk that fails as a whole was not processed at all, so the delete stops
+     * there: whatever stopped it would most likely stop the next one too.
      */
-    private void deletePages(String streamId, long from, long pages, Runnable onDone) {
+    private void deletePages(
+        String streamId,
+        long from,
+        long pages,
+        int failed,
+        @Nullable BulkItemResponse.Failure firstFailure,
+        ActionListener<Void> listener
+    ) {
         if (from >= pages) {
-            onDone.run();
+            if (firstFailure == null) {
+                listener.onResponse(null);
+            } else {
+                listener.onFailure(pageFailures(streamId, failed, firstFailure));
+            }
             return;
         }
         long to = Math.min(pages, from + deleteBatchSize);
@@ -109,48 +123,42 @@ public class SystemIndexStreamDeleter {
         for (long seq = from; seq < to; seq++) {
             bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
         }
-        storeClient.bulk(bulk, new ActionListener<>() {
-            @Override
-            public void onResponse(BulkResponse response) {
-                logPageFailures(streamId, response.getItems());
-                deletePages(streamId, to, pages, onDone);
+        ActionListener<BulkResponse> nextBulk = listener.delegateFailureAndWrap((l, response) -> {
+            int failedSoFar = failed;
+            BulkItemResponse.Failure first = firstFailure;
+            for (BulkItemResponse item : response.getItems()) {
+                if (item.isFailed()) {
+                    if (first == null) {
+                        first = item.getFailure();
+                    }
+                    failedSoFar++;
+                }
             }
-
-            @Override
-            public void onFailure(Exception e) {
-                logger.warn(() -> Strings.format("failed to delete the pages [%s] to [%s] of stream [%s]", from, to, streamId), e);
-                onDone.run();
-            }
+            deletePages(streamId, to, pages, failedSoFar, first, l);
         });
+        storeClient.bulk(bulk, nextBulk.delegateResponse((l, e) -> {
+            ElasticsearchException bulkFailure = new ElasticsearchException(
+                "failed to delete the pages [{}] to [{}] of stream [{}]",
+                e,
+                from,
+                to,
+                streamId
+            );
+            if (firstFailure != null) {
+                bulkFailure.addSuppressed(pageFailures(streamId, failed, firstFailure));
+            }
+            l.onFailure(bulkFailure);
+        }));
     }
 
-    /**
-     * Logs the pages of one bulk that were not deleted. One line for the bulk, with the first failure: the pages of a stream are on one
-     * shard, so they usually fail together and for the same reason, and a line for each would flood the log.
-     */
-    private static void logPageFailures(String streamId, BulkItemResponse[] items) {
-        int failed = 0;
-        BulkItemResponse.Failure first = null;
-        for (BulkItemResponse item : items) {
-            if (item.isFailed()) {
-                if (first == null) {
-                    first = item.getFailure();
-                }
-                failed++;
-            }
-        }
-        if (first != null) {
-            int count = failed;
-            BulkItemResponse.Failure firstFailure = first;
-            logger.warn(
-                () -> Strings.format(
-                    "failed to delete [%s] pages of stream [%s], the first is [%s]",
-                    count,
-                    streamId,
-                    firstFailure.getId()
-                ),
-                firstFailure.getCause()
-            );
-        }
+    /** One exception for all failed pages, caused by the first: pages on one shard usually fail together, for the same reason. */
+    private static ElasticsearchException pageFailures(String streamId, int failed, BulkItemResponse.Failure first) {
+        return new ElasticsearchException(
+            "failed to delete [{}] pages of stream [{}], the first is [{}]",
+            first.getCause(),
+            failed,
+            streamId,
+            first.getId()
+        );
     }
 }

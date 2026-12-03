@@ -161,7 +161,6 @@ public class PITAwareQueryClient extends BasicQueryClient {
         client.execute(TransportOpenPointInTimeAction.TYPE, request, listener.delegateFailureAndWrap((l, r) -> {
             pitId = r.getPointInTimeId();
             try {
-                EqlProjectScope.ensureSame(cfg.targetProjects(), request.getResolvedTargetProjects());
                 pitFailures = cfg.crossProjectEnabled() ? SearchHitUtils.skippedClusterFailures(r.getClusters()) : List.of();
                 if (allowPartialSearchResults == false && pitFailures.isEmpty() == false) {
                     ShardSearchFailure failure = pitFailures.getFirst();

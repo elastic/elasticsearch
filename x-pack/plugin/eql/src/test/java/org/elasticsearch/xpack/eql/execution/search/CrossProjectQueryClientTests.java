@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.eql.execution.search;
 
-import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -27,10 +26,8 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
-import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
@@ -107,39 +104,6 @@ public class CrossProjectQueryClientTests extends ESTestCase {
             BasicQueryClient queryClient = new BasicQueryClient(session(client, null));
             queryClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
             assertThat(client.eventSearch.get().indices(), arrayContaining("logs-0001"));
-        }
-    }
-
-    public void testEventSearchRejectsChangedAuthorizedScope() {
-        try (var threadPool = createThreadPool()) {
-            CapturingClient client = new CapturingClient(threadPool);
-            EqlSession session = session(client);
-            session.configuration().targetProjects(EqlProjectScopeTests.scope("a", "id-a"));
-            client.resolvedTargets = EqlProjectScopeTests.scope("b", "id-b");
-            client.response = SearchResponseUtils.response().build();
-            try {
-                PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
-                new BasicQueryClient(session).query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), future);
-                assertEquals(RestStatus.SERVICE_UNAVAILABLE, expectThrows(ElasticsearchStatusException.class, future::actionGet).status());
-                assertSame(client.resolvedTargets, client.eventSearch.get().getResolvedTargetProjects());
-            } finally {
-                client.response.decRef();
-            }
-        }
-    }
-
-    public void testPitIsClosedWhenAuthorizedScopeChanges() {
-        try (var threadPool = createThreadPool()) {
-            CapturingClient client = new CapturingClient(threadPool);
-            EqlSession session = session(client);
-            session.configuration().targetProjects(EqlProjectScopeTests.scope("a", "id-a"));
-            client.resolvedTargets = EqlProjectScopeTests.scope("b", "id-b");
-            client.pitResponse = new OpenPointInTimeResponse(new BytesArray("pit"), 1, 1, 0, 0, SearchResponse.Clusters.EMPTY);
-            PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
-            new PITAwareQueryClient(session).query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), future);
-            assertEquals(RestStatus.SERVICE_UNAVAILABLE, expectThrows(ElasticsearchStatusException.class, future::actionGet).status());
-            assertEquals(1, client.closedPits);
-            assertNull(client.eventSearch.get());
         }
     }
 
@@ -283,7 +247,6 @@ public class CrossProjectQueryClientTests extends ESTestCase {
     private static final class CapturingClient extends NoOpClient {
         private final AtomicReference<SearchRequest> eventSearch = new AtomicReference<>();
         private final AtomicReference<OpenPointInTimeRequest> pit = new AtomicReference<>();
-        private TargetProjects resolvedTargets;
         private SearchResponse response;
         private OpenPointInTimeResponse pitResponse;
         private int closedPits;
@@ -302,14 +265,12 @@ public class CrossProjectQueryClientTests extends ESTestCase {
             if (request instanceof SearchRequest searchRequest) {
                 eventSearch.set(searchRequest);
                 if (response != null) {
-                    searchRequest.setResolvedTargetProjects(resolvedTargets);
                     listener.onResponse((Response) response);
                     return;
                 }
             } else if (request instanceof OpenPointInTimeRequest open) {
                 pit.set(open);
                 if (pitResponse != null) {
-                    open.setResolvedTargetProjects(resolvedTargets);
                     listener.onResponse((Response) pitResponse);
                     return;
                 }

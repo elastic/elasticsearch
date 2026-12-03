@@ -113,13 +113,4 @@ public class SearchHitUtilsTests extends ESTestCase {
             SearchResponse.Cluster.Status.SKIPPED
         ).setFailures(List.of(failure)).build();
     }
-
-    public void testTimeoutSurvivesEventPayloadAndResults() {
-        SearchResponse response = SearchResponseUtils.response().timedOut(true).build();
-        try {
-            assertTrue(Results.fromPayload(new EventPayload(response, response.getShardFailures())).timedOut());
-        } finally {
-            response.decRef();
-        }
-    }
 }

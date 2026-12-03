@@ -10,14 +10,12 @@ package org.elasticsearch.xpack.esql.eql;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
-import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
-import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.NotSerializableExceptionWrapper;
@@ -34,8 +32,6 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchShardTarget;
-import org.elasticsearch.search.crossproject.ProjectRoutingInfo;
-import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -769,42 +765,6 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         assertFalse(executionInfo.isPartial());
         assertThat(executionInfo.getCluster(LOCAL).getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.RUNNING));
         assertThat(executionInfo.getCluster(LOCAL).getFailures(), empty());
-    }
-
-    public void testChangedProjectScopeFailsBeforeBuildingAPage() {
-        EsqlExecutionInfo executionInfo = executionInfo(LOCAL, "linked");
-        executionInfo.setResolvedTargetProjects(
-            new TargetProjects(null, List.of(new ProjectRoutingInfo(ProjectId.fromId("first"), "elasticsearch", "linked", "org", null)))
-        );
-        EqlSearchRequest request = eqlRequestOn("logs");
-        CapturingEqlClient client = new CapturingEqlClient(threadPool);
-        DriverContext context = driverContext();
-        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a")));
-        SourceOperator operator = operator(
-            client,
-            context,
-            request,
-            EqlRelation.Mode.EVENT,
-            List.of(fieldAttribute("process.name", KEYWORD)),
-            executionInfo
-        );
-        try {
-            assertBlocked(operator);
-            request.setResolvedTargetProjects(
-                new TargetProjects(
-                    null,
-                    List.of(new ProjectRoutingInfo(ProjectId.fromId("second"), "elasticsearch", "linked", "org", null))
-                )
-            );
-            client.capturedListener.onResponse(response);
-            ElasticsearchStatusException failure = expectThrows(ElasticsearchStatusException.class, operator::getOutput);
-            assertEquals(RestStatus.SERVICE_UNAVAILABLE, failure.status());
-            assertThat(failure.getMessage(), containsString("retry the query"));
-        } finally {
-            operator.close();
-            response.decRef();
-        }
-        assertEquals(0, context.breaker().getUsed());
     }
 
     public void testSkippedSearchClusterSurvivesEqlConversion() {

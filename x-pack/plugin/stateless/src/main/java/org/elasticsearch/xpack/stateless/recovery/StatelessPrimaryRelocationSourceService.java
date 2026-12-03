@@ -353,7 +353,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         final long beforeInitialFlush = threadPool.relativeTimeInMillis();
 
         final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
-        flush(preFlushEngine, beforeInitialFlush).<TimeValue>andThen((l, preFlushResult) -> {
+        preFlush(preFlushEngine, beforeInitialFlush).<TimeValue>andThen((l, preFlushResult) -> {
             prewarmBestEffort(parentClient, request, indexShard, beforeInitialFlush, l);
         }).addListener(listener.delegateFailureAndWrap((listener0, initialFlushDuration) -> {
             acquirePermitsAndHandoff(
@@ -369,7 +369,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         }), recoveryExecutor, threadContext);
     }
 
-    private SubscribableListener<Engine.FlushResult> flush(Engine preFlushEngine, long beforeInitialFlush) {
+    private SubscribableListener<Engine.FlushResult> preFlush(Engine preFlushEngine, long beforeInitialFlush) {
         // Wait for the current commit to be durably uploaded before acquiring permits so the upload queue drains first.
         // If this takes longer than preFlushSlowUploadQueueThreshold set waitIfOnGoing=true so the accumulated BCC uploads
         // in the queue are uploaded before we acquire the permits. NB the flush has force=false so may do nothing.

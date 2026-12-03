@@ -74,6 +74,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlQueryLogTests extends ESTestCase {
@@ -375,6 +376,32 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo("0"));
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), nullValue());
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
+    }
+
+    /** A failure leaves the phase it failed in running: the log has it with the time it ran, and leaves it running. */
+    public void testProducerLogsThePhaseAFailureLeftRunning() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        EsqlQueryProfile profile = executionInfo.queryProfile();
+        profile.parsing().start();
+        profile.parsing().stop();
+        profile.datasetResolution().start();
+        EsqlCaptureContext context = new EsqlCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            syncEsqlQueryRequest("FROM test"),
+            executionInfo
+        ).build(new RuntimeException("dataset closed"));
+
+        ESLogMessage msg = new EsqlLogProducer().produce(
+            context,
+            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
+            ToXContent.EMPTY_PARAMS
+        ).orElseThrow();
+
+        String prefix = EsqlLogProducer.PROFILE_PREFIX;
+        assertThat(msg.get(prefix + EsqlQueryProfile.PARSING + ".took"), equalTo(Long.toString(profile.parsing().timeTook().nanos())));
+        assertThat(msg.get(prefix + EsqlQueryProfile.DATASET_RESOLUTION + ".took"), notNullValue());
+        assertThat(msg.get(prefix + EsqlQueryProfile.ANALYSIS + ".took"), nullValue());
+        assertNull("logging must not stop the marker", profile.datasetResolution().timeTook());
     }
 
     private static ESLogMessage logPlanningAndSplitDiscovery(long planningCpu, long splitDiscovery, long splitDiscoveryCpu) {

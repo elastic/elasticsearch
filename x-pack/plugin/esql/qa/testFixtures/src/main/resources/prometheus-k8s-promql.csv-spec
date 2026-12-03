@@ -2587,3 +2587,245 @@ PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-1
 result:double | _timeseries:keyword
 1266.0        | "{""labels"":{""cluster"":""staging""}}"
 ;
+
+
+// topk, bottomk and limitk with without(...) partition by every label but the listed ones and the metric name.
+topk_without_partitions_by_the_rest
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (1, last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+409.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"
+908.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+472.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
+// Leaving out cluster and pod partitions by region alone, so the region decides which series win.
+topk_without_partitions_by_region
+required_capability: promql_command_v0
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (cluster, pod) (1, last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+409.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"
+908.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+472.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
+// A result column named like a label container, a reserved name ES|QL warns on, is still a value: the partition is a key
+// of its own, not found by name.
+topk_without_value_named_like_a_label_container
+required_capability: promql_command_v0
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" `_timeseries$__name__$cluster$pod`=(topk without (cluster, pod) (1, last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP `_timeseries$__name__$cluster$pod`, _timeseries
+| SORT _timeseries;
+warningRegex:Column name \[_timeseries\$__name__\$cluster\$pod\] starts with \[_\], which is reserved for internal columns
+
+_timeseries$__name__$cluster$pod:double | _timeseries:keyword
+409.0                                    | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"
+908.0                                    | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+472.0                                    | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
+bottomk_without_partitions_by_the_rest
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_bottomk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(bottomk without (pod) (1, last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+298.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}}"
+500.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}}"
+346.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}}"
+;
+
+// Leaving out every label but the metric name leaves one partition.
+topk_without_every_label_is_one_partition
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (cluster, pod, region) (1, last_over_time(network.eth0.rx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries;
+
+result:double | _timeseries:keyword
+818.0         | "{""labels"":{""__name__"":""network.eth0.rx"",""cluster"":""qa"",""pod"":""one""}}"
+;
+
+limitk_without_keeps_k_per_partition
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_limitk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(count by (cluster) (limitk without (pod) (1, last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+1.0           | prod
+1.0           | qa
+1.0           | staging
+;
+
+// limit_ratio samples series, not partitions: a ratio of 1 keeps every series whatever the partition.
+limit_ratio_without_keeps_every_series_at_one
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_limit_ratio
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(count by (cluster) (limit_ratio without (pod) (1, last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+3.0           | prod
+3.0           | qa
+3.0           | staging
+;
+
+// Over a by() aggregate, a without partitions by the aggregate's labels but the listed ones.
+topk_without_over_by
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (1, sum by (cluster, pod) (last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT cluster;
+
+result:double | cluster:keyword | pod:keyword
+409.0         | prod            | one
+908.0         | qa              | two
+472.0         | staging         | two
+;
+
+// Over a without aggregate, a without partitions by the labels both leave.
+topk_without_over_without
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (1, sum without (region) (last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+409.0         | "{""labels"":{""cluster"":""prod"",""pod"":""one""}}"
+908.0         | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+472.0         | "{""labels"":{""cluster"":""staging"",""pod"":""two""}}"
+;
+
+// A without reduction keeps its series, so it is an operand like any instant vector; the arithmetic drops __name__.
+topk_without_as_operand
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_drop_stored_metric_name
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (1, last_over_time(network.eth0.tx[5m])) * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+818.0         | "{""labels"":{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"
+1816.0        | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+944.0         | "{""labels"":{""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
+// An or after a without reduction matches each winner to its own series: every series shows once.
+topk_without_or_keeps_each_series_once
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_set_operator_union
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (1, last_over_time(network.eth0.tx[5m])) or last_over_time(network.eth0.tx[5m]))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+409.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"
+361.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}}"
+298.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}}"
+506.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}}"
+500.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}}"
+908.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+346.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}}"
+448.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}}"
+472.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
+// limit_ratio over a without samples the groups by their label set.
+limit_ratio_over_without_region
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_limit_ratio
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(limit_ratio(0.5, sum without (region) (last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+361.0         | "{""labels"":{""cluster"":""prod"",""pod"":""three""}}"
+298.0         | "{""labels"":{""cluster"":""prod"",""pod"":""two""}}"
+346.0         | "{""labels"":{""cluster"":""staging"",""pod"":""one""}}"
+472.0         | "{""labels"":{""cluster"":""staging"",""pod"":""two""}}"
+;
+
+// A topk without keeping every series ranks the sample of limit_ratio_over_without_region; it keeps the same groups.
+topk_without_keeps_the_limit_ratio_sample
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_topk
+required_capability: promql_limit_ratio
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (pod) (100, limit_ratio(0.5, sum without (region) (last_over_time(network.eth0.tx[5m])))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+361.0         | "{""labels"":{""cluster"":""prod"",""pod"":""three""}}"
+298.0         | "{""labels"":{""cluster"":""prod"",""pod"":""two""}}"
+346.0         | "{""labels"":{""cluster"":""staging"",""pod"":""one""}}"
+472.0         | "{""labels"":{""cluster"":""staging"",""pod"":""two""}}"
+;

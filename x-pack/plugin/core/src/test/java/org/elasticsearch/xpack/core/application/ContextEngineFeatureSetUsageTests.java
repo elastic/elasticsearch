@@ -49,7 +49,7 @@ public class ContextEngineFeatureSetUsageTests extends AbstractWireSerializingTe
     public void testToXContent() {
         assertThat(
             Strings.toString(new ContextEngineFeatureSetUsage(true, true, 2, 10)),
-            equalTo("{\"available\":true,\"enabled\":true,\"ai_indices\":{\"count\":12,\"user\":2,\"managed\":10}}")
+            equalTo("{\"available\":true,\"enabled\":true,\"ai_indices\":{\"count\":12,\"user\":{\"count\":2},\"managed\":{\"count\":10}}}")
         );
     }
 }

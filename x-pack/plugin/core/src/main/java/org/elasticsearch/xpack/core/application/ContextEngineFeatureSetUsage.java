@@ -63,8 +63,12 @@ public final class ContextEngineFeatureSetUsage extends XPackFeatureUsage {
         super.innerXContent(builder, params);
         builder.startObject("ai_indices");
         builder.field("count", userAiIndices + managedAiIndices);
-        builder.field("user", userAiIndices);
-        builder.field("managed", managedAiIndices);
+        builder.startObject("user");
+        builder.field("count", userAiIndices);
+        builder.endObject();
+        builder.startObject("managed");
+        builder.field("count", managedAiIndices);
+        builder.endObject();
         builder.endObject();
     }
 

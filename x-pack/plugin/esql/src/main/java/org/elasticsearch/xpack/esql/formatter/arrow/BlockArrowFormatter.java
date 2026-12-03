@@ -14,11 +14,11 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
-import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -183,24 +183,31 @@ abstract class BlockArrowFormatter {
         bufWriters.add(EMPTY_WRITER);
     }
 
+    /**
+     * Adds the buffers of a list of non-nullable items: validity (left out), offsets, and the validity and values of the items.
+     *
+     * @param offsets the end offset of every list, preceded by 0. The caller keeps it alive until the buffers are written, and
+     *                accounts for it, which is why it is a vector and not an array: it grows with the number of rows.
+     */
     protected static void addNonNullableListBuffers(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
-        int[] offsets,
+        IntVector offsets,
         int itemBytes,
         BufWriter valuesWriter
     ) {
         addEmptyValidity(bufs, bufWriters);
-        long offsetsBytes = (long) offsets.length * Integer.BYTES;
+        int offsetCount = offsets.getPositionCount();
+        long offsetsBytes = (long) offsetCount * Integer.BYTES;
         bufs.add(dummyArrowBuf(offsetsBytes));
         bufWriters.add(out -> {
-            for (int offset : offsets) {
-                out.writeIntLE(offset);
+            for (int i = 0; i < offsetCount; i++) {
+                out.writeIntLE(offsets.getInt(i));
             }
             return offsetsBytes;
         });
         addEmptyValidity(bufs, bufWriters);
-        long valuesBytes = (long) offsets[offsets.length - 1] * itemBytes;
+        long valuesBytes = (long) offsets.getInt(offsetCount - 1) * itemBytes;
         bufs.add(dummyArrowBuf(valuesBytes));
         bufWriters.add(out -> {
             long written = valuesWriter.write(out);
@@ -209,26 +216,55 @@ abstract class BlockArrowFormatter {
         });
     }
 
-    /** Maps Arrow struct items to block value indexes, skipping null positions when a column is multivalued. */
-    protected static int[] itemIndexes(Block block, boolean asList) {
-        int positions = block.getPositionCount();
-        if (asList == false) {
-            int[] indexes = new int[positions];
-            for (int position = 0; position < positions; position++) {
-                indexes[position] = block.isNull(position) ? -1 : block.getFirstValueIndex(position);
-            }
-            return indexes;
+    /**
+     * Goes over the Arrow items of a block without keeping them: one per position, or one per value if the column is encoded
+     * as a list, for formatters of types that Arrow represents as a struct that has a row for each item.
+     * <p>
+     * {@link #valueIndex} is the index of the item's value in the block, or -1 for a null position.
+     */
+    protected static final class Items {
+        private final Block block;
+        private final boolean asList;
+        private final int positions;
+        private int position = -1;
+        private int first;
+        private int valueCount;
+        private int valueInPosition;
+        private int valueIndex;
+
+        protected Items(Block block, boolean asList) {
+            this.block = block;
+            this.asList = asList;
+            this.positions = block.getPositionCount();
         }
-        int[] indexes = new int[block.getTotalValueCount()];
-        int item = 0;
-        for (int position = 0; position < positions; position++) {
-            int first = block.getFirstValueIndex(position);
-            for (int i = 0; i < block.getValueCount(position); i++) {
-                indexes[item++] = first + i;
+
+        /** Moves to the next item, returns false when there are no more. */
+        protected boolean next() {
+            if (asList == false) {
+                position++;
+                if (position >= positions) {
+                    return false;
+                }
+                valueIndex = block.isNull(position) ? -1 : block.getFirstValueIndex(position);
+                return true;
             }
+            // Null positions have no value, so they have no item.
+            while (valueInPosition >= valueCount) {
+                position++;
+                if (position >= positions) {
+                    return false;
+                }
+                first = block.getFirstValueIndex(position);
+                valueCount = block.getValueCount(position);
+                valueInPosition = 0;
+            }
+            valueIndex = first + valueInPosition++;
+            return true;
         }
-        assert item == indexes.length;
-        return indexes;
+
+        protected int valueIndex() {
+            return valueIndex;
+        }
     }
 
     /**
@@ -291,7 +327,7 @@ abstract class BlockArrowFormatter {
 
     /**
      * Writes bits to an Arrow bitmap (least significant bit first) as they are produced, a byte at a time, instead of
-     * collecting them in a {@link BitSet} that has to be copied to a {@code byte[]} before it can be written.
+     * collecting them in a {@code BitSet} that has to be copied to a {@code byte[]} before it can be written.
      */
     protected static final class BitPacker {
         private final RecyclerBytesStreamOutput out;
@@ -325,18 +361,6 @@ abstract class BlockArrowFormatter {
             }
             return bytesWritten;
         }
-    }
-
-    protected static long writeBitSet(RecyclerBytesStreamOutput out, BitSet bits, int bitCount) {
-        byte[] bytes = bits.toByteArray();
-        out.writeBytes(bytes, 0, bytes.length);
-
-        // toByteArray will return bytes up to the last bit set. It may therefore
-        // have a length lower than what is needed to actually store bitCount bits.
-        int expectedLength = bitSetLength(bitCount);
-        writeZeroes(out, expectedLength - bytes.length);
-
-        return expectedLength;
     }
 
     protected static long writeZeroes(RecyclerBytesStreamOutput out, long byteCount) {

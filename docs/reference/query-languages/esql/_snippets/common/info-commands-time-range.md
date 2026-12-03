@@ -33,8 +33,14 @@ TS k8s
 ```
 
 The limit also applies to the [metadata and discovery endpoints](/reference/query-languages/promql/promql-http-api.md#promql-http-api-metadata)
-of the {{prom}}-compatible HTTP API, which are built on these commands. There, the time range is the one between the
-`start` and `end` parameters.
+of the {{prom}}-compatible HTTP API that are built on these commands:
+
+- [Series](/reference/query-languages/promql/promql-http-api.md#promql-http-api-series),
+  [label names](/reference/query-languages/promql/promql-http-api.md#promql-http-api-labels), and
+  [label values](/reference/query-languages/promql/promql-http-api.md#promql-http-api-label-values) for the `__name__`
+  label: the time range is the one between the `start` and `end` parameters. The values of other labels are not limited.
+- [Metric metadata](/reference/query-languages/promql/promql-http-api.md#promql-http-api-metadata-endpoint): the
+  endpoint takes no time range and looks back 24 hours, so only a limit below 24 hours shortens what it reads.
 
 {applies_to}`serverless: unavailable` To read more than a day at a time, change the limit with the
 `esql.query.metrics_info_max_time_range` dynamic cluster setting. It takes a time value such as `12h` or `7d`, and `-1`

@@ -168,7 +168,8 @@ public class EsqlFlags {
      * requested range {@code [t1, t2]}, and {@code [now - cap, now]} when no range is requested. The requested range is the one
      * of the request filter and of a {@code WHERE} on {@code @timestamp} ahead of the command, or what both allow if the
      * request has both. A requested range with no upper bound ends now, and the cap of one that ends later than now is
-     * counted back from now.
+     * counted back from now. The cap only moves the start of the range: a range with no upper bound also reads what is
+     * later than now.
      * A warning is returned if the time range is narrowed. Defaults to one day, as these commands read every time series in
      * their time range, which is slow over a wide range. {@code -1} removes the cap.
      */

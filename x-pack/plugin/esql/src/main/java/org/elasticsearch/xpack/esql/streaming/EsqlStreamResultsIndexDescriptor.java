@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.Version;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
@@ -198,5 +201,9 @@ public final class EsqlStreamResultsIndexDescriptor {
             .setOrigin(ESQL_ORIGIN)
             .setNetNew()
             .build();
+    }
+
+    public static Client createSystemIndexClient(Client client, ProjectId projectId) {
+        return new OriginSettingClient(client.projectClient(projectId), ESQL_ORIGIN);
     }
 }

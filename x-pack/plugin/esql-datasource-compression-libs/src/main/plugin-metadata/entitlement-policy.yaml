@@ -12,7 +12,7 @@ org.xerial.snappy:
   - files:
     - path: "/proc/self/maps"
       mode: "read"
-# aircompressor loads no native library, but its LZ4, LZO, Snappy and Zstd codecs open the
-# private theUnsafe field of sun.misc.Unsafe and have no fallback.
+# The LZ4, LZO, Snappy and Zstd codecs of aircompressor open the private theUnsafe field of
+# sun.misc.Unsafe and have no fallback.
 aircompressor:
-  - load_native_libraries
+  - private_jdk_access

@@ -20,6 +20,7 @@ import org.elasticsearch.entitlement.runtime.policy.entitlements.InboundNetworkE
 import org.elasticsearch.entitlement.runtime.policy.entitlements.LoadNativeLibrariesEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.ManageThreadsEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.OutboundNetworkEntitlement;
+import org.elasticsearch.entitlement.runtime.policy.entitlements.PrivateJdkAccessEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.ReadJdkImageEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.ReadStoreAttributesEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.SetHttpsConnectionPropertiesEntitlement;
@@ -324,6 +325,11 @@ public class PolicyCheckerImpl implements PolicyChecker {
     @Override
     public void checkLoadingNativeLibraries(Class<?> callerClass) {
         checkEntitlementPresent(callerClass, LoadNativeLibrariesEntitlement.class);
+    }
+
+    @Override
+    public void checkPrivateJdkAccess(Class<?> callerClass) {
+        checkEntitlementPresent(callerClass, PrivateJdkAccessEntitlement.class);
     }
 
     @Override

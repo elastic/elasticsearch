@@ -68,6 +68,7 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         NioFileSystemActions.class,
         OperatingSystemActions.class,
         PathActions.class,
+        PrivateJdkAccessCheckActions.class,
         SpiActions.class,
         SystemActions.class,
         URLConnectionFileActions.class,

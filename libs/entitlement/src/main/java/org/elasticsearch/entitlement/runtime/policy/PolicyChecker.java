@@ -71,6 +71,8 @@ public interface PolicyChecker {
 
     void checkOutboundNetworkAccess(Class<?> callerClass);
 
+    void checkPrivateJdkAccess(Class<?> callerClass);
+
     void checkReadStoreAttributes(Class<?> callerClass);
 
     void checkSetHttpsConnectionProperties(Class<?> callerClass);

@@ -32,6 +32,7 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
         builder.value("inbound_network");
         builder.value("outbound_network");
         builder.value("load_native_libraries");
+        builder.value("private_jdk_access");
         builder.value("manage_threads");
         builder.value(
             Map.of(

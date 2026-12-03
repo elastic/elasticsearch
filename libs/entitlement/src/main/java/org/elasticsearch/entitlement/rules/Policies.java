@@ -17,6 +17,7 @@ import org.elasticsearch.entitlement.rules.function.CheckMethod;
 import java.io.File;
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Member;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.file.OpenOption;
@@ -33,9 +34,6 @@ import java.util.Set;
  * security policies on sensitive operations.
  */
 public class Policies {
-
-    // Classes that can read and write any memory and that modules do not protect from plugins.
-    private static final Set<String> RESTRICTED_PRIVATE_ACCESS_CLASSES = Set.of("sun.misc.Unsafe", "jdk.internal.misc.Unsafe");
 
     /**
      * Returns a no-op check method that performs no entitlement checks.
@@ -257,30 +255,43 @@ public class Policies {
     }
 
     /**
+     * Returns a check method for private access to JDK classes.
+     *
+     * @return a check method that verifies entitlement for private access to JDK classes
+     */
+    public static CheckMethod privateJdkAccess() {
+        return (callingClass, policyChecker) -> policyChecker.checkPrivateJdkAccess(callingClass);
+    }
+
+    /**
      * Returns a check method for getting private access to a class.
      * <p>
-     * Most classes are protected by their module. The two {@code Unsafe} classes are not.
-     * The package of {@code sun.misc.Unsafe} is open to all code, and our JVM options open the
-     * package of {@code jdk.internal.misc.Unsafe} to all non-modular code. They can read and
-     * write any memory, so they need the same entitlement as native code. All other classes
-     * pass without a check.
+     * Modules keep most JDK classes away from other code, but some JDK packages are open.
+     * Private access to a JDK class needs an entitlement. All other classes pass without a check.
      *
      * @param target the class being accessed
      * @return a check method that verifies entitlement for private access to the class
      */
     public static CheckMethod privateAccess(Class<?> target) {
-        return target != null && RESTRICTED_PRIVATE_ACCESS_CLASSES.contains(target.getName()) ? loadingNativeLibraries() : empty();
+        return isJdkClass(target) ? privateJdkAccess() : empty();
     }
 
     /**
      * Returns a check method for getting private access to a field, method or constructor.
+     * <p>
+     * A public member of a public class in an exported package needs no private access,
+     * so it passes without a check.
      *
      * @param target the member being accessed
      * @return a check method that verifies entitlement for private access to the member's class
      * @see #privateAccess(Class)
      */
     public static CheckMethod privateAccess(AccessibleObject target) {
-        return target instanceof Member member ? privateAccess(member.getDeclaringClass()) : empty();
+        if (target instanceof Member member) {
+            Class<?> declaringClass = member.getDeclaringClass();
+            return isPublicApi(member, declaringClass) ? empty() : privateAccess(declaringClass);
+        }
+        return empty();
     }
 
     /**
@@ -426,5 +437,20 @@ public class Policies {
     private static Path resolveLinkTarget(Path path, Path target) {
         var parent = path.getParent();
         return parent == null ? target : parent.resolve(target);
+    }
+
+    // JDK classes come from the boot or platform class loader.
+    private static boolean isJdkClass(Class<?> target) {
+        if (target == null || target.isPrimitive() || target.isArray()) {
+            return false;
+        }
+        ClassLoader loader = target.getClassLoader();
+        return loader == null || loader == ClassLoader.getPlatformClassLoader();
+    }
+
+    private static boolean isPublicApi(Member member, Class<?> declaringClass) {
+        return Modifier.isPublic(member.getModifiers())
+            && Modifier.isPublic(declaringClass.getModifiers())
+            && declaringClass.getModule().isExported(declaringClass.getPackageName());
     }
 }

@@ -131,6 +131,15 @@ org.example.module: # or 'ALL-UNNAMED' if the plugin is non-modular
   - load_native_libraries
 ```
 
+#### `private_jdk_access`
+Allows code to get private access to JDK classes, for example with `setAccessible`. Some JDK classes, such as `sun.misc.Unsafe`, can read and write any memory, so code with this entitlement may alter the JVM or circumvent access checks such as file or network restrictions.
+
+Example:
+```yaml
+org.example.module: # or 'ALL-UNNAMED' if the plugin is non-modular
+  - private_jdk_access
+```
+
 #### `files`
 
 Allows code to access the filesystem, to read or write paths as specified by the entitlement's fields. The filesystem of the OS hosting {{es}} may contain sensitive files, for example credentials. Some files are meant to be always accessible to {{es}}, but plugins can not access them directly: {{es}} enforces that certain files can only be read by its core code, while some other files can not be read or written at all. A plugin is always granted `read` access to the {{es}} config directory and `read_write` access to the temp directory; if the plugin requires to read, write or access additional files or directories, it must specify them via this entitlement.

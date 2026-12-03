@@ -23,7 +23,7 @@ import java.util.List;
 
 /**
  * Rules for the ways to get private access to a class.
- * They only act when the target is a restricted class. See {@link Policies#privateAccess(Class)}.
+ * They only act when the target is a JDK class. See {@link Policies#privateAccess(Class)}.
  */
 public class ReflectionInstrumentation implements InstrumentationConfig {
 
@@ -39,11 +39,11 @@ public class ReflectionInstrumentation implements InstrumentationConfig {
         // Also covers Field, Method and Constructor, which override setAccessible.
         builder.on(AccessibleObject.class, rule -> {
             rule.callingVoid(AccessibleObject::setAccessible, Boolean.class)
-                .enforce((target, _) -> Policies.privateAccess(target))
+                .enforce((target, flag) -> flag ? Policies.privateAccess(target) : Policies.empty())
                 .elseThrowNotEntitled();
             rule.calling(AccessibleObject::trySetAccessible).enforce(Policies::privateAccess).elseThrowNotEntitled();
             rule.callingVoidStatic(AccessibleObject::setAccessible, AccessibleObject[].class, Boolean.class)
-                .enforce((targets, _) -> Policies.privateAccess(targets))
+                .enforce((targets, flag) -> flag ? Policies.privateAccess(targets) : Policies.empty())
                 .elseThrowNotEntitled();
         });
 
@@ -57,7 +57,7 @@ public class ReflectionInstrumentation implements InstrumentationConfig {
         registry.registerRule(
             new EntitlementRule(
                 new MethodKey(INTERNAL_UNSAFE, "getUnsafe", List.of()),
-                _ -> Policies.loadingNativeLibraries(),
+                _ -> Policies.privateJdkAccess(),
                 new DeniedEntitlementStrategy.NotEntitledDeniedEntitlementStrategy()
             )
         );

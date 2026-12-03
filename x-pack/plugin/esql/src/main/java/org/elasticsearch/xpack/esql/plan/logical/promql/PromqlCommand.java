@@ -525,8 +525,11 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                 }
                 case PromqlFunctionCall functionCall -> {
                     // sort and sort_desc below the top level pass their input through; AddPromqlResultOrder orders the result
-                    // where the order they give survives. sort_by_label and sort_by_label_desc stay at the top level.
-                    if (functionCall instanceof SortByLabelFunction && root.get() == false) {
+                    // where the order they give survives. Like the other shapes lifted with the label container functions, they
+                    // are accepted only where every node knows those. sort_by_label and sort_by_label_desc stay at the top level.
+                    if (functionCall instanceof ResultOrderingFunction
+                        && root.get() == false
+                        && (containerFunctions == false || functionCall instanceof SortByLabelFunction)) {
                         failures.add(
                             fail(
                                 lp,

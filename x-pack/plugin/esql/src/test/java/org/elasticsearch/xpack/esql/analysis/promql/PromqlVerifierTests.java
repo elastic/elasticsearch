@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
@@ -678,10 +679,36 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /** Where a node does not know the label container functions a sort stays at the top level, as before them. */
+    public void testSortRejectedBelowValueTransformation() {
+        mixedTsdb.error(
+            "PROMQL index=test step=5m abs(sort(network.bytes_in))",
+            containsString("[sort] is only supported at the top-level at this time")
+        );
+    }
+
+    public void testSortDescRejectedBelowAggregate() {
+        mixedTsdb.error(
+            "PROMQL index=test step=5m sum(sort_desc(network.bytes_in))",
+            containsString("[sort_desc] is only supported at the top-level at this time")
+        );
+    }
+
+    public void testSortRejectedBelowReduction() {
+        mixedTsdb.error(
+            "PROMQL index=test step=5m topk(1, sort(network.bytes_in))",
+            containsString("[sort] is only supported at the top-level at this time")
+        );
+    }
+
     /** Below the top level a sort passes its input through, as in Prometheus. */
     public void testSortBelowTopLevelResolves() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
         for (String query : List.of("abs(sort(network.bytes_in))", "sum(sort_desc(network.bytes_in))", "topk(1, sort(network.bytes_in))")) {
-            assertTrue(query, tsdb.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" " + query).resolved());
+            assertTrue(query, analyzer.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" " + query).resolved());
         }
     }
 

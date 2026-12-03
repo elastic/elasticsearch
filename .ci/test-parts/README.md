@@ -2,20 +2,34 @@
 
 `checkPart1..N` split `check` across CI jobs, one whole project at a time. The `elasticsearch.ci-parts` plugin
 (`build-tools-internal/.../ci/CiPartsPlugin.java`) reads `assignment.json` to decide which part runs each project's
-`check`: that part's task depends on the project's `check`, and the project's other part tasks depend on nothing.
-Running every part runs exactly what `check` runs.
+`check` (its home part): the home part's task depends on the project's `check`. Running every part runs exactly what
+`check` runs.
+
+Splitting is off: test tasks may not be split across parts today, so every test task runs whole, in one part.
+`config.json` sets `maxShards` to 1 and has no `pinnedSplits`, so the assignment has no splits. Keep both that way:
+`pinnedSplits` split a task whatever `maxShards` says, and a missing or 0 `maxShards` means the default of 8. The rest of
+this section and the next describe how splitting would work if it were turned on.
 
 | File | Edited by | Content |
 |---|---|---|
-| `config.json` | hand | part count, effective workers per job, and whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache) |
-| `durations.json` | export script | measured only: median executed duration (s) of each test task, and of each project's non-test tasks (without compilation and jars) |
-| `assignment.json` | `./gradlew generateCiPartAssignment` | the generated project to part assignment; do not edit |
+| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), and how to split long test tasks: `shardTargetSeconds` (longest a shard should take, fixed cost included), `maxShards`, `shardOverheadSeconds` (the fixed cost every shard of a split task pays again, where `durations.json` has no measured `overheads` entry), and optional `pinnedSplits` (tasks always split as given) and `neverSplit` |
+| `durations.json` | export script | measured only: median executed duration (s) of each test task, of each project's non-test tasks (without compilation and jars), the fixed cost of one execution of a test task (`overheads`), and for long test tasks the duration of each test class or YAML file they could be split by (`items`) |
+| `assignment.json` | `./gradlew generateCiPartAssignment` | the generated assignment: each project's home part, the split test tasks, and each shard's part; do not edit |
 
-The planner places projects longest first on the part where they finish earliest, assuming a part runs `workers` tasks at
-a time and a project's tasks one after another (or, with `parallelProjectTasks`, its test tasks side by side).
+With splitting on, the planner splits a test task with `items` into the fewest shards whose longest one fits `shardTargetSeconds`,
+estimating each shard from its items with the same hash the build uses to choose them, so one long class or YAML file is
+never spread thin, and no shard is left without items. A task that fits as a whole is not split. It then places projects
+and shards longest first on the part where they finish earliest, assuming a part runs `workers` tasks at a time and a
+project's tasks one after another (or, with `parallelProjectTasks`, its test tasks side by side), and putting the shards
+of one task in different parts.
+
+Each part's task would also depend on the project's split test tasks it holds shards of. A shard runs a share of the task's test classes (the others are excluded) or, for YAML suites, of its YAML files (through
+the `tests.rest.shard` system property read by `ESClientYamlSuiteTestCase`). A split task is still part of its project's
+`check`, so it is in the home part's task graph too; the home part only runs the shards it holds, and skips the task if it
+holds none. Every other invocation, including `check` and reproducing a failure, runs the whole task.
 
 Projects missing from `assignment.json` (for example ones added since it was generated) go to a part chosen by a stable
-hash of their path, so the assignment only needs regenerating to keep the parts balanced, never to keep them correct. The
+hash of their path, a split test task that no longer exists is ignored, so the assignment only needs regenerating to keep the parts balanced, never to keep them correct. The
 part job that runs such a project logs a warning naming it.
 
 When part tasks are requested, a test task only runs if its own project's home part is requested, so a test task that
@@ -33,4 +47,5 @@ When the part count changes, every pipeline that runs `checkPartN` must list all
    ```bash
    ./gradlew generateCiPartAssignment --rerun
    ```
-3. Commit `durations.json` and `assignment.json` together.
+3. Review the diffs of `durations.json` and `assignment.json`, and commit them together. With splitting on, a test task
+   that a mute makes short looks cheap and stops being split; it could be pinned in `pinnedSplits` until it's unmuted.

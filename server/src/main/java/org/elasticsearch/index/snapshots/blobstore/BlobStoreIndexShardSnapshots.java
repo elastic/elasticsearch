@@ -148,7 +148,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         return this.shardSnapshots;
     }
 
-    public record FilesForSnapshot(List<FileInfo> reusableFiles, List<StoreFileMetadata> newFiles) {}
+    public record FilesForSnapshot(Collection<FileInfo> reusableFiles, Collection<StoreFileMetadata> newFiles) {}
 
     /**
      * Finds reusable repository files for the given commit files in a single pass over the shard's snapshot history.
@@ -159,11 +159,8 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
      * @return reusable and new files for the snapshot
      */
     public FilesForSnapshot classifySnapshotFiles(Collection<String> fileNames, Store.MetadataSnapshot metadata) {
-        if (fileNames.isEmpty()) {
-            return new FilesForSnapshot(List.of(), List.of());
-        }
-
         final Map<String, StoreFileMetadata> remainingFilesByName = new HashMap<>(fileNames.size());
+
         for (String fileName : fileNames) {
             final StoreFileMetadata currentFileMetadata = metadata.get(fileName);
             remainingFilesByName.put(fileName, currentFileMetadata);
@@ -180,14 +177,14 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                         reusableFiles.add(candidate);
                         remainingFilesByName.remove(name);
                         if (remainingFilesByName.isEmpty()) {
-                            return new FilesForSnapshot(List.copyOf(reusableFiles), List.of());
+                            return new FilesForSnapshot(reusableFiles, List.of());
                         }
                     }
                 }
             }
         }
 
-        return new FilesForSnapshot(List.copyOf(reusableFiles), List.copyOf(remainingFilesByName.values()));
+        return new FilesForSnapshot(reusableFiles, remainingFilesByName.values());
     }
 
     /**

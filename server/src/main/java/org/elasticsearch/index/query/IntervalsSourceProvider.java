@@ -72,11 +72,29 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
      * the product of the number of distinct widths. This mirrors apache/lucene#17084, which is only available
      * from Lucene 11.
      * <p>
+     * As in Lucene 11, an unordered source whose sub-sources share alternatives of the same fixed width can match a
+     * single occurrence of such an alternative with several sub-sources. Lucene only requires separate occurrences
+     * for sub-sources that are equal, and grouping can make sub-sources unequal that used to become equal once their
+     * disjunctions were split, e.g. {@code any_of("a b c", "d e c")} and a phrase of {@code any_of("a b", "d e")}
+     * followed by {@code c}. Lucene already behaves this way for single-term alternatives.
+     * <p>
      * Implementations must only report a fixed width when every interval of the source has exactly that width
      * in every document, including at the start and end of a field. The default reports a variable width.
      */
     SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
         return SizedSource.variable(getSource(context, fieldType));
+    }
+
+    /**
+     * Builds the source without grouping alternatives by width, as it was built before {@link #getSizedSource}.
+     * <p>
+     * A {@code not_contained_by} filter needs this: Lucene splits a disjunction in the filter into one exclusion per
+     * alternative and keeps an interval if any of them does not exclude it. A group of alternatives is not split, so
+     * it would exclude an interval contained by any of them, which changes which documents match. The default is
+     * for providers that never group alternatives.
+     */
+    IntervalsSource getUngroupedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+        return getSource(context, fieldType);
     }
 
     /**
@@ -393,6 +411,16 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             return SizedSource.variable(filter.filter(source.source(), ctx, fieldType));
         }
 
+        @Override
+        IntervalsSource getUngroupedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
+            List<IntervalsSource> sources = new ArrayList<>(subSources.size());
+            for (IntervalsSourceProvider provider : subSources) {
+                sources.add(provider.getUngroupedSource(ctx, fieldType));
+            }
+            IntervalsSource source = Intervals.or(sources);
+            return filter == null ? source : filter.filter(source, ctx, fieldType);
+        }
+
         /**
          * Collects the alternatives of this disjunction, flattening nested disjunctions without a filter into it.
          * Lucene flattens nested disjunctions itself, but not the width groups built by {@link #groupByWidth}, so
@@ -566,6 +594,16 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return SizedSource.variable(source);
             }
             return new SizedSource(source, (int) width);
+        }
+
+        @Override
+        IntervalsSource getUngroupedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
+            List<IntervalsSource> ss = new ArrayList<>(subSources.size());
+            for (IntervalsSourceProvider provider : subSources) {
+                ss.add(provider.getUngroupedSource(ctx, fieldType));
+            }
+            IntervalsSource source = IntervalBuilder.combineSources(ss, maxGaps, ordered);
+            return filter == null ? source : filter.filter(source, ctx, fieldType);
         }
 
         @Override
@@ -1459,7 +1497,10 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 ifs._setCancellationCheck((context.searcher() instanceof ContextIndexSearcher cis) ? cis::checkCancelled : null);
                 return new ScriptFilterSource(input, script.getIdOrCode(), ifs);
             }
-            IntervalsSource filterSource = filter.getSource(context, fieldType);
+            // Lucene splits the disjunctions of a not_contained_by filter into separate exclusions, see getUngroupedSource
+            IntervalsSource filterSource = type.equals("not_contained_by")
+                ? filter.getUngroupedSource(context, fieldType)
+                : filter.getSource(context, fieldType);
             return switch (type) {
                 case "containing" -> Intervals.containing(input, filterSource);
                 case "contained_by" -> Intervals.containedBy(input, filterSource);

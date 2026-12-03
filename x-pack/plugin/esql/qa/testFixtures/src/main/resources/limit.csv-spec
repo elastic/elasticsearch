@@ -595,6 +595,22 @@ null               | Demeyer           | 3                 | [false, false, true
 null               | Reistad           | 3                 | [false, false]        
 ;
 
+// The sort key is an expression: the same rows as docsLimitBy, whose key is the field sorted the other way.
+sortExpressionLimitBy
+required_capability: esql_topn_by
+
+FROM employees
+| SORT -salary
+| LIMIT 1 BY gender
+| KEEP first_name, last_name, salary, gender
+;
+
+first_name:keyword | last_name:keyword | salary:integer | gender:keyword
+Otmar              | Herbst            | 74999          | M
+Tzvetan            | Zielinski         | 74572          | F
+Lillian            | Haddadi           | 73717          | null
+;
+
 sortLimitByExpression
 required_capability: esql_topn_by
 

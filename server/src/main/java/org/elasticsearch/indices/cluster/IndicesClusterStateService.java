@@ -1667,7 +1667,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             // Synchronized on pendingAllocationStates itself for atomicity with updatePendingAllocationTracker.
             // Don't synchronize on IndicesClusterStateService since cluster state apply can take a while and we don't
             // want to block recovery from finishing.
-            // determined was no longer current.
             final var key = ShardAllocationId.fromRouting(shardRouting);
             synchronized (pendingAllocationStates) {
                 // Relies on InFlight#equals using reference-identity rather than value-equality. Replaced with

@@ -767,6 +767,16 @@ public interface EsqlBaseParserListener extends ParseTreeListener {
    */
   void exitRerankCommand(EsqlBaseParser.RerankCommandContext ctx);
   /**
+   * Enter a parse tree produced by {@link EsqlBaseParser#decisionCommand}.
+   * @param ctx the parse tree
+   */
+  void enterDecisionCommand(EsqlBaseParser.DecisionCommandContext ctx);
+  /**
+   * Exit a parse tree produced by {@link EsqlBaseParser#decisionCommand}.
+   * @param ctx the parse tree
+   */
+  void exitDecisionCommand(EsqlBaseParser.DecisionCommandContext ctx);
+  /**
    * Enter a parse tree produced by {@link EsqlBaseParser#completionCommand}.
    * @param ctx the parse tree
    */

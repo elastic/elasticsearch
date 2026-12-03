@@ -48,6 +48,7 @@ import static org.elasticsearch.xpack.esql.CsvTestUtils.isEnabled;
 import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.CSV_DATASET;
 import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.ENRICH_POLICIES;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_LOOKUP_JOIN_V2;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DECISION_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.COMPLETION;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_EQUALITY;
@@ -110,6 +111,7 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
     private static final Set<String> LOCAL_ONLY_INFERENCE_CAPABILITIES = Set.of(
         RERANK.capabilityName(),
         COMPLETION.capabilityName(),
+        DECISION_COMMAND.capabilityName(),
         TEXT_EMBEDDING_FUNCTION.capabilityName(),
         EMBEDDING_FUNCTION.capabilityName(),
         DENSE_VECTOR_COMMAND.capabilityName()

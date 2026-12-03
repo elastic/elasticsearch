@@ -3891,7 +3891,7 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_LOAD_ALL_UNMAPPED_FIELDS_LAST(OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled()),
 
         /**
-         * Under {@code unmapped_fields="LOAD_ALL"}, only {@code KEEP} and {@code DROP} decide which keys {@code _unmapped_fields} holds.
+         * Under {@code unmapped_fields="LOAD_ALL"}, only {@code KEEP} and {@code DROP} decision which keys {@code _unmapped_fields} holds.
          * A column is a name of its own and leaves the keys as they are, whether it is a mapped field, a field that the query names, or
          * a column that a command adds or shadows (an {@code EVAL} or {@code RENAME} target, a {@code LOOKUP JOIN} or {@code ENRICH}
          * field, a {@code GROK} output). Those used to take the key of the same name out of it. {@code DROP} removes what it matches
@@ -4087,6 +4087,9 @@ public class EsqlCapabilities {
          * Support for the {@code DEDUP} command, which removes duplicate rows from the result set.
          */
         DEDUP_COMMAND,
+
+        /** Support for the {@code DECISION} command. */
+        DECISION_COMMAND(Build.current().isSnapshot()),
 
         /**
          * Support for VALUES with date_range type.

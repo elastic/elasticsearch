@@ -41,6 +41,7 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.shard.IndexingStats;
@@ -263,6 +264,15 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
             }
         }
 
+        /**
+         * Runs a metric fetch holding one {@code fetchRefs} ref until its listener completes (inline, async, or by exception).
+         * An exception thrown before the listener is notified is routed to {@code delegate.onFailure}, which releases the ref.
+         * {@code notifyOnce} ensures the ref is released at most once even if the fetch completes the listener and then throws.
+         */
+        private <T> void runFetch(ActionListener<T> delegate, CheckedConsumer<ActionListener<T>, Exception> fetch) {
+            ActionListener.run(ActionListener.notifyOnce(ActionListener.releaseAfter(delegate, fetchRefs.acquire())), fetch);
+        }
+
         private void maybeFetchIndicesStats(boolean shouldFetch) {
             if (shouldFetch) {
                 try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
@@ -277,36 +287,27 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
         private void maybeFetchNodesUsageStatsForThreadPools(boolean shouldFetch) {
             if (shouldFetch) {
                 try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                    final ActionListener<NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats> listener = ActionListener.releaseAfter(
-                        new ActionListener<>() {
-                            @Override
-                            public void onResponse(NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats stats) {
-                                nodeThreadPoolUsageStatsPerNode = stats.nodeUsageStats();
-                                averageShardWriteLoads = stats.shardWriteLoads();
-                            }
+                    runFetch(new ActionListener<NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats>() {
+                        @Override
+                        public void onResponse(NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats stats) {
+                            nodeThreadPoolUsageStatsPerNode = stats.nodeUsageStats();
+                            averageShardWriteLoads = stats.shardWriteLoads();
+                        }
 
-                            @Override
-                            public void onFailure(Exception e) {
-                                logger.warn("failed to fetch thread pool usage estimates for nodes", e);
-                                nodeThreadPoolUsageStatsPerNode = Map.of();
-                                averageShardWriteLoads = Map.of();
-                            }
-                        },
-                        fetchRefs.acquire()
-                    );
-                    // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                    // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                    ActionListener.run(
-                        listener,
-                        l -> nodeUsageStatsForThreadPoolsCollector.collectUsageStats(
-                            client,
-                            clusterStateSupplier.get(),
-                            // Per-shard write loads from this action are only needed when the write loads are not fetched via the indices
-                            // stats.
-                            writeLoadDeciderShardWriteLoadType == WriteLoadDeciderShardWriteLoadType.AVERAGE,
-                            l
-                        )
-                    );
+                        @Override
+                        public void onFailure(Exception e) {
+                            logger.warn("failed to fetch thread pool usage estimates for nodes", e);
+                            nodeThreadPoolUsageStatsPerNode = Map.of();
+                            averageShardWriteLoads = Map.of();
+                        }
+                    }, l -> nodeUsageStatsForThreadPoolsCollector.collectUsageStats(
+                        client,
+                        clusterStateSupplier.get(),
+                        // Per-shard write loads from this action are only needed when the write loads are not fetched via the indices
+                        // stats.
+                        writeLoadDeciderShardWriteLoadType == WriteLoadDeciderShardWriteLoadType.AVERAGE,
+                        l
+                    ));
                 }
             } else {
                 logger.trace("skipping collecting shard/node write load estimates from cluster, feature currently disabled");
@@ -316,7 +317,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
 
         private void fetchCacheUsageAndCommitments() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ActionListener<CacheSizesAndCommitmentStats> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<CacheSizesAndCommitmentStats>() {
                     @Override
                     public void onResponse(CacheSizesAndCommitmentStats cacheSizesAndCommitmentStats) {
                         final CacheSizesAndCommitmentStats adjusted = adjustCacheSizesAndCommitmentStats(cacheSizesAndCommitmentStats);
@@ -330,19 +331,13 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         shardCacheRequirements = Map.of();
                         nodeCacheSizeAndCommitments = Map.of();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                ActionListener.run(
-                    listener,
-                    l -> cacheSizesAndCommitmentCollector.collectCacheSizesAndCommitmentStats(clusterStateSupplier.get(), l)
-                );
+                }, l -> cacheSizesAndCommitmentCollector.collectCacheSizesAndCommitmentStats(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchPartitionSizes() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ActionListener<Map<String, Long>> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<Map<String, Long>>() {
                     @Override
                     public void onResponse(Map<String, Long> partitionSizes) {
                         hostedShardsPartitionSizeByNodeId = partitionSizes;
@@ -353,16 +348,13 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         logger.warn("failed to fetch partition sizes", e);
                         hostedShardsPartitionSizeByNodeId = Map.of();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                ActionListener.run(listener, l -> partitionSizeCollector.collectHostedShardsPartitionSizes(clusterStateSupplier.get(), l));
+                }, l -> partitionSizeCollector.collectHostedShardsPartitionSizes(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchSearchLaneRequirements() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ActionListener<Map<ShardId, Double>> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<Map<ShardId, Double>>() {
                     @Override
                     public void onResponse(Map<ShardId, Double> laneRequirements) {
                         shardSearchLaneRequirements = laneRequirements;
@@ -373,19 +365,13 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         logger.warn("failed to fetch search lane requirements", e);
                         shardSearchLaneRequirements = Map.of();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                ActionListener.run(
-                    listener,
-                    l -> searchLaneRequirementsCollector.collectSearchLaneRequirements(clusterStateSupplier.get(), l)
-                );
+                }, l -> searchLaneRequirementsCollector.collectSearchLaneRequirements(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchSearchLoadMetrics() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ActionListener<SearchLoadMetrics> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<SearchLoadMetrics>() {
                     @Override
                     public void onResponse(SearchLoadMetrics searchLoadMetrics) {
                         searchCopyDemands = searchLoadMetrics.searchCopyDemands();
@@ -398,16 +384,13 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         searchCopyDemands = Map.of();
                         nodeSearchCapacities = Map.of();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                ActionListener.run(listener, l -> searchLoadMetricsCollector.collectSearchLoadMetrics(clusterStateSupplier.get(), l));
+                }, l -> searchLoadMetricsCollector.collectSearchLoadMetrics(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchEstimatedHeapUsage() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ActionListener<EstimatedHeapUsageStats> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<EstimatedHeapUsageStats>() {
                     @Override
                     public void onResponse(EstimatedHeapUsageStats estimatedHeapUsageStats) {
                         nodeHeapEstimates = estimatedHeapUsageStats.nodeHeapEstimates();
@@ -420,10 +403,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         nodeHeapEstimates = Map.of();
                         estimatedShardHeapUsageEstimates = ShardHeapUsageEstimates.empty();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                ActionListener.run(listener, estimatedHeapUsageCollector::collectEstimatedHeapUsage);
+                }, estimatedHeapUsageCollector::collectEstimatedHeapUsage);
             }
         }
 
@@ -442,7 +422,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
             indicesStatsRequest.search(true);
             indicesStatsRequest.indicesOptions(IndicesOptions.STRICT_EXPAND_OPEN_CLOSED_HIDDEN);
             indicesStatsRequest.timeout(fetchTimeout);
-            final ActionListener<IndicesStatsResponse> listener = ActionListener.releaseAfter(new ActionListener<>() {
+            runFetch(new ActionListener<IndicesStatsResponse>() {
                 @Override
                 public void onResponse(IndicesStatsResponse indicesStatsResponse) {
                     logger.trace("received indices stats response");
@@ -518,14 +498,9 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                     }
                     indicesStatsSummary = IndicesStatsSummary.EMPTY;
                 }
-            }, fetchRefs.acquire());
-            // An Exception before the client notifies its listener is forwarded to onFailure, which releases the refresh ref.
-            // A normal return keeps that ref until the listener runs, including when the client completes it later.
-            ActionListener.run(
-                listener,
-                l -> client.admin()
-                    .indices()
-                    .stats(indicesStatsRequest, new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.MANAGEMENT), l))
+            }, l -> client.admin()
+                .indices()
+                .stats(indicesStatsRequest, new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.MANAGEMENT), l))
             );
         }
 
@@ -539,7 +514,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 }
                 nodesStatsRequest.addMetric(NodesStatsRequestParameters.Metric.JVM);
                 nodesStatsRequest.setTimeout(fetchTimeout);
-                final ActionListener<NodesStatsResponse> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<NodesStatsResponse>() {
                     @Override
                     public void onResponse(NodesStatsResponse nodesStatsResponse) {
                         logger.trace("received node stats response");
@@ -574,10 +549,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         mostAvailableSpaceUsages = Map.of();
                         maxHeapPerNode = Map.of();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the client notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the client completes it later.
-                ActionListener.run(listener, l -> client.admin().cluster().nodesStats(nodesStatsRequest, l));
+                }, l -> client.admin().cluster().nodesStats(nodesStatsRequest, l));
             }
         }
 

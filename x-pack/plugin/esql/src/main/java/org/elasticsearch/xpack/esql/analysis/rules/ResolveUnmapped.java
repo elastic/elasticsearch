@@ -28,6 +28,8 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
@@ -145,10 +147,24 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             context.viewBoundaryNullFills().add(new AnalyzerContext.ViewBoundaryNullFill(boundary, fieldName));
         };
         return switch (resolution) {
-            case UnmappedResolution.DEFAULT -> withInnerScopes;
-            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill);
-            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(withInnerScopes, true, onViewNullFill);
+            case UnmappedResolution.DEFAULT -> mapChildren(context)
+                ? ViewUtils.transformUpOutsideViews(withInnerScopes, p -> p.analyzed() || p.resolved() ? p : addChildren(p, context))
+                : withInnerScopes;
+            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill, context);
+            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(
+                withInnerScopes,
+                true,
+                onViewNullFill,
+                context
+            );
         };
+    }
+
+    /**
+     * Whether the child of a map-like field becomes a column of its index when the query names it, see {@code MapLike}.
+     */
+    public static boolean mapChildren(AnalyzerContext context) {
+        return context.configuration() != null && context.configuration().flattenedKeys(context.minimumVersion());
     }
 
     /**
@@ -190,11 +206,21 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@link AnalyzerRules.ParameterizedAnalyzerRule} would, except that view
      * bodies are skipped entirely: the rule never fires on a node inside one.
      */
-    private static LogicalPlan resolveOutsideViews(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
+    private static LogicalPlan resolveOutsideViews(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
+        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill, context));
     }
 
-    private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
+    private static LogicalPlan resolve(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
         if (plan.childrenResolved() == false) {
             return plan;
         }
@@ -213,7 +239,17 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             allUnresolved.addAll(uas);
         }
 
-        var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill)) : nullify(plan, unresolved);
+        if (load == false && mapChildren(context) && plan instanceof UnaryPlan unary) {
+            // A name that no index has as the child of a map-like field, but that is under a map-like column of the input, is read
+            // from that column's value (see ResolveMapValueReads) and is not nullified: the map is there, and so is the value.
+            List<Attribute> scope = unary.child().output();
+            unresolved.removeIf(ua -> isChild(plan, ua.name(), context) == false && ResolveMapValueReads.valueRead(ua, scope) != null);
+            if (unresolved.isEmpty()) {
+                return plan;
+            }
+            allUnresolved.removeIf(ua -> unresolved.stream().noneMatch(kept -> kept.name().equals(ua.name())));
+        }
+        var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill), context) : nullify(plan, unresolved, context);
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
         return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
@@ -246,12 +282,15 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * A field introduced in a {@link MergePlan} branch reaches the merge's output once ResolveRefs adds it there.
      */
-    private static LogicalPlan nullify(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved) {
+    private static LogicalPlan nullify(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved, AnalyzerContext context) {
+        Set<String> names = new HashSet<>(Expressions.names(unresolved));
         // For EsRelation sources: add null-typed fields to the relation's output
         var transformed = ViewUtils.transformUpOutsideViews(plan, p -> {
             if (p instanceof EsRelation esr) {
-                List<FieldAttribute> fieldsToNullify = fieldsToNullify(unresolved, Expressions.names(esr.output()));
-                return withAdditionalAttributesUnlessLookup(esr, fieldsToNullify, true);
+                // A name that is the child of a map-like field of this index is that child, and not unmapped
+                EsRelation withChildren = withChildren(esr, names, context);
+                List<FieldAttribute> fieldsToNullify = fieldsToNullify(unresolved, Expressions.names(withChildren.output()));
+                return withAdditionalAttributesUnlessLookup(withChildren, fieldsToNullify, true);
             }
             // The EQL source has a real value channel too: add the null-typed columns to its output, like EsRelation.
             if (p instanceof EqlRelation eqlr) {
@@ -260,7 +299,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return p;
         });
         // Under NULLIFY the view's own rows would be null for the field anyway, so the boundary changes nothing worth reporting.
-        transformed = nullFillViewBoundaries(transformed, unresolved, false, (identity, fieldName) -> {});
+        transformed = nullFillViewBoundaries(transformed, unresolved, false, (identity, fieldName) -> {}, context);
         return nullifyNonEsRelationSources(transformed, unresolved);
     }
 
@@ -300,7 +339,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     private static LogicalPlan load(
         LogicalPlan plan,
         Set<UnresolvedAttribute> unresolved,
-        BiConsumer<BranchIdentity, String> onViewNullFill
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
     ) {
         // TODO: this will need to be revisited for non-lookup joining or scenarios where we won't want extraction from specific sources
         if (plan.anyMatch(p -> p instanceof UnionAll)) {
@@ -314,9 +354,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
             return outerReferences.isEmpty()
                 ? plan
-                : nullFillViewBoundaries(loadIntoSources(plan, outerReferences), outerReferences, true, onViewNullFill);
+                : nullFillViewBoundaries(loadIntoSources(plan, outerReferences, context), outerReferences, true, onViewNullFill, context);
         }
-        return nullFillViewBoundaries(loadIntoSources(plan, unresolved), unresolved, true, onViewNullFill);
+        return nullFillViewBoundaries(loadIntoSources(plan, unresolved, context), unresolved, true, onViewNullFill, context);
     }
 
     /**
@@ -335,7 +375,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan plan,
         Set<UnresolvedAttribute> unresolved,
         boolean load,
-        BiConsumer<BranchIdentity, String> onViewNullFill
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
     ) {
         List<LogicalPlan> children = plan.children();
         boolean changed = false;
@@ -346,9 +387,10 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             if (plan instanceof Join && i > 0) {
                 newChild = child;
             } else if (ViewUtils.isViewBody(plan, i)) {
-                newChild = nullFillViewOutput(((BranchPlan) plan).branchIdentity(i), child, unresolved, load, onViewNullFill);
+                BranchIdentity identity = ((BranchPlan) plan).branchIdentity(i);
+                newChild = nullFillViewOutput(identity, child, unresolved, load, onViewNullFill, context);
             } else {
-                newChild = nullFillViewBoundaries(child, unresolved, load, onViewNullFill);
+                newChild = nullFillViewBoundaries(child, unresolved, load, onViewNullFill, context);
             }
             changed |= newChild != child;
             newChildren.add(newChild);
@@ -361,7 +403,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     /**
      * Puts {@code EVAL <name> = NULL} atop a view branch for every reference in {@code unresolved} the branch does not
-     * already output; see {@link #nullFillViewBoundaries}. Under LOAD, a fill the view body would have surfaced had the mode
+     * already output; see {@link #nullFillViewBoundaries}. A reference to a child of a map-like column that the branch outputs
+     * gets the read of that child in place of the null. Under LOAD, a fill the view body would have surfaced had the mode
      * applied inside it is reported to {@code onViewNullFill}: those are the rows a caller who knows the view's contents may
      * expect to be loaded. A body that projects or aggregates the field away would hide it either way, so is not reported.
      */
@@ -370,14 +413,27 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan viewBranch,
         Set<UnresolvedAttribute> unresolved,
         boolean load,
-        BiConsumer<BranchIdentity, String> onViewNullFill
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
     ) {
+        boolean mapChildren = mapChildren(context);
+        // In a view whose definition leaves the mode at its default, a KEEP, DROP or RENAME only resolves again for children. It
+        // would not have let a loaded field through, so it is not asked.
+        UnmappedResolution viewResolution = ViewQuerySettings.forView(identity.settingsViewName(), context.viewSettings()).unmappedFields();
+        boolean projectionsAdmitLoadedFields = viewResolution != UnmappedResolution.DEFAULT;
         List<Alias> aliases = new ArrayList<>();
         var outputNames = viewBranch.outputSet().names();
         for (UnresolvedAttribute ua : unresolved) {
             if (outputNames.contains(ua.name()) == false) {
+                // A view answers from its output. A name under a map-like column of the output is a child of it, see MapLike; the
+                // mode does not reach into the view, so it has nothing else to say about the name.
+                Expression child = mapChildren ? ResolveMapValueReads.valueRead(ua, viewBranch.output()) : null;
+                if (child != null) {
+                    aliases.add(new Alias(ua.source(), ua.name(), child));
+                    continue;
+                }
                 aliases.add(load ? new Alias(ua.source(), ua.name(), new Literal(ua.source(), null, DataType.KEYWORD)) : nullAlias(ua));
-                if (load && viewBodyCanSurfaceLoadedField(viewBranch, ua.name())) {
+                if (load && viewBodyCanSurfaceLoadedField(viewBranch, ua.name(), projectionsAdmitLoadedFields)) {
                     onViewNullFill.accept(identity, ua.name());
                 }
             }
@@ -392,10 +448,11 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * mode whether or not the enclosing view applies it. The fill Evals that earlier passes of this rule put atop the view branch
      * do not hide anything the body surfaces.
      */
-    private static boolean viewBodyCanSurfaceLoadedField(LogicalPlan body, String name) {
-        return branchCanSurfaceLoadedField(body, name, merge -> {
+    private static boolean viewBodyCanSurfaceLoadedField(LogicalPlan body, String name, boolean projectionsAdmitLoadedFields) {
+        return branchCanSurfaceLoadedField(body, name, projectionsAdmitLoadedFields, merge -> {
             for (int i = 0; i < merge.children().size(); i++) {
-                if (ViewUtils.isViewBody(merge, i) == false && viewBodyCanSurfaceLoadedField(merge.children().get(i), name)) {
+                if (ViewUtils.isViewBody(merge, i) == false
+                    && viewBodyCanSurfaceLoadedField(merge.children().get(i), name, projectionsAdmitLoadedFields)) {
                     return true;
                 }
             }
@@ -408,17 +465,108 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * outside view bodies; Row/LocalRelation sources can't load from {@code _source}, so in a merge they contribute nulls to the
      * column (see {@code ResolveRefs#resolveMergePlan}).
      */
-    private static LogicalPlan loadIntoSources(LogicalPlan plan, Set<UnresolvedAttribute> toLoad) {
+    private static LogicalPlan loadIntoSources(LogicalPlan plan, Set<UnresolvedAttribute> toLoad, AnalyzerContext context) {
+        Set<String> names = new HashSet<>(Expressions.names(toLoad));
         return ViewUtils.transformUpOutsideViews(plan, p -> {
             if (p instanceof EsRelation esr) {
-                List<FieldAttribute> fieldsToLoad = fieldsToLoad(toLoad, Expressions.names(esr.output()));
-                return withAdditionalAttributesUnlessLookup(esr, fieldsToLoad, true);
+                // A name that is the child of a map-like field of this index is that child, and is not loaded from _source
+                EsRelation withChildren = withChildren(esr, names, context);
+                List<FieldAttribute> fieldsToLoad = fieldsToLoad(toLoad, Expressions.names(withChildren.output()));
+                return withAdditionalAttributesUnlessLookup(withChildren, fieldsToLoad, true);
             }
             if (p instanceof EqlRelation eqlr) {
                 return withAdditionalAttributes(eqlr, fieldsToLoad(toLoad, Expressions.names(eqlr.output())));
             }
             return p;
         });
+    }
+
+    /**
+     * The default mode's counterpart of {@link #load}: makes each unresolved name that is the child of a map-like field of an index a
+     * column of that index, see {@code MapLike}. Which indices get the column is decided as under {@code unmapped_fields="load"}:
+     * a name inside one subquery reaches the sources of that subquery only, and a name above a union reaches every branch that does
+     * not have a column of that name. Unlike a loaded field, the column only exists in an index where the name is such a child.
+     */
+    private static LogicalPlan addChildren(LogicalPlan plan, AnalyzerContext context) {
+        if (plan.childrenResolved() == false) {
+            return plan;
+        }
+        LinkedHashMap<String, List<UnresolvedAttribute>> unresolvedByName = collectUnresolved(plan);
+        if (unresolvedByName.isEmpty()) {
+            return plan;
+        }
+        Set<String> names = new HashSet<>(unresolvedByName.keySet());
+        Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
+        unresolvedByName.values().forEach(allUnresolved::addAll);
+        if (plan.anyMatch(p -> p instanceof UnionAll)) {
+            names.removeAll(mainSpineUnionBranchOutputNames(plan));
+            if (names.isEmpty()) {
+                return plan;
+            }
+        }
+        LogicalPlan transformed = ViewUtils.transformUpOutsideViews(
+            plan,
+            p -> p instanceof EsRelation esr ? withChildren(esr, names, context) : p
+        );
+        return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
+    }
+
+    /**
+     * Adds to {@code relation} a column for each of {@code names} that is the child of a map-like field of its index and that it
+     * does not have yet. Nothing else can make such a child a column of an index.
+     */
+    public static EsRelation withChildren(EsRelation relation, Set<String> names, AnalyzerContext context) {
+        if (mapChildren(context) == false) {
+            return relation;
+        }
+        for (IndexResolution resolution : context.indexResolution().values()) {
+            if (resolution.isValid() == false || resolution.get().name().equals(relation.indexPattern()) == false) {
+                continue;
+            }
+            Set<String> childNames = resolution.get().childNames();
+            if (names.stream().noneMatch(childNames::contains)) {
+                continue;
+            }
+            List<Attribute> children = Analyzer.mappingAsAttributes(relation.source(), resolution.get().mapping());
+            children.removeIf(child -> names.contains(child.name()) == false || childNames.contains(child.name()) == false);
+            return withAdditionalAttributesUnlessLookup(relation, children, true);
+        }
+        return relation;
+    }
+
+    /**
+     * Whether {@code name} is the child of a map-like field of an index that {@code plan} reads outside of views, and that can get
+     * a column for it.
+     */
+    public static boolean isChild(LogicalPlan plan, String name, AnalyzerContext context) {
+        if (mapChildren(context) == false) {
+            return false;
+        }
+        Set<String> names = Set.of(name);
+        Holder<Boolean> found = new Holder<>(false);
+        ViewUtils.forEachOutsideViews(plan, p -> {
+            if (p instanceof EsRelation esr && withChildren(esr, names, context) != esr) {
+                found.set(true);
+            }
+        });
+        return found.get();
+    }
+
+    /**
+     * The columns of {@code relation} that are children of a map-like field of its index, by name.
+     */
+    public static Set<String> childColumns(EsRelation relation, AnalyzerContext context) {
+        Set<String> names = new HashSet<>();
+        for (IndexResolution resolution : context.indexResolution().values()) {
+            if (resolution.isValid() && resolution.get().name().equals(relation.indexPattern())) {
+                for (Attribute attribute : relation.output()) {
+                    if (attribute instanceof FieldAttribute && resolution.get().childNames().contains(attribute.name())) {
+                        names.add(attribute.name());
+                    }
+                }
+            }
+        }
+        return names;
     }
 
     /**

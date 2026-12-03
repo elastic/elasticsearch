@@ -13,6 +13,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.util.iterable.Iterables;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvePromqlFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveUnmapped;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvedProjects;
@@ -371,7 +373,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
-                new ResolveUnmapped(),
+                // Applies ResolveUnmapped, and reads from a value what neither a column nor a source answered
+                new ResolveMapValueReads(),
                 new InsertDefaultInnerTimeSeriesAggregate(),
                 new ImplicitCastAggregateMetricDoubles(),
                 new InsertFromAggregateMetricDouble()
@@ -678,6 +681,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             EsIndex esIndex = indexResolution.get();
 
             var attributes = mappingAsAttributes(plan.source(), esIndex.mapping());
+            // A child of a map-like field is not a column of the index until the query makes it one, see MapLike
+            attributes.removeIf(attribute -> esIndex.childNames().contains(attribute.name()));
             attributes.addAll(metadata.stream().map(NamedExpression::toAttribute).toList());
 
             return new EsRelation(
@@ -1846,32 +1851,97 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         @Override
         public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
-            if (context.viewSettings().isEmpty()) {
+            boolean mapChildren = context.configuration() != null && context.configuration().flattenedKeys(context.minimumVersion());
+            if (context.viewSettings().isEmpty() && (mapChildren && plan.anyMatch(ResolveRefs::hasViewBranch)) == false) {
                 return super.apply(plan, context);
             }
-            return applyInViewScope(plan, context);
+            return applyInViewScope(plan, context, mapChildren ? unresolvedNamesOutsideViews(plan) : Set.of());
         }
 
-        private LogicalPlan applyInViewScope(LogicalPlan plan, AnalyzerContext context) {
+        private static boolean hasViewBranch(LogicalPlan plan) {
+            if (plan instanceof BranchPlan branchPlan) {
+                for (int i = 0; i < plan.children().size(); i++) {
+                    if (branchPlan.isViewBranch(i)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * @param scopeNames the dotted names that the scope {@code plan} is in refers to: the caller's query outside every view body,
+         *                   or the body of one view outside the views it reads. They are what a view read in that scope is asked
+         *                   for, see {@link #withChildrenOfViewColumns}. Empty when the children of map-like columns are off.
+         */
+        private LogicalPlan applyInViewScope(LogicalPlan plan, AnalyzerContext context, Set<String> scopeNames) {
             List<LogicalPlan> children = plan.children();
             List<LogicalPlan> newChildren = new ArrayList<>(children.size());
             boolean changed = false;
             for (int i = 0; i < children.size(); i++) {
                 AnalyzerContext childContext = context;
+                Set<String> childNames = scopeNames;
                 if (plan instanceof BranchPlan branchPlan && branchPlan.isViewBranch(i)) {
                     childContext = context.withUnmappedResolution(
                         resolutionForView(context, branchPlan.branchIdentity(i).settingsViewName())
                     );
+                    childNames = scopeNames.isEmpty() ? scopeNames : unresolvedNamesOutsideViews(children.get(i));
                 }
-                LogicalPlan newChild = applyInViewScope(children.get(i), childContext);
+                LogicalPlan newChild = applyInViewScope(children.get(i), childContext, childNames);
                 changed |= newChild != children.get(i);
                 newChildren.add(newChild);
             }
             LogicalPlan current = changed ? plan.replaceChildren(newChildren) : plan;
+            if (current instanceof BranchPlan branchPlan && scopeNames.isEmpty() == false) {
+                current = withChildrenOfViewColumns(branchPlan, scopeNames);
+            }
             if (current.analyzed() || current.resolved()) {
                 return current;
             }
             return rule(current, context);
+        }
+
+        /** The dotted names that {@code scope} refers to outside view bodies. */
+        private static Set<String> unresolvedNamesOutsideViews(LogicalPlan scope) {
+            Set<String> names = new LinkedHashSet<>();
+            ViewUtils.forEachOutsideViews(scope, node -> node.forEachExpression(UnresolvedAttribute.class, ua -> {
+                if (ua instanceof UnresolvedPattern == false && ua.qualifier() == null && ua.name().indexOf('.') > 0) {
+                    names.add(ua.name());
+                }
+            }));
+            return names;
+        }
+
+        /**
+         * A view answers a name as an index does, with what it has: the column of that name if its output has one, and otherwise the
+         * child of the most specific map-like column of its output, see {@link MapLike}. An index gets a field for such a name; a view
+         * gets {@code EVAL attrs.host = <read of host from attrs>} atop its branch, as one more column of its output. That happens
+         * when the view branch is resolved and before the commands that read it are, so those commands see the child as they see any
+         * column of the view, whatever they do to the map: {@code FROM view | RENAME attrs AS a | KEEP attrs.host} works as it does
+         * for an index.
+         */
+        private static LogicalPlan withChildrenOfViewColumns(BranchPlan branch, Set<String> scopeNames) {
+            List<LogicalPlan> children = branch.children();
+            List<LogicalPlan> newChildren = new ArrayList<>(children.size());
+            boolean changed = false;
+            for (int i = 0; i < children.size(); i++) {
+                LogicalPlan child = children.get(i);
+                if (branch.isViewBranch(i) && child.resolved()) {
+                    List<Alias> answered = new ArrayList<>();
+                    for (String name : scopeNames) {
+                        Expression read = ResolveMapValueReads.valueRead(new UnresolvedAttribute(child.source(), name), child.output());
+                        if (read != null) {
+                            answered.add(new Alias(child.source(), name, read));
+                        }
+                    }
+                    if (answered.isEmpty() == false) {
+                        child = new Eval(child.source(), child, answered);
+                        changed = true;
+                    }
+                }
+                newChildren.add(child);
+            }
+            return changed ? branch.replaceChildren(newChildren) : branch;
         }
 
         private static UnmappedResolution resolutionForView(AnalyzerContext context, String viewName) {
@@ -1899,9 +1969,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             var resolved = switch (plan) {
                 case Aggregate a -> resolveAggregate(a, childrenOutput);
                 case Completion c -> resolveCompletion(c, childrenOutput);
-                case Drop d -> resolveDrop(d, context.unmappedResolution());
-                case Rename r -> resolveRename(r, context.unmappedResolution());
-                case Keep k -> resolveKeep(k, context.unmappedResolution());
+                case Drop d -> resolveDrop(d, context.unmappedResolution(), mapChildren(context));
+                case Rename r -> resolveRename(r, context.unmappedResolution(), mapChildren(context));
+                case Keep k -> resolveKeep(k, context.unmappedResolution(), mapChildren(context));
                 case MergePlan mergePlan -> resolveMergePlan(mergePlan, context);
                 case Eval p -> resolveEval(p, childrenOutput);
                 case Enrich p -> resolveEnrich(p, childrenOutput);
@@ -2709,9 +2779,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // FORK branches share one source index, so align across them; subqueries/views (UnionAll) read independent
             // sources and are handled in ResolveUnmapped. See #142033.
             Fork fork = mergePlan instanceof Fork f ? f : null;
+            // The child of a map-like field becomes a column of its index when a branch names it, as an unmapped field does under
+            // load, and reaches the other branches as one does. In the default mode nothing else is aligned.
+            Set<String> childColumns = ResolveUnmapped.mapChildren(context) ? childColumns(mergePlan, context) : Set.of();
             boolean alignUnmappedAcrossBranches = switch (unmappedResolution) {
                 case LOAD, NULLIFY, LOAD_ALL -> fork != null;
-                case DEFAULT -> false;
+                case DEFAULT -> fork != null && childColumns.isEmpty() == false;
             };
             List<Attribute> outputUnion = new ArrayList<>(MergePlan.mergeColumns(mergePlan.children(), mergePlan.output()));
             // DROP of an unmapped field in a branch is a mention: the field is materialized in that branch's source but dropped from its
@@ -2719,13 +2792,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // branch then contributes nulls). Skip it when no branch can surface it (e.g. dropped in every branch), else it would be null
             // everywhere and isn't a real column.
             if (alignUnmappedAcrossBranches && fork.children().stream().anyMatch(plan -> canSurfaceFromSource(plan, null, false, null))) {
-                addDroppedUnmappedFieldsMissingFromMerge(outputUnion, unmappedFieldsDroppedByProjection(fork));
+                addDroppedUnmappedFieldsMissingFromMerge(
+                    outputUnion,
+                    unmappedFieldsDroppedByProjection(fork, unmappedResolution != UnmappedResolution.DEFAULT, childColumns),
+                    childColumns
+                );
             }
             // FORK always copies a mention to siblings. LOAD_ALL subqueries do too. LOAD does not: a mention in one
             // independent-source branch loads that branch and Eval-nulls siblings.
             boolean alignMentionedUnmapped = alignUnmappedAcrossBranches
                 || (mergePlan instanceof UnionAll && unmappedResolution.loadsAllUnmappedFields());
-            Set<String> materializedUnmappedFieldNames = alignMentionedUnmapped ? materializedUnmappedFieldNames(mergePlan) : Set.of();
+            Set<String> materializedUnmappedFieldNames = alignMentionedUnmapped == false ? Set.of()
+                : unmappedResolution == UnmappedResolution.DEFAULT ? childColumns
+                : Sets.union(materializedUnmappedFieldNames(mergePlan), childColumns);
 
             List<LogicalPlan> branches = mergePlan.children();
             for (int i = 0; i < branches.size(); i++) {
@@ -2744,6 +2823,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // A column the branch can't load from its own source contributes nulls, without anything to do here.
                 List<Alias> aliases = new ArrayList<>(missing.size());
                 List<FieldAttribute> toLoad = new ArrayList<>();
+                Set<String> children = new HashSet<>();
                 for (Attribute attr : missing) {
                     loadMissingFromSource(
                         mergePlan,
@@ -2753,16 +2833,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         materializedUnmappedFieldNames,
                         aliases,
                         toLoad,
+                        childColumns,
+                        children,
                         context
                     );
                 }
 
                 // materialize the unmapped fields in this branch's own source relation so they surface in its output
-                if (toLoad.isEmpty() == false) {
+                if (toLoad.isEmpty() == false || children.isEmpty() == false) {
+                    // A name that is the child of a map-like field of the relation's index is that child, and not unmapped
                     LogicalPlan withLoaded = ViewUtils.transformUpOutsideViews(
                         logicalPlan,
                         EsRelation.class,
-                        esr -> withAdditionalAttributesUnlessLookup(esr, toLoad, false)
+                        esr -> withAdditionalAttributesUnlessLookup(ResolveUnmapped.withChildren(esr, children, context), toLoad, false)
                     );
                     // mark changed only if the relation gained fields, else the fixed-point iteration never terminates
                     if (withLoaded != logicalPlan) {
@@ -2809,6 +2892,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * {@code load}, {@link MissingEsField} under {@code nullify}. Scans the relations, not branch outputs, so a referencing generating
          * command (EVAL/MV_EXPAND/...) can't hide the origin.
          */
+        /**
+         * The names of the columns of the relations of {@code mergePlan} that are children of a map-like field of their index.
+         */
+        private static Set<String> childColumns(MergePlan mergePlan, AnalyzerContext context) {
+            Set<String> names = new HashSet<>();
+            for (LogicalPlan branch : mergePlan.children()) {
+                branch.forEachDown(EsRelation.class, esr -> {
+                    if (esr.indexMode() != IndexMode.LOOKUP) {
+                        names.addAll(ResolveUnmapped.childColumns(esr, context));
+                    }
+                });
+            }
+            return names;
+        }
+
         private static Set<String> materializedUnmappedFieldNames(MergePlan mergePlan) {
             Set<String> names = new HashSet<>();
             for (LogicalPlan branch : mergePlan.children()) {
@@ -2834,7 +2932,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * {@link Aggregate} (e.g., {@code STATS ... BY f}) is excluded: it was never a branch output column, so it must not become a
          * {@code FORK} column.
          */
-        private static Map<String, FieldAttribute> unmappedFieldsDroppedByProjection(Fork fork) {
+        private static Map<String, FieldAttribute> unmappedFieldsDroppedByProjection(
+            Fork fork,
+            boolean unmappedFields,
+            Set<String> childColumns
+        ) {
             Map<String, FieldAttribute> byName = new LinkedHashMap<>();
             for (LogicalPlan branch : fork.children()) {
                 branch.forEachDown(Project.class, project -> {
@@ -2844,7 +2946,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         if (attr instanceof FieldAttribute fa
                             // We can ignore PUNKs here since they are by definition mapped in some indices (whereas
                             // PotentiallyUnmappedKeywordEsField can be entirely unmapped).
-                            && (fa.field() instanceof PotentiallyUnmappedKeywordEsField || fa.field() instanceof MissingEsField)
+                            && (childColumns.contains(fa.name())
+                                || (unmappedFields
+                                    && (fa.field() instanceof PotentiallyUnmappedKeywordEsField || fa.field() instanceof MissingEsField)))
                             && survivingNames.contains(fa.name()) == false
                             && referencedNames.contains(fa.name()) == false) {
                             byName.putIfAbsent(fa.name(), fa);
@@ -2862,7 +2966,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         private static void addDroppedUnmappedFieldsMissingFromMerge(
             List<Attribute> outputUnion,
-            Map<String, FieldAttribute> droppedUnmappedFields
+            Map<String, FieldAttribute> droppedUnmappedFields,
+            Set<String> childColumns
         ) {
             if (droppedUnmappedFields.isEmpty()) {
                 return;
@@ -2873,7 +2978,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 if (unionNames.contains(entry.getKey()) == false) {
                     FieldAttribute dropped = entry.getValue();
                     // Match how the field was materialized: a nullified MissingEsField under nullify, else an insisted keyword under load.
-                    loaders.add(dropped.field() instanceof MissingEsField ? nullifyField(dropped) : unmappedKeyword(dropped));
+                    // A child of a map-like field is the column it was dropped as.
+                    loaders.add(
+                        childColumns.contains(dropped.name()) ? dropped
+                            : dropped.field() instanceof MissingEsField ? nullifyField(dropped)
+                            : unmappedKeyword(dropped)
+                    );
                 }
             }
             if (loaders.isEmpty()) {
@@ -2916,6 +3026,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Set<String> materializedUnmappedFieldNames,
             List<Alias> aliases,
             List<FieldAttribute> toLoad,
+            Set<String> childColumns,
+            Set<String> children,
             AnalyzerContext context
         ) {
             if (ViewUtils.isViewBody(mergePlan, branchIndex)) {
@@ -2923,6 +3035,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             UnmappedResolution unmappedResolution = context.unmappedResolution();
             LogicalPlan branch = mergePlan.children().get(branchIndex);
+            if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
+                && siblingColumnMayBeInSource(attr)
+                && ResolveUnmapped.isChild(branch, attr.name(), context)
+                && branchCanSurfaceLoadedField(branch, attr.name())) {
+                // A sibling has the column, and in an index of this branch the name is the child of a map-like field. The branch is
+                // asked for it in every mode, as unmapped_fields="load_all" asks a branch for a field of its _source: a union is one
+                // FROM, and a row has the value under that name whichever branch it comes from. The child keeps its own type, so a
+                // sibling with another type is a conflict, as it is between two indices of one pattern.
+                children.add(attr.name());
+                return true;
+            }
             if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
                 && unmappedResolution.loadsAllUnmappedFields()
                 && siblingColumnMayBeInSource(attr)
@@ -2949,7 +3072,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (alignMentionedUnmapped
                 && materializedUnmappedFieldNames.contains(attr.name())
                 && branchCanSurfaceLoadedField(branch, attr.name())) {
-                toLoad.add(unmappedResolution.loadsUnmappedFields() ? unmappedKeyword(attr) : nullifyField(attr));
+                if (childColumns.contains(attr.name())) {
+                    children.add(attr.name());
+                }
+                switch (unmappedResolution) {
+                    case LOAD, LOAD_ALL -> toLoad.add(unmappedKeyword(attr));
+                    case NULLIFY -> toLoad.add(nullifyField(attr));
+                    case DEFAULT -> {
+                    }
+                }
                 return true;
             }
             return false;
@@ -2972,6 +3103,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         public static boolean branchCanSurfaceLoadedField(LogicalPlan plan, String name, Predicate<MergePlan> mergeCanSurface) {
             return canSurfaceFromSource(plan, name, true, mergeCanSurface);
+        }
+
+        /**
+         * Like {@link #branchCanSurfaceLoadedField(LogicalPlan, String, Predicate)}, for a {@code plan} whose
+         * {@link ResolvingProject}s may only be there to let the child of a map-like field through: those are asked only when
+         * {@code projectionsAdmitLoadedFields}, and hide the field like any other {@link Project} otherwise.
+         */
+        public static boolean branchCanSurfaceLoadedField(
+            LogicalPlan plan,
+            String name,
+            boolean projectionsAdmitLoadedFields,
+            Predicate<MergePlan> mergeCanSurface
+        ) {
+            return canSurfaceFromSource(plan, name, projectionsAdmitLoadedFields, mergeCanSurface);
         }
 
         private static boolean canSurfaceFromSource(
@@ -3440,8 +3585,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * row foo = 1, bar = 2 | keep foo, *   ->  foo, bar
          * row foo = 1, bar = 2 | keep bar*, foo, *   ->  bar, foo
          */
-        private static LogicalPlan resolveKeep(Keep keep, UnmappedResolution unmappedResolution) {
-            if (unmappedResolution != UnmappedResolution.DEFAULT) {
+        /**
+         * Whether a name can become a column of a source after the commands above it were resolved, in the default mode too: the
+         * child of a map-like field becomes a column of its index when the query names it, as an unmapped field does under
+         * {@code unmapped_fields="load"}. A {@code KEEP}, {@code DROP} or {@code RENAME} then has to resolve again.
+         */
+        private static boolean mapChildren(AnalyzerContext context) {
+            return context.configuration() != null && context.configuration().flattenedKeys(context.minimumVersion());
+        }
+
+        private static LogicalPlan resolveKeep(Keep keep, UnmappedResolution unmappedResolution, boolean mapChildren) {
+            if (unmappedResolution != UnmappedResolution.DEFAULT || mapChildren) {
                 UnmatchedPatterns unmatchedPatterns = unmappedResolution.loadsAllUnmappedFields()
                     ? UnmatchedPatterns.IGNORE
                     : UnmatchedPatterns.FAIL;
@@ -3573,8 +3727,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return resolvedProjections;
         }
 
-        private static LogicalPlan resolveDrop(Drop drop, UnmappedResolution unmappedResolution) {
-            return unmappedResolution != UnmappedResolution.DEFAULT
+        private static LogicalPlan resolveDrop(Drop drop, UnmappedResolution unmappedResolution, boolean mapChildren) {
+            return unmappedResolution != UnmappedResolution.DEFAULT || mapChildren
                 ? new ResolvingProject(
                     drop.source(),
                     drop.child(),
@@ -3650,8 +3804,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new ArrayList<>(resolvedProjections);
         }
 
-        private LogicalPlan resolveRename(Rename rename, UnmappedResolution unmappedResolution) {
-            return unmappedResolution == UnmappedResolution.DEFAULT
+        private LogicalPlan resolveRename(Rename rename, UnmappedResolution unmappedResolution, boolean mapChildren) {
+            return unmappedResolution == UnmappedResolution.DEFAULT && mapChildren == false
                 ? new Project(rename.source(), rename.child(), projectionsForRename(rename, rename.child().output(), log))
                 : new ResolvingProject(
                     rename.source(),

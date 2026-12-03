@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -581,6 +582,31 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             .stream()
             .anyMatch(f -> f.condition().anyMatch(GreaterThan.class::isInstance));
         assertTrue("expected a Filter carrying the > comparison", hasGreaterThanFilter);
+    }
+
+    /**
+     * A filter comparison with {@code group_left} or {@code group_right} compares its operands' values above the check that
+     * fails a match leaving two series with one label set, as Prometheus matches before it compares. The result's value is
+     * named like an operand's, so it is defined above the check too: below it, it would hide that operand's value from
+     * the comparison.
+     */
+    public void testVectorMatchComparisonFilterWithGroupModifierComparesAboveTheUniqueSeriesCheck() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        for (String query : List.of(
+            "sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left sum by (cluster) (network.eth0.rx)",
+            "sum by (cluster) (network.eth0.tx) > on (cluster) group_right sum by (cluster, pod) (network.eth0.rx)",
+            "sum by (cluster, pod) (network.eth0.tx) > ignoring (pod) group_left (region) sum by (cluster) (network.eth0.rx)",
+            "count by (cluster) (sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left sum by (cluster) (network.eth0.rx))"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+            Filter comparison = plan.collect(Filter.class)
+                .stream()
+                .filter(f -> f.condition().anyMatch(GreaterThan.class::isInstance))
+                .findFirst()
+                .orElseThrow();
+            assertThat(query, comparison.collect(DistinctBy.class), hasSize(1));
+        }
     }
 
     public void testBinaryOperatorWithDifferentGroupingKeysTranslatesAsJoin() {

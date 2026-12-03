@@ -743,14 +743,21 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Alias stepAlias = new Alias(step.source(), step.name(), step, context.stepAttr().id());
         Alias valueAlias = new Alias(source(), cmd.valueColumnName(), value, new NameId());
         List<Alias> definitions = new ArrayList<>(List.of(valueAlias, stepAlias));
-        definitions.addAll(defined(output));
-        LogicalPlan plan = new Eval(cmd.source(), join, definitions);
+        List<Alias> nullFills = defined(output);
+        LogicalPlan plan = join;
         if (match.grouping() != Joining.NONE) {
             // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels over
-            // the many side's can leave two many side series with the same labels.
+            // the many side's can leave two many side series with the same labels. The check reads the labels below the
+            // result's value: that value is named like an operand's, which a filter comparison above the check still reads.
+            if (nullFills.isEmpty() == false) {
+                plan = new Eval(cmd.source(), plan, nullFills);
+            }
             List<Attribute> labels = output.stream().map(NamedExpression::toAttribute).toList();
-            plan = TranslationContext.uniqueSeries(cmd.source(), plan, stepAlias.toAttribute(), labels);
+            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels);
+        } else {
+            definitions.addAll(nullFills);
         }
+        plan = new Eval(cmd.source(), plan, definitions);
         if (filter != null) {
             plan = new Filter(source(), plan, filter);
         }

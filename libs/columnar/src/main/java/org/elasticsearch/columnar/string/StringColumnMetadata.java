@@ -315,6 +315,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         int escapeRankBlockSize,
         int dictionarySize,
         boolean valuesSorted,
+        EscapeFilters escapeFilters,
         Summary summary
     ) implements StringColumnMetadata {
 
@@ -357,6 +358,30 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 escapeRankBlockSize,
                 dictionarySize,
                 valuesSorted,
+                escapeFilters,
+                summary
+            );
+        }
+
+        /** This column with the Bloom filters of its escaped values, which are at {@code escapeFilters}. */
+        Dictionary withEscapeFilters(EscapeFilters escapeFilters) {
+            return new Dictionary(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                dictionary,
+                ordinals,
+                escapes,
+                escapeRanks,
+                escapeRankBlockSize,
+                dictionarySize,
+                valuesSorted,
+                escapeFilters,
                 summary
             );
         }
@@ -370,6 +395,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             if (escapes.numValues() > 0) {
                 out.writeVInt(escapeRankBlockSize);
                 writeTable(out, escapeRanks);
+                if (formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)) {
+                    out.writeByte((byte) (escapeFilters == null ? 0 : 1));
+                    if (escapeFilters != null) {
+                        escapeFilters.writeTo(out);
+                    }
+                } else if (escapeFilters != null) {
+                    throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for escape filters");
+                }
             }
         }
     }
@@ -443,6 +476,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             escapeRankBlockSize,
             dictionarySize,
             valuesSorted,
+            null,
             null
         );
     }
@@ -540,6 +574,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in);
                 final int escapeRankBlockSize = escapes.numValues() > 0 ? in.readVInt() : 0;
                 final MonotonicWriter.Table escapeRanks = escapes.numValues() > 0 ? readTable(in) : MonotonicWriter.Table.NONE;
+                final EscapeFilters escapeFilters = escapes.numValues() > 0
+                    && formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)
+                    && in.readByte() != 0 ? EscapeFilters.readFrom(in) : null;
                 yield dictionary(
                     iterator,
                     numDocsWithField,
@@ -556,7 +593,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     escapeRankBlockSize,
                     dictionarySize,
                     valuesSorted
-                );
+                ).withEscapeFilters(escapeFilters);
             }
         };
         if (in.readByte() == 0) {

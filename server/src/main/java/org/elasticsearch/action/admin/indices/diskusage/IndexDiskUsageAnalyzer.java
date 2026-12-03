@@ -266,6 +266,11 @@ final class IndexDiskUsageAnalyzer {
             }
             cancellationChecker.checkForCancellation();
             if (reader.getDocValuesReader() instanceof DocValuesDiskUsage diskUsage) {
+                // Counted apart from the values: a scan of them never reads the filters.
+                final long bloomFilterBytes = diskUsage.bloomFilterBytes(field);
+                if (bloomFilterBytes > 0) {
+                    stats.addBloomFilter(field.name, bloomFilterBytes);
+                }
                 final DocValuesSizes sizes = new DocValuesSizes();
                 if (diskUsage.visitDiskUsage(field, sizes)) {
                     stats.addDocValues(field.name, sizes.dataAndMetadataBytes);

@@ -1335,6 +1335,73 @@ public final class IndexSettings {
         Property.Final
     );
 
+    /** Gates the columnar membership filter settings while the filters they opt into are under development. */
+    public static final FeatureFlag COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_membership_filter");
+
+    /**
+     * Whether the string columns of a strict columnar index keep Bloom filters, of each compressed chunk of a plain column and
+     * of the escaped values of a dictionary column, which let a term or any-of query skip what cannot hold its values. On by
+     * default for an index created on or after {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}, so that benchmarks see them;
+     * older indices and other modes never write any. Only registered while the {@code columnar_membership_filter} feature
+     * flag is enabled.
+     */
+    public static final Setting<Boolean> COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING = Setting.boolSetting(
+        "index.columnar.membership_filter.enabled",
+        true,
+        new Setting.Validator<>() {
+            @Override
+            public void validate(Boolean value) {}
+
+            @Override
+            public void validate(Boolean value, Map<Setting<?>, Object> settings, boolean isPresent) {
+                if (isPresent == false) {
+                    return;
+                }
+                final var indexMode = (IndexMode) settings.get(MODE);
+                if (indexMode.isStrictColumnar() == false) {
+                    throw new IllegalArgumentException(
+                        String.format(
+                            Locale.ROOT,
+                            "The setting [%s] is only permitted when [%s] is a columnar index mode. Current mode: [%s].",
+                            COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(),
+                            MODE.getKey(),
+                            indexMode.getName()
+                        )
+                    );
+                }
+                final var indexVersion = (IndexVersion) settings.get(SETTING_INDEX_VERSION_CREATED);
+                if (indexVersion.before(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)) {
+                    throw new IllegalArgumentException(
+                        String.format(
+                            Locale.ROOT,
+                            "The setting [%s] is only permitted on an index created on or after [%s].",
+                            COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(),
+                            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER
+                        )
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                final List<Setting<?>> settings = List.of(MODE, SETTING_INDEX_VERSION_CREATED);
+                return settings.iterator();
+            }
+        },
+        Property.IndexScope,
+        Property.Final
+    );
+
+    /** Bits a value the membership filter of a chunk spends; about 1% of absent terms pass a filter at 10. */
+    public static final Setting<Integer> COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING = Setting.intSetting(
+        "index.columnar.membership_filter.bits_per_value",
+        10,
+        4,
+        32,
+        Property.IndexScope,
+        Property.Final
+    );
+
     /**
      * Legacy index setting, kept for 7.x BWC compatibility. This setting has no effect in 8.x. Do not use.
      * TODO: Remove in 9.0
@@ -1741,6 +1808,7 @@ public final class IndexSettings {
     private final boolean useTimeSeriesDocValuesFormatLargeBinaryBlockSize;
     private final boolean timeSeriesEs95CodecEnabled;
     private final boolean binaryNumericDocValues;
+    private final int columnarMembershipFilterBitsPerValue;
     private final boolean useEs812PostingsFormat;
     private final boolean disableSequenceNumbers;
     private final boolean indexDisabledByDefault;
@@ -1979,6 +2047,12 @@ public final class IndexSettings {
         timeSeriesEs95CodecEnabled = scopedSettings.get(TIME_SERIES_ES95_CODEC_ENABLED_SETTING);
         binaryNumericDocValues = BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()
             && scopedSettings.get(BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING);
+        columnarMembershipFilterBitsPerValue = COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+            && mode.isStrictColumnar()
+            && version.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+            && scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING)
+                ? scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING)
+                : 0;
         useEs812PostingsFormat = scopedSettings.get(USE_ES_812_POSTINGS_FORMAT);
         intraMergeParallelismEnabled = scopedSettings.get(INTRA_MERGE_PARALLELISM_ENABLED_SETTING);
         useTimeSeriesSyntheticId = scopedSettings.get(SYNTHETIC_ID);
@@ -2886,6 +2960,15 @@ public final class IndexSettings {
      */
     public boolean useBinaryNumericDocValues() {
         return binaryNumericDocValues;
+    }
+
+    /**
+     * @return the bits a value spends in a string column's Bloom filters, or zero for an index that writes none: one that is
+     *         not strict columnar, was created before {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}, turns them off, or runs
+     *         while the {@code columnar_membership_filter} feature flag is off
+     */
+    public int columnarMembershipFilterBitsPerValue() {
+        return columnarMembershipFilterBitsPerValue;
     }
 
     /**

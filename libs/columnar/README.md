@@ -126,7 +126,11 @@ A segment writes one file of each kind, shared by every field, split by how they
   so it is opened as an index file and fetched whole by a cache that warms metadata files; it stays a
   small fraction of the columns.
 - **`.cns` — skip index.** The per-column multi-level min/max structure, which a range query scans to
-  choose which intervals to visit before touching any value bytes.
+  choose which intervals to visit before touching any value bytes. A plain column with membership filters
+  holds a Bloom filter per compressed chunk instead, which a term or any-of query probes to skip the chunks
+  that cannot hold the value. A dictionary column with escaped values keeps its ordinal bounds and adds Bloom
+  filters of the escapes (each entry covers 2048 escaped values and the documents they sit in), so a query for
+  a value outside the dictionary skips the intervals whose escapes cannot be it. Both need format version 2.
 
 Everything but `.cnm` is read through the mapped input, never materialized.
 

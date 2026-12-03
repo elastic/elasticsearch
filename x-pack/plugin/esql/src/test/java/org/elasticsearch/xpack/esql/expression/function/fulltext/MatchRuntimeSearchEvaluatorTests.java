@@ -19,9 +19,11 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -34,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
+import org.elasticsearch.xpack.esql.score.ScoreMapper;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -940,6 +943,48 @@ public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvalu
 
         Double[] unlimited = score(runtimeMatchWithOptions(TEXT, new BytesRef("bron"), KEYWORD, mapOptions("fuzziness", "1")), data);
         assertThat(unlimited[0], greaterThan(result[0]));
+    }
+
+    /**
+     * Drivers created from one evaluator factory share its compiled query, including the prebuilt automata of a fuzzy
+     * clause. Each driver runs on its own thread and gets the hits and scores that a single driver gets.
+     */
+    public void testDriversShareFuzzyQuery() {
+        List<String> rows = randomList(
+            50,
+            50,
+            () -> String.join(" ", randomList(1, 10, () -> randomFrom("bron", "brown", "bran", "brin", "born", "bro", "crown", "dog")))
+        );
+        Function<BlockFactory, Block> data = factory -> bytesRefBlock(factory, builder -> {
+            for (String row : rows) {
+                builder.appendBytesRef(new BytesRef(row));
+            }
+        });
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("bron"), KEYWORD, mapOptions("fuzziness", "1", "max_expansions", "2"));
+        Boolean[] hits = evaluate(match, data);
+        Double[] scores = score(match, data);
+
+        ExpressionEvaluator.Factory filter = match.toEvaluator(toEvaluator());
+        ExpressionEvaluator.Factory scorer = ScoreMapper.toScorer(match, EmptyIndexedByShardId.instance(), toEvaluator());
+        startInParallel(4, thread -> {
+            DriverContext context = driverContext();
+            try (ExpressionEvaluator filterEvaluator = filter.get(context); ExpressionEvaluator scoreEvaluator = scorer.get(context)) {
+                for (int i = 0; i < 20; i++) {
+                    Page page = new Page(data.apply(context.blockFactory()));
+                    try (
+                        BooleanBlock pageHits = (BooleanBlock) filterEvaluator.eval(page);
+                        DoubleBlock pageScores = (DoubleBlock) scoreEvaluator.eval(page)
+                    ) {
+                        for (int p = 0; p < rows.size(); p++) {
+                            assertEquals(hits[p], pageHits.getBoolean(pageHits.getFirstValueIndex(p)));
+                            assertEquals(scores[p], pageScores.getDouble(pageScores.getFirstValueIndex(p)), 0.0);
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+        });
     }
 
     public void testScoreTextMultiValueSpanningAnd() {

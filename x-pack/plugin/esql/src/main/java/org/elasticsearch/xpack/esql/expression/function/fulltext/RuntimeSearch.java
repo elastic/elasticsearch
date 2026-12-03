@@ -70,11 +70,12 @@ public final class RuntimeSearch {
     private static final Similarity BOOLEAN_SIMILARITY = new BooleanSimilarity();
 
     /**
-     * Budget in bytes for the automata that {@link #prebuildFuzzyAutomata} keeps for one compiled query. The filter
-     * and the score evaluator of a {@code match} each compile their own query, so each has its own budget. No circuit
-     * breaker accounts for the automata, they live as long as the query runs, and concurrent queries add up, so the
-     * budget is small relative to the heap. It still fits 32 distinct 20-character terms at {@code fuzziness: AUTO}
-     * (two edits, about 360 KB of automata each) with room to spare.
+     * Budget in bytes for the automata that {@link #prebuildFuzzyAutomata} keeps for one compiled query. Every runtime
+     * {@code match} in an ES|QL query compiles one query for its filter evaluator and one for its score evaluator, and
+     * each compiled query has its own budget. No circuit breaker accounts for the automata, they live as long as the
+     * query runs, and concurrent queries add up, so the budget is small relative to the heap. It still fits 32
+     * distinct 20-character terms at {@code fuzziness: AUTO} (two edits, about 360 KB of automata each) with room to
+     * spare.
      */
     static final long PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES = ByteSizeValue.ofMb(16).getBytes();
 

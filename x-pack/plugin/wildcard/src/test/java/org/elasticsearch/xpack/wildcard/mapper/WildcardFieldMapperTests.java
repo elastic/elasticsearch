@@ -36,6 +36,8 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
@@ -131,6 +133,7 @@ import java.util.function.Supplier;
 import static java.util.Collections.emptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
@@ -824,6 +827,174 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         });
     }
 
+    /**
+     * A transposition changes two adjacent characters, so it can break two of the disjoint ngrams that the approximation of a
+     * fuzzy query requires, when the characters are the last of one ngram and the first of the next.
+     */
+    public void testFuzzyTranspositionAcrossNgramBoundary() throws IOException {
+        withIndex(List.of("acgeik", "acegik", "xxxxxx"), randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            assertSameHits(
+                searcher,
+                kw.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT),
+                wc.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT)
+            );
+        });
+    }
+
+    /**
+     * Queries are an indexed value with two adjacent characters swapped, so the value is within one edit when transpositions are
+     * allowed. A wide alphabet keeps the ngrams that a swap breaks from matching by chance elsewhere in the value, which would
+     * hide a swap that breaks two of the ngrams the approximation requires.
+     */
+    public void testFuzzyTranspositionsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = "abcdefghijkl".codePoints().boxed().toList();
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(4, 12)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String value = randomFrom(values);
+                int prefixLength = between(0, 2);
+                int swapAt = between(prefixLength, value.length() - 2);
+                char[] chars = value.toCharArray();
+                char swapped = chars[swapAt];
+                chars[swapAt] = chars[swapAt + 1];
+                chars[swapAt + 1] = swapped;
+                String query = new String(chars);
+                // Keep the keyword field from stopping at its maximum number of expansions, which the wildcard field does not have
+                MultiTermQuery.RewriteMethod rewrite = MultiTermQuery.CONSTANT_SCORE_REWRITE;
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
+                    wc.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
+                );
+            }
+        });
+    }
+
+    /**
+     * Index analysis folds a supplementary character that is not a letter or digit into two characters, so ngrams and short
+     * fragments containing one have a different length than the characters they are made of.
+     */
+    public void testSupplementaryNonLettersSearchResultsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = List.of((int) 'a', (int) 'B', (int) ' ', 0x1F600, 0x1F680);
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(1, 8)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String text = randomFrom(values);
+                String prefix = text.substring(0, text.offsetByCodePoints(0, between(1, text.codePointCount(0, text.length()))));
+                assertSameHits(searcher, kw.termQuery(text, MOCK_CONTEXT), wc.termQuery(text, MOCK_CONTEXT));
+                assertSameHits(
+                    searcher,
+                    kw.prefixQuery(prefix, null, false, MOCK_CONTEXT),
+                    wc.prefixQuery(prefix, null, false, MOCK_CONTEXT)
+                );
+                assertSameHits(
+                    searcher,
+                    kw.wildcardQuery("*" + prefix + "*", null, false, MOCK_CONTEXT),
+                    wc.wildcardQuery("*" + prefix + "*", null, false, MOCK_CONTEXT)
+                );
+                String regexp = ".*\"" + prefix + "\".*";
+                assertSameHits(
+                    searcher,
+                    kw.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT),
+                    wc.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT)
+                );
+                for (Query[] queries : caseInsensitiveQueries(wc, text)) {
+                    assertSameHits(searcher, queries[0], queries[1]);
+                }
+            }
+        });
+    }
+
+    /**
+     * A fragment of supplementary non-letters is shorter than an ngram but folds to the length of one, and is only the start of
+     * the ngrams indexed at its position, so it must still constrain the query without being looked up as a whole ngram.
+     */
+    public void testSupplementaryNonLetterFragmentsSearchResultsVersusKeywordField() throws IOException {
+        String grin = new String(Character.toChars(0x1F600));
+        String rocket = new String(Character.toChars(0x1F680));
+        List<String> values = List.of(
+            "a" + grin + rocket + "b",
+            grin + rocket,
+            grin + rocket + "a",
+            rocket + grin + "a",
+            grin + "a",
+            "a" + grin,
+            "ab",
+            "a b",
+            "b"
+        );
+        withIndex(values, false, (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (boolean caseInsensitive : new boolean[] { false, true }) {
+                String wildcard = "*" + grin + rocket + "*";
+                assertSameHits(
+                    searcher,
+                    kw.wildcardQuery(wildcard, null, caseInsensitive, MOCK_CONTEXT),
+                    wc.wildcardQuery(wildcard, null, caseInsensitive, MOCK_CONTEXT)
+                );
+                assertSameHits(
+                    searcher,
+                    kw.prefixQuery(grin + rocket, null, caseInsensitive, MOCK_CONTEXT),
+                    wc.prefixQuery(grin + rocket, null, caseInsensitive, MOCK_CONTEXT)
+                );
+                int flags = caseInsensitive ? RegExp.CASE_INSENSITIVE : 0;
+                String regexp = ".*\"" + grin + rocket + "\".*";
+                assertSameHits(
+                    searcher,
+                    kw.regexpQuery(regexp, RegExp.ALL, flags, 20000, null, MOCK_CONTEXT),
+                    wc.regexpQuery(regexp, RegExp.ALL, flags, 20000, null, MOCK_CONTEXT)
+                );
+            }
+            for (int prefixLength = 0; prefixLength <= 3; prefixLength++) {
+                String fuzzy = grin + rocket + "a";
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(fuzzy, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT),
+                    wc.fuzzyQuery(fuzzy, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT)
+                );
+            }
+        });
+    }
+
+    /** Folding makes an ngram with a supplementary non-letter longer than an ngram, but it is still looked up as a whole term. */
+    public void testNgramWithSupplementaryNonLetterIsLookedUpAsTerm() {
+        String grin = new String(Character.toChars(0x1F600));
+        String folded = WildcardFieldMapper.PunctuationFoldingFilter.normalize("ab" + grin);
+        assertThat(folded.codePointCount(0, folded.length()), equalTo(4));
+        MappedFieldType wc = wildcardFieldType.fieldType();
+        List<Query> queries = List.of(
+            wc.wildcardQuery("*ab" + grin + "*", null, false, MOCK_CONTEXT),
+            wc.wildcardQuery("*ab" + grin + "*", null, true, MOCK_CONTEXT),
+            wc.regexpQuery(".*\"ab" + grin + "\".*", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT),
+            wc.regexpQuery(".*\"ab" + grin + "\".*", RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT)
+        );
+        for (Query query : queries) {
+            List<Query> leaves = new ArrayList<>();
+            collectLeaves(((BinaryDvConfirmedQuery) query).getApproximationQuery(), leaves);
+            assertThat(query.toString(), leaves, hasItem(new TermQuery(new Term(WILDCARD_FIELD_NAME, folded))));
+            assertThat(query.toString(), leaves.stream().anyMatch(leaf -> leaf instanceof PrefixQuery), equalTo(false));
+        }
+    }
+
+    private static void collectLeaves(Query query, List<Query> leaves) {
+        if (query instanceof BooleanQuery booleanQuery) {
+            booleanQuery.clauses().forEach(clause -> collectLeaves(clause.query(), leaves));
+        } else if (query instanceof ConstantScoreQuery constantScoreQuery) {
+            collectLeaves(constantScoreQuery.getQuery(), leaves);
+        } else {
+            leaves.add(query);
+        }
+    }
+
     /** Pairs of keyword and wildcard field queries, of each case-insensitive query type, built from the given text. */
     private List<Query[]> caseInsensitiveQueries(MappedFieldType wc, String text) {
         int[] codePoints = text.codePoints().toArray();
@@ -1331,6 +1502,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         String pattern;
         int prefixLength;
         Fuzziness fuzziness;
+        boolean transpositions;
         String expectedPrefixQuery;
         int expectedMinShouldMatch;
         String ngrams;
@@ -1339,6 +1511,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             String pattern,
             int prefixLength,
             Fuzziness fuzziness,
+            boolean transpositions,
             String expectedPrefixQuery,
             int expectedMinShouldMatch,
             String ngrams
@@ -1347,13 +1520,14 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             this.pattern = pattern;
             this.prefixLength = prefixLength;
             this.fuzziness = fuzziness;
+            this.transpositions = transpositions;
             this.expectedPrefixQuery = expectedPrefixQuery;
             this.expectedMinShouldMatch = expectedMinShouldMatch;
             this.ngrams = ngrams;
         }
 
         Query getFuzzyQuery() {
-            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, true, MOCK_CONTEXT);
+            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT);
         }
 
         Query getExpectedApproxQuery() throws ParseException {
@@ -1394,17 +1568,25 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 nq.setMinimumNumberShouldMatch(expectedMinShouldMatch);
                 bq.add(nq.build(), Occur.MUST);
             }
+            if (expectedPrefixQuery == null && ngrams == null) {
+                return Queries.ALL_DOCS_INSTANCE;
+            }
             return bq.build();
         }
     }
 
     public void testFuzzyAcceleration() throws IOException, ParseException {
 
+        // With transpositions the ngrams are every 4th, not every 3rd, as a transposition could change two ngrams that follow each other
         FuzzyTest[] tests = {
-            new FuzzyTest("123456", 0, Fuzziness.ONE, null, 1, "113 355"),
-            new FuzzyTest("1234567890", 2, Fuzziness.ONE, "_11", 1, "335 577"),
-            new FuzzyTest("12345678901", 2, Fuzziness.ONE, "_11", 2, "335 577 901"),
-            new FuzzyTest("12345678", 4, Fuzziness.ONE, "_11 113 133", 0, null) };
+            new FuzzyTest("123456", 0, Fuzziness.ONE, false, null, 1, "113 355"),
+            new FuzzyTest("123456", 0, Fuzziness.ONE, true, null, 0, null),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, false, "_11", 1, "335 577"),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, false, "_11", 2, "335 577 901"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, false, "_11 113 133", 0, null),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, true, "_11 113 133", 0, null) };
         for (FuzzyTest test : tests) {
             Query wildcardFieldQuery = test.getFuzzyQuery();
             testExpectedAccelerationQuery(test.pattern, wildcardFieldQuery, getSimplifiedApproximationQuery(test.getExpectedApproxQuery()));
@@ -1541,7 +1723,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             return randomValue;
         }
 
-        if (randomValue.length() > prefixLength) {
+        // A transposition of two adjacent characters is one edit, but it changes two ngrams when they are on the boundary of two
+        if (randomValue.length() - prefixLength >= 2 && randomBoolean()) {
+            int swapAt = randomIntBetween(prefixLength, randomValue.length() - 2);
+            char[] chars = randomValue.toCharArray();
+            char swapped = chars[swapAt];
+            chars[swapAt] = chars[swapAt + 1];
+            chars[swapAt + 1] = swapped;
+            randomValue = new String(chars);
+            edits--;
+        }
+
+        if (edits > 0 && randomValue.length() > prefixLength) {
             randomValue = randomValue.substring(0, prefixLength) + "C" + randomValue.substring(prefixLength);
             edits--;
         }

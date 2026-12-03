@@ -27,7 +27,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-public class BlobStoreFileReaderAzureRetryTest extends ESTestCase {
+public class BlobStoreFileReaderAzureRetryTests extends ESTestCase {
 
     /// Azure regression test that checks that there is no race between `read` and `reset`
     public void testResetWaitsForReadInProgress() throws Exception {

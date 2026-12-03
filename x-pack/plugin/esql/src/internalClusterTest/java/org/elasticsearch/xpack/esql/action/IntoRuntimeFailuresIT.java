@@ -14,11 +14,13 @@ import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexSettings;
@@ -210,6 +212,47 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
                 equalTo(List.of(List.of("many", List.of(7L, BELOW_UNSIGNED_LONG_MAX)), List.of("max", UNSIGNED_LONG_MAX)))
             );
         }
+    }
+
+    public void testRuntimeUnsignedLongIntoAnUnmappedFieldIsALongWhenTheSmallValueComesFirst() {
+        createUnmappedFieldDestination();
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            containsString("[f]"),
+            () -> run(unsignedLongRows("TO_UNSIGNED_LONG(1)", TO_UNSIGNED_LONG_MAX) + " | INTO " + RUNTIME_DESTINATION).close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(writtenKey(RUNTIME_DESTINATION), equalTo("a"));
+        assertThat(fieldType(RUNTIME_DESTINATION, "f"), equalTo("long"));
+    }
+
+    // A known limitation: dynamic mapping takes the type of the field from the first value, and the decimal string of a value above
+    // Long.MAX_VALUE makes it a text field, in which the numbers that follow are stored as strings.
+    public void testRuntimeUnsignedLongIntoAnUnmappedFieldIsTextWhenTheLargeValueComesFirst() {
+        createUnmappedFieldDestination();
+        assertIntoTarget(unsignedLongRows(TO_UNSIGNED_LONG_MAX, "TO_UNSIGNED_LONG(1)"), RUNTIME_DESTINATION, 2);
+        refresh(RUNTIME_DESTINATION);
+        assertThat(fieldType(RUNTIME_DESTINATION, "f"), equalTo("text"));
+        try (EsqlQueryResponse response = run("FROM " + RUNTIME_DESTINATION + " | KEEP k, f | SORT k")) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("a", UNSIGNED_LONG_MAX.toString()), List.of("b", "1"))));
+        }
+    }
+
+    /** Two rows, {@code a} then {@code b}, with the given values of {@code f}. */
+    private static String unsignedLongRows(String first, String second) {
+        return Strings.format("""
+            ROW k = ["a", "b"] | MV_EXPAND k | EVAL f = CASE(k == "a", %s, %s)""", first, second);
+    }
+
+    /** Only {@code k} is mapped, so that {@code f} is left to dynamic mapping. */
+    private void createUnmappedFieldDestination() {
+        assertAcked(indicesAdmin().prepareCreate(RUNTIME_DESTINATION).setSettings(batchIndexingSettings().put(singleShard())).setMapping("""
+            { "properties": { "k": { "type": "keyword" } } }"""));
+    }
+
+    private String fieldType(String index, String field) {
+        MappingMetadata mapping = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, index).get().mappings().get(index);
+        return (String) XContentMapValues.extractValue("properties." + field + ".type", mapping.sourceAsMap());
     }
 
     public void testKeepGoingCountsEveryRowOfALargeWrite() {

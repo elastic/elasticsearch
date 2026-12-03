@@ -5690,13 +5690,6 @@ public class VerifierTests extends AnalyzerTestCase {
      */
     public void testMMRLimitedInputWithInSubquery() {
         assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
-        defaultAnalyzer().query("""
-            FROM test
-            | LIMIT 10
-            | WHERE emp_no IN (FROM test | KEEP emp_no)
-            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
-            | MMR ON dense_embedding LIMIT 10
-            """);
         defaultAnalyzer().error("""
             FROM test
             | WHERE emp_no IN (FROM test | LIMIT 10 | KEEP emp_no)

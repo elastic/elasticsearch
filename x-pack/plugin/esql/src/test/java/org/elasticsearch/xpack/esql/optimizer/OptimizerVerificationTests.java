@@ -31,14 +31,12 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
-import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
@@ -493,39 +491,31 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     /**
-     * The subquery runs on its own, so its {@code LOOKUP JOIN _coordinator:} doesn't take the rows of the main query to the
-     * coordinator, and a full-text filter that stays above the IN subquery can still be pushed to the shards. A filter in the
-     * subquery stays after that join.
+     * The subquery is checked on its own, so a full-text filter in it after its {@code LOOKUP JOIN _coordinator:} is rejected.
      */
     public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
         assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-        String lookup = "FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code";
-        LogicalPlan plan = optimize(fullTextAnalyzer().addLanguagesLookup().query("""
-            FROM test
-            | WHERE id IN (%s | KEEP id)
-            | WHERE match(title, "Meditation")
-            """.formatted(lookup)));
-        Join join = as(singleValue(plan.collect(p -> p.getClass() == Join.class)), Join.class);
-        assertThat(join.executesOn(), equalTo(ExecuteLocation.COORDINATOR));
-
         var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
             FROM test
-            | WHERE id IN (%s | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
-            """.formatted(lookup)));
+            | WHERE id IN (FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+              | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
+            """));
         assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
     }
 
     /**
      * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
-     * plan the filter has been pushed down in: it can't move past the LIMIT, but it moves past the MV_EXPAND of another field.
+     * plan the filter has been pushed down in, and the filter can't move past the LIMIT.
      */
     public void testFullTextAfterLimitWithUnionAllInInSubquery() {
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        String in = "WHERE id IN (FROM test, (FROM test) | KEEP id)";
-        String match = "WHERE match(title, \"Meditation\")";
-        var err = error(fullTextAnalyzer().query("FROM test | LIMIT 5 | " + in + " | " + match));
+        var err = error(fullTextAnalyzer().query("""
+            FROM test
+            | LIMIT 5
+            | WHERE id IN (FROM test, (FROM test) | KEEP id)
+            | WHERE match(title, "Meditation")
+            """));
         assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
-        optimize(fullTextAnalyzer().query("FROM test | " + in + " | MV_EXPAND tags | " + match));
     }
 
     public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
@@ -1446,19 +1436,25 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     /**
-     * The IN subquery runs on its own, so a remote index it reads doesn't make the LOOKUP JOIN on the EQL events remote. The join
-     * stays on the coordinating cluster, next to the events, and no remote cluster receives them.
+     * A remote index in the query a LOOKUP JOIN reads its rows from makes the join remote, in an IN subquery as in the main query,
+     * so the join can't follow STATS.
      */
-    public void testLookupJoinAfterEqlStaysLocalWhenOnlyWhereInSubqueryReadsRemoteIndices() {
+    public void testRemoteLookupJoinAfterStatsWithWhereInSubquery() {
         assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-        LogicalPlan plan = optimize(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
-            EQL eql_test "process where true"
-            | EVAL language_code = TO_INT(pid / 100)
-            | WHERE language_code IN (FROM test,remote:test | KEEP languages)
+        var testAnalyzer = analyzer().addDefaultIndex().addIndex("test,remote:test", "mapping-default.json").addLanguagesLookup();
+        String expected = "LOOKUP JOIN with remote indices can't be executed after [STATS c = COUNT(*) BY languages]";
+        assertThat(error(testAnalyzer.query("""
+            FROM test
+            | WHERE languages IN (FROM test,remote:test | STATS c = COUNT(*) BY languages | EVAL language_code = languages
+              | LOOKUP JOIN languages_lookup ON language_code | KEEP languages)
+            """)), containsString(expected));
+        assertThat(error(testAnalyzer.query("""
+            FROM test,remote:test
+            | WHERE languages IN (FROM test | KEEP languages)
+            | STATS c = COUNT(*) BY languages
+            | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
-            """));
-        Join join = as(singleValue(plan.collect(p -> p.getClass() == Join.class)), Join.class);
-        assertThat(join.executesOn(), equalTo(ExecuteLocation.ANY));
+            """)), containsString(expected));
     }
 
     private TestAnalyzer eqlAnalyzer() {

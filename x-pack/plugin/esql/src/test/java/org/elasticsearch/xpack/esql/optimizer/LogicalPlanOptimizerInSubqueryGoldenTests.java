@@ -327,6 +327,23 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
             """, STAGES);
     }
 
+    /**
+     * The {@code LOOKUP JOIN _coordinator:} stays in the subquery and the full-text filter stays on the main query, above the IN.
+     */
+    public void testFullTextFilterAboveInSubqueryWithCoordinatorLookupJoin() {
+        runGoldenTest("""
+            FROM books
+            | WHERE book_no IN (
+                FROM books
+                | EVAL language_code = year % 4
+                | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+                | WHERE language_name == "English"
+                | KEEP book_no
+              )
+            | WHERE MATCH(author, "Faulkner")
+            """, STAGES);
+    }
+
     // -- IN / NOT IN subqueries referencing views --
 
     public void testInSubqueryReferencingView() {

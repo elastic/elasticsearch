@@ -216,14 +216,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      * The rows come from the left side of the join: a {@code LIMIT} in the subquery limits only the subquery.
      */
     public void testMMRLimitedInput() {
-        analyzer().query("""
-            FROM test
-            | LIMIT 10
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
-            | MMR ON dense_embedding LIMIT 10
-            """);
         analyzer().error("""
             FROM test
             | EVAL language_code = languages

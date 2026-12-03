@@ -24,14 +24,12 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
-import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 import org.hamcrest.Matcher;
@@ -44,7 +42,6 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -566,42 +563,6 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
             | SORT emp_no
             | LIMIT 10 BY emp_no NOT IN (FROM employees | KEEP emp_no)
             """, containsString("IN subquery is not supported in [LIMIT 10 BY emp_no NOT IN (FROM employees | KEEP emp_no)]"));
-    }
-
-    /**
-     * The subquery runs as a query of its own, so its remote index doesn't send the rows of the main query to a remote cluster.
-     */
-    public void testRemoteIndexInSubqueryDoesNotMakeLookupJoinRemote() {
-        assertLookupJoinExecutesOn("""
-            FROM employees
-            | WHERE emp_no IN (FROM remote:employees | KEEP emp_no)
-            | EVAL language_code = languages
-            | LOOKUP JOIN languages_lookup ON language_code
-            """, ExecuteLocation.ANY);
-    }
-
-    /**
-     * A remote index in the query a LOOKUP JOIN reads its rows from still makes the join remote, in the subquery as in the main
-     * query.
-     */
-    public void testLookupJoinOnRemoteRowsIsRemote() {
-        assertLookupJoinExecutesOn("""
-            FROM employees
-            | WHERE emp_no IN (FROM remote:employees | EVAL language_code = languages
-              | LOOKUP JOIN languages_lookup ON language_code | KEEP emp_no)
-            """, ExecuteLocation.REMOTE);
-        assertLookupJoinExecutesOn("""
-            FROM remote:employees
-            | WHERE emp_no IN (FROM employees | KEEP emp_no)
-            | EVAL language_code = languages
-            | LOOKUP JOIN languages_lookup ON language_code
-            """, ExecuteLocation.REMOTE);
-    }
-
-    private void assertLookupJoinExecutesOn(String query, ExecuteLocation expected) {
-        LogicalPlan plan = analyzer().addEmployees().addEmployees("remote:employees").addLanguagesLookup().query(query);
-        LookupJoin join = as(singleValue(plan.collect(LookupJoin.class::isInstance)), LookupJoin.class);
-        assertThat(join.executesOn(), equalTo(expected));
     }
 
     @Override

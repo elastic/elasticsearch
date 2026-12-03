@@ -27,9 +27,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.xpack.inference.Utils.inferenceUtilityExecutors;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterService;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
-import static org.hamcrest.Matchers.not;
 
 public class SageMakerClientProxyTests extends ESTestCase {
     private static final TimeValue TIMEOUT = new TimeValue(30, TimeUnit.SECONDS);
@@ -52,25 +50,14 @@ public class SageMakerClientProxyTests extends ESTestCase {
     }
 
     public void testInvoke_EstablishesTunnelThroughProxy_WhenProxyIsConfigured() throws Exception {
-        var settings = Settings.builder()
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY, proxyServer.getHost())
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_PORT_KEY, proxyServer.getPort())
-            .build();
-
-        try (var client = new SageMakerClient(createFactory(settings), threadPool)) {
+        try (var client = new SageMakerClient(createFactory(proxyServer.settings()), threadPool)) {
             PlainActionFuture<InvokeEndpointResponse> listener = new PlainActionFuture<>();
             var request = InvokeEndpointRequest.builder().endpointName("test-endpoint").build();
             client.invoke(regionAndSecrets(), request, TIMEOUT, INFERENCE_ID, listener);
 
             expectThrows(Exception.class, () -> listener.actionGet(TIMEOUT));
 
-            // Assert that client asked proxy to open a tunnel
-            // SDK might retry, therefore we check for multiple CONNECT requests
-            assertThat(proxyServer.proxiedRequestLines(), not(empty()));
-            for (var requestLine : proxyServer.proxiedRequestLines()) {
-                assertThat(requestLine, containsString("CONNECT"));
-                assertThat(requestLine, containsString(REGION));
-            }
+            proxyServer.assertOnlyTunnelRequestsTo(REGION);
         }
     }
 

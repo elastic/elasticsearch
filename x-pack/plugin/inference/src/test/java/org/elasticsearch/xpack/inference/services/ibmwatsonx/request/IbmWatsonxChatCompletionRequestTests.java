@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.inference.services.ibmwatsonx.request;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.inference.external.http.HttpSettings;
 import org.elasticsearch.xpack.inference.external.http.sender.UnifiedChatInput;
 import org.elasticsearch.xpack.inference.external.request.RequestTests;
 import org.elasticsearch.xpack.inference.services.ibmwatsonx.completion.IbmWatsonxChatCompletionModelTests;
@@ -76,11 +75,7 @@ public class IbmWatsonxChatCompletionRequestTests extends ESTestCase {
             randomAlphaOfLength(5),
             apiKey
         );
-        return new IbmWatsonxChatCompletionRequest(
-            new UnifiedChatInput(List.of(input), "user", stream),
-            chatCompletionModel,
-            new HttpSettings.ProxySettings("localhost", 3128)
-        );
+        return new IbmWatsonxChatCompletionRequest(new UnifiedChatInput(List.of(input), "user", stream), chatCompletionModel);
     }
 
     private void assertCreateRequestWithStreaming(boolean isStreaming) throws URISyntaxException, IOException {

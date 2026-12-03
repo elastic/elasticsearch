@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.inference.external.http;
 
+import org.apache.hc.core5.http.HttpHost;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
@@ -15,6 +16,8 @@ import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 
+import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -124,6 +127,21 @@ public class HttpSettings {
                 return null;
             }
             return new ProxySettings(host, INFERENCE_PROXY_PORT.get(settings));
+        }
+
+        /**
+         * @return the proxy in the form the Apache HTTP clients expect
+         */
+        public HttpHost toHttpHost() {
+            return new HttpHost(SCHEME, host, port);
+        }
+
+        /**
+         * @return the proxy in the form clients built on {@link java.net.HttpURLConnection} expect
+         */
+        public Proxy toJavaNetProxy() {
+            // unresolved so that the proxy's address is looked up when a connection is made, not when this object is created
+            return new Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port));
         }
 
         public static List<Setting<?>> getSettingsDefinitions() {

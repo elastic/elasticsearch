@@ -12,7 +12,6 @@ import software.amazon.awssdk.services.bedrockruntime.model.ConverseResponse;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -28,9 +27,7 @@ import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.xpack.inference.Utils.inferenceUtilityExecutors;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
-import static org.hamcrest.Matchers.not;
 
 public class AmazonBedrockInferenceClientProxyTests extends ESTestCase {
     private static final TimeValue TIMEOUT = new TimeValue(30, TimeUnit.SECONDS);
@@ -52,11 +49,7 @@ public class AmazonBedrockInferenceClientProxyTests extends ESTestCase {
     }
 
     public void testConverse_EstablishesTunnelThroughProxy_WhenProxyIsConfigured() {
-        var settings = Settings.builder()
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY, proxyServer.getHost())
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_PORT_KEY, proxyServer.getPort())
-            .build();
-        var proxySettings = HttpSettings.ProxySettings.fromSettings(settings);
+        var proxySettings = HttpSettings.ProxySettings.fromSettings(proxyServer.settings());
 
         var client = AmazonBedrockInferenceClient.create(createModel(), TIMEOUT, threadPool, proxySettings);
         try {
@@ -65,13 +58,7 @@ public class AmazonBedrockInferenceClientProxyTests extends ESTestCase {
 
             expectThrows(ElasticsearchException.class, () -> listener.actionGet(TIMEOUT));
 
-            // Assert that client asked proxy to open a tunnel
-            // SDK might retry, therefore we check for multiple CONNECT requests
-            assertThat(proxyServer.proxiedRequestLines(), not(empty()));
-            for (var requestLine : proxyServer.proxiedRequestLines()) {
-                assertThat(requestLine, containsString("CONNECT"));
-                assertThat(requestLine, containsString(REGION));
-            }
+            proxyServer.assertOnlyTunnelRequestsTo(REGION);
         } finally {
             client.close();
         }

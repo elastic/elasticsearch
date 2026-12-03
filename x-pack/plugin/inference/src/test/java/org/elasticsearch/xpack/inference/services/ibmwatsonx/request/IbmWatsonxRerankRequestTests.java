@@ -19,7 +19,6 @@ import java.net.URISyntaxException;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.inference.Utils.createProxySettings;
 import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.endsWith;
@@ -106,6 +105,6 @@ public class IbmWatsonxRerankRequestTests extends ESTestCase {
             truncateInputTokens
         );
 
-        return new IbmWatsonxRerankRequest(query, input, rerankModel, createProxySettings());
+        return new IbmWatsonxRerankRequest(query, input, rerankModel);
     }
 }

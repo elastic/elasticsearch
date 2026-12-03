@@ -40,7 +40,6 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.xpack.core.inference.results.DenseEmbeddingFloatResultsTests.buildExpectationFloat;
-import static org.elasticsearch.xpack.inference.Utils.createProxySettings;
 import static org.elasticsearch.xpack.inference.Utils.inferenceUtilityExecutors;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterServiceEmpty;
 import static org.elasticsearch.xpack.inference.external.action.ActionUtils.constructFailedToSendRequestMessage;
@@ -213,12 +212,7 @@ public class IbmWatsonxEmbeddingsActionTests extends ESTestCase {
             url,
             AUTH_HEADER_VALUE
         );
-        var requestManager = new IbmWatsonxEmbeddingsRequestManager(
-            model,
-            TruncatorTests.createTruncator(),
-            threadPool,
-            createProxySettings()
-        );
+        var requestManager = new IbmWatsonxEmbeddingsRequestManager(model, TruncatorTests.createTruncator(), threadPool);
         var failedToSendRequestErrorMessage = constructFailedToSendRequestMessage("IBM watsonx embeddings");
         return new SenderExecutableAction(sender, requestManager, failedToSendRequestErrorMessage);
     }

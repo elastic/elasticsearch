@@ -23,6 +23,7 @@ import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.http.protocol.HttpContext;
 import org.apache.hc.core5.io.CloseMode;
 import org.elasticsearch.common.network.NetworkAddress;
+import org.elasticsearch.common.settings.Settings;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -34,6 +35,12 @@ import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * A mock web proxy server that forwards proxied requests to
@@ -147,6 +154,30 @@ public class MockHttpProxyServer implements Closeable {
      */
     public List<String> proxiedRequestLines() {
         return List.copyOf(proxiedRequestLines);
+    }
+
+    /**
+     * The node settings that route outbound inference requests through this proxy.
+     */
+    public Settings settings() {
+        return Settings.builder()
+            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY, getHost())
+            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_PORT_KEY, getPort())
+            .build();
+    }
+
+    /**
+     * Asserts that this proxy was asked to open at least one tunnel and that every request it received was a {@code CONNECT} to a
+     * target containing {@code expectedTarget}. This proxy rejects all tunnels, so this is the evidence that a client reaching an
+     * HTTPS endpoint went through the proxy instead of connecting directly. Clients may retry, so several requests are accepted.
+     */
+    public void assertOnlyTunnelRequestsTo(String expectedTarget) {
+        var requestLines = proxiedRequestLines();
+        assertThat(requestLines, not(empty()));
+        for (var requestLine : requestLines) {
+            assertThat(requestLine, startsWith("CONNECT "));
+            assertThat(requestLine, containsString(expectedTarget));
+        }
     }
 
     @Override

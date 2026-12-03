@@ -11,7 +11,6 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
-import software.amazon.awssdk.http.nio.netty.ProxyConfiguration;
 import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sagemakerruntime.SageMakerRuntimeAsyncClient;
@@ -37,6 +36,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.inference.common.amazon.AwsProxyConfiguration;
 import org.elasticsearch.xpack.inference.common.amazon.AwsSecretSettings;
 import org.elasticsearch.xpack.inference.external.http.HttpSettings;
 import org.reactivestreams.FlowAdapters;
@@ -190,18 +190,9 @@ public class SageMakerClient implements Closeable {
                 key.secretSettings().accessKey().toString(),
                 key.secretSettings().secretKey().toString()
             );
-            var proxySettings = httpSettings.proxy();
-
             var credentialsProvider = StaticCredentialsProvider.create(credentials);
-            var proxyConfig = proxySettings == null
-                ? null
-                : ProxyConfiguration.builder()
-                    .host(proxySettings.host())
-                    .port(proxySettings.port())
-                    .scheme(HttpSettings.ProxySettings.SCHEME)
-                    .build();
             var clientConfig = NettyNioAsyncHttpClient.builder()
-                .proxyConfiguration(proxyConfig)
+                .proxyConfiguration(AwsProxyConfiguration.from(httpSettings.proxy()))
                 .connectionTimeout(httpSettings.connectionTimeoutDuration());
             var override = ClientOverrideConfiguration.builder()
                 // disable profileFile, user credentials will always come from the configured Model Secrets

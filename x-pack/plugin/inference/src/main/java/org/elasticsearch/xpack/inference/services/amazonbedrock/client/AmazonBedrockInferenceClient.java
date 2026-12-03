@@ -11,7 +11,6 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
-import software.amazon.awssdk.http.nio.netty.ProxyConfiguration;
 import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.bedrockruntime.BedrockRuntimeAsyncClient;
@@ -33,6 +32,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.results.StreamingUnifiedChatCompletionResults;
+import org.elasticsearch.xpack.inference.common.amazon.AwsProxyConfiguration;
 import org.elasticsearch.xpack.inference.external.http.HttpSettings;
 import org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockExceptions;
 import org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockModel;
@@ -152,7 +152,7 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
     protected BedrockRuntimeAsyncClient createAmazonBedrockClient(
         AmazonBedrockModel model,
         @Nullable TimeValue timeout,
-        HttpSettings.ProxySettings proxySettings
+        @Nullable HttpSettings.ProxySettings proxySettings
     ) {
         var secretSettings = model.getSecretSettings();
 
@@ -161,15 +161,10 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
         try {
             var credentials = AwsBasicCredentials.create(secretSettings.accessKey().toString(), secretSettings.secretKey().toString());
             var credentialsProvider = StaticCredentialsProvider.create(credentials);
-            var proxyConfig = proxySettings == null
-                ? null
-                : ProxyConfiguration.builder()
-                    .host(proxySettings.host())
-                    .scheme(HttpSettings.ProxySettings.SCHEME)
-                    .port(proxySettings.port())
-                    .build();
             var connectionTimeout = timeout == null ? DEFAULT_CLIENT_TIMEOUT_MS : Duration.ofMillis(timeout.millis());
-            var clientConfig = NettyNioAsyncHttpClient.builder().proxyConfiguration(proxyConfig).connectionTimeout(connectionTimeout);
+            var clientConfig = NettyNioAsyncHttpClient.builder()
+                .proxyConfiguration(AwsProxyConfiguration.from(proxySettings))
+                .connectionTimeout(connectionTimeout);
             var override = ClientOverrideConfiguration.builder()
                 // disable profileFile, user credentials will always come from the configured Model Secrets
                 .defaultProfileFileSupplier(ProfileFile.aggregator()::build)

@@ -38,7 +38,7 @@ public class AmazonBedrockMockInferenceClient extends AmazonBedrockInferenceClie
     }
 
     protected AmazonBedrockMockInferenceClient(AmazonBedrockModel model, @Nullable TimeValue timeout) {
-        super(model, timeout, mockThreadPool(), new HttpSettings.ProxySettings("localhost", 3128));
+        super(model, timeout, mockThreadPool(), null);
     }
 
     private static ThreadPool mockThreadPool() {

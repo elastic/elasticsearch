@@ -42,7 +42,7 @@ public class AmazonBedrockRequestSender implements Sender {
         private final CountDownLatch startCompleted = new CountDownLatch(1);
         private final AmazonBedrockRequestSender bedrockRequestSender;
 
-        public Factory(ServiceComponents serviceComponents, ClusterService clusterService, HttpSettings httpSettings) {
+        public Factory(ServiceComponents serviceComponents, ClusterService clusterService) {
             this(
                 serviceComponents,
                 clusterService,
@@ -52,7 +52,7 @@ public class AmazonBedrockRequestSender implements Sender {
                             model,
                             timeout,
                             serviceComponents.threadPool(),
-                            httpSettings.proxy()
+                            HttpSettings.ProxySettings.fromSettings(serviceComponents.settings())
                         ),
                         Clock.systemUTC()
                     ),

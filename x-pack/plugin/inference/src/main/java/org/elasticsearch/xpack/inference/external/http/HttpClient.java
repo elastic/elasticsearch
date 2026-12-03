@@ -17,7 +17,6 @@ import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
 import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.core5.concurrent.FutureCallback;
-import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.HttpResponse;
 import org.apache.hc.core5.http.Message;
 import org.apache.hc.core5.io.CloseMode;
@@ -126,7 +125,7 @@ public class HttpClient implements Closeable {
     private static void maybeDecorateWithProxy(HttpSettings settings, HttpAsyncClientBuilder clientBuilder) {
         var proxySettings = settings.proxy();
         if (proxySettings != null) {
-            clientBuilder.setProxy(new HttpHost(HttpSettings.ProxySettings.SCHEME, proxySettings.host(), proxySettings.port()));
+            clientBuilder.setProxy(proxySettings.toHttpHost());
         }
     }
 

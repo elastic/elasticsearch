@@ -69,13 +69,7 @@ public class HttpClientProxyTests extends ESTestCase {
 
         var httpPost = createHttpPost(upstreamServer.getPort(), randomAlphaOfLength(3), randomAlphaOfLength(3));
 
-        // Enable proxy via settings
-        var settings = Settings.builder()
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY, proxyServer.getHost())
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_PORT_KEY, proxyServer.getPort())
-            .build();
-
-        try (var httpClient = createHttpClient(settings)) {
+        try (var httpClient = createHttpClient(proxyServer.settings())) {
             httpClient.start();
 
             PlainActionFuture<HttpResult> listener = new PlainActionFuture<>();

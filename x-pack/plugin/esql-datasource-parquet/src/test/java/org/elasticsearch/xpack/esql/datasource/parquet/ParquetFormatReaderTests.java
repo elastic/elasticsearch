@@ -79,6 +79,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
@@ -7167,6 +7168,144 @@ public class ParquetFormatReaderTests extends ESTestCase {
             new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter()
         );
         drainWarnings();
+    }
+
+    /**
+     * Late materialization casts a declared-type projection after the pushed filter, so under
+     * {@code fail_fast} an unparseable value on a row the filter rejects never fails the read.
+     */
+    public void testFailFastIgnoresUnparseableValueOnFilteredOutRow() throws Exception {
+        byte[] parquetData = declaredLongWithKeepFile(List.of("41", "bad", "43"), List.of(1L, 0L, 1L));
+        LongBlockValues read = readKeepEqualsOne(parquetData, ErrorPolicy.STRICT);
+        assertEquals(List.of(41L, 43L), read.values);
+        assertTrue("no coercion failure, so no warning", drainWarnings().isEmpty());
+    }
+
+    /**
+     * Under {@code null_field} only surviving rows are cast: an unparseable survivor nulls its cell
+     * and warns once, an unparseable row the filter rejects is never converted and does not warn.
+     */
+    public void testNullFieldWarnsOnlyForUnparseableSurvivors() throws Exception {
+        byte[] parquetData = declaredLongWithKeepFile(List.of("41", "bad", "nope", "43"), List.of(1L, 0L, 1L, 1L));
+        LongBlockValues read = readKeepEqualsOne(parquetData, ErrorPolicy.PERMISSIVE);
+        assertEquals(Arrays.asList(41L, null, 43L), read.values);
+        List<String> warnings = drainWarnings();
+        assertEquals("Expected summary + 1 detail (the surviving bad value only), got: " + warnings, 2, warnings.size());
+        assertTrue("detail names the surviving bad value: " + warnings, warnings.get(1).contains("nope"));
+        assertFalse("filtered-out value never converted: " + warnings, warnings.get(1).contains("bad"));
+    }
+
+    /**
+     * A low-cardinality (dictionary-encoded) string column read in one batch with enough survivors
+     * ({@code OrdinalBytesRefBlock#isDense}) for the filtered block to stay ordinal. The rejected unparseable
+     * value is still in the dictionary; only a cast that ran before the filter would hit it.
+     */
+    public void testCastSurvivorsOfDenseDictionaryIgnoresRejectedDictionaryEntry() throws Exception {
+        List<String> xs = new ArrayList<>();
+        List<Long> keeps = new ArrayList<>();
+        List<Long> expected = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            xs.add(i % 2 == 0 ? "7" : "8");
+            keeps.add(1L);
+            expected.add(i % 2 == 0 ? 7L : 8L);
+        }
+        xs.add(6, "bad");
+        keeps.add(6, 0L);
+        LongBlockValues read = readKeepEqualsOne(declaredLongWithKeepFile(xs, keeps), ErrorPolicy.STRICT, 100);
+        assertEquals(expected, read.values);
+        assertTrue(drainWarnings().isEmpty());
+    }
+
+    /**
+     * LIST columns have no page reader, so they are still cast over the whole window before the
+     * filter: under {@code fail_fast} an unparseable element on a row the filter rejects fails the read.
+     */
+    public void testFailFastStillFailsOnUnparseableListElementOnFilteredOutRow() throws Exception {
+        Type listType = Types.optionalList()
+            .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("vals");
+        MessageType schema = new MessageType("test_schema", listType, Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("keep"));
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g1 = factory.newGroup();
+            g1.addGroup("vals").addGroup("list").append("element", "2000-10-10T20:55:36Z");
+            g1.add("keep", 1L);
+            Group g2 = factory.newGroup();
+            g2.addGroup("vals").addGroup("list").append("element", "not-a-date");
+            g2.add("keep", 0L);
+            return List.of(g1, g2);
+        });
+        ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        ParquetFormatReader reader = declaredReader("vals").withPushedFilter(new ParquetPushedExpressions(List.of(keepEqualsOne)));
+        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.DATETIME), keep);
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(List.of("vals", "keep"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+            )
+        ) {
+            expectThrows(InvalidArgumentException.class, () -> {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            });
+        }
+    }
+
+    private record LongBlockValues(List<Long> values) {}
+
+    /** One row group of {@code x} (a string declared {@code long}) and {@code keep}. */
+    private byte[] declaredLongWithKeepFile(List<String> xs, List<Long> keeps) throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .named("test_schema");
+        return createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(xs.size());
+            for (int i = 0; i < xs.size(); i++) {
+                Group g = factory.newGroup();
+                g.add("x", xs.get(i));
+                g.add("keep", keeps.get(i));
+                groups.add(g);
+            }
+            return groups;
+        });
+    }
+
+    /** Reads {@code x} as {@code long} under {@code keep == 1} pushed down, returning {@code x} in row order. */
+    private LongBlockValues readKeepEqualsOne(byte[] parquetData, ErrorPolicy policy) throws IOException {
+        return readKeepEqualsOne(parquetData, policy, 10);
+    }
+
+    private LongBlockValues readKeepEqualsOne(byte[] parquetData, ErrorPolicy policy, int batchSize) throws IOException {
+        ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        ParquetFormatReader reader = declaredReader("x").withPushedFilter(new ParquetPushedExpressions(List.of(keepEqualsOne)));
+        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG), keep);
+        List<Long> values = new ArrayList<>();
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(List.of("x", "keep"), batchSize, 0, parquetData.length, plannerTypes, policy)
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    LongBlock xs = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        values.add(xs.isNull(p) ? null : xs.getLong(xs.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return new LongBlockValues(values);
     }
 
     public void testSkipRowBudgetExceededThrows() throws Exception {

@@ -380,8 +380,9 @@ public class Reindexer {
         OpenPointInTimeRequest pitRequest = new OpenPointInTimeRequest(indices).indicesOptions(searchRequest.indicesOptions())
             .keepAlive(reindexSettings.pitKeepAlive())
             .allowPartialSearchResults(false);
+        // The PIT is opened in slice mode like its source; with no [_slice] that reads every slice.
         if (searchRequest.isRoutingFromSlice()) {
-            pitRequest.searchSlice(searchRequest.searchSlice());
+            pitRequest.routing(searchRequest.routing()).setRoutingFromSlice(true);
         }
         if (searchRequest.getProjectRouting() != null) {
             pitRequest.projectRouting(searchRequest.getProjectRouting());

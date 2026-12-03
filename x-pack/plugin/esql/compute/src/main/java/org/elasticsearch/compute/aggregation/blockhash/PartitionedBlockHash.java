@@ -39,4 +39,11 @@ public abstract class PartitionedBlockHash extends BlockHash implements Partitio
     }
 
     public abstract void clear();
+
+    /**
+     * The append-only side of this hash, or {@code null} if it has none.
+     */
+    public AppendOnlyBlockHash newAppendOnly() {
+        return null;
+    }
 }

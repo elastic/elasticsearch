@@ -293,6 +293,27 @@ public interface GroupingAggregatorFunction extends Releasable {
         void releaseAll(CircuitBreaker breaker);
     }
 
+    /**
+     * The state of this function when every row is a new group.
+     * It is split into the same {@link PartitionedState} as the function it came from.
+     */
+    interface AppendOnlyState extends Releasable {
+        boolean canAppend(Page page);
+
+        void append(Page page);
+
+        PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker);
+
+        void clear();
+    }
+
+    /**
+     * The append-only state of this function, or {@code null} if it has none.
+     */
+    default AppendOnlyState newAppendOnlyState() {
+        return null;
+    }
+
     /** Splits grouping aggregation state alongside partitioned hash keys. */
     interface PartitionSplitter extends PartitionedHashTable.PartitionSplitter {
         /** Finishes splitting and returns the partitioned aggregation state. */

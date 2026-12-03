@@ -580,7 +580,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
         hash.clear();
     }
 
-    private record PartitionedHashKeysWithSeenBlocks(PartitionedHashKeys delegate, boolean seenBlocks) implements PartitionedHashKeys {
+    record PartitionedHashKeysWithSeenBlocks(PartitionedHashKeys delegate, boolean seenBlocks) implements PartitionedHashKeys {
         @Override
         public int keysInPartition(int partition) {
             return delegate.keysInPartition(partition);
@@ -595,6 +595,14 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
         public void releaseAll(CircuitBreaker breaker) {
             delegate.releaseAll(breaker);
         }
+    }
+
+    @Override
+    public AppendOnlyBlockHash newAppendOnly() {
+        if (hash instanceof LongLongSwissHash) {
+            return new LongIntAppendOnlyBlockHash(longChannel, intChannel, blockFactory.breaker());
+        }
+        return null;
     }
 
     @Override

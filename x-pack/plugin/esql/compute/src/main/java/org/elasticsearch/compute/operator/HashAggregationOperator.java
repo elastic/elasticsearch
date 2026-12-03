@@ -390,6 +390,7 @@ public class HashAggregationOperator implements Operator {
     private final TopAggregation topAggregation;
     private final boolean partitionedPartialOutput;
     private boolean emittedPartitionedOutput;
+    private AppendOnlyAggregation appendOnly;
     final List<PartitionedAggregationBlock> partitionedAggregationBlocks = new ArrayList<>();
 
     protected long rowsAddedInCurrentBatch;
@@ -537,6 +538,10 @@ public class HashAggregationOperator implements Operator {
     private void processInputPage(Page page) {
         try {
             maybeReinitializeAfterPeriodicallyEmitted();
+            if (appendOnly != null && appendOnly.tryAppend(page)) {
+                return;
+            }
+            final int keysBefore = blockHash.numKeys();
             List<GroupingAggregatorFunction.AddInput> prepared = new ArrayList<>(aggregators.size());
             class AddInput implements GroupingAggregatorFunction.AddInput {
                 long hashStart;
@@ -615,6 +620,9 @@ public class HashAggregationOperator implements Operator {
                 hashNanos += System.nanoTime() - add.hashStart;
             }
             rowsAddedInCurrentBatch += page.getPositionCount();
+            if (appendOnly != null) {
+                appendOnly.afterLookup(page.getPositionCount(), blockHash.numKeys() - keysBefore);
+            }
         } finally {
             pagesProcessed++;
             rowsReceived += page.getPositionCount();
@@ -674,6 +682,9 @@ public class HashAggregationOperator implements Operator {
 
     void clearCurrentBatch() {
         rowsAddedInCurrentBatch = 0;
+        if (blockHash.numKeys() == 0) {
+            return;
+        }
         if (blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
             partitionedBlockHash.clear();
         } else {
@@ -687,17 +698,16 @@ public class HashAggregationOperator implements Operator {
     }
 
     protected void emit() {
-        if (rowsAddedInCurrentBatch == 0) {
+        if (rowsAddedInCurrentBatch == 0 && (appendOnly == null || appendOnly.numKeys() == 0)) {
             return;
         }
         long startInNanos = System.nanoTime();
         PreparedForEvaluation prepared = null;
         try {
             if (shouldEmitPartitionedPartialOutput()) {
-                var partitionedBlock = PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this);
-                output = ReleasableIterator.single(new Page(partitionedBlock));
-                emittedPartitionedOutput = true;
+                emitPartitionedPartialOutput();
             } else {
+                rowsAddedInCurrentBatch = 0;
                 int[] aggBlockCounts = aggregators.stream().mapToInt(GroupingAggregator::evaluateBlockCount).toArray();
                 prepared = new PreparedForEvaluation();
                 if (prepared.selected.keys.getPositionCount() <= maxPageSize) {
@@ -708,7 +718,6 @@ public class HashAggregationOperator implements Operator {
                 }
             }
         } finally {
-            rowsAddedInCurrentBatch = 0;
             Releasables.close(prepared);
             emitNanos += System.nanoTime() - startInNanos;
             emitCount++;
@@ -731,6 +740,55 @@ public class HashAggregationOperator implements Operator {
         return finished
             && (blockHash.numKeys() >= Math.toIntExact((partitioningRowThreshold * 3L + 3L) / 4L)
                 || estimatedBytesForPartitioning() >= partitioningMemoryThreshold - partitioningMemoryThreshold / 4);
+    }
+
+    /**
+     * Splits each side that reached the partitioning threshold, or every non-empty side once finished. A side that
+     * is split is cleared right away; the other keeps collecting rows.
+     */
+    private void emitPartitionedPartialOutput() {
+        emittedPartitionedOutput = true;
+        final boolean appending = appendOnly != null && appendOnly.appending();
+        Page appended = null;
+        Page lookedUp = null;
+        boolean success = false;
+        try {
+            if (appendOnly != null && readyToSplit(appendOnly.numKeys(), appendOnly.estimatedBytesForPartitioning())) {
+                appended = appendOnly.emit();
+            }
+            final int numKeys = blockHash.numKeys();
+            final long rows = rowsAddedInCurrentBatch;
+            if (readyToSplit(numKeys, estimatedBytesForPartitioning())) {
+                lookedUp = new Page(PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this));
+                clearCurrentBatch();
+                if (appending == false && finished == false && AppendOnlyAggregation.uniqueness(numKeys, rows)) {
+                    startAppending();
+                }
+            }
+            output = AppendOnlyAggregation.pages(appended, lookedUp);
+            success = true;
+        } finally {
+            if (success == false) {
+                Releasables.close(appended, lookedUp);
+            }
+        }
+    }
+
+    private boolean readyToSplit(int numKeys, long estimatedBytes) {
+        return numKeys > 0 && (finished || partitioningThresholdReached(numKeys, estimatedBytes));
+    }
+
+    private void startAppending() {
+        if (appendOnly == null) {
+            appendOnly = AppendOnlyAggregation.create(driverContext, blockHash, aggregators);
+        }
+        if (appendOnly != null) {
+            appendOnly.startAppending();
+        }
+    }
+
+    AppendOnlyAggregation appendOnly() {
+        return appendOnly;
     }
 
     /**
@@ -780,18 +838,17 @@ public class HashAggregationOperator implements Operator {
     }
 
     private boolean periodicEmitThresholdReached() {
+        if (partitionedPartialOutput) {
+            return partitioningThresholdReached();
+        }
         if (rowsAddedInCurrentBatch == 0) {
             return false;
         }
         final int numKeys = blockHash.numKeys();
-        if (partitionedPartialOutput) {
-            return partitioningThresholdReached();
-        } else {
-            if (numKeys < partialEmitKeysThreshold) {
-                return false;
-            }
-            return rowsAddedInCurrentBatch * partialEmitUniquenessThreshold <= numKeys;
+        if (numKeys < partialEmitKeysThreshold) {
+            return false;
         }
+        return rowsAddedInCurrentBatch * partialEmitUniquenessThreshold <= numKeys;
     }
 
     protected GroupingAggregatorEvaluationContext evaluationContext(BlockHash blockHash) {
@@ -799,7 +856,12 @@ public class HashAggregationOperator implements Operator {
     }
 
     boolean partitioningThresholdReached() {
-        return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
+        return partitioningThresholdReached(blockHash.numKeys(), estimatedBytesForPartitioning())
+            || (appendOnly != null && partitioningThresholdReached(appendOnly.numKeys(), appendOnly.estimatedBytesForPartitioning()));
+    }
+
+    private boolean partitioningThresholdReached(int numKeys, long estimatedBytes) {
+        return numKeys >= partitioningRowThreshold || estimatedBytes >= partitioningMemoryThreshold;
     }
 
     private long estimatedBytesForPartitioning() {
@@ -826,6 +888,7 @@ public class HashAggregationOperator implements Operator {
         Releasables.close(
             blockHash,
             () -> Releasables.close(aggregators),
+            appendOnly,
             output,
             pendingInputPage,
             Releasables.wrap(partitionedAggregationBlocks)

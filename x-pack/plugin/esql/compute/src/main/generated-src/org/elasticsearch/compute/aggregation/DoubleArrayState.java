@@ -241,13 +241,13 @@ final class DoubleArrayState extends AbstractArrayState implements GroupingAggre
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class DoublePartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class DoublePartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(DoublePartitionedState.class);
         private static final String LABEL = "DoubleArrayState#partition";
 
         private final long baseBytes;
-        private final double[][] values;
-        private final boolean[][] seen;
+        final double[][] values;
+        final boolean[][] seen;
 
         private DoublePartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);

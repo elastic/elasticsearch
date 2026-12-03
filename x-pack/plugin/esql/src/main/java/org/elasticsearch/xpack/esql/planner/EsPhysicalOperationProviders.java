@@ -759,7 +759,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 pilot.supplier(),
                 pilot.sortFieldName(),
                 pilot.sortFieldType(),
-                executionContext
+                executionContext,
+                pilot.includeBound()
             );
             Query q = minCompetitiveQueries.buildMinCompetitiveQuery(page);
             return q.rewrite(executionContext.searcher());

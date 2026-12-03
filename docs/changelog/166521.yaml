@@ -1,4 +1,4 @@
-area: Infra/Entitlements
+area: Infra/Core
 issues: []
 pr: 166521
 summary: Tighten process start entitlement checks

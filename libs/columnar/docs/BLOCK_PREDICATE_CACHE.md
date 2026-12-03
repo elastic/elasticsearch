@@ -138,8 +138,12 @@ So the cache bounds itself, three ways, and gives back what it takes:
   and when the segment is closed. A cache at the ceiling gives up its own least recently used entries for room, and
   refuses only when it has none; a refused query runs as if there were no cache.
 
-`-Des.columnar.predicate_cache.max_total_bytes` sets the node ceiling, and `-Des.columnar.predicate_cache.block_shift`
-the block size, where 0 turns the cache off. Both stand in for settings.
+Three dynamic node settings control it: `indices.columnar.predicate_cache.enabled` (default true),
+`indices.columnar.predicate_cache.block_size` (documents a block, a power of two from 128 to 1048576, default 256)
+and `indices.columnar.predicate_cache.size` (the node ceiling, default 32mb). They are node settings and not index
+settings because a segment is opened by name, from its files alone, with nothing of the index. They reach the cache
+through process-wide values, so a JVM running several nodes has the settings of whichever set them last. The block size
+applies to segments opened after it is changed, and a segment keeps the cache it was opened with.
 
 Real circuit-breaker accounting would need the segment to be given a breaker, which means plumbing from the shard
 layer that the codec has no seam for today.

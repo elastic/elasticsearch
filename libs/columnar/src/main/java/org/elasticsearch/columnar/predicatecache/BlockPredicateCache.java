@@ -49,17 +49,18 @@ public final class BlockPredicateCache implements Releasable {
     private static final int MIN_BLOCK_SHIFT = 7;
     private static final int MAX_BLOCK_SHIFT = 20;
 
-    /** Names the block size, as a shift, a node starts with: 0 turns the cache off. */
-    public static final String BLOCK_SHIFT_PROPERTY = "es.columnar.predicate_cache.block_shift";
-    /** Names the bytes every segment's cache may hold together. */
-    public static final String MAX_TOTAL_BYTES_PROPERTY = "es.columnar.predicate_cache.max_total_bytes";
-
     /** What every cache of the node holds, so that they can be held to a ceiling together. */
     private static final AtomicLong totalBytes = new AtomicLong();
-    private static volatile long maxTotalBytes = Long.getLong(MAX_TOTAL_BYTES_PROPERTY, DEFAULT_MAX_TOTAL_BYTES);
+    private static volatile long maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES;
 
-    /** A prototype seam, like {@link #setDefaultBlockShift}: the ceiling over every segment's cache. */
+    /**
+     * The ceiling over every segment's cache. Process-wide, like the caches' count of what they hold, and set by whatever
+     * owns the node's settings: a segment is opened by name and cannot be handed it.
+     */
     public static void setMaxTotalBytes(long bytes) {
+        if (bytes < 0) {
+            throw new IllegalArgumentException("a ceiling of [" + bytes + "] bytes is not a size");
+        }
         maxTotalBytes = bytes;
     }
 
@@ -81,12 +82,11 @@ public final class BlockPredicateCache implements Releasable {
     }
 
     /**
-     * The block size a segment's cache is built with, as a shift, or 0 for no cache. A prototype seam, set from
-     * {@link #BLOCK_SHIFT_PROPERTY} so an experiment can turn the cache off or size it without a build, and by a
-     * benchmark, since a segment is opened by name and cannot be handed one. To be replaced by an index setting once
-     * a size is chosen.
+     * The block size a segment's cache is built with, as a shift, or 0 for no cache. Process-wide and set by whatever owns the
+     * node's settings, since a segment is opened by name and cannot be handed one: it applies to the segments opened after
+     * it is set, and a segment keeps the cache it was opened with.
      */
-    private static volatile int defaultBlockShift = checked(Integer.getInteger(BLOCK_SHIFT_PROPERTY, DEFAULT_BLOCK_SHIFT));
+    private static volatile int defaultBlockShift = DEFAULT_BLOCK_SHIFT;
 
     private static int checked(int blockShift) {
         if (blockShift != 0 && (blockShift < MIN_BLOCK_SHIFT || blockShift > MAX_BLOCK_SHIFT)) {

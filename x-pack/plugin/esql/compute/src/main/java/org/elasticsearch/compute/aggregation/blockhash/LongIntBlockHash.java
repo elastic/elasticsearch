@@ -45,6 +45,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     final int[] batchIds;
     // defaults to false, switch to true if we ever see input blocks
     boolean seenBlocks = false;
+    private boolean seenMultivalues = false;
 
     public LongIntBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
         super(blockFactory);
@@ -86,6 +87,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     void addBlock(LongBlock longBlock, IntBlock intBlock, GroupingAggregatorFunction.AddInput addInput) {
         seenBlocks = true;
+        seenMultivalues |= longBlock.mayHaveMultivaluedFields() || intBlock.mayHaveMultivaluedFields();
         try (
             LongBlock dedupedLongs = new MultivalueDedupeLong(longBlock).dedupeToBlockAdaptive(blockFactory);
             IntBlock dedupedInts = new MultivalueDedupeInt(intBlock).dedupeToBlockAdaptive(blockFactory);
@@ -595,6 +597,11 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
         public void releaseAll(CircuitBreaker breaker) {
             delegate.releaseAll(breaker);
         }
+    }
+
+    @Override
+    public boolean seenMultivalues() {
+        return seenMultivalues;
     }
 
     @Override

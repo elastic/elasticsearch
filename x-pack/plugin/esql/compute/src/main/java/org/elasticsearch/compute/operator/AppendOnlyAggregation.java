@@ -90,20 +90,21 @@ final class AppendOnlyAggregation implements Releasable {
         return appending;
     }
 
-    /**
-     * Whether a generation that looked up its keys found them unique enough for the next generations to append.
-     */
     static boolean uniqueness(int numKeys, long rows) {
         return numKeys >= rows * UNIQUENESS_RATIO;
+    }
+
+    /**
+     * Whether a generation that looked up its keys can start appending. Multivalued keys can add more keys than rows
+     * and fake the uniqueness, so a hash that may have seen them never starts.
+     */
+    static boolean canStart(BlockHash blockHash, int numKeys, long rows) {
+        return blockHash instanceof PartitionedBlockHash partitioned && partitioned.seenMultivalues() == false && uniqueness(numKeys, rows);
     }
 
     void startAppending() {
         appending = true;
         stopAtFlush = false;
-        resetGap();
-    }
-
-    private void resetGap() {
         gap = GAP_STEP;
         pagesUntilCheck = GAP_STEP;
     }
@@ -113,11 +114,7 @@ final class AppendOnlyAggregation implements Releasable {
      * hash instead, which tells {@link #afterLookup} how many new keys it found.
      */
     boolean tryAppend(Page page) {
-        if (appending == false) {
-            return false;
-        }
-        if (canAppend(page) == false) {
-            resetGap();
+        if (appending == false || canAppend(page) == false) {
             return false;
         }
         if (--pagesUntilCheck == 0) {

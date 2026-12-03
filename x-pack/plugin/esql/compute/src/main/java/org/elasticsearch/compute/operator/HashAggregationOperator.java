@@ -760,8 +760,10 @@ public class HashAggregationOperator implements Operator {
             final long rows = rowsAddedInCurrentBatch;
             if (readyToSplit(numKeys, estimatedBytesForPartitioning())) {
                 lookedUp = new Page(PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this));
-                clearCurrentBatch();
-                if (appending == false && finished == false && AppendOnlyAggregation.uniqueness(numKeys, rows)) {
+                if (finished == false) {
+                    clearCurrentBatch();
+                }
+                if (appending == false && finished == false && AppendOnlyAggregation.canStart(blockHash, numKeys, rows)) {
                     startAppending();
                 }
             }

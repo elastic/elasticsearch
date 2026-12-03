@@ -1156,11 +1156,10 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
     }
 
     /**
-     * Tests a search copy that finishes moving from one node to another. The node it arrives on is charged the per-replica share,
-     * not the demand measured on the node it left. That node is left out, and the other search copy keeps the demand it reported.
-     * The routing table is updated only after the simulated start, and the result does not change when it is.
+     * Tests a search copy that moves from one node to another. We expect the node it arrives on to be charged the per-replica share,
+     * not the demand measured on the node it left
      */
-    public void testFinishedSearchCopyRelocationChargesPerReplicaShare() {
+    public void testSearchCopyRelocation() {
         final int numberOfReplicas = randomIntBetween(2, 6);
         final IndexMetadata indexMetadata = IndexMetadata.builder(randomIdentifier())
             .settings(indexSettings(IndexVersion.current(), 1, numberOfReplicas))

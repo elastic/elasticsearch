@@ -786,11 +786,17 @@ public class BooleanFieldMapper extends FieldMapper {
                 )
             );
         }
-        // Outside strict columnar the row path records offsets even for a one-element array, which the batch path does not write. Boolean
-        // arrays arrive as UNION, so the generic ARRAY-only check in mapColumnBatch misses them.
-        if (offsetsFieldName != null && indexSettings.getMode().isStrictColumnar() == false && holdsArray(source)) {
+        // Outside strict columnar the row path may keep array source as-is, either as offsets (even for a one-element array) or in
+        // _ignored_source when this field has no offsets, and the batch path writes neither. Boolean arrays arrive as UNION, so the
+        // generic ARRAY-only check in mapColumnBatch misses them.
+        if (indexSettings.getMode().isStrictColumnar() == false
+            && FallbackPostMapper.mayKeepArraySource(
+                syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
+                FallbackPostMapper.effectiveKeepMode(sourceKeepMode(), indexSettings)
+            )
+            && holdsArray(source)) {
             throw new UnsupportedOperationException(
-                "mapColumnBatch: boolean field [" + fullPath() + "] records array offsets outside a strict-columnar index mode"
+                "mapColumnBatch: boolean field [" + fullPath() + "] may keep array source outside a strict-columnar index mode"
             );
         }
         final EscfColumnData outData;

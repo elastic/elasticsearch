@@ -485,6 +485,30 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
+    /**
+     * A stored boolean has no offsets, but under synthetic_source_keep=arrays the row path still keeps its array in _ignored_source,
+     * which the batch path does not write, so the batch falls back.
+     */
+    public void testStoredArrayOutsideStrictColumnarBailsOut() throws IOException {
+        final Settings settings = Settings.builder()
+            .put(tsdbSettings())
+            .put(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING_KEY, Mapper.SourceKeepMode.ARRAYS.toString())
+            .build();
+        final var mapperService = createMapperService(settings, mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "boolean").field("store", true).endObject();
+        }));
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"@timestamp\":" + ST_TS_A + ",\"f\":[true,false]}")
+        );
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"@timestamp\":" + ST_TS_A + ",\"f\":[\"true\"]}")
+        );
+    }
+
     /** A null array element takes a null offsets slot on the row path, which the batch path cannot write, so the batch falls back. */
     public void testNullInArrayWithoutNullValueBailsOut() throws IOException {
         final var mapperService = createMapperService(

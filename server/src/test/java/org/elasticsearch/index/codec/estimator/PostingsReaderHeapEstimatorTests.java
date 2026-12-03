@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.estimator;
 
+import org.apache.lucene.backward_codecs.lucene90.blocktree.FieldReader;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesProducer;
 import org.apache.lucene.codecs.PostingsFormat;
@@ -201,6 +202,22 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             }
         }
         assertRootCodeGrewWithFloorBlocks(measure(new ES812PostingsFormat(), documents));
+    }
+
+    public void testES812RootCodeBoundAroundTheRootBlockSize() throws IOException {
+        int maxBlockSize = Lucene90BlockTreeTermsWriter.DEFAULT_MAX_BLOCK_SIZE;
+        for (int numTerms : List.of(maxBlockSize, maxBlockSize + 1)) {
+            int leadingBytes = randomIntBetween(1, 8);
+            boolean emptyTerm = randomBoolean();
+            List<Document> documents = new ArrayList<>(numTerms);
+            for (int term = 0; term < numTerms; term++) {
+                String value = emptyTerm && term == 0 ? "" : Strings.format("%c%02d", 'a' + term % leadingBytes, term);
+                documents.add(sameTermInEveryField(value));
+            }
+            Measurement measurement = measure(new ES812PostingsFormat(), documents);
+            assertThat(measurement.rootCodeFields(), equalTo(NUM_FIELDS));
+            assertEstimateMatchesRetainedHeap(measurement);
+        }
     }
 
     public void testRandomTermShapes() throws IOException {
@@ -625,13 +642,19 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         ByteArrays byteArrays = new ByteArrays();
         PostingsReaderAccumulator accumulator = new PostingsReaderAccumulator(byteArrays);
         long retained = RamUsageTester.ramUsed(segmentReader.getPostingsReader(), accumulator);
+        for (RootCode rootCode : accumulator.rootCodes) {
+            assertThat(
+                "the root code bound must cover the root code that the field reader retains",
+                PostingsReaderHeapEstimator.ObjectLayout.fstRootCodeBytes(rootCode.terms()),
+                greaterThanOrEqualTo((long) rootCode.length())
+            );
+        }
         Set<String> formats = new HashSet<>();
         Map<String, Integer> fieldsPerBlockTreeFormat = new HashMap<>();
         int bloomFilterFields = 0;
         int completionFields = 0;
         int fieldsWithTerms = 0;
         int singleTermFields = 0;
-        int termArrays = 0;
         long termArrayBytes = 0;
         long termBytes = 0;
         long rounding = 0;
@@ -663,7 +686,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                     sharedEmptyTermArray = true;
                     rounding += ARRAY_HEADER_BYTES + ASSUMED_ARRAY_PADDING_BYTES;
                 } else {
-                    termArrays++;
                     termArrayBytes += arrayBytes(term.length);
                     rounding += holderBytes(term.length) - BYTES_REF_BYTES - arrayBytes(term.length);
                 }
@@ -675,14 +697,13 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                 rounding += holderBytes(0);
             }
             if (FORMATS_CHARGED_A_ROOT_CODE.contains(format)) {
-                rounding += holderBytes(rootCodeBound(terms));
+                rounding += holderBytes(PostingsReaderHeapEstimator.ObjectLayout.fstRootCodeBytes(terms));
             }
         }
         if (sharedEmptyTermArray) {
-            termArrays++;
             termArrayBytes += arrayBytes(0);
         }
-        int rootCodeFields = byteArrays.count - termArrays;
+        int rootCodeFields = accumulator.rootCodes.size();
         rounding -= rootCodeFields * BYTES_REF_BYTES + byteArrays.bytes - termArrayBytes;
         for (int fields : fieldsPerBlockTreeFormat.values()) {
             rounding += fields * ASSUMED_HASH_SLOTS_PER_ENTRY * (Integer.BYTES + REFERENCE_BYTES) - intObjectHashMapBufferBytes(fields);
@@ -712,21 +733,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             retained,
             rounding
         );
-    }
-
-    private static long rootCodeBound(Terms terms) throws IOException {
-        long numTerms = terms.size();
-        if (numTerms <= Lucene90BlockTreeTermsWriter.DEFAULT_MAX_BLOCK_SIZE) {
-            return ROOT_POINTER_VLONG_BYTES;
-        }
-        long blocksByTermCount = Math.ceilDiv(numTerms, Lucene90BlockTreeTermsWriter.DEFAULT_MIN_BLOCK_SIZE);
-        long blocksByLeadingByte = leadingByte(terms.getMax()) - leadingByte(terms.getMin()) + 1;
-        return ROOT_POINTER_VLONG_BYTES + FLOOR_COUNT_VINT_BYTES + (Math.min(blocksByTermCount, blocksByLeadingByte) - 1)
-            * FLOOR_BLOCK_LABEL_AND_VLONG_BYTES;
-    }
-
-    private static int leadingByte(BytesRef term) {
-        return term.length == 0 ? -1 : term.bytes[term.offset] & 0xFF;
     }
 
     private static long holderBytes(long contentBytes) {
@@ -904,15 +910,17 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
     }
 
     private static final class ByteArrays {
-        int count;
         long bytes;
         long largest;
     }
 
+    private record RootCode(Terms terms, int length) {}
+
     /**
      * Sizes JDK maps and lists from their real class layouts and capacities instead of {@link RamUsageTester}'s shallow plus
      * contents approximation, records every {@code byte[]} so that the term and root code arrays can be told apart from the
-     * rest, and skips what the segment reader owns or shares: inputs, field infos, field name strings, singletons and the doc
+     * rest, keeps the root code of every Lucene 9.0 block tree {@link FieldReader} so that the bound can be checked against
+     * it, and skips what the segment reader owns or shares: inputs, field infos, field name strings, singletons and the doc
      * values producer the synthetic {@code _id} format opens.
      */
     private static final class PostingsReaderAccumulator extends RamUsageTester.Accumulator {
@@ -920,6 +928,7 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         private static final long ARRAY_LIST_BYTES = RamUsageEstimator.shallowSizeOfInstance(ArrayList.class);
 
         private final ByteArrays byteArrays;
+        private final List<RootCode> rootCodes = new ArrayList<>();
         private int loadedSuggesters;
         private int treeNodes;
         private long plainHashMapNodeRounding;
@@ -932,6 +941,13 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         public long accumulateObject(Object object, long shallowSize, Map<Field, Object> fieldValues, Collection<Object> queue) {
             if (object instanceof NRTSuggester) {
                 loadedSuggesters++;
+            }
+            if (object instanceof FieldReader fieldReader) {
+                for (Map.Entry<Field, Object> fieldValue : fieldValues.entrySet()) {
+                    if (fieldValue.getKey().getName().equals("rootCode")) {
+                        rootCodes.add(new RootCode(fieldReader, ((BytesRef) fieldValue.getValue()).length));
+                    }
+                }
             }
             for (Object value : fieldValues.values()) {
                 if (isRetainedByPostingsReader(value)) {
@@ -949,7 +965,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                 }
             }
             if (array instanceof byte[]) {
-                byteArrays.count++;
                 byteArrays.bytes += shallowSize;
                 byteArrays.largest = Math.max(byteArrays.largest, shallowSize);
                 return shallowSize;

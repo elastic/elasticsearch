@@ -58,7 +58,7 @@ import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.isStruc
  */
 public final class SimdJsonDirectWalker {
 
-    private static final int DEFAULT_MAX_DEPTH = 64;
+    static final int DEFAULT_MAX_DEPTH = 64;
 
     private final FieldNameLookup nameCache;
     private final FieldNamePredictor namePredictor = new FieldNamePredictor();
@@ -179,11 +179,15 @@ public final class SimdJsonDirectWalker {
         namePredictor.clear();
     }
 
-    private void walkObject(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
+    /** Called for non-empty objects and arrays only: empty ones do not count towards {@link #maxDepth}. */
+    private void enterContainer() {
         if (++currentDepth > maxDepth) {
             throw new JsonParsingException("Document exceeds maximum nesting depth of " + maxDepth);
         }
+    }
 
+    private void walkObject(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
+        enterContainer();
         try {
             while (true) {
                 // This is the start of a member: the first one, or the one after a ','. The caller
@@ -256,51 +260,56 @@ public final class SimdJsonDirectWalker {
             bi.advance();
             return;
         }
-        while (true) {
-            // The empty array was handled above, so a ']' here follows a comma and is a trailing
-            // comma, which is not valid JSON. It falls through to the default branch.
-            int idx = bi.getAndAdvance();
-            byte b = buffer[idx];
+        enterContainer();
+        try {
+            while (true) {
+                // The empty array was handled above, so a ']' here follows a comma and is a trailing
+                // comma, which is not valid JSON. It falls through to the default branch.
+                int idx = bi.getAndAdvance();
+                byte b = buffer[idx];
 
-            switch (b) {
-                case '"' -> handler.rawArrayElemString(rawString(buffer, idx, bi.peek()));
-                case 't' -> {
-                    validateTrue(buffer, idx);
-                    handler.arrayElemBoolean(true);
-                }
-                case 'f' -> {
-                    validateFalse(buffer, idx);
-                    handler.arrayElemBoolean(false);
-                }
-                case 'n' -> {
-                    validateNull(buffer, idx);
-                    handler.arrayElemNull();
-                }
-                case '{' -> {
-                    handler.arrayElemStartObject();
-                    if (buffer[bi.peek()] == '}') {
-                        bi.advance();
-                    } else {
-                        walkObjectInArray(buffer, bi, handler);
+                switch (b) {
+                    case '"' -> handler.rawArrayElemString(rawString(buffer, idx, bi.peek()));
+                    case 't' -> {
+                        validateTrue(buffer, idx);
+                        handler.arrayElemBoolean(true);
                     }
-                    handler.arrayElemEndObject();
+                    case 'f' -> {
+                        validateFalse(buffer, idx);
+                        handler.arrayElemBoolean(false);
+                    }
+                    case 'n' -> {
+                        validateNull(buffer, idx);
+                        handler.arrayElemNull();
+                    }
+                    case '{' -> {
+                        handler.arrayElemStartObject();
+                        if (buffer[bi.peek()] == '}') {
+                            bi.advance();
+                        } else {
+                            walkObjectInArray(buffer, bi, handler);
+                        }
+                        handler.arrayElemEndObject();
+                    }
+                    case '[' -> {
+                        handler.arrayElemStartArray();
+                        walkArray(buffer, bi, handler);
+                        handler.arrayElemEndArray();
+                    }
+                    case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
+                        handleArrayNumber(buffer, idx, handler);
+                    }
+                    default -> throw new JsonParsingException("Unexpected byte in array: " + (char) b);
                 }
-                case '[' -> {
-                    handler.arrayElemStartArray();
-                    walkArray(buffer, bi, handler);
-                    handler.arrayElemEndArray();
-                }
-                case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
-                    handleArrayNumber(buffer, idx, handler);
-                }
-                default -> throw new JsonParsingException("Unexpected byte in array: " + (char) b);
-            }
 
-            int sep = bi.getAndAdvance();
-            if (buffer[sep] == ']') return;
-            if (buffer[sep] != ',') {
-                throw new JsonParsingException("Expected ',' or ']' in array but got '" + (char) buffer[sep] + "'");
+                int sep = bi.getAndAdvance();
+                if (buffer[sep] == ']') return;
+                if (buffer[sep] != ',') {
+                    throw new JsonParsingException("Expected ',' or ']' in array but got '" + (char) buffer[sep] + "'");
+                }
             }
+        } finally {
+            currentDepth--;
         }
     }
 
@@ -309,72 +318,77 @@ public final class SimdJsonDirectWalker {
      * methods on the handler so the handler can serialize them appropriately.
      */
     private void walkObjectInArray(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
-        while (true) {
-            // As in walkObject: the empty object was handled by the caller, so '}' here is a trailing comma.
-            int keyIdx = bi.getAndAdvance();
-            if (buffer[keyIdx] != '"') {
-                throw new JsonParsingException("Expected field name in nested object");
-            }
-
-            int keyStart = keyIdx + 1;
-            int keyLen = scalarStringLength(buffer, keyStart);
-            boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
-            String fieldName;
-            if (keyEscaped) {
-                int parsed = stringParser.parseFieldName(buffer, keyIdx, ensureStringBuf(keyLen));
-                fieldName = new String(stringBuf, 0, parsed, StandardCharsets.UTF_8);
-            } else {
-                fieldName = new String(buffer, keyStart, keyLen, StandardCharsets.UTF_8);
-            }
-
-            int colonIdx = bi.getAndAdvance();
-            if (buffer[colonIdx] != ':') {
-                throw new JsonParsingException("Missing colon in nested object");
-            }
-
-            int valIdx = bi.getAndAdvance();
-            byte valByte = buffer[valIdx];
-
-            switch (valByte) {
-                case '"' -> handler.rawStringField(fieldName, rawString(buffer, valIdx, bi.peek()));
-                case 't' -> {
-                    validateTrue(buffer, valIdx);
-                    handler.booleanField(fieldName, true, buffer, valIdx, 4);
+        enterContainer();
+        try {
+            while (true) {
+                // As in walkObject: the empty object was handled by the caller, so '}' here is a trailing comma.
+                int keyIdx = bi.getAndAdvance();
+                if (buffer[keyIdx] != '"') {
+                    throw new JsonParsingException("Expected field name in nested object");
                 }
-                case 'f' -> {
-                    validateFalse(buffer, valIdx);
-                    handler.booleanField(fieldName, false, buffer, valIdx, 5);
+
+                int keyStart = keyIdx + 1;
+                int keyLen = scalarStringLength(buffer, keyStart);
+                boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
+                String fieldName;
+                if (keyEscaped) {
+                    int parsed = stringParser.parseFieldName(buffer, keyIdx, ensureStringBuf(keyLen));
+                    fieldName = new String(stringBuf, 0, parsed, StandardCharsets.UTF_8);
+                } else {
+                    fieldName = new String(buffer, keyStart, keyLen, StandardCharsets.UTF_8);
                 }
-                case 'n' -> {
-                    validateNull(buffer, valIdx);
-                    handler.nullField(fieldName);
+
+                int colonIdx = bi.getAndAdvance();
+                if (buffer[colonIdx] != ':') {
+                    throw new JsonParsingException("Missing colon in nested object");
                 }
-                case '{' -> {
-                    if (buffer[bi.peek()] == '}') {
-                        bi.advance();
-                        handler.emptyObject(fieldName);
-                    } else {
-                        handler.startObject(fieldName);
-                        walkObjectInArray(buffer, bi, handler);
-                        handler.endObject();
+
+                int valIdx = bi.getAndAdvance();
+                byte valByte = buffer[valIdx];
+
+                switch (valByte) {
+                    case '"' -> handler.rawStringField(fieldName, rawString(buffer, valIdx, bi.peek()));
+                    case 't' -> {
+                        validateTrue(buffer, valIdx);
+                        handler.booleanField(fieldName, true, buffer, valIdx, 4);
                     }
+                    case 'f' -> {
+                        validateFalse(buffer, valIdx);
+                        handler.booleanField(fieldName, false, buffer, valIdx, 5);
+                    }
+                    case 'n' -> {
+                        validateNull(buffer, valIdx);
+                        handler.nullField(fieldName);
+                    }
+                    case '{' -> {
+                        if (buffer[bi.peek()] == '}') {
+                            bi.advance();
+                            handler.emptyObject(fieldName);
+                        } else {
+                            handler.startObject(fieldName);
+                            walkObjectInArray(buffer, bi, handler);
+                            handler.endObject();
+                        }
+                    }
+                    case '[' -> {
+                        handler.startArray(fieldName);
+                        walkArray(buffer, bi, handler);
+                        handler.endArray();
+                    }
+                    case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
+                        handleNumber(buffer, valIdx, fieldName, handler);
+                    }
+                    default -> throw new JsonParsingException("Unexpected byte in nested value: " + (char) valByte);
                 }
-                case '[' -> {
-                    handler.startArray(fieldName);
-                    walkArray(buffer, bi, handler);
-                    handler.endArray();
-                }
-                case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
-                    handleNumber(buffer, valIdx, fieldName, handler);
-                }
-                default -> throw new JsonParsingException("Unexpected byte in nested value: " + (char) valByte);
-            }
 
-            int sep = bi.getAndAdvance();
-            if (buffer[sep] == '}') return;
-            if (buffer[sep] != ',') {
-                throw new JsonParsingException("Expected ',' or '}' in nested object");
+                int sep = bi.getAndAdvance();
+                if (buffer[sep] == '}') return;
+                if (buffer[sep] != ',') {
+                    throw new JsonParsingException("Expected ',' or '}' in nested object");
+                }
             }
+        } finally {
+            currentDepth--;
         }
     }
 

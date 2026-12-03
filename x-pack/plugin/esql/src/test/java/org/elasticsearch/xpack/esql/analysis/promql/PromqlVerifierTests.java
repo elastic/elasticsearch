@@ -486,10 +486,12 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testNonScalarComparison() {
-        mixedTsdb.error(
-            "PROMQL index=test step=5m foo > bar",
-            containsString("comparison operators with non-literal right-hand side are not supported at this time")
-        );
+        for (String comparison : List.of("foo > bar", "100 < foo", "foo > time()")) {
+            mixedTsdb.error(
+                "PROMQL index=test step=5m " + comparison,
+                containsString("comparison operators with non-literal right-hand side are not supported at this time")
+            );
+        }
     }
 
     /**

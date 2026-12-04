@@ -14,6 +14,7 @@ import org.elasticsearch.ElasticsearchRoleRestrictionException;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.DelegatingActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.IndicesRequest;
@@ -21,6 +22,11 @@ import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.admin.indices.alias.TransportIndicesAliasesAction;
 import org.elasticsearch.action.admin.indices.create.CreateIndexRequest;
+import org.elasticsearch.action.admin.indices.create.TransportCreateIndexAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
+import org.elasticsearch.action.admin.indices.shrink.ResizeRequest;
+import org.elasticsearch.action.admin.indices.shrink.TransportResizeAction;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
@@ -788,6 +794,8 @@ public class AuthorizationService {
                 projectMetadata,
                 listener
             );
+        } else if (action.equals(RolloverAction.NAME) || action.equals(TransportResizeAction.TYPE.name())) {
+            authorizeRolloverOrResizeNames(requestInfo, requestId, authzInfo, authzEngine, authzContext, projectMetadata, listener);
         } else if (action.equals(ModifyDataStreamsAction.NAME)) {
             authorizeModifyDataStreams(requestInfo, requestId, authzInfo, authzEngine, projectMetadata, listener);
 
@@ -872,6 +880,138 @@ public class AuthorizationService {
     }
 
     /**
+     * A rollover or a resize (clone, shrink, split) creates an index and can attach it to the aliases defined in its request body,
+     * but the first authorization pass only covers the request's own index (the rollover target or the resize source). So the
+     * names the request adds are authorized in further passes:
+     * <ul>
+     *   <li>an explicitly named rollover index is authorized for {@code indices:admin/create}</li>
+     *   <li>when the request adds body aliases, those aliases, the rollover target or resize destination, and any explicit rollover
+     *   index are authorized for {@code indices:admin/aliases}</li>
+     * </ul>
+     * Whether the body aliases give access to more than the caller has on the rollover target or resize destination is checked by the
+     * request interceptors that run afterwards, as for the aliases API. The resize target index name itself is not authorized for
+     * {@code indices:admin/create}, because that would also deny resizes that are allowed today. Requests that add no names are not
+     * affected.
+     */
+    private void authorizeRolloverOrResizeNames(
+        final RequestInfo requestInfo,
+        final String requestId,
+        final AuthorizationInfo authzInfo,
+        final AuthorizationEngine authzEngine,
+        final AuthorizationContext authzContext,
+        final ProjectMetadata projectMetadata,
+        final ActionListener<Void> listener
+    ) {
+        final TransportRequest request = requestInfo.getRequest();
+        final Set<Alias> requestAliases;
+        final String explicitRolloverIndex;
+        // the index that the body aliases are attached to: the rollover alias, or the resize destination index
+        final String aliasTarget;
+        if (request instanceof RolloverRequest rolloverRequest) {
+            requestAliases = rolloverRequest.getCreateIndexRequest().aliases();
+            explicitRolloverIndex = rolloverRequest.getNewIndexName() == null
+                ? null
+                : IndexNameExpressionResolver.resolveDateMathExpression(rolloverRequest.getNewIndexName());
+            aliasTarget = IndexNameExpressionResolver.resolveDateMathExpression(rolloverRequest.getRolloverTarget());
+        } else if (request instanceof ResizeRequest resizeRequest) {
+            requestAliases = resizeRequest.getTargetIndexRequest().aliases();
+            explicitRolloverIndex = null;
+            aliasTarget = IndexNameExpressionResolver.resolveDateMathExpression(resizeRequest.getTargetIndexRequest().index());
+        } else {
+            throw new IllegalStateException(
+                "unexpected request type [" + request.getClass() + "] for action [" + requestInfo.getAction() + "]"
+            );
+        }
+        if (requestAliases.isEmpty() && explicitRolloverIndex == null) {
+            runRequestInterceptors(requestInfo, authzInfo, authzEngine, listener);
+            return;
+        }
+
+        final SubscribableListener<Void> start = new SubscribableListener<>();
+        SubscribableListener<Void> checks = start;
+        if (explicitRolloverIndex != null) {
+            checks = checks.andThen(
+                next -> authorizeAdditionalNames(
+                    requestInfo,
+                    requestId,
+                    authzInfo,
+                    authzEngine,
+                    authzContext,
+                    TransportCreateIndexAction.TYPE,
+                    List.of(explicitRolloverIndex),
+                    projectMetadata,
+                    next
+                )
+            );
+        }
+        if (requestAliases.isEmpty() == false) {
+            final List<String> checkedNames = new ArrayList<>();
+            checkedNames.add(aliasTarget);
+            if (explicitRolloverIndex != null) {
+                checkedNames.add(explicitRolloverIndex);
+            }
+            requestAliases.forEach(alias -> checkedNames.add(IndexNameExpressionResolver.resolveDateMathExpression(alias.name())));
+            checks = checks.<Void>andThen(
+                next -> authorizeAdditionalNames(
+                    requestInfo,
+                    requestId,
+                    authzInfo,
+                    authzEngine,
+                    authzContext,
+                    TransportIndicesAliasesAction.TYPE,
+                    checkedNames,
+                    projectMetadata,
+                    next
+                )
+            );
+        }
+        checks.<Void>andThen(next -> runRequestInterceptors(requestInfo, authzInfo, authzEngine, next)).addListener(listener);
+        start.onResponse(null);
+    }
+
+    /**
+     * Runs an additional authorization pass for the given names, as {@code action}. Completes the {@code passListener}
+     * if the pass is granted, and fails it with the denial otherwise.
+     */
+    private void authorizeAdditionalNames(
+        final RequestInfo requestInfo,
+        final String requestId,
+        final AuthorizationInfo authzInfo,
+        final AuthorizationEngine authzEngine,
+        final AuthorizationContext authzContext,
+        final ActionType<?> action,
+        final List<String> names,
+        final ProjectMetadata projectMetadata,
+        final ActionListener<Void> passListener
+    ) {
+        final RequestInfo additionalRequestInfo = new RequestInfo(
+            requestInfo.getAuthentication(),
+            // the names have been resolved already, so a wildcard in one of them is a literal name that is not valid for authorization
+            new SecondaryAuthorizationRequest(names.toArray(String[]::new), IndicesOptions.strictNoExpandForbidClosed()),
+            action.name(),
+            authzContext
+        );
+        authzEngine.authorizeIndexAction(
+            additionalRequestInfo,
+            authzInfo,
+            () -> SubscribableListener.newSucceeded(new ResolvedIndices(names, List.of())),
+            projectMetadata
+        )
+            .addListener(
+                wrapPreservingContext(
+                    new AuthorizationResultListener<>(
+                        authorizationResult -> passListener.onResponse(null),
+                        passListener::onFailure,
+                        additionalRequestInfo,
+                        requestId,
+                        authzInfo
+                    ),
+                    threadContext
+                )
+            );
+    }
+
+    /**
      * ModifyDataStreamsAction operates on both backing indices and data streams.
      * The first authorization pass (driven by {@link ModifyDataStreamsAction.Request#indices()}) checks backing index privileges.
      * This method performs a second independent pass to verify the user also has privileges on the data streams being modified.
@@ -908,7 +1048,7 @@ public class AuthorizationService {
         }).toList();
         final RequestInfo dsRequestInfo = new RequestInfo(
             requestInfo.getAuthentication(),
-            new DataStreamAuthorizationRequest(modifyRequest, dataStreamNames.toArray(String[]::new)),
+            new SecondaryAuthorizationRequest(modifyRequest, dataStreamNames.toArray(String[]::new)),
             requestInfo.getAction(),
             null // passing null for originatingContext so this runs as an independent authorization check
         );
@@ -1430,27 +1570,32 @@ public class AuthorizationService {
     }
 
     /**
-     * Thin wrapper so that authorization denial messages reference data stream names
-     * instead of the indices being added or removed returned by {@link ModifyDataStreamsAction.Request#indices()}.
+     * Thin wrapper so that authorization denial messages and audit events reference the names checked by an additional
+     * authorization pass (data stream names, or the aliases and indices of a rollover or resize) instead of the
+     * {@code indices()} of the original request.
      */
-    private static class DataStreamAuthorizationRequest extends AbstractTransportRequest implements IndicesRequest {
+    private static class SecondaryAuthorizationRequest extends AbstractTransportRequest implements IndicesRequest {
 
-        private final ModifyDataStreamsAction.Request delegate;
-        private final String[] dataStreamNames;
+        private final String[] names;
+        private final IndicesOptions indicesOptions;
 
-        DataStreamAuthorizationRequest(ModifyDataStreamsAction.Request delegate, String[] dataStreamNames) {
-            this.delegate = delegate;
-            this.dataStreamNames = dataStreamNames;
+        SecondaryAuthorizationRequest(IndicesRequest delegate, String[] names) {
+            this(names, delegate.indicesOptions());
+        }
+
+        SecondaryAuthorizationRequest(String[] names, IndicesOptions indicesOptions) {
+            this.names = names;
+            this.indicesOptions = indicesOptions;
         }
 
         @Override
         public String[] indices() {
-            return dataStreamNames;
+            return names;
         }
 
         @Override
         public IndicesOptions indicesOptions() {
-            return delegate.indicesOptions();
+            return indicesOptions;
         }
 
         @Override

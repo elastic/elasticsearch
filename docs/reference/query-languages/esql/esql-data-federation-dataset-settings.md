@@ -111,7 +111,7 @@ $$$partition-sample-size$$$
 
     - **Default:** `1000`
     - **Valid values:** An integer from `1` through `10000000`
-    - **Related:** `partition_detection`, `schema_resolution`
+    - **Related:** `partition_detection`, `schema_resolution`, [`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files)
 
     The sample is the first paths in listing order, not a random selection. Raise the value when some partition values first appear later in the listing, so that those values get a column.
 
@@ -121,6 +121,8 @@ $$$partition-sample-size$$$
     - The query filters on a partition column or on `_file.*`.
     - The dataset sets `file_sort_by` or `file_order` to a value other than the default.
     - The dataset uses `union_by_name` or `strict` schema resolution.
+
+    The sample size is not the kept-files cap. Queries that read rows are bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
 
 ### Schema resolution [schema-resolution-settings]
 

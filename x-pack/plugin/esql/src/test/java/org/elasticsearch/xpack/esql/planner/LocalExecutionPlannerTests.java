@@ -828,6 +828,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testExternalReaderRowBytesSampleFloorKeepsMeasuredColumns() {
         SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
         builder.addColumn("wide", 0, null, null, 80_000);
+        // Present, with no size recorded: unlike an absent column it holds values of unknown width.
+        builder.addColumn("unmeasured", 0, null, null, -1);
         List<Attribute> columns = List.of(
             new ReferenceAttribute(Source.EMPTY, null, "wide", DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, null, "unmeasured", DataType.KEYWORD)
@@ -851,6 +853,58 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), nullValue());
         // Every split measuring it keeps the measured width.
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(narrow.build()), Map.of(), 500_000, 100), equalTo(100L));
+    }
+
+    /**
+     * UNION_BY_NAME: a column physically absent from a split is a constant null block there, so it adds no width and does
+     * not force the sample fallback; a column that is present without a size still does.
+     */
+    public void testExternalReaderRowBytesColumnAbsentFromOneSplitIsConstantNull() {
+        SplitStats.Builder withColumn = new SplitStats.Builder().rowCount(100);
+        withColumn.addColumn("id", 0, null, null, 800);
+        withColumn.addColumn("message", 0, null, null, 10_000);
+        SplitStats.Builder withoutColumn = new SplitStats.Builder().rowCount(100);
+        withoutColumn.addColumn("id", 0, null, null, 800);
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD)
+        );
+        List<SplitStats> stats = List.of(withColumn.build(), withoutColumn.build());
+        // 8 bytes of id + 100 of message, with no sample to fall back on.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), equalTo(108L));
+
+        // Present in a split but with no size recorded: still unknown.
+        SplitStats.Builder presentNoSize = new SplitStats.Builder().rowCount(100);
+        presentNoSize.addColumn("id", 0, null, null, 800);
+        presentNoSize.addColumn("message", 0, null, null, -1);
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withColumn.build(), presentNoSize.build()), Map.of(), 0, 0),
+            nullValue()
+        );
+        // A nested leaf may be present in a split whose statistics are keyed by top-level column only: never believed absent.
+        List<Attribute> nested = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "event.message", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(nested, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // The same holds for a top-level logical name declared as a rename of a nested physical path.
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withoutColumn.build()), Map.of("message", "event.message"), 0, 0),
+            nullValue()
+        );
+        // Two requested columns without sizes: the split is not otherwise fully measured, so neither is believed absent.
+        List<Attribute> twoMissing = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "other", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(twoMissing, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // A split with no statistics for any requested column is not evidence of absence.
+        SplitStats rowCountOnly = new SplitStats.Builder().rowCount(100).build();
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withColumn.build(), rowCountOnly), Map.of(), 0, 0),
+            nullValue()
+        );
     }
 
     /** A variable-width column counts its widest per-split width. */

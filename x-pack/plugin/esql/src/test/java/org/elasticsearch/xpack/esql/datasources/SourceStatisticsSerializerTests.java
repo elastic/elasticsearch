@@ -902,11 +902,41 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         Map<String, Object> afterFold = SourceStatisticsSerializer.alignHarvestWithFold(before, folded);
         assertEquals(Boolean.TRUE, afterFold.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
         assertNull(afterFold.get(SourceStatisticsSerializer.columnMinKey("ts")));
-        Map<String, Object> restored = SourceStatisticsSerializer.restoreVerifiedExtrema(afterFold, before, Set.of("ts"));
+        Map<String, Object> restored = SourceStatisticsSerializer.restoreVerifiedColumnStats(afterFold, before, Set.of("ts"));
         assertEquals(1_000L, restored.get(SourceStatisticsSerializer.columnMinKey("ts")));
         assertEquals(2_000L, restored.get(SourceStatisticsSerializer.columnMaxKey("ts")));
         assertNull(restored.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
         assertEquals(12L, restored.get(SourceStatisticsSerializer.columnValueCountKey("ts")));
+    }
+
+    /**
+     * The fold comes from the real declared overlay: a declared epoch format poisons the dataset-level column and
+     * drops its counts. A file that rescaled the column exactly (every value in range, so no cell fails coercion)
+     * gets its counts back together with its extrema; a column it did not verify keeps the fold's loss.
+     */
+    public void testRestoreVerifiedColumnStatsRestoresCountsDroppedByDeclaredOverlay() {
+        Map<String, Object> datasetHarvest = epochStats("start", 1_700_000_000L, 1_700_000_100L, 24L);
+        datasetHarvest.putAll(epochStats("other", 1L, 2L, 24L));
+        Map<String, Object> folded = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(
+            datasetHarvest,
+            Map.of("start", "@timestamp"),
+            Set.of("@timestamp", "other")
+        );
+        Map<String, Object> before = epochStats("@timestamp", 1_700_000_000_000L, 1_700_000_050_000L, 12L);
+        before.putAll(epochStats("other", 1L, 2L, 12L));
+        before.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 12L);
+        Map<String, Object> afterFold = SourceStatisticsSerializer.alignHarvestWithFold(before, folded);
+        assertNull(afterFold.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+
+        Map<String, Object> restored = SourceStatisticsSerializer.restoreVerifiedColumnStats(afterFold, before, Set.of("@timestamp"));
+        assertEquals(1_700_000_000_000L, restored.get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+        assertEquals(1_700_000_050_000L, restored.get(SourceStatisticsSerializer.columnMaxKey("@timestamp")));
+        assertNull(restored.get(SourceStatisticsSerializer.columnMinUnservableKey("@timestamp")));
+        assertNull(restored.get(SourceStatisticsSerializer.columnMaxUnservableKey("@timestamp")));
+        assertEquals(12L, restored.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+        assertEquals(0L, restored.get(SourceStatisticsSerializer.columnNullCountKey("@timestamp")));
+        assertNull("unverified column keeps the fold's count loss", restored.get(SourceStatisticsSerializer.columnValueCountKey("other")));
+        assertEquals(Boolean.TRUE, restored.get(SourceStatisticsSerializer.columnMinUnservableKey("other")));
     }
 
     private static Map<String, Object> epochStats(String column, long min, long max, long valueCount) {

@@ -2501,7 +2501,6 @@ public class FileSplitProvider implements SplitProvider {
         long stride = firstStride(planned);
         return ExternalLimitSplits.demandCuts(
             context.rowLimit(),
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
             context.taskConcurrency(),
             planned.size(),
             stride > 0 ? stride : DEFAULT_TARGET_SPLIT_SIZE,
@@ -2553,14 +2552,7 @@ public class FileSplitProvider implements SplitProvider {
         if (positionCount <= 0) {
             return 0;
         }
-        int cuts = ExternalLimitSplits.demandCuts(
-            rowLimit,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            taskConcurrency,
-            fileCount,
-            strideBytes,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         if (cuts == Integer.MAX_VALUE) {
             return positionCount;
         }
@@ -2577,14 +2569,7 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     int provenBoundaryCap(int rowLimit, long strideBytes, int taskConcurrency, int fileCount) {
-        int cuts = ExternalLimitSplits.demandCuts(
-            rowLimit,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            taskConcurrency,
-            fileCount,
-            strideBytes,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         if (cuts == Integer.MAX_VALUE) {
             return Integer.MAX_VALUE;
         }
@@ -3857,15 +3842,19 @@ public class FileSplitProvider implements SplitProvider {
 
         for (SplitRange range : ranges) {
             Map<String, Object> rangeStats = range.statistics().isEmpty() ? null : range.statistics();
+            // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
+            // read states this file's own types, which is what its stats are in, so interpret them like a warm
+            // sibling's. Other paths keep their captured (or deliberately absent) types.
+            Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
             rangeStats = normalizeSplitStats(
                 rangeStats,
                 readSchema,
                 reconciledTypes,
                 declaredReadSpec,
-                inferredFileTypes,
+                fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes
+                unknownNativeTypes && fileTypes == null
             );
             splits.add(
                 FileSplit.withStatisticsAndReadSchema(
@@ -3992,8 +3981,8 @@ public class FileSplitProvider implements SplitProvider {
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
-            // Dataset-level poison must not wipe per-split epoch bounds this file independently verified.
-            return SourceStatisticsSerializer.restoreVerifiedExtrema(stats, beforeFold, unpoisoned);
+            // Dataset-level poison must not wipe per-split epoch bounds and counts this file independently verified.
+            return SourceStatisticsSerializer.restoreVerifiedColumnStats(stats, beforeFold, unpoisoned);
         }
         // Footer stats are in each file's LOCAL unit/representation (footer or inferred types, not a
         // pinned or unified type); normalize to the reconciled query type so the split-filter classifier

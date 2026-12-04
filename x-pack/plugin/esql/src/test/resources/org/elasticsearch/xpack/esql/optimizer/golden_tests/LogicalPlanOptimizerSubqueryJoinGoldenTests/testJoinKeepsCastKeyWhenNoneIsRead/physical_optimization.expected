@@ -1,0 +1,11 @@
+LimitExec[1000[INTEGER],null]
+\_AggregateExec[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#0],FINAL,[$$c$count{r}#1, $$c$seen{r}#2],null]
+  \_ExchangeExec[[$$c$count{r}#1, $$c$seen{r}#2],true]
+    \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Aggregate[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#0]]
+\_Project[[languages{f}#3]]
+  \_HashJoin[[$$languages$join_key$0{r$}#4],[language_code{r}#5],[],ESQL_LEFT_OUTER_JOIN,ANY]
+    |_Project[[languages{f}#3, $$languages$join_key$0{r$}#4]]
+    | \_Eval[[TOLONG(languages{f}#3) AS $$languages$join_key$0#4]]
+    |   \_EsRelation[employees][avg_worked_seconds{f}#6, birth_date{f}#7, emp_no{f}#8, first_name{f}#9, gender{f}#10, height{f}#11, height.float{f}#12, height.half_float{f}#13, height.scaled_float{f}#14, hire_date{f}#15, is_rehired{f}#16, job_positions{f}#17, languages{f}#3, languages.byte{f}#18, languages.long{f}#19, languages.short{f}#20, last_name{f}#21, salary{f}#22, salary_change{f}#23, salary_change.int{f}#24, salary_change.keyword{f}#25, salary_change.long{f}#26, still_hired{f}#27]
+    \_LocalRelation[[language_code{r}#5],EMPTY]<>]]

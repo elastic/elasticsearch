@@ -198,14 +198,23 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
         assertThat(build(usage).stream().map(UsageRecord::quantityMillis).toList(), equalTo(List.of(10L, 20L, 30L)));
     }
 
-    public void testIncompleteIdentityBuildsNothingAndLogsOncePerChange() {
+    /** Every drain that is lost is logged, with the quantity of the usage that was dropped. */
+    public void testIncompleteIdentityBuildsNothingAndLogsEveryLostDrain() {
         Map<Outcome, CpuComponents> usage = Map.of(Outcome.SUCCESS, execution(5_000_000));
         UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, usage);
         SourceIdentity noCluster = new SourceIdentity("node-1", "deployment-1", null, "aws", "eu-west-1");
         SourceIdentity noClusterNoRegion = new SourceIdentity("node-1", "deployment-1", " ", "aws", null);
 
-        ErrorCounter first = new ErrorCounter("missing: [cluster id]", 1);
-        ErrorCounter second = new ErrorCounter("missing: [cluster id, region]", 1);
+        ErrorCounter first = new ErrorCounter(
+            "usage-reporting identity-incomplete: deployment=\"deployment-1\" missing=\"cluster id\" quantity_ms=\"5\" "
+                + "detail=\"usage records are not built and the usage of this drain is lost\"",
+            3
+        );
+        ErrorCounter second = new ErrorCounter(
+            "usage-reporting identity-incomplete: deployment=\"deployment-1\" missing=\"cluster id, region\" quantity_ms=\"5\" "
+                + "detail=\"usage records are not built and the usage of this drain is lost\"",
+            3
+        );
         try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
             mockLog.addExpectation(first);
             mockLog.addExpectation(second);
@@ -219,18 +228,13 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
         }
     }
 
-    public void testRecoveredIdentityBuildsAgainAndALaterProblemIsLoggedAgain() {
+    public void testRecoveredIdentityBuildsAgain() {
         UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.SUCCESS, execution(5_000_000)));
         SourceIdentity incomplete = new SourceIdentity("node-1", "deployment-1", null, "aws", "eu-west-1");
 
-        ErrorCounter errors = new ErrorCounter("missing: [cluster id]", 2);
-        try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
-            mockLog.addExpectation(errors);
-            assertThat(builder.build(snapshot, incomplete, PERIOD, CREATION_TIME), empty());
-            assertThat(builder.build(snapshot, IDENTITY, PERIOD, CREATION_TIME), hasSize(1));
-            assertThat(builder.build(snapshot, incomplete, PERIOD, CREATION_TIME), empty());
-            mockLog.assertAllExpectationsMatched();
-        }
+        assertThat(builder.build(snapshot, incomplete, PERIOD, CREATION_TIME), empty());
+        assertThat(builder.build(snapshot, IDENTITY, PERIOD, CREATION_TIME), hasSize(1));
+        assertThat(builder.build(snapshot, incomplete, PERIOD, CREATION_TIME), empty());
     }
 
     /** Counts the error events whose message contains a text: {@link MockLog} can say that an event was seen, not how often. */

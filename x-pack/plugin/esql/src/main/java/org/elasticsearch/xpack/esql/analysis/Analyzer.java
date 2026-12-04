@@ -346,6 +346,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ResolveInference(),
                 new DateMillisToNanosInEsRelation(),
                 new ResolveTwoLeggedPunksInEsRelation(),
+                // Before the PromQL references are resolved and the command is translated: the translation needs the names no
+                // index maps resolved as well.
+                new ResolveUnmapped.InPromql(),
                 // Must happen before Translating PromQL plan to ESQL plan
                 new ResolveAndVerifyPromqlRefs(),
                 // Populates the TS_COLLAPSE wrapping a PromqlCommand with dimensions and bounds drawn from the
@@ -1612,7 +1615,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
     }
 
-    private static class ResolveAndVerifyPromqlRefs extends ParameterizedAnalyzerRule<LogicalPlan, AnalyzerContext> {
+    public static class ResolveAndVerifyPromqlRefs extends ParameterizedAnalyzerRule<LogicalPlan, AnalyzerContext> {
         private static final Logger log = LogManager.getLogger(ResolveAndVerifyPromqlRefs.class);
 
         @Override
@@ -1651,7 +1654,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return plan;
         }
 
-        private LogicalPlan resolvePromql(PromqlCommand promql, List<Attribute> childrenOutput) {
+        /**
+         * {@code promql} with the references of its plan resolved against {@code childrenOutput}, the output of its source. A
+         * name no index maps stays unresolved.
+         */
+        public static LogicalPlan resolvePromql(PromqlCommand promql, List<Attribute> childrenOutput) {
             LogicalPlan promqlPlan = promql.promqlPlan();
             List<Attribute> derived = derivedLabels(promqlPlan);
 

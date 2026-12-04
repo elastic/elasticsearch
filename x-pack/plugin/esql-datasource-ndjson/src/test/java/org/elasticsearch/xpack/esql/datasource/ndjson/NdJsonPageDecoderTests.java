@@ -2462,7 +2462,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testBareNumberDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} rather than {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, as the streaming path now does.
      */
     public void testBareNumberDropsSelfByteArray() throws IOException {
         String ndjson = "{\"v\":1}\n42\n{\"v\":2}\n{\"v\":3}\n";
@@ -2731,8 +2731,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * The line-number comparison in {@link NdJsonUtils#moveToNextLine} detects that Jackson already crossed a line
-     * boundary while tokenizing a bare number. Jackson increments its line counter on {@code '\n'} and bare
+     * Jackson can already have crossed a line boundary while tokenizing a bare number, which is why recovery
+     * restarts from the failed record's own first byte. Jackson increments its line counter on {@code '\n'} and bare
      * {@code '\r'}, so the detection works for LF, CR, and CRLF line endings.
      * <p>
      * CR risk: a bare CR followed by {@code '\n'} (CRLF) could leave a dangling {@code '\n'} in the

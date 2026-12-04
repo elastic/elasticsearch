@@ -85,6 +85,7 @@ public class NdJsonRecordFramingIT extends AbstractEsqlIntegTestCase {
     }
 
     private Path fixture;
+    private Path swallowedFixture;
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -130,8 +131,21 @@ public class NdJsonRecordFramingIT extends AbstractEsqlIntegTestCase {
                 ""
             )
         );
-        String resource = StoragePath.fileUri(fixture);
+        swallowedFixture = fixture.resolveSibling("swallowed.ndjson");
+        Files.writeString(swallowedFixture, String.join("\n", "{\"id\":1}", "{\"x\":", "{\"id\":3,\"only_swallowed\":\"s\"}", ""));
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                putDatasetRequest(
+                    "swallowed_ds",
+                    "local_ds",
+                    StoragePath.fileUri(swallowedFixture),
+                    Map.of("format", "ndjson", "error_mode", "skip_row")
+                )
+            )
+        );
+        String resource = StoragePath.fileUri(fixture);
         assertAcked(
             client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("default_ds", "local_ds", resource, Map.of("format", "ndjson")))
         );
@@ -145,7 +159,7 @@ public class NdJsonRecordFramingIT extends AbstractEsqlIntegTestCase {
 
     @After
     public void cleanupRegistry() throws Exception {
-        for (String dataset : List.of("default_ds", "skip_row_ds")) {
+        for (String dataset : List.of("default_ds", "skip_row_ds", "swallowed_ds")) {
             try {
                 client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest(dataset)).get(30, TimeUnit.SECONDS);
             } catch (ResourceNotFoundException ignored) {
@@ -162,6 +176,7 @@ public class NdJsonRecordFramingIT extends AbstractEsqlIntegTestCase {
             logger.warn("data source cleanup [local_ds] failed", e);
         }
         Files.deleteIfExists(fixture);
+        Files.deleteIfExists(swallowedFixture);
     }
 
     /**
@@ -178,6 +193,21 @@ public class NdJsonRecordFramingIT extends AbstractEsqlIntegTestCase {
             assertThat(rows.get(1).get(1), equalTo("c"));
             assertThat(((Number) rows.get(2).get(0)).intValue(), equalTo(7));
             assertThat(rows.get(2).get(1), equalTo("g"));
+        }
+    }
+
+    /**
+     * The record left open swallows the line below it in a parser, but the read goes back and reads that line as a
+     * record. A column that only that line has must therefore be in the inferred schema, and hold its value.
+     */
+    public void testColumnOnlyInALineSwallowedByAnOpenRecordIsInferredAndRead() {
+        try (var response = run(syncEsqlQueryRequest("FROM swallowed_ds | KEEP id, only_swallowed | SORT id"), TIMEOUT)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(2));
+            assertThat(((Number) rows.get(0).get(0)).intValue(), equalTo(1));
+            assertNull(rows.get(0).get(1));
+            assertThat(((Number) rows.get(1).get(0)).intValue(), equalTo(3));
+            assertThat(rows.get(1).get(1), equalTo("s"));
         }
     }
 

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasource.ndjson;
 
-import com.fasterxml.jackson.core.JsonLocation;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
@@ -27,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.TemporalInference;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
 
@@ -35,6 +35,7 @@ import java.io.InputStream;
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Deque;
 import java.util.EnumSet;
@@ -187,71 +188,19 @@ public class NdJsonSchemaInferrer {
         reservedBytes += bytes;
     }
 
-    /** How a record that parsed sits on its line. */
-    private enum Framing {
-        WELL_FRAMED,
-        /** The record ran across a line terminator. */
-        SPANS_LINES,
-        /** Another value or stray content follows the record on its line. */
-        SHARES_LINE
-    }
-
-    /** The token read ahead after a record, which opens the next record when {@link #hasPeeked}. */
-    private JsonToken peeked;
-    private boolean hasPeeked;
-    /** Malformed content that starts on a later line than the record just read, left in the parser. */
-    private boolean junkAfterRecord;
-
-    /**
-     * Reads one token past a record that parsed, to see whether anything shares its line. That token opens the next
-     * record, so it is kept in {@link #peeked}.
-     */
-    private Framing framingAfterRecord(JsonParser parser, int startLine) throws IOException {
-        int endLine = parser.getCurrentLocation().getLineNr();
-        hasPeeked = false;
-        junkAfterRecord = false;
-        try {
-            peeked = parser.nextToken();
-            hasPeeked = true;
-            if (peeked != null && parser.getTokenLocation().getLineNr() == endLine) {
-                return Framing.SHARES_LINE;
-            }
-        } catch (JsonParseException | StreamConstraintsException e) {
-            // Malformed content right after the record. On its line it is trailing content; on a later line it is the
-            // next record's own failure. The exception's location is the better witness: Jackson fails before it
-            // records a token start when it rejects a stray character while skipping whitespace. An over-long number
-            // carries no location, and its token start is already set.
-            JsonLocation failedAt = e.getLocation();
-            int failedLine = failedAt != null ? failedAt.getLineNr() : parser.getTokenLocation().getLineNr();
-            if (failedLine == endLine) {
-                return Framing.SHARES_LINE;
-            }
-            junkAfterRecord = true;
-        }
-        return endLine == startLine ? Framing.WELL_FRAMED : Framing.SPANS_LINES;
-    }
-
-    private JsonParser restartAfterLine(JsonParser parser, InputStream tracking) throws IOException {
-        hasPeeked = false;
-        return NdJsonUtils.JSON_FACTORY.createParser(NdJsonUtils.moveToNextLine(parser, tracking));
-    }
-
     private List<Attribute> doInferSchema(InputStream inputStream, int maxLines, List<Widening> widenings) throws IOException {
         this.widenings = widenings;
         FieldInfo root = new FieldInfo(null, null);
-        NdJsonUtils.LineTerminatorTrackingStream tracking = new NdJsonUtils.LineTerminatorTrackingStream(inputStream);
-        JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(tracking);
-        try {
-            while (lineCount < maxLines) {
+        LineReader lines = new LineReader(inputStream);
+        // One line is one record, parsed from its own first byte, as the decoder does after a failure. A line that
+        // fails, or does not hold exactly one record, therefore cannot reach the line after it.
+        while (lineCount < maxLines && lines.next()) {
+            if (lines.isBlank()) {
+                continue;
+            }
+            try (JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(lines.line, 0, lines.length)) {
                 try {
-                    if (hasPeeked) {
-                        hasPeeked = false;
-                        if (peeked == null) {
-                            break; // End of stream
-                        }
-                    } else if (parser.nextToken() == null) {
-                        break; // End of stream
-                    }
+                    parser.nextToken();
                 } catch (JsonParseException | StreamConstraintsException e) {
                     // Schema inference is a best-effort sampling pass: malformed lines here are
                     // safe to skip because every such line will be re-encountered during the
@@ -266,77 +215,148 @@ public class NdJsonSchemaInferrer {
                     // the fields it introduced are discarded, so it contributes no columns to the sample,
                     // and the slice read is where it either fails the query or drops with a warning.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);
-                    parser = restartAfterLine(parser, tracking);
                     continue;
                 }
 
                 int lineStart = fields.size();
-                int startLine = parser.getTokenLocation().getLineNr();
                 beginRecord();
                 try {
                     inferObjectSchema(parser, root);
-                    Framing framing = framingAfterRecord(parser, startLine);
-                    if (framing == Framing.SHARES_LINE) {
-                        // Another value follows on the record's line. The slice read drops the whole line, so the
+                    if (parser.nextToken() == null) {
+                        lineCount++;
+                    } else {
+                        // Another value follows the record on its line. The slice read drops the whole line, so the
                         // sample must not keep the columns of its first record either.
                         logger.debug("Mis-framed NDJSON at line {}: more than one value on a line", lineCount);
                         rollbackRecord(lineStart);
-                        parser = restartAfterLine(parser, tracking);
-                    } else {
-                        if (framing == Framing.SPANS_LINES) {
-                            logger.debug("Mis-framed NDJSON at line {}: record continues past its line terminator", lineCount);
-                            rollbackRecord(lineStart);
-                        } else {
-                            lineCount++;
-                        }
-                        if (junkAfterRecord) {
-                            logger.debug("Malformed NDJSON after line {}", lineCount);
-                            parser = restartAfterLine(parser, tracking);
-                        }
                     }
                 } catch (JsonParseException | StreamConstraintsException e) {
                     // See comment above: deferred to the slice read for policy-driven handling.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);
                     rollbackRecord(lineStart);
-                    parser = restartAfterLine(parser, tracking);
                 } catch (FieldCapExceeded e) {
                     // Fields are created while the line is still being parsed, so the line that crossed the cap may
                     // yet turn out to be malformed or mis-framed. Only a well-formed, well-framed line fails
                     // inference; any other is skipped like it is by the read, without its fields counting toward the cap.
-                    Framing framing = Framing.SHARES_LINE;
-                    boolean parses = restOfRecordParses(parser);
-                    if (parses) {
-                        framing = framingAfterRecord(parser, startLine);
-                        if (framing == Framing.WELL_FRAMED) {
-                            // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that
-                            // every rail keeps the message, and the same refusal CSV, TSV and Parquet give.
-                            throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
-                        }
+                    if (restOfRecordParses(parser) && endsTheLine(parser)) {
+                        // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that every
+                        // rail keeps the message, and the same refusal CSV, TSV and Parquet give.
+                        throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
                     }
                     logger.debug("Malformed or mis-framed NDJSON at line {} past the field cap", lineCount);
                     rollbackRecord(lineStart);
-                    if (parses == false || framing == Framing.SHARES_LINE || junkAfterRecord) {
-                        parser = restartAfterLine(parser, tracking);
-                    }
                 }
-
-                // Mark fields we haven't seen in this round as nullable
-                for (int i = 0; i < fields.size(); i++) {
-                    if (fieldsSeen.get(i) == false) {
-                        fields.get(i).nullable = true;
-                    }
-                }
-                fieldsSeen.clear();
-
             }
-        } finally {
-            parser.close();
+
+            // Mark fields we haven't seen in this round as nullable
+            for (int i = 0; i < fields.size(); i++) {
+                if (fieldsSeen.get(i) == false) {
+                    fields.get(i).nullable = true;
+                }
+            }
+            fieldsSeen.clear();
         }
 
         // Convert FieldInfo map to Attribute list
         List<Attribute> attributes = new ArrayList<>();
         buildSchema(root, attributes);
         return attributes;
+    }
+
+    /** Whether nothing but end of input follows the parser's current token. */
+    private static boolean endsTheLine(JsonParser parser) throws IOException {
+        try {
+            return parser.nextToken() == null;
+        } catch (JsonParseException | StreamConstraintsException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Reads one line at a time. A line ends at {@code '\n'}, {@code '\r'} or {@code "\r\n"}, as it does for the splitter
+     * and the decoder. The line buffer is charged to the breaker as it grows, and a line over the record limit ends
+     * the sample, since the read cannot hold it either.
+     */
+    private final class LineReader {
+        private final InputStream in;
+        private final byte[] chunk = new byte[8 * 1024];
+        private int pos;
+        private int limit;
+        private boolean eof;
+        private boolean skipLf;
+        private byte[] line = new byte[0];
+        private int length;
+
+        LineReader(InputStream in) {
+            this.in = in;
+        }
+
+        private boolean fill() throws IOException {
+            while (pos == limit) {
+                if (eof) {
+                    return false;
+                }
+                int n = in.read(chunk, 0, chunk.length);
+                if (n < 0) {
+                    eof = true;
+                    return false;
+                }
+                pos = 0;
+                limit = n;
+            }
+            return true;
+        }
+
+        /** Loads the next line into {@link #line}, or returns false when the input or the record limit is exhausted. */
+        boolean next() throws IOException {
+            length = 0;
+            if (skipLf) {
+                skipLf = false;
+                if (fill() && chunk[pos] == '\n') {
+                    pos++;
+                }
+            }
+            if (fill() == false) {
+                return false;
+            }
+            while (fill()) {
+                int start = pos;
+                while (pos < limit && chunk[pos] != '\n' && chunk[pos] != '\r') {
+                    pos++;
+                }
+                if (append(start, pos - start) == false) {
+                    return false;
+                }
+                if (pos < limit) {
+                    skipLf = chunk[pos++] == '\r';
+                    return true;
+                }
+            }
+            return true;
+        }
+
+        private boolean append(int from, int count) {
+            if (length + (long) count > SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES) {
+                return false;
+            }
+            if (length + count > line.length) {
+                int grown = Math.max(Math.max(256, line.length * 2), length + count);
+                charge(grown - line.length);
+                line = Arrays.copyOf(line, grown);
+            }
+            System.arraycopy(chunk, from, line, length, count);
+            length += count;
+            return true;
+        }
+
+        boolean isBlank() {
+            for (int i = 0; i < length; i++) {
+                if (line[i] != ' ' && line[i] != '\t') {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     /** A field's state before the current record first changed it, so a rejected record can be undone. */

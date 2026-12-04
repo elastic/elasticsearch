@@ -320,6 +320,24 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     }
 
     /**
+     * A record left open runs into the line below it. The decoder drops the open record, goes back to its first line
+     * and reads the line below as a record of its own, so the sample must include that line's columns too.
+     */
+    public void testRecordSwallowedByAnOpenRecordStillShapesTheSample() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"x\":\n{\"a\":3,\"only_swallowed\":1}\n";
+        List<Attribute> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a", "only_swallowed")));
+    }
+
+    /** The swallowed line also contributes its types: here it is the only record that makes {@code a} a keyword. */
+    public void testWideningOnlyInASwallowedRecordStillReachesTheSample() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"x\":\n{\"a\":\"text\"}\n";
+        List<Attribute> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a")));
+        assertThat(schema.get(0).dataType(), equalTo(DataType.KEYWORD));
+    }
+
+    /**
      * A bare JSON number on its own line must not cause the following record to be dropped from the
      * inference sample. The record after the bare number is the only
      * one that carries {@code email}, so if it is silently skipped the inferred schema omits it.
@@ -327,8 +345,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
      * The bug: {@code nextToken()} succeeds (returning {@code VALUE_NUMBER_INT}), then
      * {@code inferObjectSchema} throws because the token is not {@code START_OBJECT}. By that point
      * Jackson has consumed the line terminator as a lookahead byte, leaving the parser positioned at
-     * the start of the following record. The old {@code moveToNextLine} call then scanned forward and
-     * consumed the following record through its own terminator, silently dropping it.
+     * the start of the following record. The sampler used to scan forward from there and consume the following
+     * record through its own terminator, silently dropping it. It now parses each line on its own.
      */
     public void testBareNumberDropsSelfDuringInference() throws IOException {
         String ndjson = "{\"name\":\"John\"}\n42\n{\"email\":\"jane@x.com\"}\n";
@@ -576,9 +594,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     /**
      * An invalid bare token (e.g. {@code not_json}) immediately followed by a valid record — with no blank
      * cushion line between them — must not cause the following record's columns to be lost from the inferred
-    * schema. Exercises the streaming-path guard added for : without the fix,
-     * {@link NdJsonUtils#moveToNextLine} consumes the following record as the remainder of the bad line, so
-     * its columns never reach the schema sampler.
+    * schema. A sampler that resumed after the failing token would consume the
+     * following record as the remainder of the bad line, so its columns would never reach the schema.
      * <p>
      * The existing {@link #testIgnoreEmptyAndInvalidLines} and {@link #testLineEndingVariations} tests do not
      * catch this because their bad-line fixtures are followed by a blank line (the cushion), which is what
@@ -763,7 +780,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     /**
      * The shared path buffer is charged by the longest path it spells, on top of the field tree and the column, so a
      * deep chain of objects with one leaf is held against the breaker twice for its path: once as the buffer and once
-     * as the column name built from it.
+     * as the column name built from it. The line being parsed is held and charged as well.
      */
     public void testObjectPathIsChargedWhileSpelled() throws IOException {
         String key = "a.".repeat(2_000) + "b";
@@ -772,7 +789,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         long nodes = 2_001L + 1; // one per segment, plus the root
         long treeAndColumn = nodes * NdJsonSchemaInferrer.FIELD_INFO_BYTES + 2_000 * HeapEstimates.stringBytes("a") + HeapEstimates
             .stringBytes("b") + HeapEstimates.stringBytes((String) null) + HeapEstimates.columnBytes(key.length());
-        assertThat(breaker.peak - treeAndColumn, equalTo((long) key.length() * Character.BYTES));
+        long line = "{\"".length() + key.length() + "\":1}".length();
+        assertThat(breaker.peak - treeAndColumn, equalTo((long) key.length() * Character.BYTES + line));
     }
 
     /** The cap admits exactly {@code maxFields} fields and refuses the next one as a client error, releasing everything. */

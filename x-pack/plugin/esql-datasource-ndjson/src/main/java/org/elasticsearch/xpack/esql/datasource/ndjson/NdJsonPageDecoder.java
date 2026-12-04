@@ -939,8 +939,8 @@ public class NdJsonPageDecoder implements Closeable {
      * {@code '\r'}, or {@link #sourceEnd} on EOF). The new parser created from this offset will
      * not re-encounter the malformed line. {@code getByteOffset()} is added to
      * {@link #parserSliceStart} because it is relative to the slice the failed parser was created
-     * over, not to {@link #sourceBytes}. Both LF and CR terminate a line so the byte-array path
-     * handles the same record terminators as {@link NdJsonUtils#moveToNextLine}.
+     * over, not to {@link #sourceBytes}. Both LF and CR terminate a line, as they do for
+     * {@link NdJsonRecordSplitter}.
      * <p>
      * The scan is anchored to the <em>start</em> of the failing token ({@code getTokenLocation()})
      * rather than to wherever the parser stopped ({@code getCurrentLocation()}). Jackson sets the

@@ -510,13 +510,9 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             }
 
             @Override
-            protected boolean maybeExecuteTransportRunnable(Runnable runnable) {
-                // Inline execution for search node fetching data from index node
-                if (runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]")) {
-                    runnable.run();
-                    return true;
-                }
-                return false;
+            protected boolean shouldExecuteTransportRunnableInline(Runnable runnable) {
+                // Search→index VBCC chunk fetch can sit under a blocking wait; schedule on the DTQ would deadlock.
+                return runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]");
             }
 
             @Override
@@ -777,7 +773,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             }
 
             private void scheduleRemoveShutdownMetadata(String oldMasterNodeId) {
-                scheduleSoon(new Runnable() {
+                // Cluster schedule: wait-for-new-master is orchestration, not work owned by the abdicating node.
+                StatelessNodes.this.scheduleSoon(new Runnable() {
                     @Override
                     public void run() {
                         // Wait until all nodes agree on a new master that is not the old one
@@ -785,7 +782,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                         for (TestClusterNode node : nodes().values()) {
                             final String masterNodeId = node.clusterService().state().nodes().getMasterNodeId();
                             if (masterNodeId == null || masterNodeId.equals(oldMasterNodeId)) {
-                                scheduleSoon(this);
+                                StatelessNodes.this.scheduleSoon(this);
                                 return;
                             }
                             if (newMasterName == null) {

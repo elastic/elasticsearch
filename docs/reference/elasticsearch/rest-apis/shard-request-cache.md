@@ -29,7 +29,7 @@ Cached results are invalidated automatically whenever the shard refreshes to pic
 
 The longer the refresh interval, the longer that cached entries will remain valid even if there are changes to the documents. If the cache is full, the least recently used cache keys will be evicted.
 
-In {{stack}}, use the [clear cache API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-clear-cache) to clear the cache for one or more indices.
+In {{stack}}, use the [clear cache API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-clear-cache) to clear the cache for one or more indices:
 
 ```console
 POST /my-index-000001,my-index-000002/_cache/clear?request=true
@@ -98,7 +98,7 @@ stack: ga
 serverless: unavailable
 ```
 
-The size of the cache (in bytes) and the number of evictions can be viewed by index, with the [indices stats API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-stats):
+The size of the cache (in bytes) and the number of evictions can be viewed by index, with the [indices stats API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-stats):
 
 ```console
 GET /_stats/request_cache?human

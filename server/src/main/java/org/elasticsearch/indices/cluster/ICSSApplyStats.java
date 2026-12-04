@@ -80,6 +80,11 @@ public final class ICSSApplyStats {
         MAPPING_PARSE("create_index_mapping.parse"),
         MAPPING_PARSE_DECODE("create_index_mapping.parse.decode"),
         MAPPING_PARSE_TO_BUILDER("create_index_mapping.parse.to_builder"),
+        MAPPING_PARSE_TO_BUILDER_ROOT("create_index_mapping.parse.to_builder.root"),
+        MAPPING_DYNAMIC_TEMPLATE_VALIDATION("create_index_mapping.parse.to_builder.root.dynamic_template_validation"),
+        MAPPING_DYNAMIC_TEMPLATE_VALIDATION_FAILED_ATTEMPT(
+            "create_index_mapping.parse.to_builder.root.dynamic_template_validation.failed_attempt"
+        ),
         MAPPING_BUILD("create_index_mapping.build"),
         MAPPING_NEW_DOCUMENT_MAPPER("create_index_mapping.new_document_mapper"),
         // Create shard

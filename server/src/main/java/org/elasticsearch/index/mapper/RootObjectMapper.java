@@ -22,6 +22,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.DynamicTemplate.XContentFieldType;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
@@ -533,6 +534,7 @@ public class RootObjectMapper extends ObjectMapper {
         Exception lastError = null;
 
         for (XContentFieldType fieldType : types) {
+            final long attemptStartNanos = System.nanoTime();
             String dynamicType = template.isRuntimeMapping() ? fieldType.defaultRuntimeMappingType() : fieldType.defaultMappingType();
             String mappingType = template.mappingType(dynamicType);
             try {
@@ -557,6 +559,11 @@ public class RootObjectMapper extends ObjectMapper {
                 lastError = null; // ok, the template is valid for at least one type
                 break;
             } catch (Exception e) {
+                ICSSApplyStats.recordIfApplying(
+                    ICSSApplyStats.Op.MAPPING_DYNAMIC_TEMPLATE_VALIDATION_FAILED_ATTEMPT,
+                    template.getName(),
+                    attemptStartNanos
+                );
                 lastError = e;
             }
         }
@@ -755,7 +762,9 @@ public class RootObjectMapper extends ObjectMapper {
             String templateName = entry.getKey();
             Map<String, Object> templateParams = (Map<String, Object>) entry.getValue();
             DynamicTemplate template = DynamicTemplate.parse(templateName, templateParams);
+            final long validationStartNanos = System.nanoTime();
             validateDynamicTemplate(parserContext.createDynamicTemplateContext(null), template);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_DYNAMIC_TEMPLATE_VALIDATION, templateName, validationStartNanos);
             if (seenNames.add(templateName) == false) {
                 duplicateNames.add(templateName);
             }

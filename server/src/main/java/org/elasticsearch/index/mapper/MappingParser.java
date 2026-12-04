@@ -153,7 +153,9 @@ public final class MappingParser {
 
         MappingParserContext mappingParserContext = mappingParserContextSupplier.apply(reason);
 
+        final long rootParseStartNanos = System.nanoTime();
         RootObjectMapper.Builder rootObjectMapper = RootObjectMapper.parse(type, mappingSource, mappingParserContext);
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_PARSE_TO_BUILDER_ROOT, type, rootParseStartNanos);
 
         Map<String, MetadataFieldMapper.Builder> metadataBuilders = metadataBuildersSupplier.get();
         Map<String, Object> meta = null;

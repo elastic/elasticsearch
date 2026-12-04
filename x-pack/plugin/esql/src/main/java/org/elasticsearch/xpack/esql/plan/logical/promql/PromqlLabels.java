@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Shared naming conventions for PromQL labels represented as ES|QL fields.
@@ -61,8 +62,8 @@ public final class PromqlLabels {
      * The metric name the series of {@code plan} carry in Prometheus where the source stores none, as it does where the metric
      * is a field: the metric a selector reads, passed on by every node whose result keeps the name of its input series. Null
      * where Prometheus' series carry no name, and where their own labels hold one, as a relabel or a {@code count_values}
-     * writing {@code __name__} does. Every series of an operand comes from its one metric below a vector matching, as a
-     * union of metrics stands only at the top level.
+     * writing {@code __name__} does. {@code and} and {@code unless} keep the series of their left operand, and an
+     * {@code or} its operands' series, which carry one name only where both operands do.
      */
     public static String metricName(LogicalPlan plan) {
         return switch (plan) {
@@ -80,10 +81,19 @@ public final class PromqlLabels {
             case SortByLabelFunction sort -> metricName(sort.child());
             case WithinSeriesAggregate function -> function.dropsMetricName() ? null : metricName(function.child());
             case ValueTransformationFunction function -> function.dropsMetricName() ? null : metricName(function.child());
-            case VectorBinarySet set -> set.op() == VectorBinarySet.SetOp.UNION ? null : metricName(set.left());
+            case VectorBinarySet set -> set.op() == VectorBinarySet.SetOp.UNION ? unionName(set) : metricName(set.left());
             case VectorBinaryOperator operator -> keptName(operator);
             default -> null;
         };
+    }
+
+    /**
+     * The name the series of an {@code or} carry: each keeps its own, so the union has one only where its operands agree.
+     * Operands of different metrics carry a name per series, which one name cannot stand for: null, as if none.
+     */
+    private static String unionName(VectorBinarySet union) {
+        String left = metricName(union.left());
+        return Objects.equals(left, metricName(union.right())) ? left : null;
     }
 
     /** The name an aggregate's groups keep: the one of its input series, where it groups {@code by (__name__)}. */

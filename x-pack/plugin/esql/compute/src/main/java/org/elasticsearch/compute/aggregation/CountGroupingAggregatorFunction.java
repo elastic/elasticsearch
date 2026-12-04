@@ -51,6 +51,11 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     private int capacity;
     private int[][] intPages;
     private long[][] longPages;
+    /**
+     * The groups below this were each counted once, by ranges of new ids, and no other group was counted: such counts
+     * split into {@link #ALL_ONES} without copying anything. It is -1 once anything else was counted.
+     */
+    private int onesTo;
 
     private final List<Integer> channels;
     private final DriverContext driverContext;
@@ -85,6 +90,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         Block valuesBlock = page.getBlock(blockIndex());
         if (countAll == false) {
             if (valuesBlock.areAllValuesNull()) {
+                onesTo = -1;
                 return null;
             }
             Vector valuesVector = valuesBlock.asVector();
@@ -129,7 +135,9 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             @Override
             public void addRange(int positionOffset, IntVector groupIds) {
                 final int from = groupIds.getInt(0);
-                incrementRange(from, from + groupIds.getPositionCount());
+                final int to = from + groupIds.getPositionCount();
+                onesTo = from == onesTo ? to : -1;
+                incrementRange(from, to);
             }
 
             @Override
@@ -326,6 +334,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
 
     private void accumulateCount(int groupId, long value) {
         assert (longPages == null) != (intPages == null);
+        onesTo = -1;
         if (longPages != null) {
             accumulateLongCount(groupId, value);
             return;
@@ -348,7 +357,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     private void incrementRange(int from, int to) {
         if (longPages != null) {
             for (int id = from; id < to; id++) {
-                accumulateLongCount(id, 1);
+                accumulateCount(id, 1);
             }
             return;
         }
@@ -670,6 +679,20 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         }
     }
 
+    /** The counts of a function whose groups were all counted once. */
+    private static final PartitionedState ALL_ONES = new PartitionedState() {
+        @Override
+        public boolean hasAllValues(int partition) {
+            return true;
+        }
+
+        @Override
+        public void releasePartition(CircuitBreaker breaker, int partition) {}
+
+        @Override
+        public void releaseAll(CircuitBreaker breaker) {}
+    };
+
     final class CountPartitionSplitter implements PartitionSplitter {
         private static final String LABEL = "CountGroupingAggregatorFunction#partition";
         private final CircuitBreaker breaker;
@@ -677,12 +700,19 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
 
         CountPartitionSplitter(CircuitBreaker breaker) {
             this.breaker = breaker;
+            if (onesTo > 0) {
+                return;
+            }
             final int perPartition = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), Integer.BYTES);
             state = new CountPartitionedState(breaker, intPages != null, perPartition);
         }
 
         @Override
         public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+            if (state == null) {
+                assert firstId + batchSize <= onesTo : firstId + batchSize + " > " + onesTo;
+                return;
+            }
             ensureCapacity(firstId + batchSize);
             if (state.ints != null) {
                 splitInts(firstId, shiftedIds, batchPartitionCounts, partitionOffsets);
@@ -744,8 +774,8 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         }
 
         @Override
-        public CountPartitionedState finish() {
-            final CountPartitionedState result = state;
+        public PartitionedState finish() {
+            final PartitionedState result = state == null ? ALL_ONES : state;
             state = null;
             return result;
         }
@@ -769,6 +799,12 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         if (length == 0) {
             return;
         }
+        if (source == ALL_ONES) {
+            for (int i = 0; i < length; i++) {
+                accumulateCount(dstIds[i], 1);
+            }
+            return;
+        }
         final CountPartitionedState state = (CountPartitionedState) source;
         if (state.ints != null) {
             final int[] src = state.ints[partition];
@@ -788,6 +824,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     }
 
     private void appendInts(int[] src, int firstId, int length) {
+        onesTo = -1;
         final int end = firstId + length;
         ensureCapacity(end);
         for (int id = firstId, i = 0; id < end;) {
@@ -807,6 +844,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         for (int from = 0, end = Math.min(groups, capacity); from < end; from += INTS_PER_PAGE) {
             Arrays.fill(intPages[from >>> INT_PAGE_SHIFT], 0, Math.min(end - from, INTS_PER_PAGE), 0);
         }
+        onesTo = 0;
         return true;
     }
 

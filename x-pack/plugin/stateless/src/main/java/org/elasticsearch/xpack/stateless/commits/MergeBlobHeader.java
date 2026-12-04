@@ -43,7 +43,8 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 /// The header of a [merge blob][MergeBlob]: a blob that is uploaded independently of the batched compound commits (BCCs) and that
 /// commits reference through [BlobLocation]s. A merge blob has the files of one merged segment, and only of one.
 ///
-/// A blob is laid out like a compound commit without the commit information:
+/// A blob is laid out like a compound commit without the commit information (the generation of the commit, the translog recovery start
+/// file, the node that wrote it, and the files that it references from other blobs):
 ///
 /// ```
 /// +--------+-----------------------------+--------------------------------------------+

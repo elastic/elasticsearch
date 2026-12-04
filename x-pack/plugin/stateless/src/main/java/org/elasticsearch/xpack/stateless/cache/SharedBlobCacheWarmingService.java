@@ -462,8 +462,7 @@ public class SharedBlobCacheWarmingService {
     private final Executor readCommitsForSearchWarmingExecutor;
     private final ThrottledTaskRunner cfeThrottledTaskRunner;
     private final ThrottledTaskRunner warmByteRangeThrottledTaskRunner;
-    private final PrioritizedThrottledAsyncTaskRunner<WarmByteRangeFetch> orderedWarmByteRangeThrottledTaskRunner;
-    private final AtomicLong warmByteRangeFetchNumber = new AtomicLong();
+    private final PrioritizedThrottledAsyncTaskRunner<AbstractWarmingTask> orderedWarmByteRangeThrottledTaskRunner;
     private final LongCounter cacheWarmingPageAlignedBytesTotalMetric;
     private final LongCounter idLookupPrewarmReqsTotalMetric;
     private final DoubleHistogram searchRecoveryWarmDurationMetric;
@@ -2283,7 +2282,7 @@ public class SharedBlobCacheWarmingService {
                 ActionListener<Boolean> listener
             ) {
                 orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
-                    new WarmByteRangeFetch(type, regionBlobOffset, warmByteRangeFetchNumber.getAndIncrement(), regionListener -> {
+                    new WarmByteRangeFetch(type, regionBlobOffset, warmingTaskNumber.getAndIncrement(), regionListener -> {
                         if (isCancelled()) {
                             regionListener.onResponse(false);
                         } else {
@@ -2310,12 +2309,11 @@ public class SharedBlobCacheWarmingService {
     }
 
     /// The fetch of a region in the ordered byte range warming runner, ordered by type priority, then blob offset of its region, then FIFO.
-    /// It holds its slot in the runner until its region is fetched.
+    /// It holds its slot in the runner until its region is fetched. It is an [AbstractWarmingTask] so that it shares its ordering, but it
+    /// is run by a dedicated runner, as it is the fetch of a single region rather than the warming of a whole blob.
     // package-private for tests
-    static final class WarmByteRangeFetch implements ActionListener<Releasable>, Comparable<WarmByteRangeFetch> {
-        private final Type type;
+    static final class WarmByteRangeFetch extends AbstractWarmingTask {
         private final long blobOffset;
-        private final long number;
         private final Consumer<ActionListener<Boolean>> regionFetch;
         private final ActionListener<Boolean> listener;
 
@@ -2324,13 +2322,12 @@ public class SharedBlobCacheWarmingService {
         WarmByteRangeFetch(
             Type type,
             long blobOffset,
-            long number,
+            long position,
             Consumer<ActionListener<Boolean>> regionFetch,
             ActionListener<Boolean> listener
         ) {
-            this.type = type;
+            super(type, position);
             this.blobOffset = blobOffset;
-            this.number = number;
             this.regionFetch = regionFetch;
             this.listener = listener;
         }
@@ -2348,30 +2345,13 @@ public class SharedBlobCacheWarmingService {
         }
 
         @Override
-        public int compareTo(WarmByteRangeFetch that) {
-            if (type.priority.isHigherThan(that.type.priority)) {
-                return -1;
-            }
-            if (that.type.priority.isHigherThan(type.priority)) {
-                return 1;
-            }
-            final int byBlobOffset = Long.compare(blobOffset, that.blobOffset);
-            return byBlobOffset != 0 ? byBlobOffset : Long.compare(number, that.number);
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            return o instanceof WarmByteRangeFetch that && number == that.number;
-        }
-
-        @Override
-        public int hashCode() {
-            return Long.hashCode(number);
+        long blobOffset() {
+            return blobOffset;
         }
 
         @Override
         public String toString() {
-            return "WarmByteRangeFetch{type=" + type + ", blobOffset=" + blobOffset + ", number=" + number + "}";
+            return "WarmByteRangeFetch{type=" + type + ", blobOffset=" + blobOffset + ", position=" + position + "}";
         }
     }
 
@@ -2385,6 +2365,12 @@ public class SharedBlobCacheWarmingService {
             this.position = position;
         }
 
+        /// Offset in the blob of the data this task warms, used to order tasks of the same priority. It is 0 for tasks that are not
+        /// ordered by blob offset, which leaves their FIFO order unchanged.
+        long blobOffset() {
+            return 0;
+        }
+
         /// For two tasks x and y, x.compareTo(y) < 0 means that we need to warm x before y.
         @Override
         public int compareTo(AbstractWarmingTask that) {
@@ -2393,6 +2379,11 @@ public class SharedBlobCacheWarmingService {
             }
             if (that.type.priority.isHigherThan(type.priority)) {
                 return 1;
+            }
+
+            final int byBlobOffset = Long.compare(blobOffset(), that.blobOffset());
+            if (byBlobOffset != 0) {
+                return byBlobOffset;
             }
 
             // Tasks with the same priority will be executed in FIFO order using provided task position.

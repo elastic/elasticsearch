@@ -368,10 +368,12 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
     }
 
     /**
-     * Returns {@code true} as soon as {@code predicate} returns {@code true} for one of the contiguous runs of
-     * bytes that back this array's values, otherwise {@code false}. Lets a caller answer a question about
-     * <em>every</em> value at once (for example "does any value contain a line-terminator lead byte?") with a
-     * few long, predictable scans rather than one short scan per value.
+     * Passes each contiguous run of bytes that backs this array's values to {@code predicate}, stopping at the
+     * first run it accepts. Returns {@code true} if {@code predicate} accepted a run, otherwise {@code false}.
+     *
+     * <p> This lets a caller answer a question about <em>every</em> value at once (for example "does any value
+     * contain a line-terminator lead byte?") with a few long, predictable scans rather than one short scan per
+     * value.
      *
      * <p> The runs are the underlying storage pages, so a value can be split across two runs and the runs
      * do not respect value boundaries. The predicate must therefore only ask questions whose answer for a

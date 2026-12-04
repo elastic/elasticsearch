@@ -56,6 +56,16 @@ setup:
         index: test_columnar_beyond_limit
         wait_for_no_initializing_shards: true
 
+  # Tells apart a copy that misses document 1 from a copy that has it without _ignored.
+  - do:
+      search:
+        index: test_columnar_beyond_limit
+        body:
+          query:
+            match_all: {}
+          docvalue_fields: [ _ignored ]
+  - match: { hits.total.value: 2 }
+
   - do:
       search:
         index: test_columnar_beyond_limit

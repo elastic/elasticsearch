@@ -57,10 +57,14 @@ public final class ColumnarNullPolicy {
      *                            element of an array of objects. Corresponds to {@code DocumentParserContext.isImmediateParentAnArray()}.
      */
     public static boolean keepsNullSlot(IndexSettings indexSettings, boolean elementOfFieldArray) {
-        if (indexSettings.getMode().isStrictColumnar() == false) {
+        return keepsNullSlot(indexSettings.getMode(), indexSettings.getIndexVersionCreated(), elementOfFieldArray);
+    }
+
+    public static boolean keepsNullSlot(IndexMode mode, IndexVersion indexVersionCreated, boolean elementOfFieldArray) {
+        if (mode.isStrictColumnar() == false) {
             return true;
         }
-        if (dropsNulls(indexSettings)) {
+        if (dropsNulls(mode, indexVersionCreated)) {
             return false;
         }
         // Only the legacy behavior of a strictly columnar index reaches here: one created before

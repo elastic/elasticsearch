@@ -16,14 +16,18 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.test.rest.ObjectPath;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * An index created before the version that made strictly columnar indices drop null array elements keeps recording them after the
@@ -32,6 +36,9 @@ import static org.hamcrest.Matchers.not;
  * <p>The new behaviour is only asserted on a fully upgraded cluster: an index created while an older node is still in the cluster gets
  * the older index version, and with it the older semantics. An old cluster that already drops nulls creates its index with the new
  * behaviour, which the upgrade does not change either.
+ *
+ * <p>The old index has a replica, and every phase after the old cluster writes to it. A write the mixed cluster applies can have its
+ * primary on a node of one version and its replica on a node of the other, so each document is read from every copy of its shard.
  */
 public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgradeTestCase {
 
@@ -41,14 +48,16 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         {
           "settings": {
             "index.mode": "columnar",
-            "index.number_of_shards": 1,
-            "index.number_of_replicas": 0
+            "index.number_of_shards": 3,
+            "index.number_of_replicas": 1
           },
           "mappings": {
             "properties": {
               "@timestamp": { "type": "date" },
               "kwd": { "type": "keyword", "index": true },
-              "lng": { "type": "long" }
+              "lng": { "type": "long" },
+              "ip": { "type": "ip" },
+              "flat": { "type": "flattened" }
             }
           }
         }""";
@@ -59,8 +68,11 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
      */
     private static boolean oldClusterDropsNulls;
 
+    private final int upgradedNodes;
+
     public ColumnarNullElementsRollingUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
         super(upgradedNodes);
+        this.upgradedNodes = upgradedNodes;
     }
 
     public void testNullElements() throws Exception {
@@ -76,17 +88,29 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         assumeTrue("the old cluster did not support columnar index modes", indexExists(OLD_INDEX));
 
         ensureGreen(OLD_INDEX);
-        assertOldIndex("1", "2");
+        assertDocuments(OLD_INDEX, oldClusterDropsNulls, "1", "2");
+
+        // The index was created by the old cluster, so the nodes of either version apply its behaviour to the documents written to it
+        // now, the primary and the replica alike.
+        String valuedId = "phase-" + upgradedNodes + "-valued";
+        String nullOnlyId = "phase-" + upgradedNodes + "-null-only";
+        indexDocs(OLD_INDEX, valuedId, nullOnlyId);
+        ensureGreen(OLD_INDEX);
+        assertValuedOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, valuedId);
+        assertNullOnlyOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, nullOnlyId);
         if (isUpgradedCluster() == false) {
             return;
         }
 
-        // The index was created by the old cluster, so the upgrade does not change what it does with a null, for the documents
-        // written after it as much as for the ones before, and a merge does not either.
-        indexDocs(OLD_INDEX, "3", "4");
-        assertOldIndex("1", "2", "3", "4");
+        // The upgrade does not change what the old index does with a null, for the documents written after it as much as for the ones
+        // before, and a merge does not either.
+        assertDocuments(OLD_INDEX, oldClusterDropsNulls, "1", "2");
         forceMerge(OLD_INDEX);
-        assertOldIndex("1", "2", "3", "4");
+        assertDocuments(OLD_INDEX, oldClusterDropsNulls, "1", "2");
+        for (int phase = 1; phase <= upgradedNodes; phase++) {
+            assertValuedOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, "phase-" + phase + "-valued");
+            assertNullOnlyOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, "phase-" + phase + "-null-only");
+        }
 
         // Dropping nulls is behind a feature flag, which a release build leaves off.
         if (clusterDropsNulls() == false) {
@@ -94,27 +118,17 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         }
         createIndexWithNullElements(NEW_INDEX);
         ensureGreen(NEW_INDEX);
-        assertDropsNullElements(NEW_INDEX, "1", "2");
+        assertDocuments(NEW_INDEX, true, "1", "2");
         forceMerge(NEW_INDEX);
-        assertDropsNullElements(NEW_INDEX, "1", "2");
+        assertDocuments(NEW_INDEX, true, "1", "2");
         // One of the two documents holds a value, the other holds only nulls.
-        assertThat("documents with a value on the new index", existsCount(NEW_INDEX, "kwd"), equalTo(1));
-        assertThat("documents with a value on the new index", existsCount(NEW_INDEX, "lng"), equalTo(1));
+        for (String field : List.of("kwd", "lng", "ip", "flat")) {
+            assertThat("documents with a value in [" + field + "] on the new index", existsCount(NEW_INDEX, field), equalTo(1));
+        }
     }
 
     private static boolean clusterDropsNulls() throws IOException {
         return clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(false);
-    }
-
-    /** Asserts the documents of {@link #OLD_INDEX} with whichever behaviour the cluster that created it had. */
-    private static void assertOldIndex(String... ids) throws IOException {
-        if (oldClusterDropsNulls) {
-            for (int i = 0; i < ids.length; i += 2) {
-                assertDropsNullElements(OLD_INDEX, ids[i], ids[i + 1]);
-            }
-        } else {
-            assertKeepsNullElements(OLD_INDEX, ids);
-        }
     }
 
     private static void createIndexWithNullElements(String index) throws IOException {
@@ -124,15 +138,24 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         indexDocs(index, "1", "2");
     }
 
-    /**
-     * Indexes, under each of the ids, the same two shapes alternately: an array with a null between two values, and an array of only
-     * nulls.
-     */
+    /** Indexes a document with a null between values in every field, and one with only nulls in every field. */
     private static void indexDocs(String index, String valuedId, String nullOnlyId) throws IOException {
         index(index, valuedId, """
-            { "@timestamp": "2024-01-01T00:00:00Z", "kwd": [ "a", null, "b" ], "lng": [ 1, null, 2 ] }""");
+            {
+              "@timestamp": "2024-01-01T00:00:00Z",
+              "kwd": [ "a", null, "b" ],
+              "lng": [ 1, null, 2 ],
+              "ip": [ "10.0.0.1", null ],
+              "flat": { "k": [ "x", null, "y" ] }
+            }""");
         index(index, nullOnlyId, """
-            { "@timestamp": "2024-01-01T00:00:01Z", "kwd": [ null ], "lng": [ null ] }""");
+            {
+              "@timestamp": "2024-01-01T00:00:01Z",
+              "kwd": [ null ],
+              "lng": [ null ],
+              "ip": [ null ],
+              "flat": { "k": [ null ] }
+            }""");
     }
 
     private static void index(String index, String id, String json) throws IOException {
@@ -142,29 +165,76 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         assertOK(client().performRequest(request));
     }
 
-    /** The documents written by {@link #indexDocs}, as pairs of an id holding the valued shape and an id holding the null-only one. */
-    private static void assertKeepsNullElements(String index, String... ids) throws IOException {
-        for (int i = 0; i < ids.length; i += 2) {
-            Map<String, Object> valued = source(index, ids[i]);
-            assertThat(index + "/" + ids[i], valued.get("kwd"), equalTo(Arrays.asList("a", null, "b")));
-            assertThat(index + "/" + ids[i], valued.get("lng"), equalTo(Arrays.asList(1, null, 2)));
-            Map<String, Object> nullOnly = source(index, ids[i + 1]);
-            assertThat(index + "/" + ids[i + 1], nullOnly.get("kwd"), equalTo(Collections.singletonList(null)));
-            assertThat(index + "/" + ids[i + 1], nullOnly.get("lng"), equalTo(Collections.singletonList(null)));
+    private static void assertDocuments(String index, boolean dropsNulls, String valuedId, String nullOnlyId) throws IOException {
+        assertValued(index + "/" + valuedId, dropsNulls, source(index, valuedId, null));
+        assertNullOnly(index + "/" + nullOnlyId, dropsNulls, source(index, nullOnlyId, null));
+    }
+
+    private static void assertValuedOnEveryCopy(String index, boolean dropsNulls, String id) throws IOException {
+        for (String node : nodesWithCopy(index, id)) {
+            assertValued(index + "/" + id + " on " + node, dropsNulls, source(index, id, node));
         }
     }
 
-    private static void assertDropsNullElements(String index, String valuedId, String nullOnlyId) throws IOException {
-        Map<String, Object> valued = source(index, valuedId);
-        assertThat(index + "/" + valuedId, valued.get("kwd"), equalTo(Arrays.asList("a", "b")));
-        assertThat(index + "/" + valuedId, valued.get("lng"), equalTo(Arrays.asList(1, 2)));
-        Map<String, Object> nullOnly = source(index, nullOnlyId);
-        assertThat(index + "/" + nullOnlyId, nullOnly, not(hasKey("kwd")));
-        assertThat(index + "/" + nullOnlyId, nullOnly, not(hasKey("lng")));
+    private static void assertNullOnlyOnEveryCopy(String index, boolean dropsNulls, String id) throws IOException {
+        for (String node : nodesWithCopy(index, id)) {
+            assertNullOnly(index + "/" + id + " on " + node, dropsNulls, source(index, id, node));
+        }
     }
 
-    private static Map<String, Object> source(String index, String id) throws IOException {
-        Map<String, Object> response = entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_doc/" + id)));
+    private static void assertValued(String label, boolean dropsNulls, Map<String, Object> source) {
+        if (dropsNulls) {
+            assertThat(label, source.get("kwd"), equalTo(List.of("a", "b")));
+            assertThat(label, source.get("lng"), equalTo(List.of(1, 2)));
+            // The one value left is a scalar.
+            assertThat(label, source.get("ip"), equalTo("10.0.0.1"));
+            assertThat(label, source.get("flat"), equalTo(Map.of("k", List.of("x", "y"))));
+        } else {
+            assertThat(label, source.get("kwd"), equalTo(Arrays.asList("a", null, "b")));
+            assertThat(label, source.get("lng"), equalTo(Arrays.asList(1, null, 2)));
+            assertThat(label, source.get("ip"), equalTo(Arrays.asList("10.0.0.1", null)));
+            assertThat(label, source.get("flat"), equalTo(Map.of("k", Arrays.asList("x", null, "y"))));
+        }
+    }
+
+    private static void assertNullOnly(String label, boolean dropsNulls, Map<String, Object> source) {
+        if (dropsNulls) {
+            for (String field : List.of("kwd", "lng", "ip", "flat")) {
+                assertThat(label, source, not(hasKey(field)));
+            }
+        } else {
+            for (String field : List.of("kwd", "lng", "ip")) {
+                assertThat(label, source.get(field), equalTo(Collections.singletonList(null)));
+            }
+            // A single null in an array of a flattened key reads back as a null, there being no mapping to tell the two apart.
+            assertThat(label, source.get("flat"), instanceOf(Map.class));
+            Map<?, ?> flat = (Map<?, ?>) source.get("flat");
+            assertThat(label, flat, hasKey("k"));
+            assertThat(label, flat.get("k"), anyOf(nullValue(), equalTo(Collections.singletonList(null))));
+        }
+    }
+
+    /** The ids of the nodes that hold a copy of the shard the document {@code id} is routed to. */
+    private static List<String> nodesWithCopy(String index, String id) throws IOException {
+        Request request = new Request("GET", "/" + index + "/_search_shards");
+        request.addParameter("routing", id);
+        Map<String, Object> response = entityAsMap(client().performRequest(request));
+        List<Map<String, Object>> copies = ObjectPath.evaluate(response, "shards.0");
+        List<String> nodes = new ArrayList<>();
+        for (Map<String, Object> copy : copies) {
+            nodes.add((String) copy.get("node"));
+        }
+        assertThat("copies of the shard of " + index + "/" + id, nodes.size(), equalTo(2));
+        return nodes;
+    }
+
+    /** The source of {@code id}, read from the copy on {@code node}, or from any copy when it is null. */
+    private static Map<String, Object> source(String index, String id, String node) throws IOException {
+        Request request = new Request("GET", "/" + index + "/_doc/" + id);
+        if (node != null) {
+            request.addParameter("preference", "_only_nodes:" + node);
+        }
+        Map<String, Object> response = entityAsMap(client().performRequest(request));
         return ObjectPath.evaluate(response, "_source");
     }
 

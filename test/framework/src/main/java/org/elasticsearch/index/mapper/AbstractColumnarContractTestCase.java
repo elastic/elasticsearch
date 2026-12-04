@@ -89,9 +89,14 @@ import java.util.stream.Collectors;
  */
 public abstract class AbstractColumnarContractTestCase extends MapperServiceTestCase {
 
-    /** The null contract is the one of an index that drops its nulls, which is behind a feature flag. */
-    private static void assumeNullsAreDropped() {
-        assumeTrue("dropping nulls is behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
+    /**
+     * The null contract is the one of an index that drops its nulls, which is behind a feature flag. A scenario with a
+     * {@code null_value} holds either way, since the substitution replaces every null before the index decides what to do with one.
+     */
+    private static void assumeNullsAreDropped(Scenario scenario) {
+        if (scenario.nullValue() == null) {
+            assumeTrue("dropping nulls is behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
+        }
     }
 
     protected static final String FIELD = "field";
@@ -551,7 +556,7 @@ public abstract class AbstractColumnarContractTestCase extends MapperServiceTest
         IndexingStrategy strategy,
         Predicate<Configuration> slice
     ) throws IOException {
-        assumeNullsAreDropped();
+        assumeNullsAreDropped(scenario);
         forEachConfiguration(scenario, strategy, slice, documentGroups(scenario), (configuration, mapperService, indexWriter, docs) -> {
             // NOTE: the deleted document is the last one, which sits in the segment of the null elements, and the documents before it
             // keep their ids when the deletion is expunged by the merge.
@@ -588,7 +593,7 @@ public abstract class AbstractColumnarContractTestCase extends MapperServiceTest
 
     protected final void assertExistsCountAgreesWithHits(Scenario scenario, IndexingStrategy strategy, Predicate<Configuration> slice)
         throws IOException {
-        assumeNullsAreDropped();
+        assumeNullsAreDropped(scenario);
         forEachConfiguration(scenario, strategy, slice, documentGroups(scenario), (configuration, mapperService, indexWriter, docs) -> {
             final Query exists = mapperService.fieldType(FIELD).existsQuery(createSearchExecutionContext(mapperService));
             for (final String stage : List.of("indexed", "deleted", "merged")) {
@@ -614,7 +619,7 @@ public abstract class AbstractColumnarContractTestCase extends MapperServiceTest
     }
 
     protected final void assertSourceDropsNullElements(Scenario scenario, IndexingStrategy strategy) throws IOException {
-        assumeNullsAreDropped();
+        assumeNullsAreDropped(scenario);
         forEachConfiguration(scenario, strategy, ALL, documentGroups(scenario), (configuration, mapperService, indexWriter, docs) -> {
             assertSources(scenario, mapperService, indexWriter, docs, AbstractColumnarContractTestCase::assertSourceDropsNulls);
         });

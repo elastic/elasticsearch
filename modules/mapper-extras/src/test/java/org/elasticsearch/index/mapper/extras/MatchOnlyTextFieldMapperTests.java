@@ -65,6 +65,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
@@ -857,20 +858,23 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
         String v1 = randomAlphanumericOfLength(4);
         String v2 = randomAlphanumericOfLength(4);
         String v3 = randomAlphanumericOfLength(4);
-        for (IndexVersion version : List.of(
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it while the flag is on.
+        Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
-        )) {
+            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            true
+        );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
             DocumentMapper mapper = createMapperService(
-                version,
+                nullKept.getKey(),
                 settings,
                 mapping(b -> b.startObject("field").field("type", "match_only_text").field("doc_values", true).endObject())
             ).documentMapper();
 
             // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
-            // values must restore arrival order and the duplicate. The null is dropped, unless the index was created before the new
-            // version, which keeps its position.
-            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
+            // values must restore arrival order and the duplicate.
+            String nullElement = nullKept.getValue() ? "null," : "";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
                 containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")

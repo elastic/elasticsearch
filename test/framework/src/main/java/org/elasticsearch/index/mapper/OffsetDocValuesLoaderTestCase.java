@@ -602,6 +602,17 @@ public abstract class OffsetDocValuesLoaderTestCase extends MapperServiceTestCas
                 }
                 b.endArray();
             }));
+
+            if (dropsNulls) {
+                // The values around the dropped nulls keep their order and their duplicates.
+                Object v1 = randomValue();
+                Object v2 = randomValueOtherThan(v1, this::randomValue);
+                String withoutNulls = syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).array("field", v2, v1, v2));
+                assertEquals(
+                    withoutNulls,
+                    syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).array("field", null, v2, null, v1, v2, null))
+                );
+            }
         }
     }
 

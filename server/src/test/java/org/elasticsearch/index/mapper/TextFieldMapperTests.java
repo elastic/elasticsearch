@@ -565,11 +565,16 @@ public class TextFieldMapperTests extends MapperTestCase {
         assertTrue(textMapper.fieldType().usesBinaryDocValues());
     }
 
-    /** The current index version and the newest one that still keeps the null elements of an array. */
-    private static List<IndexVersion> columnarNullVersions() {
-        return List.of(
+    /**
+     * Whether a null element keeps its place, by index version: the newest version that still keeps it does, and the current one drops
+     * it while the feature flag is on.
+     */
+    private static Map<IndexVersion, Boolean> columnarNullKeptByVersion() {
+        return Map.of(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
+            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            true
         );
     }
 
@@ -586,13 +591,11 @@ public class TextFieldMapperTests extends MapperTestCase {
         String v1 = randomAlphanumericOfLength(4);
         String v2 = randomAlphanumericOfLength(4);
         String v3 = randomAlphanumericOfLength(4);
-        for (IndexVersion version : columnarNullVersions()) {
-            DocumentMapper mapper = columnarTextMapper(version);
+        for (Map.Entry<IndexVersion, Boolean> nullKept : columnarNullKeptByVersion().entrySet()) {
+            DocumentMapper mapper = columnarTextMapper(nullKept.getKey());
             // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
-            // values must restore arrival order and the duplicate. The null is dropped, unless the index was created before the new
-            // version,
-            // which keeps its position.
-            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
+            // values must restore arrival order and the duplicate.
+            String nullElement = nullKept.getValue() ? "null," : "";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
                 containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")
@@ -608,9 +611,9 @@ public class TextFieldMapperTests extends MapperTestCase {
     public void testColumnarArrayOrderWithValueExceedMaxTermLength() throws IOException {
         String shortValue = randomAlphanumericOfLength(4);
         String longValue = randomAlphanumericOfLength(40000); // exceeds IndexWriter.MAX_TERM_LENGTH (32766)
-        for (IndexVersion version : columnarNullVersions()) {
-            DocumentMapper mapper = columnarTextMapper(version);
-            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
+        for (Map.Entry<IndexVersion, Boolean> nullKept : columnarNullKeptByVersion().entrySet()) {
+            DocumentMapper mapper = columnarTextMapper(nullKept.getKey());
+            String nullElement = nullKept.getValue() ? "null," : "";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
                 containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")

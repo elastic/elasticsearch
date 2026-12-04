@@ -23,6 +23,7 @@ import org.elasticsearch.test.WildcardFieldMaskingReader;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -115,6 +116,38 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
                 {"field":{"key":["a","b"]}}""",
             syntheticSource(mapper, b -> b.startObject("field").startArray("key").value("a").nullValue().value("b").endArray().endObject())
         );
+    }
+
+    /**
+     * A {@code null_value} takes the place of every null, in its position, so the source is the same whichever version created the
+     * index and whether the feature flag is on.
+     */
+    public void testNullValueReplacesNulls() throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyVersion())) {
+            DocumentMapper mapper = createMapperService(
+                version,
+                settings,
+                mapping(
+                    b -> b.startObject("field")
+                        .field("type", "flattened")
+                        .field("preserve_leaf_arrays", "exact")
+                        .field("null_value", "NA")
+                        .endObject()
+                )
+            ).documentMapper();
+            assertEquals(
+                version.toString(),
+                """
+                    {"field":{"k":["a","NA","b"]}}""",
+                syntheticSource(
+                    mapper,
+                    b -> b.startObject("field").startArray("k").value("a").nullValue().value("b").endArray().endObject()
+                )
+            );
+            assertEquals(version.toString(), """
+                {"field":{"k":"NA"}}""", syntheticSource(mapper, b -> b.startObject("field").nullField("k").endObject()));
+        }
     }
 
     public void testLegacyInterleavedNullsPreservedWithinKey() throws IOException {

@@ -1061,12 +1061,16 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         String shortValue = randomAlphanumericOfLength(4);
         // Use a value well within the limit to verify array-order preservation without hitting the ceiling.
         String longValue = randomAlphanumericOfLength(500);
-        for (IndexVersion version : List.of(
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it while the flag is on.
+        Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
-        )) {
-            DocumentMapper mapper = columnarKeywordMapper(version, "field");
-            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
+            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            true
+        );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
+            DocumentMapper mapper = columnarKeywordMapper(nullKept.getKey(), "field");
+            String nullElement = nullKept.getValue() ? "null," : "";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
                 containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")

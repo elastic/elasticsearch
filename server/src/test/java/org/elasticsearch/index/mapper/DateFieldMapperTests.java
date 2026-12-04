@@ -1050,6 +1050,14 @@ public class DateFieldMapperTests extends MapperTestCase {
         String valueOnly = syntheticSource(mapper, b -> b.field("field", value));
         assertEquals(valueOnly, syntheticSource(mapper, b -> b.startArray("field").nullValue().value(value).endArray()));
         assertEquals(valueOnly, syntheticSource(mapper, b -> b.startArray("field").value(value).nullValue().endArray()));
+
+        // The remaining values keep their order and their duplicates, which the offsets sidecar is still written for.
+        long v1 = randomLongBetween(0L, 4_000_000_000_000L);
+        long v2 = randomValueOtherThan(v1, () -> randomLongBetween(0L, 4_000_000_000_000L));
+        assertEquals(
+            "{\"field\":[\"" + v2 + "\",\"" + v1 + "\",\"" + v2 + "\"]}",
+            syntheticSource(mapper, b -> b.startArray("field").value(v2).nullValue().value(v1).value(v2).endArray())
+        );
     }
 
     /**

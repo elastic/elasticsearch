@@ -83,6 +83,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -111,7 +112,9 @@ public record TranslationContext(
     /* The current evaluation time (default: @timestamp). */
     Expression time,
     /* The roots of the label names in the queried indices, see AbstractTimeSeriesMetadataFunction#roots. */
-    List<String> roots
+    List<String> roots,
+    /* The operators found to join their operands, by the columns required of them: one map for the whole translation. */
+    Map<VectorBinaryOperator, Set<TranslationSchema>> joiningOperators
 ) {
     // Sentinel bounds for open-ended range queries (PROMQL step=X without explicit start/end): TStep requires explicit bounds,
     // so pass the widest representable range. EPOCH/MAX_MILLIS_BEFORE_9999 avoid time boundary handling in the engine.
@@ -129,7 +132,15 @@ public record TranslationContext(
 
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
-        this(cmd, analyzer, null, open(), null, AbstractTimeSeriesMetadataFunction.roots(analyzer.indexResolution().values()));
+        this(
+            cmd,
+            analyzer,
+            null,
+            open(),
+            null,
+            AbstractTimeSeriesMetadataFunction.roots(analyzer.indexResolution().values()),
+            new IdentityHashMap<>()
+        );
     }
 
     /**
@@ -196,7 +207,23 @@ public record TranslationContext(
 
     /** Translate an independent child without changing the enclosing branch's timing or aggregation state. */
     public TranslationContext withRequired(TranslationSchema childRequired) {
-        return new TranslationContext(cmd, analyzer, stepBucketAlias, childRequired, time, roots);
+        return new TranslationContext(cmd, analyzer, stepBucketAlias, childRequired, time, roots, joiningOperators);
+    }
+
+    /**
+     * Whether {@code operator} is known to join its operands under the columns required here. An operator composed over an
+     * aggregate its operands share learns only from its translated operands that they share none, and the join it falls back to
+     * translates them again, as pipelines of their own. Each operator below meets the same question in each of the two
+     * translations, so without this memory every operator of a chain translates its operand twice and the work doubles with
+     * each operand. The outcome depends on the operator and on the columns required of it alone.
+     */
+    public boolean joins(VectorBinaryOperator operator) {
+        return joiningOperators.getOrDefault(operator, Set.of()).contains(required);
+    }
+
+    /** Remembers that {@code operator} joins its operands under the columns required here, see {@link #joins}. */
+    public void joining(VectorBinaryOperator operator) {
+        joiningOperators.computeIfAbsent(operator, o -> new HashSet<>()).add(required);
     }
 
     /**
@@ -258,7 +285,7 @@ public record TranslationContext(
     public IntermediateResult translateIntermediate(LogicalPlan branch, NameId stepId, NameId valueId) {
         Expression branchTime = cmd.collectEvaluationTimestampForBranch(branch);
         Alias step = canCreateStepBucket() ? emitStepBucketExpression(stepId, branchTime, branch) : null;
-        var run = new TranslationContext(cmd, analyzer, step, required, branchTime, roots);
+        var run = new TranslationContext(cmd, analyzer, step, required, branchTime, roots, joiningOperators);
         return run.translateIntermediate(branch, valueId);
     }
 

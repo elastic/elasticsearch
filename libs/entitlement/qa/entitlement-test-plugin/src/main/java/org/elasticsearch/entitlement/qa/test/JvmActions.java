@@ -34,16 +34,35 @@ import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAcce
 @SuppressWarnings({ "unused" /* called via reflection */ })
 class JvmActions {
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true)
-    static String setSystemProperty() {
-        String previous = System.setProperty("es.entitlements.checkSetSystemProperty", "true");
-        if (System.getProperty("es.entitlements.checkSetSystemProperty") != null) {
-            System.clearProperty("es.entitlements.checkSetSystemProperty");
-        }
-        return previous;
+    // The system property tests below are tested with their own policies, because two entitlements allow writes.
+    // One lists the properties that may be written, and the other allows writing all of them.
+
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
+    static boolean setSystemProperty() {
+        return setThenClearSystemProperty("es.entitlements.checkSetSystemProperty");
     }
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true)
+    /**
+     * Sets a property that no test policy lists, so only the entitlement for all properties allows it.
+     */
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
+    static boolean setUnlistedSystemProperty() {
+        return setThenClearSystemProperty("es.entitlements.checkSetUnlistedSystemProperty");
+    }
+
+    /**
+     * Returns whether the property was set.
+     */
+    private static boolean setThenClearSystemProperty(String name) {
+        System.setProperty(name, "true");
+        boolean changed = System.getProperty(name) != null;
+        if (changed) {
+            System.clearProperty(name);
+        }
+        return changed;
+    }
+
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true, testedWithOwnPolicy = true)
     static String clearSystemProperty() {
         EntitledPlugin.selfTest(); // TODO: find a better home
         return System.clearProperty("es.entitlements.checkClearSystemProperty");
@@ -57,7 +76,7 @@ class JvmActions {
         }
     }
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true)
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
     static boolean writeThroughSystemProperties() {
         String name = "es.entitlements.checkWriteThroughSystemProperties";
         Properties properties = System.getProperties();
@@ -67,7 +86,7 @@ class JvmActions {
         return written;
     }
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true)
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
     static boolean writeThroughSystemPropertiesCollections() {
         // this must be a property that already exists, because code that is denied cannot add one
         String name = "java.vendor.url";

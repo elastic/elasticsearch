@@ -68,5 +68,13 @@ public @interface EntitlementTest {
      */
     boolean isExpectedNoOp() default false;
 
+    /**
+     * Set this to {@code true} when the result depends on which of several entitlements is granted.
+     * The suites that share one allowed policy then leave the test out, and a suite with its own
+     * policy must say, for each such test, whether it expects it to be allowed.
+     * The suites that grant nothing still run the test.
+     */
+    boolean testedWithOwnPolicy() default false;
+
     int fromJavaVersion() default -1;
 }

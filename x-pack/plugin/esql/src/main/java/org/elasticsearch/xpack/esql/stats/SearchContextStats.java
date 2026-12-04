@@ -252,6 +252,21 @@ public class SearchContextStats implements SearchStats {
     }
 
     @Override
+    public boolean hasDocValuesOrBKD(FieldName field) {
+        boolean mapped = false;
+        for (SearchExecutionContext context : contexts) {
+            if (context.isMappedField(field.string())) {
+                MappedFieldType type = context.getFieldType(field.string());
+                if (type.hasDocValues() == false && type.indexType().hasPoints() == false) {
+                    return false;
+                }
+                mapped = true;
+            }
+        }
+        return mapped;
+    }
+
+    @Override
     public boolean nestedQueriesAllowed() {
         for (SearchExecutionContext context : contexts) {
             if (context.allowExpensiveQueries() == false) {

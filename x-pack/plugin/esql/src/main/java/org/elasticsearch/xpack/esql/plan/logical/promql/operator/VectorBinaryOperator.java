@@ -907,6 +907,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * that reads no source either, as {@code vector(1)} does, has no series to aggregate: it stays an expression of the
      * step, like every other operator over it, without a value where the comparison fails.
      * <p>
+     * A scalar that is a table of its own, as a {@code scalar()} over an aggregate is, has no value the vector's plan could
+     * read: the comparison joins it on the step, like a scalar read from the source.
+     * <p>
      * Without the label container functions the comparison is at the top level with a literal on the right: its left
      * operand passes through, and {@link TranslationContext#translateIntermediate} filters it once collapsed.
      */
@@ -916,11 +919,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return left.with(left.plan(), left.schema(), new ToDouble(left.value().source(), left.value()));
         }
         boolean scalarLeft = PromqlPlan.returnsScalar(left());
+        IntermediateResult scalar = context.translate(scalarLeft ? left() : right());
+        if (scalar.kind() == Kind.AFTER_INITIAL_AGGREGATE) {
+            return translateContainerJoin(context);
+        }
         LogicalPlan operand = scalarLeft ? right() : left();
         // The comparison filters each series, so the vector keeps one row per series up to the filter.
         TranslationContext perSeries = context.withRequired(union(context.required(), open()));
         IntermediateResult vector = perSeries.translate(operand);
-        IntermediateResult scalar = context.translate(scalarLeft ? left() : right());
         IntermediateResult table = vector.kind().afterInitialAggregation || hasSourceBackedExpression(operand) == false
             ? vector
             : context.collapse(vector, vector.schema(), vector.value());

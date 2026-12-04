@@ -3197,3 +3197,63 @@ PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-
 
 result:double | step:datetime
 ;
+
+// A scalar() over an aggregate is a table of its own, which the comparison joins on the step: the qa series above 600.
+// Rows from Prometheus; the qa series have no region, so both hold the same series.
+comparison_filtering_against_scalar_of_aggregate
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(network.eth0.tx{cluster="qa"} > scalar(max(vector(600))))
+| SORT step, result;
+
+result:double | step:datetime            | _timeseries:keyword
+908.0         | 2024-05-10T00:10:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+1200.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}}"
+1248.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}}"
+1709.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+;
+
+// The same scalar on the left of an aggregate: the clusters whose max tx is above 1100, at 00:20 only.
+// Rows from Prometheus; max is the same whether a prod pod with two regions is one series, as in this index, or two.
+comparison_filtering_aggregate_against_scalar_of_aggregate
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(scalar(max(vector(1100))) < max by (cluster) (network.eth0.tx))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The scalar() of a vector without an element is NaN, and every value differs from NaN: != keeps every series.
+// Rows from Prometheus; the qa series have no region, so both hold the same series.
+comparison_filtering_against_scalar_without_element
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_comparisons_anywhere
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(network.eth0.tx{cluster="qa"} != scalar(hour(vector(time())) > 30))
+| SORT step, result;
+
+result:double | step:datetime            | _timeseries:keyword
+500.0         | 2024-05-10T00:10:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}}"
+506.0         | 2024-05-10T00:10:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}}"
+908.0         | 2024-05-10T00:10:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+1200.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}}"
+1248.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}}"
+1709.0        | 2024-05-10T00:20:00.000Z | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+;

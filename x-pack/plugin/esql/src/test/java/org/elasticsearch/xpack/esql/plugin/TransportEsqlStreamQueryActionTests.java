@@ -505,6 +505,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -521,6 +522,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
     public void testFooterWarningsFromCompletionInfoOnly() {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         DriverCompletionInfo completionInfo = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -553,6 +555,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning(sharedWarning));
         DriverCompletionInfo completionInfo = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -921,6 +924,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             10,
             5,
             1024,
+            0,
             100,
             50,
             200,
@@ -950,6 +954,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning("limit warning"));
 
         DriverCompletionInfo completedWork = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -992,6 +997,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -1018,7 +1024,24 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         assertFalse(supplier.getAsBoolean());
 
         completedWork.accumulate(
-            new DriverCompletionInfo(0, 0, 0, 0, 0, 0, 0, 0, SearchLoadMetrics.EMPTY, List.of(), List.of(), Map.of(), true, false, Set.of())
+            new DriverCompletionInfo(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                List.of(),
+                List.of(),
+                Map.of(),
+                true,
+                false,
+                Set.of()
+            )
         );
 
         assertFalse(executionInfo.isPartial());
@@ -1037,6 +1060,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
 
         completedWork.accumulate(
             new DriverCompletionInfo(
+                0,
                 0,
                 0,
                 0,
@@ -1084,6 +1108,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             bytesRead,
+            0,
             0,
             0,
             0,

@@ -39,7 +39,6 @@ import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.TransportService;
@@ -51,6 +50,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -75,6 +75,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.time.ZoneId;
@@ -226,6 +227,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             threadPool.getThreadContext(),
             clusterService.state()
         );
+        // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
+        streamTask(task).setOriginHeaders(originHeaders);
         requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
     }
 
@@ -291,7 +294,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             columns,
             nullColumns,
             zoneId,
-            new TaskId(clusterService.localNode().getId(), task.getId()),
+            streamTask(task).streamId(),
             isPartialSoFar,
             completedWork::warnings,
             originHeaders
@@ -459,6 +462,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         result.completionInfo(),
                         QueryMetricsListener.Outcome.CANCELLED
                     );
+                    executionInfo.addFailedWork(result.completionInfo());
                     throw cancelled;
                 }
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);
@@ -550,7 +554,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * Otherwise it is what the computes that failed and the sub-plans that completed before them did, see
      * {@link EsqlExecutionInfo#addFailedWork}.
      */
-    static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
+    public static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
         return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
     }
 
@@ -559,6 +563,16 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             return null;
         }
         return ChunkedToXContent.wrapAsToXContent(executionInfo);
+    }
+
+    /**
+     * The task of this action, which {@link EsqlStreamQueryRequest#createTask} creates. It holds the id of the stream.
+     */
+    private static EsqlStreamQueryRequestTask streamTask(Task task) {
+        if (task instanceof EsqlStreamQueryRequestTask streamTask) {
+            return streamTask;
+        }
+        throw new IllegalStateException("the task of a stream query must be an [" + EsqlStreamQueryRequestTask.class.getSimpleName() + "]");
     }
 
     /** Starts the stream of a query, see {@link #startStream}. */
@@ -577,7 +591,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         List<ColumnInfoImpl> columns,
         boolean[] nullColumns,
         ZoneId zoneId,
-        TaskId taskId,
+        StreamId streamId,
         BooleanSupplier isPartial,
         Supplier<Set<String>> completedWarnings,
         Map<String, String> originHeaders
@@ -589,7 +603,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     publisher,
                     nullColumns,
                     zoneId,
-                    taskId,
+                    streamId,
                     isPartial,
                     completedWarnings,
                     originHeaders

@@ -22,7 +22,7 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
 
-public class LookAHeadTimeTests extends ESSingleNodeTestCase {
+public class AheadTimeTests extends ESSingleNodeTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {

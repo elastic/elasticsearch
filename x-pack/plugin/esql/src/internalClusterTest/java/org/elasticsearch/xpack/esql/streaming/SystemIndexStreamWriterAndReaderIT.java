@@ -46,6 +46,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SIZE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_TRANSPORT_VERSION_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -77,7 +78,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         var capacity = new CountDownLatch(1);
         writer.onCapacity(capacity::countDown);
         safeAwait(capacity);
@@ -111,7 +112,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
         writer.markComplete(false, 10, 0, 0);
         awaitCapacity(writer);
@@ -127,7 +128,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
             streamId,
             StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, 0, 0)
         );
-        assertFalse(client().prepareGet(INDEX, streamId + "_1").setRouting(streamId).get().isExists());
+        assertFalse(client().prepareGet(INDEX, pageId(streamId, 1)).setRouting(streamId).get().isExists());
     }
 
     public void testFinalStatusIsWrittenWithoutWaitingForCapacity() throws Exception {
@@ -139,7 +140,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         writer.markCanceled();
         awaitCapacity(writer);
 
@@ -157,7 +158,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
         Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
         ZoneId zoneId = randomZone();
-        String storedStreamId = writer.createStarted(taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        String storedStreamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
         awaitCapacity(writer);
         assertMetadata(storedStreamId, StreamMetadata.started(storedStreamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
         String streamId = randomIdentifier();
@@ -183,7 +184,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
         writer.createStarted(
-            new TaskId(randomIdentifier(), randomNonNegativeLong()),
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             randomZone(),
             List.of(),
@@ -213,7 +214,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(failingClient, TransportVersion.current(), failure::onResponse);
         writer.createStarted(
-            new TaskId(randomIdentifier(), randomNonNegativeLong()),
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             randomZone(),
             List.of(),
@@ -268,7 +269,7 @@ public class SystemIndexStreamWriterAndReaderIT extends AbstractEsqlIntegTestCas
     }
 
     private void assertPage(String streamId, PageSpec spec, TransportVersion transportVersion) {
-        var response = client().prepareGet(INDEX, streamId + "_" + spec.seq()).setRouting(streamId).get();
+        var response = client().prepareGet(INDEX, pageId(streamId, spec.seq())).setRouting(streamId).get();
         assertTrue(response.isExists());
         Map<String, Object> source = response.getSourceAsMap();
         assertThat(((Number) source.get(PAGE_SEQ_FIELD)).intValue(), equalTo(spec.seq()));

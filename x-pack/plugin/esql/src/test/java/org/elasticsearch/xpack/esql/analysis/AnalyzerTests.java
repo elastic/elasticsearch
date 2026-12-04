@@ -4266,7 +4266,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(aggregate.groupings().size(), equalTo(2));
 
         FuseScoreEval scoreEval = as(aggregate.child(), FuseScoreEval.class);
-        assertThat(scoreEval.score(), instanceOf(ReferenceAttribute.class));
+        assertThat(scoreEval.score(), instanceOf(MetadataAttribute.class));
         assertThat(scoreEval.score().name(), equalTo("_score"));
         assertThat(scoreEval.discriminator(), instanceOf(ReferenceAttribute.class));
         assertThat(scoreEval.discriminator().name(), equalTo("_fork"));
@@ -7612,7 +7612,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(join.right().outputSet(), not(hasItem(key)));
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));
 
-        assumeTrue("requires subquery in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         plan = booksWithConflictingTitleAnalyzer().query("FROM (FROM books* | WHERE MATCH(title, \"ring\")) | HIGHLIGHT \"ring\" ON title");
         assertNotNull(soleHighlight(plan).indexKey());
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));

@@ -3593,8 +3593,9 @@ public final class GlobExpander {
     /**
      * Whether {@code glob} is a shape the partition walk can narrow: a leading {@code **}, or a leading Hive
      * {@code key=*} segment. {@code year=*}/{@code city=*} is the keyed form a multi-value hint no longer rewrites.
-     * A keyed glob may descend an unhinted leading {@code key=*} when a hinted key of that glob is still pending;
-     * a {@code **} glob still withdraws at the first unhinted level.
+     * A keyed glob may descend an unhinted leading {@code key=*} when a hinted key of that glob is still pending.
+     * A {@code **} glob crosses a bounded run of leading unhinted {@code key=value} levels, then withdraws if
+     * the hint has still not appeared.
      */
     private static boolean walkableGlob(String glob) {
         if (globstarLeads(glob)) {

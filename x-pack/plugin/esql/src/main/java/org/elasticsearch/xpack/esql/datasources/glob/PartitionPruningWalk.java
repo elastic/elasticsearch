@@ -60,11 +60,12 @@ import java.util.function.Supplier;
  *
  * <p><b>Fail-closed.</b> Returning {@code null} means "use the flat listing", a superset, used when the walk cannot
  * prove a narrowing: the provider cannot enumerate directories (or a directory exceeds {@link #MAX_LISTED_CHILDREN}),
- * after one probe listing when no level matched a hint (typically a data-column filter), and at the first level no
- * pending hint matches — whether a pending hint is a deeper partition key or a data column is unknowable without
- * listing every level in between, and {@code WHERE <partition> AND <data column>} is the everyday shape, so the walk
- * never descends speculatively on a {@code **} glob. A keyed glob ({@code key=*} / {@code key=literal} segments) may
- * descend an unhinted leading identity key when a hinted key of that glob is still pending. A TEMPLATE layout has
+ * once that probe finds no hinted level (typically a data-column filter). A bare {@code **} may
+ * cross up to {@link #MAX_UNHINTED_GLOBSTAR_LEVELS} leading unhinted {@code key=value} levels — the AWS
+ * account, service, and region prefix in front of {@code year} — while a hint is pending, then prunes at the
+ * first hinted key. A hint that never appears as a folder stops there and flat-lists, so a data-column filter
+ * does not walk every day. A keyed glob ({@code key=*} / {@code key=literal} segments) may descend an unhinted
+ * leading identity key when a hinted key of that glob is still pending, with no such cap. A TEMPLATE layout has
  * known depth, so leftover pending after the last glob-directory level finishes survivors instead of listing past
  * the layout and withdrawing. A mid-walk store {@link IOException} is not a withdraw: it fails the listing rather
  * than flattening the prefix. Transient retries sit on the storage provider; this class does not add a second retry.
@@ -76,7 +77,9 @@ import java.util.function.Supplier;
  * 154-prefix 1-day listing look cheaper than finishing. A uniformly sparse bucket uses measured {@code k} and
  * can still flatten. A 14-day or 30-day prefix of that same 1-day {@code S} still flattens. Finish applies
  * the folder-range predicate per file so grain-IN extras do not count toward {@code max_discovered_files}.
- * Otherwise the walk returns {@code null} and the caller flat-lists.
+ * Otherwise the walk returns {@code null} and the caller flat-lists. A {@code **} walk that crossed an unhinted
+ * identity level and then pruned finishes those survivors even when {@link #cheaperToFinish} would flatten:
+ * flattening lists the original prefix, including the folders just pruned.
  *
  * <p><b>Trust boundary.</b> Pruning on {@code year} is sound only if {@code year} really is a partition column, and
  * the walk cannot see inside pruned folders. The caller must therefore verify that every {@link
@@ -112,6 +115,13 @@ final class PartitionPruningWalk {
      * over ~27 years of days); anything wider is the many-children shape where lazy flat listing is the right tool.
      */
     static final int MAX_LISTED_CHILDREN = 10_000;
+
+    /**
+     * Leading unhinted {@code key=value} levels a bare {@code **} may cross before a hint has to match.
+     * Three is the AWS flow-log identity prefix ({@code aws-account-id}, {@code aws-service},
+     * {@code aws-region}) in front of {@code year}. A hint that is not a folder key stops here.
+     */
+    static final int MAX_UNHINTED_GLOBSTAR_LEVELS = 3;
 
     /** Occupies a completed peek slot after folder values are consumed so the payload can be dropped. */
     private static final StorageChildren SLOT_DONE = new StorageChildren(List.of(), List.of());
@@ -557,8 +567,8 @@ final class PartitionPruningWalk {
     }
 
     /**
-     * Hive {@code key=} segments of {@code globPart} (star or pinned value). A {@code **} glob has none, so
-     * the walk still withdraws at an unhinted first level.
+     * Hive {@code key=} segments of {@code globPart} (star or pinned value). A {@code **} glob has none;
+     * leading unhinted levels then use {@link #descendUnhintedGlobstarLevel}.
      */
     static Set<String> keyedGlobKeys(String glob) {
         if (glob == null || glob.isEmpty()) {
@@ -613,7 +623,8 @@ final class PartitionPruningWalk {
 
     /**
      * A keyed glob may walk through an unhinted hive level (keep every child) when a hinted key of that
-     * glob is still pending. Never prune the unhinted level. Empty keyed set ({@code **}) stays fail-closed.
+     * glob is still pending. Never prune the unhinted level. A bare {@code **} is
+     * {@link #descendUnhintedGlobstarLevel}, not this method.
      */
     private static boolean descendUnhintedKeyedLevel(Set<String> levelKeys, Set<String> pending, Set<String> keyedGlobKeys) {
         if (keyedGlobKeys.isEmpty() || levelKeys.isEmpty()) {
@@ -635,6 +646,25 @@ final class PartitionPruningWalk {
             }
         }
         return false;
+    }
+
+    /**
+     * A bare {@code **} may walk through a leading unhinted hive level while a hint is still pending and no
+     * hinted level has matched yet, up to {@link #MAX_UNHINTED_GLOBSTAR_LEVELS}. Unshaped siblings stay in the
+     * frontier, the same as a keyed glob. Past the cap, or once a hinted level has matched, the caller withdraws
+     * or finishes rather than walking a data-column hint down every day.
+     */
+    private static boolean descendUnhintedGlobstarLevel(
+        Set<String> levelKeys,
+        Set<String> pending,
+        Set<String> keyedGlobKeys,
+        boolean anyLevelHinted,
+        int walkLevel
+    ) {
+        if (keyedGlobKeys.isEmpty() == false || anyLevelHinted || levelKeys.isEmpty() || pending.isEmpty()) {
+            return false;
+        }
+        return walkLevel < MAX_UNHINTED_GLOBSTAR_LEVELS;
     }
 
     /**
@@ -769,7 +799,18 @@ final class PartitionPruningWalk {
         List<StoragePath> prunedDirs,
         FinishMode mode
     ) throws IOException {
-        return finishSurvivors(collector, provider, dirs, prunedColumns, columnFullTypes, estimatedPrefixWidth, prunedDirs, mode, false);
+        return finishSurvivors(
+            collector,
+            provider,
+            dirs,
+            prunedColumns,
+            columnFullTypes,
+            estimatedPrefixWidth,
+            prunedDirs,
+            mode,
+            false,
+            false
+        );
     }
 
     @Nullable
@@ -782,7 +823,8 @@ final class PartitionPruningWalk {
         double estimatedPrefixWidth,
         List<StoragePath> prunedDirs,
         FinishMode mode,
-        boolean templateFrontier
+        boolean templateFrontier,
+        boolean forceFinish
     ) throws IOException {
         if (collector.truncated()) {
             return collector.result(prunedColumns, columnFullTypes, prunedDirs);
@@ -797,7 +839,9 @@ final class PartitionPruningWalk {
             return collector.result(prunedColumns, columnFullTypes, prunedDirs);
         }
         try (FinishProbe probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier)) {
-            if (probe.flatten) {
+            // Flattening lists the original prefix, which puts pruned folders back. A ** walk that
+            // crossed an unhinted identity level to reach the hinted key must keep the survivors.
+            if (probe.flatten && forceFinish == false) {
                 return null;
             }
             applyFinishProbe(collector, probe);
@@ -822,6 +866,7 @@ final class PartitionPruningWalk {
         List<StoragePath> prunedDirs,
         FinishMode mode,
         boolean templateFrontier,
+        boolean forceFinish,
         int concurrency,
         Executor executor,
         BooleanSupplier cancelled,
@@ -840,7 +885,8 @@ final class PartitionPruningWalk {
                     estimatedPrefixWidth,
                     prunedDirs,
                     mode,
-                    templateFrontier
+                    templateFrontier,
+                    forceFinish
                 )
             );
             return;
@@ -865,7 +911,7 @@ final class PartitionPruningWalk {
                 return;
             }
             probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier);
-            if (probe.flatten) {
+            if (probe.flatten && forceFinish == false) {
                 once.onResponse(null);
                 return;
             }
@@ -1703,6 +1749,11 @@ final class PartitionPruningWalk {
         private @Nullable WalkDiagnostics.StopReason stopReason;
         private boolean anyLevelHinted;
         /**
+         * Set when a bare {@code **} crossed an unhinted identity level. Finishing must not fall back to
+         * a flat listing of the original prefix after a later prune.
+         */
+        private boolean forceFinishPrunedFrontier;
+        /**
          * Async walk defers {@link #finishSurvivors()} onto {@link #finishSurvivorsAsync} so remaining
          * folders list through {@link #listObjectsParallel} instead of blocking the callback thread.
          */
@@ -2179,7 +2230,8 @@ final class PartitionPruningWalk {
                     estimatedPrefixWidth,
                     prunedDirs,
                     finishMode,
-                    templateLayout != null
+                    templateLayout != null,
+                    forceFinishPrunedFrontier
                 )
             );
         }
@@ -2196,6 +2248,7 @@ final class PartitionPruningWalk {
                 prunedDirs,
                 finishMode,
                 templateLayout != null,
+                forceFinishPrunedFrontier,
                 concurrency,
                 executor,
                 cancelled,
@@ -2517,7 +2570,11 @@ final class PartitionPruningWalk {
             }
             pendingPeeks = newPeeks != null ? newPeeks : List.of();
             if (level.hintedLevel == false) {
-                if (descendUnhintedKeyedLevel(level.levelKeys, pending, keyedGlobKeys)) {
+                boolean globstarIdentity = descendUnhintedGlobstarLevel(level.levelKeys, pending, keyedGlobKeys, anyLevelHinted, walkLevel);
+                if (globstarIdentity) {
+                    forceFinishPrunedFrontier = true;
+                }
+                if (descendUnhintedKeyedLevel(level.levelKeys, pending, keyedGlobKeys) || globstarIdentity) {
                     WalkResult truncated = addLevelFiles(level.levelFiles);
                     if (truncated != null) {
                         return truncated;

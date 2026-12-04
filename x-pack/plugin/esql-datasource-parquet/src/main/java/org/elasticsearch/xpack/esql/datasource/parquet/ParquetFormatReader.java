@@ -14,6 +14,7 @@ import org.apache.parquet.column.ColumnReader;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.impl.ColumnReadStoreImpl;
+import org.apache.parquet.column.page.DictionaryPageReadStore;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.column.statistics.Statistics;
@@ -108,6 +109,7 @@ import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2156,6 +2158,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 final OptionalLong nullCount = nc != null && unknownNullCounts.contains(name) == false && poisoned == false
                     ? OptionalLong.of(nc[0])
                     : OptionalLong.empty();
+                // Single-valued leaf with a known null_count: value_count is the non-null rows.
+                // A repeated leaf or omitted num_nulls leaves this empty so MATCH stays AMBIGUOUS.
+                final OptionalLong valueCount = nullCount.isPresent()
+                    ? OptionalLong.of(rowCount - nullCount.getAsLong())
+                    : OptionalLong.empty();
                 final boolean minServable = poisoned == false && boundsUnknown == false && poisonedMinBounds.contains(name) == false;
                 final boolean maxServable = poisoned == false && boundsUnknown == false && poisonedMaxBounds.contains(name) == false;
                 final Object minVal = mn != null && minServable && isNaNBound(mn[0]) == false ? mn[0] : null;
@@ -2165,6 +2172,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     @Override
                     public OptionalLong nullCount() {
                         return nullCount;
+                    }
+
+                    @Override
+                    public OptionalLong valueCount() {
+                        return valueCount;
                     }
 
                     @Override
@@ -2457,7 +2469,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // null count is withheld (left unset) too. The leaf min/max span every element, which is
             // exactly ES|QL MIN/MAX over the multivalue, so those stay published and remain pushable.
             if (colStats.isNumNullsSet() && isRepeatedLeaf(desc) == false) {
-                stats.put(SourceStatisticsSerializer.columnNullCountKey(colName), colStats.getNumNulls());
+                long numNulls = colStats.getNumNulls();
+                stats.put(SourceStatisticsSerializer.columnNullCountKey(colName), numNulls);
+                stats.put(SourceStatisticsSerializer.columnValueCountKey(colName), rowGroup.getRowCount() - numNulls);
             }
             if (colStats.isEmpty()) {
                 continue;
@@ -2474,6 +2488,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     // null count so MIN/MAX/COUNT fall back to a scan for this column. Map values may not be
                     // null anyway (Map.copyOf below rejects nulls).
                     stats.remove(SourceStatisticsSerializer.columnNullCountKey(colName));
+                    stats.remove(SourceStatisticsSerializer.columnValueCountKey(colName));
                 } else {
                     if (isUnservableFloatingBound(minVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMinKey(colName), minVal);
@@ -3060,11 +3075,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         List<BlockMetaData> blocks = reader.getRowGroups();
         boolean[] dictUseful = null;
         boolean[] bloomUseful = null;
+        List<Set<String>> dictionaryColumns = null;
         // Footer-only STATISTICS, then preload dictionary/bloom only where those levels can still
-        // drop a group. Legacy FilterPredicateCompat (predicateColumnPaths == null) skips this and
-        // preloads every row group as today. All-false masks still build the iterator and still
-        // fetch ColumnIndex/OffsetIndex (skipping those for MISS groups is a follow-up); they just
-        // issue no dict/bloom GETs.
+        // drop a group. Dictionary pages are the columns DictionaryPruning selects: a range whose
+        // bounds do not already decide the leaf, and a large dictionary. An exact bound that
+        // matches, a bound that contains every value, or an unprunable OR is left out. The open
+        // path probes this same set.
+        // Legacy FilterPredicateCompat (predicateColumnPaths == null) skips this and preloads
+        // nothing here (no predicate column names). withSkipFilterLevelUsefulness preloads every
+        // predicate column. All-false masks still fetch ColumnIndex/OffsetIndex.
         if (FilterCompat.isFilteringRequired(recordFilter)
             && predicateColumnPaths != null
             && filterPredicate != null
@@ -3073,7 +3092,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, blocks, reader), statsSurvivors);
             dictUseful = new boolean[blocks.size()];
             bloomUseful = new boolean[blocks.size()];
-            FilterLevelUsefulness.fill(filterPredicate, blocks, statsSurvivors, dictUseful, bloomUseful);
+            dictionaryColumns = new ArrayList<>(Collections.nCopies(blocks.size(), Set.<String>of()));
+            FilterLevelUsefulness.fill(filterPredicate, blocks, statsSurvivors, dictUseful, bloomUseful, dictionaryColumns);
         }
         PreloadedRowGroupMetadata preloadedMetadata = PreloadedRowGroupMetadata.preload(
             reader,
@@ -3088,7 +3108,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
             externalIoThreads,
             dictUseful,
-            bloomUseful
+            bloomUseful,
+            dictionaryColumns
         );
         boolean metadataHandedOff = false;
         try {
@@ -3100,7 +3121,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     reader,
                     blocks,
                     recordFilter,
+                    filterPredicate,
                     predicateColumnPaths,
+                    dictionaryColumns,
                     preloadedMetadata.preWarmedChunks(),
                     fileLocation,
                     counters
@@ -3352,25 +3375,127 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * column-index filtering is intentionally excluded — the optimized iterator handles that itself
      * via the {@link RowRanges} path. Returns {@code null} when no filter is set.
      * <p>
-     * The DICTIONARY and BLOOMFILTER levels are applied to a row group only when every page they
-     * would read was pre-warmed by {@link PreloadedRowGroupMetadata#preload} (see
-     * {@link #dictionaryFilterLevelApplies} and {@link #bloomFilterLevelApplies}). parquet-mr reads
-     * those pages through the reader's synchronous stream, and on remote storage a miss there costs
-     * one blocking window-sized range GET per row group on the calling {@code esql_worker} thread —
-     * far more than the predicate column's data pages for the common case where statistics already
-     * said the group might match. Skipping a level only widens the survivor set; the pushed
-     * predicate is still applied per row (late materialization and, for RECHECK conjuncts,
-     * {@code FilterExec}). This also covers a preload that failed and fell back to
-     * {@code preloadSequential}, which pre-warms nothing, and bloom filters whose length is unknown
-     * so they were never pre-warmed.
+     * BLOOMFILTER runs only when every bloom page it would read was pre-warmed (see
+     * {@link #bloomFilterLevelApplies}). parquet-mr reads those pages through the reader's
+     * synchronous stream, and on remote storage a miss there costs one blocking window-sized
+     * range GET per row group. Skipping a level only widens the survivor set; the pushed
+     * predicate is still applied per row.
+     *
+     * <p>The DICTIONARY level reads only the columns in {@code dictionaryColumns} (or, when that
+     * list is null, the columns {@link DictionaryPruning#columns} selects) and probes them with
+     * parquet-mr's {@code DictionaryFilter}. That set includes a large dictionary and a range
+     * whose min/max does not already decide the leaf. An exact numeric bound that already
+     * matches, and a bound that contains every value, are left unread. Preload fetched the same
+     * pages. On the pushed-expressions path a column that
+     * was not pre-warmed is not read synchronously. The legacy path ({@code predicateColumnPaths}
+     * null) still may: nothing was pre-warmed, and a synchronous read is how that path has always
+     * applied the dictionary level.
      *
      * @param predicateColumnPaths dot-string paths of the pushed predicate's columns, or {@code null}
-     *                             on the legacy {@code FilterPredicateCompat} path where they cannot
-     *                             be enumerated — nothing is pre-warmed there and all levels apply,
-     *                             as before
+     *                             on the legacy {@code FilterPredicateCompat} path
+     * @param dictionaryColumns    per-row-group probe columns, or {@code null} to select them here
      * @param preWarmedChunks      {@link PreloadedRowGroupMetadata#preWarmedChunks()} for this file
      */
     private static boolean[] computeSurvivingRowGroups(
+        ParquetFileReader reader,
+        List<BlockMetaData> blocks,
+        FilterCompat.Filter recordFilter,
+        @Nullable FilterPredicate filterPredicate,
+        @Nullable Set<String> predicateColumnPaths,
+        @Nullable List<Set<String>> dictionaryColumns,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        String fileLocation,
+        @Nullable ParquetReaderCounters counters
+    ) {
+        if (FilterCompat.isFilteringRequired(recordFilter) == false) {
+            return null;
+        }
+        if (filterPredicate == null) {
+            return computeSurvivingRowGroupsWithoutPredicate(
+                reader,
+                blocks,
+                recordFilter,
+                predicateColumnPaths,
+                preWarmedChunks,
+                fileLocation,
+                counters
+            );
+        }
+        // Statistics and bloom still go through RowGroupFilter. Dictionary probing is separate so a
+        // range column is not fetched or decoded just because another column can prune.
+        List<BlockMetaData> withBloom = new ArrayList<>(blocks.size());
+        List<BlockMetaData> statsOnly = new ArrayList<>();
+        for (BlockMetaData block : blocks) {
+            boolean bloom = predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks);
+            if (bloom) {
+                withBloom.add(block);
+            } else {
+                statsOnly.add(block);
+            }
+        }
+        boolean[] flags = new boolean[blocks.size()];
+        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
+        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
+        int bloomSkipped = statsOnly.size();
+        // Legacy FilterPredicateCompat has no pre-warm and is allowed the synchronous dictionary read.
+        boolean allowSyncDictionaryRead = predicateColumnPaths == null;
+        int dictionarySkipped = 0;
+        for (int i = 0; i < blocks.size(); i++) {
+            // Statistics or bloom already rejected the group, so the probe does not run. Count that
+            // before columns: a statistics miss is an empty set on the pushed path, and can still
+            // name a column on the legacy path (a plain range under AND). A group the probe itself
+            // drops is not counted. flags[i] is still true here.
+            if (flags[i] == false) {
+                dictionarySkipped++;
+                continue;
+            }
+            Set<String> probeColumns = dictionaryColumns != null
+                ? dictionaryColumns.get(i)
+                : DictionaryPruning.columns(filterPredicate, blocks.get(i));
+            boolean preWarmed = probeColumns.isEmpty() == false
+                && dictionaryFilterLevelApplies(blocks.get(i), probeColumns, preWarmedChunks);
+            boolean runProbe = probeColumns.isEmpty() == false && (preWarmed || allowSyncDictionaryRead);
+            if (runProbe == false) {
+                dictionarySkipped++;
+                continue;
+            }
+            try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(i))) {
+                if (DictionaryPruning.canDrop(filterPredicate, blocks.get(i), dictionaries)) {
+                    flags[i] = false;
+                }
+            }
+        }
+        if (dictionarySkipped > 0) {
+            logger.debug(
+                "Skipped DICTIONARY row-group filtering for [{}] of [{}] row groups in [{}]",
+                dictionarySkipped,
+                blocks.size(),
+                fileLocation
+            );
+        }
+        if (bloomSkipped > 0) {
+            logger.debug(
+                "Skipped BLOOMFILTER row-group filtering for [{}] of [{}] row groups in [{}]: "
+                    + "bloom filters of the predicate columns were not pre-warmed",
+                bloomSkipped,
+                blocks.size(),
+                fileLocation
+            );
+        }
+        if (counters != null) {
+            for (int i = 0; i < blocks.size(); i++) {
+                counters.addRowGroupFiltered(flags[i]);
+            }
+            counters.addRowGroupsDictionaryFilterSkipped(dictionarySkipped);
+        }
+        return flags;
+    }
+
+    /**
+     * No {@link FilterPredicate} to probe. parquet-mr's row-group levels, including DICTIONARY,
+     * with the pre-warm gate. Used when filtering is required but the predicate did not translate.
+     */
+    private static boolean[] computeSurvivingRowGroupsWithoutPredicate(
         ParquetFileReader reader,
         List<BlockMetaData> blocks,
         FilterCompat.Filter recordFilter,
@@ -3379,12 +3504,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         String fileLocation,
         @Nullable ParquetReaderCounters counters
     ) {
-        if (FilterCompat.isFilteringRequired(recordFilter) == false) {
-            return null;
-        }
-        // Split the blocks by which levels can run from pre-warmed chunks. parquet-mr's
-        // RowGroupFilter cannot mix level lists in one call, so four partitions, empty skipped.
-        // At most four calls, never per row group.
         List<BlockMetaData> dictAndBloom = new ArrayList<>(blocks.size());
         List<BlockMetaData> bloomOnly = new ArrayList<>();
         List<BlockMetaData> dictOnly = new ArrayList<>();
@@ -3427,9 +3546,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 fileLocation
             );
         }
-        // parquet-mr's RowGroupFilter returns only the combined survivor set, not which level
-        // (stats / dictionary / bloom) rejected a group, so per-level rejections are not tracked;
-        // the groups the DICTIONARY level did not run on at all are.
         if (counters != null) {
             for (int i = 0; i < blocks.size(); i++) {
                 counters.addRowGroupFiltered(flags[i]);
@@ -3537,8 +3653,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Bloom pages are a single range, so spanning two chunks is not a cover.
      */
     private static boolean chunkCovers(NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks, long pos, int length) {
-        Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = preWarmedChunks.floorEntry(pos);
-        return entry != null && pos + (long) length <= entry.getValue().offset() + entry.getValue().length();
+        return ColumnChunkPrefetcher.findCoveringChunk(preWarmedChunks, pos, length) != null;
     }
 
     /**

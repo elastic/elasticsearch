@@ -696,16 +696,6 @@ tests:
   - :server:internalClusterTest
   method: testTopHitsReleasedAfterSuccessfulHighlight
   issue: https://github.com/elastic/elasticsearch/issues/166292
-- class: org.elasticsearch.xpack.search.AsyncSearchActionIT
-  tasks:
-  - :x-pack:plugin:async-search:internalClusterTest
-  method: testUpdateStoreKeepAlive
-  issue: https://github.com/elastic/elasticsearch/issues/166452
-- class: org.elasticsearch.xpack.esql.action.ExternalAsyncStopAndCancelIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testSyncTaskCancelHardFailsWithNoRows
-  issue: https://github.com/elastic/elasticsearch/issues/166559
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testSignificantTermsBackgroundFilters
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -758,11 +748,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testFailureDuringTheWriteIsNotRetried
   issue: https://github.com/elastic/elasticsearch/issues/167145
-- class: org.elasticsearch.xpack.ml.integration.EsqlDatafeedNodeChurnIT
-  tasks:
-  - :x-pack:plugin:ml:internalClusterTest
-  method: testNodeChurnDuringRealtimeShouldRecoverAndKeepDatafeedStarted
-  issue: https://github.com/elastic/elasticsearch/issues/166780
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerStatsTests
   tasks:
   - :modules:repository-gcs:test
@@ -849,11 +834,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testThatPluginIsLoaded
   issue: https://github.com/elastic/elasticsearch/issues/167800
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile
-  issue: https://github.com/elastic/elasticsearch/issues/167807
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -869,11 +849,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
   issue: https://github.com/elastic/elasticsearch/issues/164484
-- class: org.elasticsearch.compute.operator.DriverTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testDriverFailingWhileBlockedClosesItsSleep
-  issue: https://github.com/elastic/elasticsearch/issues/167990
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -904,11 +879,6 @@ tests:
   - :server:internalClusterTest
   method: testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch
   issue: https://github.com/elastic/elasticsearch/issues/168361
-- class: org.elasticsearch.xpack.esql.fetch.FetchOperatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testMergesTheResponseHeadersOfEveryNode
-  issue: https://github.com/elastic/elasticsearch/issues/168393
 - class: org.elasticsearch.xpack.stateless.recovery.StatelessDirectRecoveryCancellationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -927,3 +897,38 @@ tests:
   - :libs:columnar:test
   method: testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds
   issue: https://github.com/elastic/elasticsearch/issues/168529
+- class: org.elasticsearch.datastreams.DataStreamsSnapshotsIT
+  tasks:
+  - :modules:data-streams:internalClusterTest
+  method: testDataStreamAndBackingIndicesAreRenamedUsingRegex
+  issue: https://github.com/elastic/elasticsearch/issues/168546
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testDeleteAndRecreateIndexDuringReshard
+  issue: https://github.com/elastic/elasticsearch/issues/168587
+- class: org.elasticsearch.search.telemetry.SearchCoordinatorPhaseShardBytesMetricsIT
+  tasks:
+  - :server:internalClusterTest
+  method: testCanMatchRecordsNonZeroBytes
+  issue: https://github.com/elastic/elasticsearch/issues/168647
+- class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testILMDownsampleMasterFailover
+  issue: https://github.com/elastic/elasticsearch/issues/168697
+- class: org.elasticsearch.index.SliceRoutingRequiredIT
+  tasks:
+  - :server:internalClusterTest
+  method: testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting
+  issue: https://github.com/elastic/elasticsearch/issues/168714
+- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testDataVisibility
+  issue: https://github.com/elastic/elasticsearch/issues/168731
+- class: org.elasticsearch.xpack.esql.action.EsqlNodeShutdownIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
+  issue: https://github.com/elastic/elasticsearch/issues/168737

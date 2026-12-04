@@ -149,6 +149,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
      */
     private transient volatile boolean externalSource;
+    // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
+    private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
@@ -296,6 +298,21 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return externalSource;
     }
 
+    /** Records a dataset the query resolved, and its data source. */
+    public void addDataset(String dataset, String dataSource) {
+        dataSourceByDataset.put(dataset, dataSource);
+    }
+
+    /** @return the datasets the query resolved */
+    public Set<String> datasets() {
+        return Set.copyOf(dataSourceByDataset.keySet());
+    }
+
+    /** @return the data sources of the datasets the query resolved */
+    public Set<String> dataSources() {
+        return Set.copyOf(dataSourceByDataset.values());
+    }
+
     /**
      * Adds what a compute that failed did before it failed. A failure carries no {@link DriverCompletionInfo}, so this is where the
      * work of a query that failed or was cancelled is kept, to be reported with it. Each compute that fails adds its own work
@@ -307,6 +324,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             work.valuesLoaded(),
             work.rowsEmitted(),
             work.bytesRead(),
+            work.externalBytesRead(),
             work.readNanos(),
             work.readCpuNanos(),
             work.cpuNanos(),

@@ -168,7 +168,11 @@ public class NdJsonSchemaInferrer {
         return inferSampledSchema(inputStream, maxLines, maxFields, datetimeFormatter, breaker, new ArrayList<>());
     }
 
-    /** As above, reporting every within-sample widen worth surfacing to the user into {@code widenings}. */
+    /**
+     * As above, reporting every within-sample widen worth surfacing to the user into {@code widenings}. Lines are held to
+     * the default record limit. Planning-time inference uses this form, because the query's {@code external_max_record_size}
+     * is not known there, so with a non-default limit it can skip or keep different lines than the read does.
+     */
     public static SampledSchema inferSampledSchema(
         InputStream inputStream,
         int maxLines,
@@ -305,7 +309,9 @@ public class NdJsonSchemaInferrer {
 
     /**
      * Reads one line at a time. A line ends at {@code '\n'}, {@code '\r'} or {@code "\r\n"}, as it does for the splitter
-     * and the decoder. The line buffer is charged to the breaker as it grows. A line over the record limit is not
+     * and the decoder. The blanks around a record are dropped, because the decoder measures a record from just after
+     * its opening brace to its closing one, so blanks outside it do not count towards the limit, and the same lines are
+     * excluded here. The line buffer is charged to the breaker as it grows. A line over the record limit is not
      * buffered: it is drained to its terminator and flagged {@link #tooLong}, so the lines after it are still read.
      */
     private final class LineReader {
@@ -315,9 +321,11 @@ public class NdJsonSchemaInferrer {
         private int limit;
         private boolean eof;
         private boolean skipLf;
-        private final int maxLineBytes = (int) Math.min(maxRecordBytes, Integer.MAX_VALUE - 8L);
+        // One more than the limit, for the opening brace the decoder does not count.
+        private final int maxLineBytes = (int) Math.min(maxRecordBytes + 1L, Integer.MAX_VALUE - 8L);
         private byte[] line = new byte[0];
         private int length;
+        private long pendingBlanks;
         private boolean tooLong;
 
         LineReader(InputStream in) {
@@ -343,6 +351,7 @@ public class NdJsonSchemaInferrer {
         /** Loads the next line into {@link #line}, or returns false when the input is exhausted. */
         boolean next() throws IOException {
             length = 0;
+            pendingBlanks = 0;
             tooLong = false;
             if (skipLf) {
                 skipLf = false;
@@ -368,30 +377,34 @@ public class NdJsonSchemaInferrer {
         }
 
         private void append(int from, int count) {
-            if (tooLong) {
-                return;
+            for (int i = from; i < from + count && tooLong == false; i++) {
+                byte b = chunk[i];
+                if (b == ' ' || b == '\t') {
+                    if (length > 0) {
+                        pendingBlanks++;
+                    }
+                    continue;
+                }
+                long needed = pendingBlanks + 1;
+                if (length + needed > maxLineBytes) {
+                    tooLong = true;
+                    length = 0;
+                    return;
+                }
+                if (length + needed > line.length) {
+                    int grown = (int) Math.min(Math.max(Math.max(256L, line.length * 2L), length + needed), maxLineBytes);
+                    charge(grown - line.length);
+                    line = Arrays.copyOf(line, grown);
+                }
+                for (; pendingBlanks > 0; pendingBlanks--) {
+                    line[length++] = ' ';
+                }
+                line[length++] = b;
             }
-            if (length + (long) count > maxLineBytes) {
-                tooLong = true;
-                length = 0;
-                return;
-            }
-            if (length + count > line.length) {
-                int grown = (int) Math.min(Math.max(Math.max(256L, line.length * 2L), length + (long) count), maxLineBytes);
-                charge(grown - line.length);
-                line = Arrays.copyOf(line, grown);
-            }
-            System.arraycopy(chunk, from, line, length, count);
-            length += count;
         }
 
         boolean isBlank() {
-            for (int i = 0; i < length; i++) {
-                if (line[i] != ' ' && line[i] != '\t') {
-                    return false;
-                }
-            }
-            return true;
+            return length == 0;
         }
     }
 

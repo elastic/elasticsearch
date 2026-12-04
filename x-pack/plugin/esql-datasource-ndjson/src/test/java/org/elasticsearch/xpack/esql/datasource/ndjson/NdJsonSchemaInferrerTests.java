@@ -34,6 +34,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class NdJsonSchemaInferrerTests extends ESTestCase {
 
@@ -342,20 +343,31 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         }
     }
 
-    /** A line exactly at the record limit is still read. */
-    public void testLineAtTheRecordLimitIsSampled() throws IOException {
-        String line = "{\"a\":1}";
-        try (ByteArrayInputStream in = new ByteArrayInputStream((line + "\n").getBytes(StandardCharsets.UTF_8))) {
-            NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
+    /**
+     * The decoder measures a record from just after its opening brace to its closing one, so whitespace around the
+     * record does not count. The sampler must exclude the same lines it does: {@code {"a":1}} is 6 bytes by that
+     * measure, so it is read at a limit of 6 and skipped at 5, with or without padding around it.
+     */
+    public void testRecordLimitIsMeasuredLikeTheDecoderDoes() throws IOException {
+        String record = "{\"a\":1}";
+        for (String padding : List.of("", "   ", "\t \t")) {
+            String line = padding + record + padding + "\n";
+            assertThat("at the limit: " + line, sampleRowsWithLimit(line, record.length() - 1), equalTo(1));
+            assertThat("one byte over: " + line, sampleRowsWithLimit(line, record.length() - 2), equalTo(0));
+        }
+    }
+
+    private static int sampleRowsWithLimit(String ndjson, int maxRecordBytes) throws IOException {
+        try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
+            return NdJsonSchemaInferrer.inferSampledSchema(
                 in,
                 100,
                 ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
                 null,
                 NoopCircuitBreaker.INSTANCE,
                 new ArrayList<>(),
-                line.length()
-            );
-            assertThat(sampled.sampleRows(), equalTo(1));
+                maxRecordBytes
+            ).sampleRows();
         }
     }
 
@@ -836,7 +848,10 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         long treeAndColumn = nodes * NdJsonSchemaInferrer.FIELD_INFO_BYTES + 2_000 * HeapEstimates.stringBytes("a") + HeapEstimates
             .stringBytes("b") + HeapEstimates.stringBytes((String) null) + HeapEstimates.columnBytes(key.length());
         long line = "{\"".length() + key.length() + "\":1}".length();
-        assertThat(breaker.peak - treeAndColumn, equalTo((long) key.length() * Character.BYTES + line));
+        long extra = breaker.peak - treeAndColumn - (long) key.length() * Character.BYTES;
+        // The line buffer grows geometrically, so it is charged at its capacity: the line itself, up to twice that.
+        assertThat(extra, greaterThanOrEqualTo(line));
+        assertThat(extra, lessThanOrEqualTo(2 * line));
     }
 
     /** The cap admits exactly {@code maxFields} fields and refuses the next one as a client error, releasing everything. */

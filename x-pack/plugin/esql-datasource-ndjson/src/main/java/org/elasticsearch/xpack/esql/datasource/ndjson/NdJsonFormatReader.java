@@ -609,6 +609,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
 
     @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
+        // Planning-time sampling holds lines to the default record limit: the query's external_max_record_size is not
+        // known here, only to the read.
         InputStream stream = object.newStream();
         // Abort rather than close so S3-style providers don't drain the remaining body to reuse
         // the connection (the schema sample touches only a small prefix). Wrapping the abort in

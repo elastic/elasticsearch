@@ -98,7 +98,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             BlobStoreCacheDirectory directory,
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            Runnable onRecoveryWarmingComplete,
+            Runnable onShardOpenReady,
             ActionListener<Void> fullWarmingListener
         ) {
             if (endTargetsToWarm != null && fullWarmingListener != ActionListener.<Void>noop()) {
@@ -119,7 +119,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
                 directory,
                 warmingRatioProvider,
                 endTargetsToWarm,
-                onRecoveryWarmingComplete,
+                onShardOpenReady,
                 fullWarmingListener
             );
         }

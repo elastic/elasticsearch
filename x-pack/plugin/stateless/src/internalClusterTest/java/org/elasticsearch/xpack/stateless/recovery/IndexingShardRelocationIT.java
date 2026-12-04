@@ -1320,7 +1320,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                protected void warmForRecovery(
+                protected void warmCacheForShardOpen(
                     Type type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
@@ -1332,13 +1332,13 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                     // the number of written regions in cache after the shard is started we are sure no other regions are likely to be
                     // warmed afterward.
                     var subscribableListener = new SubscribableListener<Void>();
-                    super.warmForRecovery(type, indexShard, commit, directory, false, subscribableListener);
+                    super.warmCacheForShardOpen(type, indexShard, commit, directory, false, subscribableListener);
                     safeAwait(subscribableListener);
                     subscribableListener.addListener(listener);
                 }
 
                 @Override
-                protected void warmSearchOffline(
+                protected void warmSearchCacheOffline(
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
@@ -1347,7 +1347,14 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                     ActionListener<Void> listener
                 ) {
                     var subscribableListener = new SubscribableListener<Void>();
-                    super.warmSearchOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, subscribableListener);
+                    super.warmSearchCacheOffline(
+                        indexShard,
+                        commit,
+                        directory,
+                        warmingRatioProvider,
+                        endTargetsToWarm,
+                        subscribableListener
+                    );
                     safeAwait(subscribableListener);
                     subscribableListener.addListener(listener);
                 }

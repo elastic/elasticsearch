@@ -609,10 +609,10 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             }
             var lastCommit = vbcc.getFrozenBatchedCompoundCommit().lastCompoundCommit();
             fakeNode.searchDirectory.updateCommit(lastCommit);
-            // test harness to be able to call `warmingService.warmSearchOffline`
+            // test harness to be able to call `warmingService.warmSearchCacheOffline`
             var indexShard = mockIndexShard(fakeNode);
             PlainActionFuture<Void> refillCacheCompletionListener = new PlainActionFuture<>();
-            fakeNode.warmingService.warmSearchOffline(
+            fakeNode.warmingService.warmSearchCacheOffline(
                 indexShard,
                 lastCommit,
                 fakeNode.searchDirectory,
@@ -1488,7 +1488,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     0,
                     node.sharedCacheService.getRegionSize()
                 );
-                node.warmingService.warmForRecovery(SEARCH, indexShard, commit, node.searchDirectory, false, warmListener);
+                node.warmingService.warmCacheForShardOpen(SEARCH, indexShard, commit, node.searchDirectory, false, warmListener);
                 assertThat(capturedTasks, not(empty()));
             } else {
                 final int numBlobs = randomIntBetween(1, 5);
@@ -1687,7 +1687,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             safeGet(refillCacheCompletionListener);
 
             // Assert that the whole bcc is cached, which implies the absence of cache holes.
-            // Both `warmForRecovery` (`ShardWarmer`) and `warmSearchOffline` (`readReferencedCompoundCommitsUsingCache`)
+            // Both `warmCacheForShardOpen` (`ShardWarmer`) and `warmSearchCacheOffline` (`readReferencedCompoundCommitsUsingCache`)
             // target region 0 of the single-region bcc concurrently. Whichever runs first claims all gaps in the full
             // region with a single range fetch (`[0, regionSize)`), and the other sees those gaps already claimed and
             // does not issue a second object-store read. Note that `readReferencedCompoundCommitsUsingCache` only waits
@@ -1749,7 +1749,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             node.indexingDirectory.getBlobStoreCacheDirectory().updateMetadata(blobFileRanges, randomNonNegativeLong());
 
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmForRecovery(
+            node.warmingService.warmCacheForShardOpen(
                 INDEXING,
                 mockIndexShard(node),
                 commit,
@@ -1801,7 +1801,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
                 // Warm the cache and verify the range is fetched with minimization as expected
                 final PlainActionFuture<Void> future = new PlainActionFuture<>();
-                node.warmingService.warmForRecovery(
+                node.warmingService.warmCacheForShardOpen(
                     randomFrom(Type.values()),
                     indexShard,
                     commit,
@@ -1865,7 +1865,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             // Warm the cache and verify the range is fetched with minimization as expected
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmForRecovery(
+            node.warmingService.warmCacheForShardOpen(
                 randomValueOtherThanMany(t -> t.skipsWarmingForRegion0Locations, () -> randomFrom(Type.values())),
                 indexShard,
                 commit,
@@ -1937,7 +1937,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 );
 
                 final PlainActionFuture<Void> future = new PlainActionFuture<>();
-                node.warmingService.warmForRecovery(
+                node.warmingService.warmCacheForShardOpen(
                     type,
                     indexShard,
                     commit,
@@ -1997,7 +1997,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             // Warm the cache with INDEXING_EARLY or INDEXING type and preWarmForIdLookup=true
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmForRecovery(
+            node.warmingService.warmCacheForShardOpen(
                 randomFrom(INDEXING_EARLY, INDEXING),
                 indexShard,
                 commit,
@@ -2226,7 +2226,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             gateFetches.set(true);
             PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
             // Force caching of entire BCC file to ensure we hit the memory limit of FillCacheMemoryPressure.
-            fakeNode.warmingService.warmSearchOffline(
+            fakeNode.warmingService.warmSearchCacheOffline(
                 indexShard,
                 lastCommit,
                 fakeNode.searchDirectory,
@@ -2817,9 +2817,10 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final IndexShard indexShard = mockIndexShard(fakeNode);
             final PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
-            // Offline warming is disabled in the node settings, and warmForRecovery(SEARCH) runs only the ShardWarmer recovery prewarming,
+            // Offline warming is disabled in the node settings, and warmCacheForShardOpen(SEARCH) runs only the ShardWarmer recovery
+            // prewarming,
             // which warms region 0 of every segment via maybeFetchRange (the call we capture).
-            fakeNode.warmingService.warmForRecovery(SEARCH, indexShard, lastCommit, fakeNode.searchDirectory, false, warmListener);
+            fakeNode.warmingService.warmCacheForShardOpen(SEARCH, indexShard, lastCommit, fakeNode.searchDirectory, false, warmListener);
             safeGet(warmListener);
             assertWarmingDurationMetricRecorded(
                 recordingMeterRegistry,
@@ -3277,7 +3278,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             IndexShard indexShard = mockIndexShard(fakeNode);
             var nonMergeWarmListener = SubscribableListener.<Void>newForked(
-                l -> warmingService.warmForRecovery(
+                l -> warmingService.warmCacheForShardOpen(
                     randomValueOtherThanMany(t -> t == Type.INDEXING_MERGE || t == SEARCH, () -> randomFrom(Type.values())),
                     indexShard,
                     lastCommit,

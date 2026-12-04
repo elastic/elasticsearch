@@ -72,9 +72,9 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
     }
 
     /**
-     * Calls the protected {@link SharedBlobCacheWarmingService#warmSearchOffline} with a listener.
+     * Calls the protected {@link SharedBlobCacheWarmingService#warmSearchCacheOffline} with a listener.
      */
-    public static void warmSearchOffline(
+    public static void warmSearchCacheOffline(
         SharedBlobCacheWarmingService warmingService,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
@@ -83,6 +83,6 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         ActionListener<Void> listener
     ) {
-        warmingService.warmSearchOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, listener);
+        warmingService.warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, listener);
     }
 }

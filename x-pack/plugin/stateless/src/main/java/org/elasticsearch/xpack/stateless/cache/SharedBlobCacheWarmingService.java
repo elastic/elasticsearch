@@ -474,8 +474,8 @@ public class SharedBlobCacheWarmingService {
     /// Shards whose search recovery is currently blocked waiting for warming (see [#searchRecoveryWarmingListener]). The warming only
     /// honours a direct recovery cancellation for these shards: once the recovery has resumed (warming completed, timed out
     /// or failed) it may no longer notice a cancellation, so a late one must not leave the shard that goes on to start with a colder cache.
-    /// Held in the service rather than passed down so as not to change the signatures of the many `warmForRecovery`/`warmSearchOffline`
-    /// overrides.
+    /// Held in the service rather than passed down so as not to change the signatures of the many
+    /// `warmCacheForShardOpen`/`warmSearchCacheOffline` overrides.
     // package-private for tests
     final Set<IndexShard> shardsAwaitingRecoveryWarming = ConcurrentCollections.newConcurrentSet();
 
@@ -827,15 +827,15 @@ public class SharedBlobCacheWarmingService {
         boolean preWarmForIdLookup,
         ActionListener<Void> listener
     ) {
-        warmForRecovery(type, indexShard, commit, directory, preWarmForIdLookup, listener);
+        warmCacheForShardOpen(type, indexShard, commit, directory, preWarmForIdLookup, listener);
     }
 
     /**
-     * Search shard recovery path: warms the blob cache for the recovered commit, completing {@code recoveryWarmingListener} once
-     * recovery warming finishes (or the timeout fires) and {@code fullWarmingListener} once full warming finishes (or the timeout
-     * fires). {@code recoveryWarmingListener} always completes before {@code fullWarmingListener} is invoked. Warming failures from either
-     * phase are routed to {@code fullWarmingListener}; {@code recoveryWarmingListener} still receives {@code onResponse(null)} (except on
-     * thread-pool rejection). When {@code endTargetsToWarm} is non-null (internal replicated-files path),
+     * Search shard recovery path: warms the blob cache for the recovered commit, completing {@code shardOpenReadyListener} once
+     * cache warming for shard open finishes (or the timeout fires) and {@code fullWarmingListener} once full warming finishes (or the
+     * timeout fires). {@code shardOpenReadyListener} always completes before {@code fullWarmingListener} is invoked. Warming failures from
+     * either phase are routed to {@code fullWarmingListener}; {@code shardOpenReadyListener} still receives {@code onResponse(null)}
+     * (except on thread-pool rejection). When {@code endTargetsToWarm} is non-null (internal replicated-files path),
      * {@link SearchRecoveryTimeoutCalculationService#searchRecoveryTimeout} decides whether to wait for warming up to a timeout, invoking
      * both listeners on {@link ThreadPool.Names#GENERIC}; otherwise both listeners complete immediately on the caller thread and warming
      * runs fire-and-forget via {@link ActionListener#noop()}. {@code sourceShardWarmingInfo} is the shutting-down relocation source's
@@ -851,7 +851,7 @@ public class SharedBlobCacheWarmingService {
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         SourceShardWarmingInfo sourceShardWarmingInfo,
-        ActionListener<Void> recoveryWarmingListener,
+        ActionListener<Void> shardOpenReadyListener,
         ActionListener<Void> fullWarmingListener
     ) {
         final long totalBytesToWarm = totalBytesToWarm(endTargetsToWarm);
@@ -866,14 +866,14 @@ public class SharedBlobCacheWarmingService {
             : SearchRecoveryTimeout.skip();
         if (plan.awaitWarming()) {
             assert endTargetsToWarm != null;
-            final var recoveryWarmingDone = new SubscribableListener<Void>();
+            final var shardOpenReady = new SubscribableListener<Void>();
             final var fullWarmingDone = new SubscribableListener<Void>();
-            // Timeout or full-warming finishing also unblocks recoveryWarmingDone.
-            fullWarmingDone.addListener(ActionListener.running(() -> recoveryWarmingDone.onResponse(null)));
-            // Run recoveryWarmingListener on generic first, then subscribe fullWarmingListener to fullWarmingDone so the two listeners
+            // Timeout or full-warming finishing also unblocks shardOpenReady.
+            fullWarmingDone.addListener(ActionListener.running(() -> shardOpenReady.onResponse(null)));
+            // Run shardOpenReadyListener on generic first, then subscribe fullWarmingListener to fullWarmingDone so the two listeners
             // never overlap. When fullWarmingDone completes first (e.g. on timeout), this incurs one extra dispatch onto generic.
-            recoveryWarmingDone.addListener(
-                ActionListener.runAfter(recoveryWarmingListener, () -> fullWarmingDone.addListener(fullWarmingListener)),
+            shardOpenReady.addListener(
+                ActionListener.runAfter(shardOpenReadyListener, () -> fullWarmingDone.addListener(fullWarmingListener)),
                 threadPool.generic(),
                 null
             );
@@ -883,7 +883,7 @@ public class SharedBlobCacheWarmingService {
                 directory,
                 warmingRatioProvider,
                 endTargetsToWarm,
-                () -> recoveryWarmingDone.onResponse(null),
+                () -> shardOpenReady.onResponse(null),
                 searchRecoveryWarmingListener(plan, clusterStateSupplier, indexShard, directory, totalBytesToWarm, fullWarmingDone)
             );
         } else {
@@ -900,7 +900,7 @@ public class SharedBlobCacheWarmingService {
                 0.0,
                 Map.of(SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY, SearchRecoveryWaitOutcome.NO_WAIT.name())
             );
-            recoveryWarmingListener.onResponse(null);
+            shardOpenReadyListener.onResponse(null);
             fullWarmingListener.onResponse(null);
         }
     }
@@ -912,23 +912,23 @@ public class SharedBlobCacheWarmingService {
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-        Runnable onRecoveryWarmingComplete,
+        Runnable onShardOpenReady,
         ActionListener<Void> fullWarmingListener
     ) {
         final var timedFullWarmingListener = timeSearchRecoveryWarming(threadPool.relativeTimeInMillis(), fullWarmingListener);
         try (var refs = new RefCountingListener(timedFullWarmingListener)) {
-            // Enqueue recovery warming before offline warming so initial header/footer tasks get earlier FIFO positions in
+            // Enqueue shard-open warming before offline warming so initial header/footer tasks get earlier FIFO positions in
             // warmingTaskRunner. Tasks are not strictly serialized in this order: .cfs tasks scheduled asynchronously after .cfe reads
             // (and concurrent shard recoveries) share Type.SEARCH (Priority.NORMAL) with offline tasks and can still queue behind them.
-            warmForRecovery(
+            warmCacheForShardOpen(
                 Type.SEARCH,
                 indexShard,
                 commit,
                 directory,
                 false,
-                ActionListener.runAfter(refs.acquire(), onRecoveryWarmingComplete)
+                ActionListener.runAfter(refs.acquire(), onShardOpenReady)
             );
-            warmSearchOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, refs.acquire());
+            warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, refs.acquire());
         }
     }
 
@@ -943,7 +943,7 @@ public class SharedBlobCacheWarmingService {
         );
     }
 
-    protected void warmForRecovery(
+    protected void warmCacheForShardOpen(
         Type type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
@@ -1008,7 +1008,7 @@ public class SharedBlobCacheWarmingService {
         }
     }
 
-    protected void warmSearchOffline(
+    protected void warmSearchCacheOffline(
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,

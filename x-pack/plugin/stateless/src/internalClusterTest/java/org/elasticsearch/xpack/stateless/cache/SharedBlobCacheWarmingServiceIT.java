@@ -1427,8 +1427,8 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
     }
 
     /**
-     * Verifies that the store ref acquired inside {@code warmForRecovery} / {@code warmSearchOffline} is released as soon as all warming
-     * tasks are enqueued, so the shard store can close promptly without waiting for queued tasks to drain.
+     * Verifies that the store ref acquired inside {@code warmCacheForShardOpen} / {@code warmSearchCacheOffline} is released as soon as all
+     * warming tasks are enqueued, so the shard store can close promptly without waiting for queued tasks to drain.
      *
      * <p>Before the fix, warming held the store ref until all tasks completed via
      * {@code ActionListener.runAfter(listener, store::decRef)}, preventing the shard from closing
@@ -2254,7 +2254,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             BlobStoreCacheDirectory directory,
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            Runnable onRecoveryWarmingComplete,
+            Runnable onShardOpenReady,
             ActionListener<Void> fullWarmingListener
         ) {
             final var gate = searchWarmingCompletionGate.get();
@@ -2276,7 +2276,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 directory,
                 warmingRatioProvider,
                 endTargetsToWarm,
-                onRecoveryWarmingComplete,
+                onShardOpenReady,
                 wrapWarmingListener(Type.SEARCH, commit, effectiveListener)
             );
             var callback = warmCacheReturnedCallback;
@@ -2294,7 +2294,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             SourceShardWarmingInfo sourceShardWarmingInfo,
-            ActionListener<Void> recoveryWarmingListener,
+            ActionListener<Void> shardOpenReadyListener,
             ActionListener<Void> fullWarmingListener
         ) {
             final var barrier = sourceWarmingInfoBarrier;
@@ -2307,7 +2307,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                         assertTrue("timed out waiting for source shard warming info for " + indexShard.shardId(), ready);
                         safeAwait(barrier);
                     } catch (Throwable t) {
-                        recoveryWarmingListener.onResponse(null);
+                        shardOpenReadyListener.onResponse(null);
                         fullWarmingListener.onResponse(null);
                         throw t;
                     }
@@ -2319,15 +2319,15 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                         warmingRatioProvider,
                         endTargetsToWarm,
                         sourceShardWarmingInfo,
-                        recoveryWarmingListener,
+                        shardOpenReadyListener,
                         fullWarmingListener
                     );
                 });
                 return;
             }
             if (awaitWarmingForSearchRecovery) {
-                // Deliberately hold recoveryWarmingListener until all warming (and warmingCompletedListeners) finish so tests
-                // can install an object-store ban before recovery resumes; with onRecoveryWarmingComplete disabled, runBefore
+                // Deliberately hold shardOpenReadyListener until all warming (and warmingCompletedListeners) finish so tests
+                // can install an object-store ban before recovery resumes; with onShardOpenReady disabled, runBefore
                 // serializes both listeners on a single generic thread.
                 warmSearchCacheAndTimeIt(
                     indexShard,
@@ -2342,7 +2342,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                         indexShard,
                         directory,
                         totalBytesToWarm(endTargetsToWarm),
-                        ActionListener.runBefore(fullWarmingListener, () -> recoveryWarmingListener.onResponse(null))
+                        ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                     )
                 );
             } else {
@@ -2354,7 +2354,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                     warmingRatioProvider,
                     endTargetsToWarm,
                     sourceShardWarmingInfo,
-                    recoveryWarmingListener,
+                    shardOpenReadyListener,
                     fullWarmingListener
                 );
             }

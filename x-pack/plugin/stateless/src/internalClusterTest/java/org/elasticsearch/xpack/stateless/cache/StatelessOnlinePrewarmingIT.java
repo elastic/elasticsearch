@@ -510,7 +510,7 @@ public class StatelessOnlinePrewarmingIT extends AbstractStatelessPluginIntegTes
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                protected void warmForRecovery(
+                protected void warmCacheForShardOpen(
                     Type type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
@@ -522,7 +522,7 @@ public class StatelessOnlinePrewarmingIT extends AbstractStatelessPluginIntegTes
                 }
 
                 @Override
-                protected void warmSearchOffline(
+                protected void warmSearchCacheOffline(
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,

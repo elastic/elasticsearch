@@ -186,7 +186,7 @@ public final class AllocationEstimators {
     public static long writeFieldDocBytes(WriteField receiver, int index) {
         boolean missing = receiver == null || receiver.exists() == false;
         Object value = missing ? null : receiver.get(null);
-        long size = missing ? 0 : value instanceof List<?> list ? list.size() : 1;
+        long size = receiver == null ? 0 : receiver.size();
         long added = Math.max(0L, index + 1L - size);
         long bytes = AllocSizes.addSat(NESTED_DOCUMENT_BYTES, AllocSizes.mulSat(added, hashMapShellBytes() + LIST_ADD_BYTES));
         bytes = AllocSizes.addSat(bytes, missingPathBytes(receiver));

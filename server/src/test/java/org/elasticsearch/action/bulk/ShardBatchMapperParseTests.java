@@ -1361,26 +1361,26 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
             {
               "dynamic": "strict",
               "properties": {
-                "f": { "type": "boolean" },
+                "f": { "type": "date" },
                 "g": { "type": "keyword" }
               }
             }""";
 
         IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
         try {
-            // The documents of the first chunk do not have f. Those of the second chunk mix a boolean and a null, which makes a
-            // UNION column, and a boolean field does not take that kind.
+            // The documents of the first chunk do not have f. Those of the second chunk mix a date string and a null, which makes a
+            // UNION column, and a date field does not take that kind.
             final int firstChunk = randomIntBetween(1, 5);
             final List<BytesReference> docs = new ArrayList<>();
             for (int doc = 0; doc < firstChunk; doc++) {
                 docs.add(doc("g", "v" + doc));
             }
-            docs.add(doc("f", true, "g", "x"));
+            docs.add(doc("f", "2026-01-01", "g", "x"));
             docs.add(doc("f", null, "g", "y"));
             final BulkItemRequest[] items = itemsFor(docs);
             try (EscfBatch batch = EscfEncoder.encode(docs, XContentType.JSON)) {
                 assertEquals(EscfColumnKind.UNION, batch.column(batch.schema().findLeaf("f", 0)).kind());
-                assertNull("a boolean field must not take a UNION column", mapChunk(shard, items, batch, firstChunk, items.length));
+                assertNull("a date field must not take a UNION column", mapChunk(shard, items, batch, firstChunk, items.length));
 
                 final EngineBatch result = mapChunk(shard, items, batch, 0, firstChunk);
                 assertNotNull("a chunk without a value of the field must stay columnar", result);

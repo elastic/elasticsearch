@@ -128,10 +128,14 @@ final class MetricsInfoTimeRangeRewriter {
      * So is a range that ends later than now, such as this week or {@code now+2h}: the cap is counted back from now, and
      * the range still ends where it was asked to. Counted back from an end that is days ahead, the cap would only leave time
      * that has no data yet.
+     * <p>
+     * The start that the cap leaves can be before the epoch, as a {@code date} field holds such timestamps too: a range
+     * back then is capped like any other, rather than cut off at the epoch.
      */
     private static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, TimeRange requested, Instant now) {
         long end = requested.to() == null ? now.toEpochMilli() : Math.min(requested.to(), now.toEpochMilli());
-        long fromMillis = end > maxTimeRange.millis() ? end - maxTimeRange.millis() : 0;
+        // the cap is positive, so only the subtraction can overflow
+        long fromMillis = end >= Long.MIN_VALUE + maxTimeRange.millis() ? end - maxTimeRange.millis() : Long.MIN_VALUE;
         if (requested.from() != null && fromMillis <= requested.from()) {
             return plan;
         }
@@ -171,6 +175,10 @@ final class MetricsInfoTimeRangeRewriter {
             return Literal.dateTime(source, from);
         }
         if (timestampType == DataType.DATE_NANOS) {
+            if (from.isBefore(Instant.EPOCH)) {
+                // date_nanos holds nothing before the epoch, so there is nothing to leave out
+                return null;
+            }
             return new Literal(source, ChronoUnit.NANOS.between(Instant.EPOCH, from), DataType.DATE_NANOS);
         }
         return null;

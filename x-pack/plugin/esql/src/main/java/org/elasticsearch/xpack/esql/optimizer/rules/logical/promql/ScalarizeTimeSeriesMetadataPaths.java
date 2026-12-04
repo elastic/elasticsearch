@@ -305,13 +305,27 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                     return nothing(container);
                 }
             }
+            // A passthrough object's fields also show under their names below it, as remote write's labels.pod does as pod. Those
+            // root aliases are not fields of the source, so the longest name holding the label is the one, as the translation's
+            // label paths and by(...) labels take it.
             FieldAttribute dimension = null;
             for (Attribute field : timeSeriesAggregate.child().output()) {
                 if (label.equals(PromqlLabels.labelName(field))) {
-                    if (dimension != null || field instanceof FieldAttribute == false) {
+                    if (field instanceof FieldAttribute == false) {
                         return null;
                     }
-                    dimension = (FieldAttribute) field;
+                    FieldAttribute candidate = (FieldAttribute) field;
+                    if (dimension == null) {
+                        dimension = candidate;
+                        continue;
+                    }
+                    int longer = Integer.compare(candidate.fieldName().string().length(), dimension.fieldName().string().length());
+                    if (longer == 0) {
+                        return null;
+                    }
+                    if (longer > 0) {
+                        dimension = candidate;
+                    }
                 }
             }
             if (dimension == null) {

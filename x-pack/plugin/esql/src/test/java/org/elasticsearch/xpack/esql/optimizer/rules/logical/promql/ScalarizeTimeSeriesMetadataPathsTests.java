@@ -88,6 +88,22 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
         assertEquals(pod, valueOf(plan, "pod"));
     }
 
+    /**
+     * Remote write keeps a label in a passthrough object, whose fields also show under their names below it: {@code labels.pod}
+     * shows as {@code pod} too. That root alias is no field of the source, so a read is the field the source holds, as a
+     * {@code by(...)} label is.
+     */
+    public void testReadOfAPassthroughDimensionIsTheSourceField() {
+        FieldAttribute labelsPod = dimension("labels.pod");
+        Alias labels = labels();
+        TimeSeriesAggregate aggregate = timeSeriesAggregate(List.of(cluster, pod, labelsPod, value), labels);
+        LogicalPlan plan = scalarize(new Eval(SOURCE, aggregate, List.of(read("pod", labels.toAttribute(), "pod"))));
+
+        assertThat(reads(plan), empty());
+        assertEquals(labelsPod, valueOf(plan, "pod"));
+        assertThat(plan.collect(TimeSeriesAggregate.class).getFirst().groupings(), hasItem(labelsPod));
+    }
+
     /** A label the container leaves out, or one no field holds, is in no series. */
     public void testReadOfALabelNotInTheContainerIsNull() {
         Alias labels = new Alias(SOURCE, MetadataAttribute.TIMESERIES, new TimeSeriesWithout(SOURCE, List.of(pod)));
@@ -569,7 +585,12 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
 
     /** A time-series aggregate keyed by {@code labels} and {@code keys}, returning the last value, then its keys. */
     private TimeSeriesAggregate timeSeriesAggregate(Alias labels, FieldAttribute... keys) {
-        EsRelation relation = EsqlTestUtils.relation(IndexMode.TIME_SERIES).withAttributes(List.of(cluster, pod, shard, event, value));
+        return timeSeriesAggregate(List.of(cluster, pod, shard, event, value), labels, keys);
+    }
+
+    /** As {@link #timeSeriesAggregate(Alias, FieldAttribute...)}, over a source of {@code fields}. */
+    private TimeSeriesAggregate timeSeriesAggregate(List<Attribute> fields, Alias labels, FieldAttribute... keys) {
+        EsRelation relation = EsqlTestUtils.relation(IndexMode.TIME_SERIES).withAttributes(fields);
         Alias last = new Alias(SOURCE, "value", new Values(SOURCE, value));
         List<Expression> groupings = new ArrayList<>(List.of(labels));
         List<NamedExpression> aggregates = new ArrayList<>(List.of(last, labels.toAttribute()));

@@ -4442,6 +4442,13 @@ public class EsqlCapabilities {
         PROMQL_NESTED_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
 
         /**
+         * Fix PromQL {@code histogram_quantile} and {@code histogram_fraction} over a vector without labels, such as
+         * {@code vector(1)}, on an index that maps an {@code le} field: like Prometheus, they give no element and warn that the
+         * bucket label is missing, rather than failing to plan.
+         */
+        FIX_PROMQL_HISTOGRAM_OVER_VECTOR_WITHOUT_LE(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Fix PromQL {@code count_over_time} and {@code present_over_time} over a series without a sample in the window,
          * and {@code count} over a group without a valued series: like Prometheus, they emit no element rather than
          * {@code 0}. {@code absent_over_time} likewise emits no element for a series with a sample, nor for a series its

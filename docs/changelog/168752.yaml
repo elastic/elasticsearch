@@ -1,0 +1,5 @@
+area: "ES|QL, Search"
+issues: []
+pr: 168752
+summary: Keep failed linked projects in partial CPS PIT opens
+type: enhancement

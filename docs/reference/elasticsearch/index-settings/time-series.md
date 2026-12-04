@@ -48,13 +48,13 @@ $$$index-look-ahead-time$$$
     * {applies_to}`stack: ga =9.6` 9 minutes
     * {applies_to}`stack: ga 9.0-9.5` 30 minutes
 
-::::{note}
-The write index of a time series data stream accepts documents with timestamps up to about 4 to 5 minutes ahead of the cluster clock. This window is the default `index.look_ahead_time` plus the default `time_series.poll_interval`. It can be larger if a data stream rolls over shortly after it is created.
+    ::::{note}
+    The write index of a time series data stream accepts documents with timestamps up to about 4 to 5 minutes ahead of the cluster clock. This window is the default `index.look_ahead_time` plus the default `time_series.poll_interval`. It can be larger if a data stream rolls over shortly after it is created.
 
-If your documents can have timestamps further in the future, set `index.look_ahead_time` explicitly in the index template. The change applies only to new backing indices, so roll over the data stream to apply it to the current write index.
+    If your documents can have timestamps further in the future, set `index.look_ahead_time` explicitly in the index template. The change applies only to new backing indices, so roll over the data stream to apply it to the current write index.
 
-Increasing `index.look_ahead_time` also increases the time that {{ilm-cap}} waits before it runs actions that expect the index to receive no more writes. For more information, refer to [Time-bound indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-bound-indices).
-::::
+    Increasing `index.look_ahead_time` also increases the time that {{ilm-cap}} waits before it runs actions that expect the index to receive no more writes. For more information, refer to [Time-bound indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-bound-indices).
+    ::::
 
 
 $$$index-look-back-time$$$

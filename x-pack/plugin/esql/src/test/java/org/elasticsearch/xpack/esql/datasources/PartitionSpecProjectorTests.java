@@ -475,11 +475,7 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         PartitionSpec spec = PartitionSpec.parse("code=account");
         Map<String, Object> values = new HashMap<>();
         values.put("code", 36028797018963968.0);
-        spec.aliasIdentityValues(
-            values,
-            StoragePath.of("s3://bucket/code=36028797018963970/a.parquet"),
-            Map.of("code", DataType.DOUBLE)
-        );
+        spec.aliasIdentityValues(values, StoragePath.of("s3://bucket/code=36028797018963970/a.parquet"), Map.of("code", DataType.DOUBLE));
         assertEquals(36028797018963968.0, values.get("code"));
         assertFalse(values.containsKey("account"));
     }

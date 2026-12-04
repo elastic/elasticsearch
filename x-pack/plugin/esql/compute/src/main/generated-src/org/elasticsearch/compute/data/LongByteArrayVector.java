@@ -25,8 +25,8 @@ import java.util.stream.IntStream;
  * only build this vector from values that were narrowed to {@code byte} without loss.
  * </p>
  * <p>
- * {@link #filter} and a partial {@link #slice} keep the narrow storage. Narrowness is lost by {@link #keepMask}
- * with a non-constant mask, by {@link #deepCopy} and when the vector is serialized, which all produce plain
+ * {@link #filter}, a partial {@link #slice} and {@link #deepCopy} keep the narrow storage. Narrowness is lost by
+ * {@link #keepMask} with a non-constant mask and when the vector is serialized, which produce plain
  * {@link LongArrayVector}s or blocks, as narrow blocks and a wire format for them are not implemented.
  * </p>
  * This class is generated. Edit {@code X-NarrowArrayVector.java.st} instead.
@@ -89,8 +89,7 @@ public final class LongByteArrayVector extends AbstractVector implements LongVec
     @Override
     public LongVector filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
         final BlockFactory blockFactory = blockFactory();
-        final long preAdjustedBytes = (long) length * Byte.BYTES;
-        blockFactory.adjustBreaker(preAdjustedBytes);
+        final long preAdjustedBytes = blockFactory.preAdjustBreakerForByte(length);
         boolean success = false;
         try {
             byte[] filtered = new byte[length];
@@ -148,15 +147,30 @@ public final class LongByteArrayVector extends AbstractVector implements LongVec
             return this;
         }
         // Keep the narrow storage, as in filter.
-        final BlockFactory blockFactory = blockFactory();
-        final int length = endExclusive - beginInclusive;
-        final long preAdjustedBytes = (long) length * Byte.BYTES;
-        blockFactory.adjustBreaker(preAdjustedBytes);
+        return copyOfRange(blockFactory(), beginInclusive, endExclusive - beginInclusive);
+    }
+
+    /**
+     * Keeps the narrow storage, as {@link #filter} and {@link #slice} do. The copy does not share the backing array with
+     * this vector and is accounted for in the breaker of the given {@code blockFactory}.
+     */
+    @Override
+    public LongVector deepCopy(BlockFactory blockFactory) {
+        return copyOfRange(blockFactory, 0, getPositionCount());
+    }
+
+    /**
+     * Copies {@code length} values starting at {@code beginInclusive} into a new {@code byte[]}, so the result keeps
+     * the width of this vector. The breaker is charged for the new array before it is allocated, and the charge is
+     * given back if anything fails before the vector takes it over.
+     */
+    private LongVector copyOfRange(BlockFactory blockFactory, int beginInclusive, int length) {
+        final long preAdjustedBytes = blockFactory.preAdjustBreakerForByte(length);
         boolean success = false;
         try {
-            byte[] sliced = new byte[length];
-            System.arraycopy(values, beginInclusive, sliced, 0, length);
-            LongVector result = blockFactory.newLongArrayVector(sliced, length, preAdjustedBytes);
+            byte[] copy = new byte[length];
+            System.arraycopy(values, beginInclusive, copy, 0, length);
+            LongVector result = blockFactory.newLongArrayVector(copy, length, preAdjustedBytes);
             success = true;
             return result;
         } finally {

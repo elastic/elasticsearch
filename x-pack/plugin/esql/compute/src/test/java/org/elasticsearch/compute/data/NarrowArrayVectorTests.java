@@ -7,8 +7,13 @@
 
 package org.elasticsearch.compute.data;
 
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -121,7 +126,49 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
             assertThat(vector.max(), equalTo(3));
             try (IntVector plain = blockFactory.newIntArrayVector(new int[] { 1, 2, 3 }, 3)) {
                 assertThat(vector, equalTo(plain));
+                // The copies only hold the visible values, and account for an array of exactly that length.
+                try (IntVector copy = vector.deepCopy(blockFactory)) {
+                    assertThat(copy, instanceOf(IntByteArrayVector.class));
+                    assertThat(copy, equalTo(plain));
+                    assertThat(copy.ramBytesUsed(), equalTo(IntByteArrayVector.ramBytesEstimated(new byte[3])));
+                }
+                try (IntVector sliced = vector.slice(1, 3)) {
+                    assertThat(sliced, instanceOf(IntByteArrayVector.class));
+                    assertThat(valuesOf(sliced), equalTo(new int[] { 2, 3 }));
+                    assertThat(sliced.ramBytesUsed(), equalTo(IntByteArrayVector.ramBytesEstimated(new byte[2])));
+                }
+                try (IntVector filtered = vector.filter(false, new int[] { 2, 0 })) {
+                    assertThat(filtered, instanceOf(IntByteArrayVector.class));
+                    assertThat(valuesOf(filtered), equalTo(new int[] { 3, 1 }));
+                }
             }
+        }
+    }
+
+    /**
+     * When the breaker trips while {@code filter}, a partial {@code slice} or {@code deepCopy} reserve or account for the
+     * narrow array, nothing stays accounted. The two limits trip it at the reservation and, with room for the
+     * reservation, when the finished vector is accounted for.
+     */
+    public void testCopiesGiveBackTheBreakerWhenItTrips() {
+        int positions = 1024;
+        long sourceBytes = IntByteArrayVector.ramBytesEstimated(new byte[positions]);
+        for (long extra : new long[] { positions / 2, positions + 1 }) {
+            BigArrays limitedArrays = new MockBigArrays(
+                PageCacheRecycler.NON_RECYCLING_INSTANCE,
+                ByteSizeValue.ofBytes(sourceBytes + extra)
+            ).withCircuitBreaking();
+            BlockFactory limited = BlockFactory.builder(limitedArrays).build();
+            try (IntVector vector = limited.newIntArrayVector(new byte[positions], positions)) {
+                long before = limited.breaker().getUsed();
+                expectThrows(CircuitBreakingException.class, () -> vector.deepCopy(limited));
+                assertThat(limited.breaker().getUsed(), equalTo(before));
+                expectThrows(CircuitBreakingException.class, () -> vector.slice(1, positions));
+                assertThat(limited.breaker().getUsed(), equalTo(before));
+                expectThrows(CircuitBreakingException.class, () -> vector.filter(false, new int[positions]));
+                assertThat(limited.breaker().getUsed(), equalTo(before));
+            }
+            assertThat(limited.breaker().getUsed(), equalTo(0L));
         }
     }
 
@@ -209,6 +256,41 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
                 assertThat(sliced.ramBytesUsed(), equalTo(IntByteArrayVector.ramBytesEstimated(new byte[10])));
             }
             assertThat(blockFactory.breaker().getUsed(), equalTo(before));
+        }
+    }
+
+    /**
+     * {@code deepCopy} keeps the narrow class, does not share the backing array with the source, and charges the breaker
+     * for the narrow array only.
+     */
+    public void testDeepCopyKeepsWidthAndIsIndependent() {
+        int positions = 64;
+        byte[] source = new byte[positions];
+        for (int i = 0; i < positions; i++) {
+            source[i] = (byte) i;
+        }
+        try (IntVector vector = blockFactory.newIntArrayVector(source, positions)) {
+            long before = blockFactory.breaker().getUsed();
+            try (IntVector copy = vector.deepCopy(blockFactory)) {
+                assertThat(copy, instanceOf(IntByteArrayVector.class));
+                assertThat(blockFactory.breaker().getUsed() - before, equalTo(copy.ramBytesUsed()));
+                assertThat(copy.ramBytesUsed(), equalTo(vector.ramBytesUsed()));
+                // Changing the source array behind the vector's back must not show in the copy.
+                Arrays.fill(source, (byte) -1);
+                for (int i = 0; i < positions; i++) {
+                    assertThat(copy.getInt(i), equalTo(i));
+                }
+            }
+            assertThat(blockFactory.breaker().getUsed(), equalTo(before));
+        }
+        int[] longSource = { Integer.MIN_VALUE, 0, Integer.MAX_VALUE };
+        try (LongVector vector = blockFactory.newLongArrayVector(longSource, longSource.length)) {
+            try (LongVector copy = vector.deepCopy(blockFactory)) {
+                assertThat(copy, instanceOf(LongIntArrayVector.class));
+                Arrays.fill(longSource, 7);
+                assertThat(copy.getLong(0), equalTo((long) Integer.MIN_VALUE));
+                assertThat(copy.getLong(2), equalTo((long) Integer.MAX_VALUE));
+            }
         }
     }
 
@@ -363,6 +445,7 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
                 );
             }
             try (IntVector deepCopy = vector.deepCopy(blockFactory)) {
+                assertThat(deepCopy, instanceOf(expectedClass));
                 assertThat(deepCopy, equalTo(vector));
             }
             try (IntVector roundTripped = roundTripInt(vector)) {
@@ -416,6 +499,7 @@ public class NarrowArrayVectorTests extends SerializationTestCase {
                 );
             }
             try (LongVector deepCopy = vector.deepCopy(blockFactory)) {
+                assertThat(deepCopy, instanceOf(expectedClass));
                 assertThat(deepCopy, equalTo(vector));
             }
             try (LongVector roundTripped = roundTripLong(vector)) {

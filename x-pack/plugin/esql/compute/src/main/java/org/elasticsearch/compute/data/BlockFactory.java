@@ -267,6 +267,18 @@ public class BlockFactory {
         return bytes;
     }
 
+    public long preAdjustBreakerForByte(int positionCount) {
+        long bytes = (long) positionCount * Byte.BYTES;
+        adjustBreaker(bytes);
+        return bytes;
+    }
+
+    public long preAdjustBreakerForShort(int positionCount) {
+        long bytes = (long) positionCount * Short.BYTES;
+        adjustBreaker(bytes);
+        return bytes;
+    }
+
     public long preAdjustBreakerForInt(int positionCount) {
         long bytes = (long) positionCount * Integer.BYTES;
         adjustBreaker(bytes);

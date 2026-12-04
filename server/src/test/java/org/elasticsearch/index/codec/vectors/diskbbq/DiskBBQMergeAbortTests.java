@@ -60,7 +60,6 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                     }
                 }));
 
-
             IOException e = expectThrows(IOException.class, "the merge never checked for an abort", () -> writer.forceMerge(1));
             assertThat("exception was not an aborted merge", e.getCause(), instanceOf(MergePolicy.MergeAbortedException.class));
         }

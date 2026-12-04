@@ -427,9 +427,10 @@ public class FileSplitProviderTests extends ESTestCase {
             Set.of("aws-region"),
             PartitionSpec.parse("aws-region=region")
         );
+        // The hive key carries the hint, and it stays a file-column comparison.
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint(
+                PartitionFilterHintExtractor.PartitionFilterHint.identityBind(
                     "aws-region",
                     PartitionFilterHintExtractor.Operator.EQUALS,
                     List.of("eu")

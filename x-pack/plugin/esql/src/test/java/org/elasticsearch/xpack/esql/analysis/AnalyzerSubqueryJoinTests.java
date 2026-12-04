@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -217,11 +218,11 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
 
     public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {
         for (String join : List.of("LEFT OUTER", "INNER")) {
-            Limit limit = as(analyzer().query("""
+            Limit limit = as(analyzer().query(Strings.format("""
                 FROM test
                 | EVAL language_code = languages
                 | %s JOIN (FROM languages | SORT language_code | LIMIT 5) ON language_code
-                """.formatted(join)), Limit.class);
+                """, join)), Limit.class);
             assertThat(join, as(limit.limit(), Literal.class).value(), equalTo(1000));
             assertWarnings("No limit defined, adding default limit of [1000]");
         }

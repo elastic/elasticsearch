@@ -1,4 +1,4 @@
-area: "SQL, Search"
+area: SQL
 issues: []
 pr: 168853
 summary: Support indices in SQL query logging

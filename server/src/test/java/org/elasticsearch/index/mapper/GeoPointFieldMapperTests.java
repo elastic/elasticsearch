@@ -55,6 +55,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -808,14 +809,14 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         final GeoPointFieldMapper mapperWithField = (GeoPointFieldMapper) withMultiField.mappingLookup().getMapper("field");
         assertFalse(
             "doSupportsColumnarParse must be false when [fields] is present",
-            mapperWithField.doSupportsColumnarParse(withMultiField.getIndexSettings())
+            mapperWithField.doSupportsColumnarParse(withMultiField.getIndexSettings(), Set.of())
         );
 
         final MapperService withoutMultiField = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "geo_point")));
         final GeoPointFieldMapper mapperWithoutField = (GeoPointFieldMapper) withoutMultiField.mappingLookup().getMapper("field");
         assertTrue(
             "doSupportsColumnarParse must be true when no [fields] are present",
-            mapperWithoutField.doSupportsColumnarParse(withoutMultiField.getIndexSettings())
+            mapperWithoutField.doSupportsColumnarParse(withoutMultiField.getIndexSettings(), Set.of())
         );
     }
 
@@ -931,15 +932,15 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
             var mapper = (GeoPointFieldMapper) mapperService.mappingLookup().getMapper(field);
             String prefix = field + ".";
             List<EscfColumn> cols = new ArrayList<>();
-            List<String> keys = new ArrayList<>();
+            List<SubFieldPath> paths = new ArrayList<>();
             for (int i = 0; i < escfBatch.columnCount(); i++) {
                 String path = escfBatch.schema().getFullPath(i);
                 if (path.startsWith(prefix)) {
                     cols.add(escfBatch.column(i));
-                    keys.add(path.substring(prefix.length()));
+                    paths.add(SubFieldPath.of(path.substring(prefix.length())));
                 }
             }
-            mapper.mapColumnGroupBatch(ctx, cols.toArray(EscfColumn[]::new), keys.toArray(String[]::new));
+            mapper.mapColumnGroupBatch(ctx, cols.toArray(EscfColumn[]::new), paths.toArray(SubFieldPath[]::new));
             assertions.accept(ctx.columns().toColumnBatch());
         }
     }

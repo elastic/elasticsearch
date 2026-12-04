@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
@@ -64,7 +65,6 @@ import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.GrokExec;
-import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.HighlightExec;
 import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.IpLocationExec;
@@ -117,6 +117,7 @@ public class PlanWritables {
             ExternalRelation.ENTRY,
             Filter.ENTRY,
             Grok.ENTRY,
+            HashJoin.ENTRY,
             Highlight.ENTRY,
             InlineJoin.ENTRY,
             InlineStats.ENTRY,
@@ -168,7 +169,6 @@ public class PlanWritables {
             FilterExec.ENTRY,
             FragmentExec.ENTRY,
             GrokExec.ENTRY,
-            HashJoinExec.ENTRY,
             HighlightExec.ENTRY,
             LimitByExec.ENTRY,
             LimitExec.ENTRY,

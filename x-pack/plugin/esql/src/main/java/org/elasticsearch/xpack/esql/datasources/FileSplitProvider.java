@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
@@ -272,10 +273,19 @@ public class FileSplitProvider implements SplitProvider {
     /**
      * How many survivors get a footer/probe plan under a filtered LIMIT. The rest become whole-file
      * splits with no object-store I/O. Wave size is {@code taskConcurrency}: that is how many
-     * drivers the planner will start, so extra footers would not add parallelism.
+     * drivers the planner will start, so extra footers would not add parallelism. Text has no
+     * footer to skip, so a wave would only collapse range splits and cut drivers; text keeps the
+     * full survivor count. Splittable compressed text (bzip2) still waves: planning scans each
+     * object end to end for block boundaries. A null reader (unresolved format) also skips the
+     * wave, which is the conservative direction: everything gets planned, as before #165532.
      */
-    static int filteredLimitPlanWave(SplitDiscoveryContext context, int survivorCount) {
+    static int filteredLimitPlanWave(SplitDiscoveryContext context, int survivorCount, FormatReader reader) {
         if (context.filteredLimit() == false || survivorCount <= 0) {
+            return survivorCount;
+        }
+        boolean wave = reader instanceof RangeAwareFormatReader
+            || reader instanceof CompressionDelegatingFormatReader wrapping && wrapping.codec() instanceof SplittableDecompressionCodec;
+        if (wave == false) {
             return survivorCount;
         }
         return Math.min(survivorCount, Math.max(1, context.taskConcurrency()));
@@ -814,7 +824,8 @@ public class FileSplitProvider implements SplitProvider {
                     + "list the rest"
             );
         }
-        StoragePath storagePath = StoragePath.of(pattern);
+        // The resolver listed and keyed the normalized pattern; the scan must address the same cache entries.
+        StoragePath storagePath = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
         try {
             PartitionMetadata partitionInfo = context.partitionInfo();
             Set<String> partitionKeys = partitionInfo == null ? Set.of() : partitionInfo.partitionColumns().keySet();
@@ -900,7 +911,7 @@ public class FileSplitProvider implements SplitProvider {
             partitionKeys
         );
         if (spec == null || spec.isEmpty()) {
-            return hints;
+            return PartitionSpec.EMPTY.projectListingHints(hints);
         }
         List<PartitionFilterHintExtractor.PartitionFilterHint> merged = new ArrayList<>(hints);
         merged.addAll(
@@ -1058,8 +1069,9 @@ public class FileSplitProvider implements SplitProvider {
             int survivorCount = batch.size();
             // A file is planned only while the rows already covered fall short of what the query asked for; see
             // RowBudget for the three ways that arithmetic fails closed.
-            RowBudget budget = RowBudget.of(context, resolveConfiguredReader(fileList.path(0), config));
-            int planWave = filteredLimitPlanWave(context, survivorCount);
+            FormatReader reader = resolveConfiguredReader(fileList.path(0), config);
+            RowBudget budget = RowBudget.of(context, reader);
+            int planWave = filteredLimitPlanWave(context, survivorCount, reader);
             try {
                 if (executor != null && survivorCount > 1) {
                     planResults = BoundedParallelGather.gather(slotList(survivorCount), slot -> {
@@ -1238,7 +1250,7 @@ public class FileSplitProvider implements SplitProvider {
         if (pattern == null || pattern.isEmpty()) {
             return;
         }
-        StoragePath location = StoragePath.of(pattern);
+        StoragePath location = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
         String storageIdentity = "";
         if (storageRegistry != null) {
             Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
@@ -2038,7 +2050,8 @@ public class FileSplitProvider implements SplitProvider {
             int[] missCount = new int[1];
             FileList fileList = batch.context().fileList();
             Map<String, Object> config = batch.context().config();
-            int planWave = filteredLimitPlanWave(batch.context(), n);
+            FormatReader reader = fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), config) : null;
+            int planWave = filteredLimitPlanWave(batch.context(), n, reader);
             runRecordingDiscoveryCpu(() -> {
                 for (int i = 0; i < n; i++) {
                     if (isCancelled.getAsBoolean()) {
@@ -2060,10 +2073,7 @@ public class FileSplitProvider implements SplitProvider {
                 }
             });
             // Cached ranges cost nothing to plan, so they count towards the demand before any file is opened.
-            RowBudget budget = RowBudget.of(
-                batch.context(),
-                fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), config) : null
-            );
+            RowBudget budget = RowBudget.of(batch.context(), reader);
             for (int i = 0; i < n; i++) {
                 if (slots[i] != null) {
                     budget.account(slots[i]);
@@ -2493,7 +2503,6 @@ public class FileSplitProvider implements SplitProvider {
         long stride = firstStride(planned);
         return ExternalLimitSplits.demandCuts(
             context.rowLimit(),
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
             context.taskConcurrency(),
             planned.size(),
             stride > 0 ? stride : DEFAULT_TARGET_SPLIT_SIZE,
@@ -2545,14 +2554,7 @@ public class FileSplitProvider implements SplitProvider {
         if (positionCount <= 0) {
             return 0;
         }
-        int cuts = ExternalLimitSplits.demandCuts(
-            rowLimit,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            taskConcurrency,
-            fileCount,
-            strideBytes,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         if (cuts == Integer.MAX_VALUE) {
             return positionCount;
         }
@@ -2569,14 +2571,7 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     int provenBoundaryCap(int rowLimit, long strideBytes, int taskConcurrency, int fileCount) {
-        int cuts = ExternalLimitSplits.demandCuts(
-            rowLimit,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            taskConcurrency,
-            fileCount,
-            strideBytes,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         if (cuts == Integer.MAX_VALUE) {
             return Integer.MAX_VALUE;
         }
@@ -3849,15 +3844,19 @@ public class FileSplitProvider implements SplitProvider {
 
         for (SplitRange range : ranges) {
             Map<String, Object> rangeStats = range.statistics().isEmpty() ? null : range.statistics();
+            // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
+            // read states this file's own types, which is what its stats are in, so interpret them like a warm
+            // sibling's. Other paths keep their captured (or deliberately absent) types.
+            Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
             rangeStats = normalizeSplitStats(
                 rangeStats,
                 readSchema,
                 reconciledTypes,
                 declaredReadSpec,
-                inferredFileTypes,
+                fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes
+                unknownNativeTypes && fileTypes == null
             );
             splits.add(
                 FileSplit.withStatisticsAndReadSchema(
@@ -3929,9 +3928,11 @@ public class FileSplitProvider implements SplitProvider {
         } else {
             // S1 boundary, split edition. Rekey the `path` renames (a pure move changes no value, so rekeyed
             // stats stay exact) and poison declared-retyped / date-format columns (the scan's per-value
-            // coercion makes pre-coercion stats untrustworthy), BEFORE unit-normalizing.
+            // coercion makes pre-coercion stats untrustworthy), BEFORE unit-normalizing. Exact epoch_second /
+            // epoch_millis on INTEGER/LONG are rescaled into the declared unit and unpoisoned.
             Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec.renames());
             Set<String> poison = new HashSet<>(declaredReadSpec.dateFormats().keySet());
+            Set<String> unpoisoned = Set.of();
             if (inferredFileTypes != null) {
                 Map<String, DataType> overlaidTypes = attributesToTypeMap(readSchema); // logical, declared types
                 for (String logical : declaredReadSpec.declaredTypeColumns()) {
@@ -3943,19 +3944,47 @@ public class FileSplitProvider implements SplitProvider {
                         poison.add(logical);
                     }
                 }
+                SourceStatisticsSerializer.EpochRescale rescale = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                    stats,
+                    physicalToLogical,
+                    SourceStatisticsSerializer.epochScales(declaredReadSpec.dateFormats(), overlaidTypes),
+                    inferredFileTypes
+                );
+                stats = rescale.stats();
+                unpoisoned = rescale.unpoisoned();
+                poison.removeAll(unpoisoned);
                 stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
                 // Inferred file types, rekeyed to logical so they align with the rekeyed stats + reconciledTypes.
                 statsFileTypes = new HashMap<>(inferredFileTypes.size());
                 for (Map.Entry<String, DataType> e : inferredFileTypes.entrySet()) {
                     statsFileTypes.put(physicalToLogical.getOrDefault(e.getKey(), e.getKey()), e.getValue());
                 }
+                // Pin unpoisoned names to the declared type so DATETIME+DATE_NANOS union conversion sees
+                // DATETIME (millis→nanos ×1e6), not LONG (identity fallthrough, millis served as nanos).
+                for (String logical : unpoisoned) {
+                    DataType declaredType = overlaidTypes.get(logical);
+                    if (declaredType != null) {
+                        statsFileTypes.put(logical, declaredType);
+                    }
+                }
             } else {
-                // Declared read but no captured inference (strict paths skip inference): the declared-vs-inferred
-                // comparison is impossible, so conservatively poison EVERY declared column. row_count survives.
+                // No captured inference: cannot prove INTEGER/LONG, so every declared column stays poisoned.
                 poison.addAll(declaredReadSpec.declaredTypeColumns());
                 stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
                 statsFileTypes = attributesToTypeMap(readSchema);
             }
+            stats = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, statsFileTypes, reconciledTypes);
+            stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(
+                stats,
+                statsFileTypes,
+                attributesToTypeMap(readSchema),
+                implicitNulls,
+                declaredReadSpec.declaredTypeColumns()
+            );
+            Map<String, Object> beforeFold = stats;
+            stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+            // Dataset-level poison must not wipe per-split epoch bounds and counts this file independently verified.
+            return SourceStatisticsSerializer.restoreVerifiedColumnStats(stats, beforeFold, unpoisoned);
         }
         // Footer stats are in each file's LOCAL unit/representation (footer or inferred types, not a
         // pinned or unified type); normalize to the reconciled query type so the split-filter classifier

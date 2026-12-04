@@ -29,6 +29,94 @@ All node scoped and not dynamic. Names and defaults are tentative.
 | `deployment_id`, `cluster_id`, `provider`, `region` | none | identity injected by Cloud, required when enabled |
 | `ssl.*` | none | client certificate profile for the mutual TLS connection (an `SslProfileExtension`); validated by x-pack-core at startup, so a partial PEM configuration fails the node there |
 
+## Monitoring
+
+The conditions worth watching, and what carries each of them: a log line, which is written whether or not metrics are collected,
+and a metric. A log pattern is the start of the message, `usage-reporting <event>:`, followed by the fields that are named (the whole
+format is under "Logs").
+
+| Condition | Log pattern (level) | Metric |
+|---|---|---|
+| Reporting failing | `usage-reporting reporting-failing:` (WARN, once, at the third whole cycle in a row that fails; ends with `reporting-recovered:`, INFO); `refusal-started:` (WARN, the Usage API answers 401 or 403; ends with `refusal-cleared:`); `batch-held:` (WARN, the Usage API answers something that does not say the batch was written, or rejects a whole batch; ends with `batch-held-cleared:`); `cycle-error:` (WARN, a stage of the cycle threw, with `stage` drain or publish) | `errors.total`, `request.duration.histogram`, `cycles.total` with result `failed` |
+| Reporting stalled | the **absence** of `usage-reporting summary:` for a node that is up: one INFO line per hour per enabled node, so no line for more than two hours. Also `summary` with `records_sent="0"` while `records_pending` is not 0; and, as ERROR, `schedule-failed:` (the next cycle could not be scheduled, nothing is reported until the node restarts), `inactive:` (enabled but incomplete, or failed to start: nothing is reported) and `identity-incomplete:` | no increase of `records.sent.total` or of `cycles.total` with result `ok` while records are pending |
+| Pending records growing | `summary` fields `records_pending` and `oldest_pending_age_ms` (the age of the start of the window of the oldest pending record, so a healthy record is already one period old when it is built: alert above a few periods) | `records.pending.current`, `records.pending.oldest_age_millis.current` |
+| Records dropped | `usage-reporting records-dropped:` (ERROR, reason `bound`, `conflict` or `invalid`) and `usage-reporting usage-lost:` (ERROR, reason `build_failed`, `store_failure`, `shutdown_pending`, `flush_timeout` or `flush_interrupted`): usage that will never be reported, one line per event with the number of records, their quantity, the window they cover and their ids; also `summary` field `records_dropped` | `records.dropped.total` (it counts records: `usage-lost` with `build_failed` is not in it) |
+| Reconciliation gap | `summary` fields `usage_recorded_ms` (cumulative, since the node started, what the queries recorded) and `usage_sent_ms` (cumulative, what the Usage API accepted): the first is above the second by what is pending, what was lost, the part of a millisecond that each drain drops and what has been recorded since the last drain, so a gap that keeps growing is a gap to explain | `usage.cpu.nanos.total` against `usage.sent.millis.total` |
+
+`refusal-started`, `batch-held` and `reporting-failing` are written once when the problem starts, not at every cycle, so a rule that
+only asks for "a line in the last N minutes" resolves while the problem goes on. Alert on "Reporting failing" with a rule that
+stays open until the matching `refusal-cleared`, `batch-held-cleared` or `reporting-recovered` line, and back it with the `summary`
+fields `records_pending` and `oldest_pending_age_ms`, which are written every hour whatever happens.
+
+For a loss, the rule should alert on any `records-dropped:` or `usage-lost:` line, which are ERROR and always carry the deployment.
+The `summary` fields are per node: `records_sent` and `records_dropped` count since the previous summary (the `interval_s` field
+says how long that was), `usage_recorded_ms` and `usage_sent_ms` since the node started.
+
+## Logs
+
+The log lines that rules can match are plain text, so that they work wherever logs are shipped as a logger and a message. A rule
+matches the logger (`org.elasticsearch.xpack.esql.usage.*`) and the text of the message. The form is fixed, and the tests assert their exact text, so that a change to one is a
+change to a rule:
+
+```
+usage-reporting <event>: name="value" name="value" ...
+```
+
+The event and the names are fixed, and so is their order. A value never contains a double quote (it becomes a single quote) or a
+line break, and never a query or data of a customer: only ids, the usage type, numbers and the error text of the Usage API. A field
+that is not known or empty is `unknown`, a list that is empty is `none`. Many records that are lost together are **one** line with the count
+and the first ten ids (then `,+N more`), never one line per record. Loss lines have the fields
+`deployment type reason records quantity_ms window ids detail`, where `window` is `start/end` in ISO-8601 or `n/a`.
+
+| Event | Level | When | Fields after the deployment |
+|---|---|---|---|
+| `records-dropped` | ERROR | records evicted by the bound of the pending store, in conflict with another of the same id, or rejected as invalid | the loss fields |
+| `usage-lost` | ERROR | usage that will never be reported although it was recorded: the records of a drain could not be built (`build_failed`) or kept (`store_failure`), or records are left when the node stops (`shutdown_pending`, `flush_timeout`, `flush_interrupted`) | the loss fields |
+| `refusal-started`, `refusal-cleared` | WARN, INFO | the Usage API refuses with 401 or 403, and the first cycle that it does not | `detail` (started) |
+| `batch-held`, `batch-held-cleared` | WARN, INFO | the Usage API answers a batch without saying it was written, or rejects all of a batch: the records stay pending | `detail` (held) |
+| `reporting-failing`, `reporting-recovered` | WARN, INFO | three whole cycles in a row failed, and the first one that succeeds after that | `cycles`, `detail` / `failed_cycles` |
+| `cycle-error` | WARN | a stage of the cycle threw (the next cycle covers the same records or windows) | `stage`, `detail` |
+| `schedule-failed` | ERROR | the next cycle could not be scheduled, usually a node that is shutting down | `detail` |
+| `identity-incomplete` | ERROR | the identity is missing a part, so nothing can be attributed: the usage of the drain is dropped (every drain is logged) | `missing`, `quantity_ms`, `detail` |
+| `inactive` | ERROR | enabled but the configuration is incomplete or invalid, or the plugin failed to start | `reason`, `detail` |
+| `summary` | INFO | once an hour per enabled node, by the first cycle in a later hour of the wall clock | `node interval_s records_sent records_pending oldest_pending_age_ms records_dropped failed_cycles last_cycle usage_recorded_ms usage_sent_ms` |
+
+The refusal, the held batch and the failing line are logged **once per change**: they last until someone acts, so they are written
+when they start or when their kind changes (the status of the answer, not its text) and once more when they end; the metrics count
+every occurrence. `failed_cycles` is the number of whole cycles that failed in a row at that moment, so a failure that started before a lost line is still
+visible every hour. `last_cycle` in the summary is the result of the cycle that wrote it, `ok` or `failed` (a skipped tick is not a cycle). A summary with nothing to report
+is still written, with zeros: it is what tells a quiet node from one that does not report.
+
+## Metrics
+
+Published through the node's `MeterRegistry` (APM), only when the plugin is enabled and complete; a disabled or inactive plugin
+registers nothing. Names are under `es.esql.usage_reporting.` and follow the family `es.esql.datasources.*` (counters end in
+`.total`, histograms in `.histogram`, gauges in `.current`). Attributes are closed sets, never an id, a query or customer data. The
+conditions are those of the "Monitoring" table; the log lines carry the same information where metrics are not collected.
+
+| Metric (after the prefix) | Type, unit | Attribute | Meaning | Condition |
+|---|---|---|---|---|
+| `requests.total` | counter | none | requests sent to the Usage API (a batch can need several, when it is split) | Reporting stalled |
+| `errors.total` | counter | `es_usage_status`: HTTP status, `io`, `timeout`, `local` | requests that did not end in an accepted batch (`local`: the request could not be built, nothing was sent) | Reporting failing |
+| `request.duration.histogram` | histogram, ms | none | wall time of one request | Reporting failing |
+| `request.size.histogram` | histogram, bytes | none | size of the body of one request | none (capacity) |
+| `cycles.total` | counter | `es_usage_result`: `ok`, `failed`, `skipped` | reporter cycles; `failed` is a failure of the drain, the builder, the store or the publisher, or a batch the Usage API did not accept; `skipped` is a tick that found the previous cycle still running | Reporting failing, Reporting stalled |
+| `records.sent.total` | counter | none | records accepted by the Usage API | Reporting stalled |
+| `usage.sent.millis.total` | counter, ms | `es_usage_outcome`: `success`, `failed`, `cancelled` | quantity of the accepted records, by the outcome of the queries behind them | Reconciliation gap |
+| `records.dropped.total` | counter | `es_usage_reason`: `bound`, `invalid`, `conflict`, `store_failure` | records lost for good; the same loss is logged at ERROR as `records-dropped` (reason `store_failure`: `usage-lost`), with the ids | Records dropped |
+| `records.pending.current` | gauge | none | records built and not yet accepted | Pending records growing |
+| `records.pending.oldest_age_millis.current` | gauge, ms | none | age of the start of the window of the oldest pending record, 0 if none. The start of the window, not the drain, so a healthy record is already one period old when it is built: alert above a few periods | Pending records growing |
+| `usage.cpu.nanos.total` | asynchronous counter, ns | `es_usage_outcome` | CPU time recorded by the queries of this node since it started (not reset by a drain); compare with the delivered quantity | Reconciliation gap |
+
+`records.dropped.total` counts records, so a drain whose records could not be built (`usage-lost`, with the window) and the records
+still pending at shutdown (`usage-lost`, reason `shutdown_pending`) are not in it: the first shows as `cycles.total` with result `failed`. `errors.total` can
+exceed `requests.total` by the `local` errors, which are not requests.
+
+A node that reports nothing at all (the plugin disabled or crashed) is seen by the absence of `cycles.total`, not by a value, as in
+the logs it is seen by the absence of the `summary` line.
+`usage.sent.millis.total` can be lower than `usage.cpu.nanos.total / 1e6` by what is pending, what was lost, the part of a
+millisecond that each drain drops, and the usage recorded since the last drain.
+
 ## Status
 
 This is the skeleton: it creates the plugin, the settings, the listener and the interfaces of the collector, each with a no-op or

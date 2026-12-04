@@ -28,7 +28,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.test.junit.listeners.ReproduceInfoPrinter;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.LoadMapping;
@@ -66,6 +66,9 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -102,10 +105,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -801,7 +806,8 @@ public abstract class GoldenTestCase extends ESTestCase {
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
-            EsqlStatement statement = TEST_PARSER.createStatement(esqlQuery);
+            // Golden tests are not about the warning for column names starting with _; they may use such names freely.
+            EsqlStatement statement = TEST_PARSER.createStatement(esqlQuery, false);
             // Mirror EsqlSession#execute: resolve LET named subqueries first (synchronous, local), then expand views and rewrite
             // IN subqueries into SemiJoin/AntiJoin/MarkJoin before running pre-analysis and analysis, so inner subquery
             // indices are discovered and verifier checks (e.g. unbounded SORT inside an IN subquery) fire.
@@ -904,6 +910,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // optimization. Since subplan execution is not done in the golden tests,
                 // manually replace the placeholders instead by a fixed value.
                 logicallyOptimized = ApproximationPlan.substituteSampleProbability(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(
                     new Mapper().map(new Versioned<>(logicallyOptimized, transportVersion))
@@ -1118,6 +1125,23 @@ public abstract class GoldenTestCase extends ESTestCase {
             );
             return new LookupPhysicalPlanOptimizer(context).optimize(physicalPlan);
         }
+    }
+
+    /**
+     * Replaces the build side of each {@link HashJoin} with an empty result, as {@code EsqlSession} replaces it with the result of
+     * running it as a sub-plan, which golden tests don't do. The physical planner only maps a {@link HashJoin} whose build side is
+     * a result.
+     */
+    private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
+        Set<LocalRelation> results = Collections.newSetFromMap(new IdentityHashMap<>());
+        HashJoin.LogicalPlanTuple subPlans;
+        while ((subPlans = HashJoin.firstSubPlan(plan, results)) != null) {
+            LogicalPlan subPlan = subPlans.subPlan();
+            LocalRelation result = new LocalRelation(subPlan.source(), subPlan.output(), EmptyLocalSupplier.EMPTY);
+            results.add(result);
+            plan = HashJoin.newMainPlan(plan, subPlans, result);
+        }
+        return plan;
     }
 
     private static Test.TestResult createNewOutput(Path output, QueryPlan<?> plan) throws IOException {
@@ -1464,7 +1488,7 @@ public abstract class GoldenTestCase extends ESTestCase {
             .stream()
             .collect(Collectors.toMap(CsvTestsDataLoader.TestDataset::indexName, ds -> {
                 IndexMode m = indexModeOf(ds);
-                return new IndexProperties(m, 0, 0);
+                return new IndexProperties(m, 0, 0, null);
             }));
         List<MappingPerIndex> mappings = datasets.datasets()
             .stream()
@@ -1479,7 +1503,10 @@ public abstract class GoldenTestCase extends ESTestCase {
         Map<String, IndexProperties> indexProperties = new HashMap<>();
         index.indexProperties()
             .forEach(
-                (key, v) -> indexProperties.put(key, new IndexProperties(v.indexMode(), v.numberOfShards(), IndexVersion.current().id()))
+                (key, v) -> indexProperties.put(
+                    key,
+                    new IndexProperties(v.indexMode(), v.numberOfShards(), IndexVersion.current().id(), v.timeSeriesStats())
+                )
             );
         return IndexResolution.valid(
             new EsIndex(

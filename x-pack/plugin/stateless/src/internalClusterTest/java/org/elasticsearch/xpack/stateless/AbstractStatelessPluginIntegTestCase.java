@@ -97,12 +97,12 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionStrategy;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.MergeBlobInjector;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -236,9 +236,15 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         if (MERGE_BLOBS_ENABLED && mergeBlobLogCapture != null) {
             try {
                 assertInjectedMergeBlobsStillPresent();
-            } finally {
-                assertNoMergeBlobLoggingWarnings();
+            } catch (Throwable t) {
+                try {
+                    assertNoMergeBlobLoggingWarnings();
+                } catch (Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+                throw t;
             }
+            assertNoMergeBlobLoggingWarnings();
         }
     }
 
@@ -405,7 +411,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         }
 
         @Override
-        public void warmCacheBeforeUpload(VirtualBatchedCompoundCommit vbcc, ActionListener<Void> listener) {
+        public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
             listener.onResponse(null);
         }
     }
@@ -517,6 +523,8 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         if (randomBoolean()) {
             builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), randomBoolean());
         }
+        // Chosen for every node so that the tests cover both ways of ordering the fetches of the offline warming.
+        builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), randomBoolean());
         if (randomBoolean()) {
             builder.put(
                 SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING.getKey(),
@@ -1224,6 +1232,20 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     }
 
     protected static IndexShard findShard(Index index, int shardId, DiscoveryNodeRole nodeRole, ShardRouting.Role shardRole) {
+        IndexShard shardOrNull = findShardOrNull(index, shardId, nodeRole, shardRole);
+        if (shardOrNull == null) {
+            throw new AssertionError(
+                "IndexShard instance not found for shard "
+                    + new ShardId(index, shardId)
+                    + " on nodes with ["
+                    + nodeRole.roleName()
+                    + "] role"
+            );
+        }
+        return shardOrNull;
+    }
+
+    protected static IndexShard findShardOrNull(Index index, int shardId, DiscoveryNodeRole nodeRole, ShardRouting.Role shardRole) {
         for (IndicesService indicesService : internalCluster().getDataNodeInstances(IndicesService.class)) {
             if (DiscoveryNode.hasRole(indicesService.clusterService().getSettings(), nodeRole)) {
                 IndexService indexService = indicesService.indexService(index);
@@ -1236,9 +1258,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
                 }
             }
         }
-        throw new AssertionError(
-            "IndexShard instance not found for shard " + new ShardId(index, shardId) + " on nodes with [" + nodeRole.roleName() + "] role"
-        );
+        return null;
     }
 
     protected static IndexShard findIndexShard(Index index, int shardId, String nodeName) {

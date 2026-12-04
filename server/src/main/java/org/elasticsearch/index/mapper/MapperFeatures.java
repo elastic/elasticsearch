@@ -47,6 +47,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature ROUTING_AS_DOC_VALUES = new NodeFeature("mapper.routing_as_doc_values");
     public static final NodeFeature ROUTING_AS_DOC_VALUES_BY_DEFAULT = new NodeFeature("mapper.routing_as_doc_values_by_default");
     public static final NodeFeature ID_FIELD_MODE_MAPPING_ATTRIBUTE = new NodeFeature("mapper.id_field.mode_mapping_attribute");
+    public static final NodeFeature ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE = new NodeFeature(
+        "mapper.id_field.bloom_filter_mapping_attribute"
+    );
     public static final NodeFeature FLATTENED_MAPPED_SUBFIELDS_FEATURE = new NodeFeature("mapper.flattened.mapped_subfields");
     public static final NodeFeature FLATTENED_PASSTHROUGH_FEATURE = new NodeFeature("mapper.flattened.passthrough");
     public static final NodeFeature FLATTENED_COLUMNAR_DOCUMENT_ORDER = new NodeFeature("mapper.flattened.columnar_document_order");
@@ -159,6 +162,9 @@ public class MapperFeatures implements FeatureSpecification {
     );
     public static final NodeFeature COLUMNAR_REJECTS_RUNTIME_DYNAMIC = new NodeFeature("mapper.columnar_rejects_runtime_dynamic");
     public static final NodeFeature COLUMNAR_ACCEPTS_SUBOBJECTS_FALSE = new NodeFeature("mapper.columnar.accepts_subobjects_false");
+    public static final NodeFeature COLUMNAR_REJECTS_UNREACHABLE_DOTTED_FIELD = new NodeFeature(
+        "mapper.columnar.rejects_unreachable_dotted_field"
+    );
     public static final NodeFeature COLUMNAR_MAINTAIN_ARRAY_ORDER = new NodeFeature("mapper.columnar.maintain_array_order");
     public static final NodeFeature KEYWORD_COLUMNAR_DEFAULT_HIGH_CARDINALITY = new NodeFeature(
         "mapper.keyword.columnar_default_high_cardinality"
@@ -181,6 +187,7 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature COLUMNAR_ROUTING_DOC_VALUES_NO_OP = new NodeFeature("mapper.columnar.routing_doc_values_no_op");
     public static final NodeFeature COLUMNAR_STORED_SOURCE_FILTER_FIX = new NodeFeature("mapper.columnar_stored.source_filter_fix");
     public static final NodeFeature COLUMNAR_STORED_SOURCE_FLS_FIX = new NodeFeature("mapper.columnar_stored.source_fls_fix");
+    public static final NodeFeature TEMPLATE_INDEX_MODE_VALIDATION_FIX = new NodeFeature("mapper.template_index_mode_validation_fix");
     public static final NodeFeature TEXT_SEARCH_WITHOUT_TERMS = new NodeFeature("mapper.text.search_without_terms");
     public static final NodeFeature TSDB_METRIC_TEMPORALITY_SUPPORT = new NodeFeature("mapper.tsdb.metric_temporality_support");
     /**
@@ -211,6 +218,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK = new NodeFeature(
         "mapper.oversized_array_offsets_ignored_source_fallback"
     );
+    public static final NodeFeature EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE = new NodeFeature(
+        "mapper.exclude_source_vectors_from_ignored_source"
+    );
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -219,7 +229,8 @@ public class MapperFeatures implements FeatureSpecification {
             TSDB_TSID_PREFIXED_DIMENSIONS,
             DenseVectorAutoCalibrate.AUTO_CALIBRATE_PROFILES,
             COMBINE_DYNAMIC_MAPPING_UPDATES,
-            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE
+            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE,
+            ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE
         );
     }
 
@@ -304,6 +315,7 @@ public class MapperFeatures implements FeatureSpecification {
             COLUMNAR_MAINTAIN_ARRAY_ORDER,
             COLUMNAR_REJECTS_RUNTIME_DYNAMIC,
             COLUMNAR_ACCEPTS_SUBOBJECTS_FALSE,
+            COLUMNAR_REJECTS_UNREACHABLE_DOTTED_FIELD,
             KEYWORD_COLUMNAR_DEFAULT_HIGH_CARDINALITY,
             TEXT_FIELDS_ENABLE_DOC_VALUES_BY_DEFAULT_IN_COLUMNAR_MODE,
             COLUMNAR_MAINTAIN_ARRAY_ORDER_IP_TEXT,
@@ -317,6 +329,7 @@ public class MapperFeatures implements FeatureSpecification {
             COLUMNAR_ROUTING_DOC_VALUES_NO_OP,
             COLUMNAR_STORED_SOURCE_FILTER_FIX,
             COLUMNAR_STORED_SOURCE_FLS_FIX,
+            TEMPLATE_INDEX_MODE_VALIDATION_FIX,
             DOC_VALUES_MULTI_VALUE_INDEX_SETTING,
             DOC_VALUES_MULTI_VALUE_FALSE_ALIAS,
             DOC_VALUES_EXTENDED_FORM_ONLY_IN_COLUMNAR,
@@ -336,7 +349,8 @@ public class MapperFeatures implements FeatureSpecification {
             MULTI_VALUED_BINARY_INDEX_SORT_SPARSE_FIX,
             RANGE_DOCVALUE_FIELDS_FIX,
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
-            OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK
+            OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
+            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE
         );
     }
 }

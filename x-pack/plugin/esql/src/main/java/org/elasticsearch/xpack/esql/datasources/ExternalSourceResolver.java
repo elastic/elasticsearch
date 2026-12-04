@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
@@ -89,6 +90,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
@@ -697,13 +699,13 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Publishes one discovery pass (wall time + the discovered file count and estimated byte total) to node
+     * Publishes one discovery pass (wall time + the discovered file count and the total size of those files) to node
      * telemetry. Best-effort: {@link ExternalSourceMetrics#recordDiscovery} self-guards, so an instrumentation
      * failure never fails resolution.
      */
     private void recordDiscovery(FileList list, long startNanos, String scheme, FormatReader.SchemaResolution schemaResolution) {
         long durationMs = (System.nanoTime() - startNanos) / 1_000_000;
-        metrics.recordDiscovery(durationMs, list.fileCount(), list.estimatedBytes(), scheme, schemaResolution, list.isTruncated());
+        metrics.recordDiscovery(durationMs, list.fileCount(), list.totalSizeInBytes(), scheme, schemaResolution, list.isTruncated());
     }
 
     /**
@@ -1330,10 +1332,68 @@ public class ExternalSourceResolver {
         LOGGER.debug("Resolving external source: path=[{}]", path);
         try {
             bufferConfigWarnings(path, config);
-            resolveSourceInner(path, config, hints, folderRange, declaredMapping, demand, schemaInterner, listener);
+            // A folder resource means the recursive pattern; from here every classification, listing and cache key
+            // sees that pattern. Only a declared file format makes a trailing slash a folder: without one the path
+            // stays as written, so a table path a catalog claims (Iceberg) or a connector source keeps resolving.
+            FormatReader folderReader = declaredFileReader(config);
+            if (folderReader != null && GlobExpander.isMixedFolderList(path)) {
+                // Registration refuses this too; a direct query or a source that skipped registration must not read
+                // the folder unfiltered, so it fails the same way.
+                throw new IllegalArgumentException(GlobExpander.MIXED_FOLDER_LIST_MESSAGE);
+            }
+            String listedPath = folderReader == null ? path : GlobExpander.normalizeFolderResources(path);
+            Map<String, Object> listedConfig = folderReader == null ? config : withFolderFormatSuffixes(path, config, folderReader);
+            resolveSourceInner(listedPath, listedConfig, hints, folderRange, declaredMapping, demand, schemaInterner, listener);
         } catch (Exception e) {
             listener.onFailure(e);
         }
+    }
+
+    /** The reader of the dataset's explicitly declared {@code format}, or null when none is declared or none is registered. */
+    @Nullable
+    private FormatReader declaredFileReader(@Nullable Map<String, Object> config) {
+        String format = config == null ? null : FormatNameResolver.explicitFormatName(config);
+        FormatReader reader = format == null ? null : dataSourceModule.formatReaderRegistry().findByName(format);
+        // A reader that lists no extensions gives the folder filter nothing to keep, so it cannot read a folder.
+        return reader == null || reader.fileExtensions().isEmpty() ? null : reader;
+    }
+
+    /**
+     * For a resource made only of folders, stamps the name suffixes the declared format implies so the listing skips
+     * the rest. Returned unchanged for anything else; a list mixing folders with other resources is refused at
+     * registration.
+     */
+    private Map<String, Object> withFolderFormatSuffixes(String path, Map<String, Object> config, FormatReader reader) {
+        if (GlobExpander.isFoldersOnly(path) == false) {
+            return config;
+        }
+        Map<String, Object> stamped = config == null || config.isEmpty() ? new HashMap<>() : new HashMap<>(config);
+        stamped.put(
+            ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY,
+            folderFormatSuffixes(reader, dataSourceModule.codecRegistry().extensions())
+        );
+        return stamped;
+    }
+
+    /**
+     * The lower-case name suffixes a folder keeps for {@code reader}: each of its extensions bare, and followed by
+     * each compression extension only when the reader can read a whole-file compressed object. A Parquet or ORC
+     * reader cannot, so {@code x.parquet.gz} is skipped with the other non-data objects rather than admitted and
+     * then failing the whole query.
+     */
+    static List<String> folderFormatSuffixes(FormatReader reader, Set<String> codecExtensions) {
+        Set<String> suffixes = new TreeSet<>();
+        for (String extension : reader.fileExtensions()) {
+            String bare = extension.toLowerCase(Locale.ROOT);
+            bare = bare.startsWith(".") ? bare : "." + bare;
+            suffixes.add(bare);
+            if (reader.supportsWholeFileCompression()) {
+                for (String codecExtension : codecExtensions) {
+                    suffixes.add(bare + codecExtension);
+                }
+            }
+        }
+        return List.copyOf(suffixes);
     }
 
     private void resolveSourceInner(
@@ -1590,7 +1650,7 @@ public class ExternalSourceResolver {
                     // The 760-per-file credit is already on the reservation. Further schema bytes charge only the overflow.
                     schemaInterner.setAllowance(listing.fileCount() * SCHEMA_MAP_BYTES_PER_FILE);
                     if (listing.fileCount() == 0) {
-                        listener.onFailure(noFilesMatched(path, listing));
+                        listener.onFailure(noFilesMatched(path, listing, fileConfig));
                         return;
                     }
                     if (datasetFormat != null) {
@@ -2281,9 +2341,13 @@ public class ExternalSourceResolver {
      * least actionable error this path produces; the exclusion notice is what makes it actionable, so it goes into
      * the message, along with the path's configure-time notices (see {@link #currentPathConfigWarnings}).
      */
-    private IllegalArgumentException noFilesMatched(String path, FileList listing) {
-        // The path is intentionally omitted from the message.
-        StringBuilder message = new StringBuilder("Glob pattern matched no files");
+    private IllegalArgumentException noFilesMatched(String path, FileList listing, Map<String, Object> config) {
+        // The path is intentionally omitted from the message. A folder resource carries the stamped format filter, and its
+        // user never wrote a glob, so it is told what the folder holds, not what a pattern matched.
+        boolean folder = config != null && config.containsKey(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY);
+        StringBuilder message = new StringBuilder(
+            folder ? "No files of the dataset format were found in the folder" : "Glob pattern matched no files"
+        );
         for (String notice : listing.listingWarnings()) {
             message.append(". ").append(notice);
         }
@@ -3882,6 +3946,8 @@ public class ExternalSourceResolver {
                 }
                 encodeColumns.add(entry.getKey());
             } else if (unsignedExtremaUnderNonUnsignedPlanner(plannerType, fileType)) {
+                // Out of scope for declared-epoch rescale: unsigned extrema under a signed planner are a
+                // representation mismatch, not a linear epoch map. Do not apply the INTEGER/LONG epoch rule here.
                 if (poisonColumns == null) {
                     poisonColumns = new ArrayList<>();
                 }
@@ -4047,7 +4113,10 @@ public class ExternalSourceResolver {
         @Nullable Map<String, Object> config,
         @Nullable DeclaredReadSpec declaredReadSpec
     ) {
-        if (GlobExpander.isMultiFile(sourcePath) == false) {
+        // A folder is a multi-file source exactly when the listing rewrites it, so ask the listing's own gate: it rewrites
+        // only a resource whose config carries the stamped format filter.
+        boolean folder = sourcePath != null && GlobExpander.normalizeFolders(sourcePath, config).equals(sourcePath) == false;
+        if (GlobExpander.isMultiFile(sourcePath) == false && folder == false) {
             return false;
         }
         if (effectiveSchemaResolution(config) != FormatReader.SchemaResolution.FIRST_FILE_WINS) {
@@ -5297,31 +5366,7 @@ public class ExternalSourceResolver {
             ),
             listener::onFailure
         );
-        if (path.indexOf(',') >= 0) {
-            // Comma-separated paths expand synchronously — GlobExpander.expand handles the union
-            // without any fan-out, so no pool-thread blocking occurs.
-            FileList listing;
-            try {
-                listing = GlobExpander.expand(
-                    path,
-                    provider,
-                    hints,
-                    config,
-                    listingService.maxDiscoveredFiles(),
-                    listingService.maxGlobExpansion(),
-                    listingService.maxListedObjects(),
-                    extents,
-                    planningMemory(),
-                    listingCancellation(),
-                    folderRange,
-                    listingService.maxDirectoryListings()
-                );
-            } catch (Exception e) {
-                listener.onFailure(e);
-                return;
-            }
-            listingListener.onResponse(listing);
-        } else if (isCacheable(provider)) {
+        if (isCacheable(provider)) {
             cachedListingAsync(
                 path,
                 storagePath,
@@ -5364,7 +5409,7 @@ public class ExternalSourceResolver {
             recordDiscovery(listing, discoveryStartNanos, storagePath.scheme(), effectiveSchemaResolution(config));
             chargeListingPlanning(listing);
             if (listing.fileCount() == 0) {
-                listener.onFailure(noFilesMatched(path, listing));
+                listener.onFailure(noFilesMatched(path, listing, config));
                 return;
             }
 
@@ -5779,6 +5824,44 @@ public class ExternalSourceResolver {
     }
 
     /**
+     * Footer epoch scales that are safe to unpoison: parquet/orc raw ticks whose inferred type is
+     * INTEGER/LONG on every file that has a snapshot. Text harvests, a first_file_wins sibling without
+     * native types, and non-integral physical types stay out (those columns remain poisoned). Per column:
+     * a string {@code epoch_second} sibling does not block a LONG one.
+     */
+    static Map<String, SourceStatisticsSerializer.EpochScale> rescaleableEpochScales(
+        boolean fileTyped,
+        boolean firstFileWinsMultiFile,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        DeclaredReadSpec declaredReadSpec,
+        Map<String, SourceStatisticsSerializer.EpochScale> epochScales
+    ) {
+        if (fileTyped == false || epochScales == null || epochScales.isEmpty() || schemaMap == null || schemaMap.isEmpty()) {
+            return Map.of();
+        }
+        for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
+            if (info.inferredTypes() == null && firstFileWinsMultiFile) {
+                return Map.of();
+            }
+        }
+        Map<String, SourceStatisticsSerializer.EpochScale> eligible = new HashMap<>(epochScales);
+        for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
+            Map<String, DataType> fileTypes = info.inferredTypes();
+            if (fileTypes == null) {
+                continue;
+            }
+            for (String logical : epochScales.keySet()) {
+                String physical = declaredReadSpec.renames().getOrDefault(logical, logical);
+                DataType inferred = fileTypes.get(physical);
+                if (inferred != null && inferred != DataType.LONG && inferred != DataType.INTEGER) {
+                    eligible.remove(logical);
+                }
+            }
+        }
+        return eligible.isEmpty() ? Map.of() : Map.copyOf(eligible);
+    }
+
+    /**
      * Apply a non-strict declared mapping onto an already-resolved (inferred) source: retype/rename the declared
      * columns in the user-facing schema and in each per-file schema (lenient — a column may be absent from one
      * file under union-by-name), preserving the inferred stats/sourceMetadata and the per-file column mappings.
@@ -5844,7 +5927,9 @@ public class ExternalSourceResolver {
         // the declared overlay renames/retypes the plan afterwards. Rekey renames (a pure `path` move changes no value, so
         // the rekeyed stats stay exactly correct — warm serving survives the rename) and poison extrema + drop counts for
         // retyped / declared-date-format columns (the read-time coercion nulls failing cells and re-represents values, so
-        // no pre-coercion stat matches a scan). row_count/file_count/size_bytes stay: COUNT(*) stays warm.
+        // no pre-coercion stat matches a scan). Exact epoch_second/epoch_millis on INTEGER/LONG are the exception: extrema
+        // are rescaled into the declared unit before overlay and those names are removed from poison. row_count/file_count/
+        // size_bytes stay: COUNT(*) stays warm.
         Map<String, DataType> inferredTypes = attributesToTypeMap(inferred.schema());   // physical names, inferred types
         Map<String, DataType> overlaidTypes = attributesToTypeMap(unified.output());    // logical names, declared types
         Map<String, String> physicalToLogical = new HashMap<>();
@@ -6004,8 +6089,33 @@ public class ExternalSourceResolver {
         // physical column a partition shadows, which every reader does parse — and took the per-column statistics of
         // every mapped partitioned dataset permanently cold.
         Map<String, Object> servableStats = SourceStatisticsSerializer.restrictToReadConfig(inferred.sourceMetadata(), expectedReadConfig);
+        Map<String, SourceStatisticsSerializer.EpochScale> epochScales = SourceStatisticsSerializer.epochScales(
+            declaredReadSpec.dateFormats(),
+            overlaidTypes
+        );
+        Map<String, Object> statsForOverlay = servableStats;
+        // Footer ticks only: text-reader harvests already hold declared-unit values (and stamp a matching
+        // read-config), so rescale would multiply twice. Skip also when a first_file_wins sibling has no
+        // native-type snapshot. Non-integral physical types are dropped per column, not for the dataset.
+        Map<String, SourceStatisticsSerializer.EpochScale> rescaleable = rescaleableEpochScales(
+            fileTyped,
+            anchorPinnedFirstFileWins && overlaidSchemaMap.size() > 1,
+            overlaidSchemaMap,
+            declaredReadSpec,
+            epochScales
+        );
+        if (rescaleable.isEmpty() == false) {
+            SourceStatisticsSerializer.EpochRescale rescale = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                servableStats,
+                physicalToLogical,
+                rescaleable,
+                inferredTypes
+            );
+            poisonColumns.removeAll(rescale.unpoisoned());
+            statsForOverlay = rescale.stats();
+        }
         Map<String, Object> overlaidSourceMetadata = Map.copyOf(
-            SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(servableStats, physicalToLogical, poisonColumns)
+            SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(statsForOverlay, physicalToLogical, poisonColumns)
         );
         ExternalSourceMetadata overlaidMetadata = new ExternalSourceMetadata() {
             @Override

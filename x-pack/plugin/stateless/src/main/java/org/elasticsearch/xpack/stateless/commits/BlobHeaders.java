@@ -71,7 +71,7 @@ final class BlobHeaders {
     }
 
     static final ConstructingObjectParser<ShardId, Void> SHARD_ID_PARSER = new ConstructingObjectParser<>(
-        "shard_id",
+        SHARD_ID.getPreferredName(),
         args -> new ShardId((Index) args[0], (int) args[1])
     );
 

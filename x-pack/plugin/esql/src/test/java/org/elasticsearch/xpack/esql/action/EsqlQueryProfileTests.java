@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -55,7 +58,9 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
-            randomIntBetween(0, 1000)
+            randomIntBetween(0, 1000),
+            randomNonNegativeLong(),
+            randomNonNegativeLong()
         );
     }
 
@@ -74,6 +79,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         int fieldCapsCalls = instance.fieldCapsCalls();
         int filesScanned = instance.filesScanned();
         int splitsScanned = instance.splitsScanned();
+        long bytesPlanned = instance.bytesPlanned();
         long bytesScanned = instance.bytesScanned();
         UnmappedResolution unmappedResolution = instance.unmappedResolution();
         int externalWarmAggregates = instance.externalWarmAggregates();
@@ -84,7 +90,8 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         long externalResolutionBytes = instance.externalResolutionBytesRead();
         long externalResolutionRequests = instance.externalResolutionRequests();
         int splitDiscoveryProbes = instance.splitDiscoveryProbes();
-        switch (randomIntBetween(0, 22)) {
+        long planningCpu = instance.planningCpuNanos();
+        switch (randomIntBetween(0, 24)) {
             case 0 -> query = randomValueOtherThan(query, EsqlQueryProfileTests::randomTimeSpan);
             case 1 -> planning = randomValueOtherThan(planning, EsqlQueryProfileTests::randomTimeSpan);
             case 2 -> parsing = randomValueOtherThan(parsing, EsqlQueryProfileTests::randomTimeSpan);
@@ -98,7 +105,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             case 10 -> fieldCapsCalls = randomValueOtherThan(fieldCapsCalls, () -> randomIntBetween(0, 100));
             case 11 -> filesScanned = randomValueOtherThan(filesScanned, () -> randomIntBetween(0, 100));
             case 12 -> splitsScanned = randomValueOtherThan(splitsScanned, () -> randomIntBetween(0, 1000));
-            case 13 -> bytesScanned = randomValueOtherThan(bytesScanned, ESTestCase::randomNonNegativeLong);
+            case 13 -> bytesPlanned = randomValueOtherThan(bytesPlanned, ESTestCase::randomNonNegativeLong);
             case 14 -> unmappedResolution = randomValueOtherThan(unmappedResolution, () -> randomFrom(UnmappedResolution.values()));
             case 15 -> externalWarmAggregates = randomValueOtherThan(externalWarmAggregates, () -> randomIntBetween(0, 100));
             case 16 -> splitDiscovery = randomValueOtherThan(splitDiscovery, ESTestCase::randomNonNegativeLong);
@@ -108,6 +115,8 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             case 20 -> externalResolutionBytes = randomValueOtherThan(externalResolutionBytes, ESTestCase::randomNonNegativeLong);
             case 21 -> externalResolutionRequests = randomValueOtherThan(externalResolutionRequests, ESTestCase::randomNonNegativeLong);
             case 22 -> splitDiscoveryProbes = randomValueOtherThan(splitDiscoveryProbes, () -> randomIntBetween(0, 1000));
+            case 23 -> planningCpu = randomValueOtherThan(planningCpu, ESTestCase::randomNonNegativeLong);
+            case 24 -> bytesScanned = randomValueOtherThan(bytesScanned, ESTestCase::randomNonNegativeLong);
         }
         return new EsqlQueryProfile(
             query,
@@ -123,7 +132,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             fieldCapsCalls,
             filesScanned,
             splitsScanned,
-            bytesScanned,
+            bytesPlanned,
             unmappedResolution,
             externalWarmAggregates,
             splitDiscovery,
@@ -132,8 +141,53 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             externalPlanningRequests,
             externalResolutionBytes,
             externalResolutionRequests,
-            splitDiscoveryProbes
+            splitDiscoveryProbes,
+            planningCpu,
+            bytesScanned
         );
+    }
+
+    public void testPlanningCpuNanosIsAlwaysEmitted() throws IOException {
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        assertEquals(0L, profile.planningCpuNanos());
+        profile.planningCpuNanos(12L);
+        assertEquals(12L, profile.planningCpuNanos());
+        assertThat(toJson(profile), containsString("\"planning_cpu_nanos\":12"));
+        assertThat(toJson(new EsqlQueryProfile()), containsString("\"planning_cpu_nanos\":0"));
+    }
+
+    public void testPlanningCpuNanosNotSentToOlderNodes() throws IOException {
+        EsqlQueryProfile profile = createTestInstance();
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(EsqlQueryProfile.ESQL_PLANNING_CPU_NANOS);
+        EsqlQueryProfile copy = copyInstance(profile, older);
+        assertEquals(0L, copy.planningCpuNanos());
+    }
+
+    /** An older node knows only the planned size: the bytes actually read stay behind, the planned ones still travel. */
+    public void testBytesScannedNotSentToOlderNodes() throws IOException {
+        EsqlQueryProfile profile = createTestInstance();
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+        assertEquals(0L, copyInstance(profile, older).bytesScanned());
+        TransportVersion newer = TransportVersionUtils.randomVersionSupporting(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+        EsqlQueryProfile copy = copyInstance(profile, newer);
+        assertEquals(profile.bytesScanned(), copy.bytesScanned());
+        assertEquals(profile.bytesPlanned(), copy.bytesPlanned());
+    }
+
+    /** Bytes read are set from the query total, and are told apart from the size planned at split discovery. */
+    public void testBytesScannedIsWhatWasReadNotWhatWasPlanned() throws IOException {
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(2, 4, 2048L);
+        assertEquals(0L, profile.bytesScanned());
+        assertThat(toJson(profile), not(containsString("bytes_scanned")));
+
+        profile.bytesScanned(700L);
+        profile.bytesScanned(512L);
+        assertEquals(512L, profile.bytesScanned());
+        assertEquals(2048L, profile.bytesPlanned());
+        String json = toJson(profile);
+        assertThat(json, containsString("\"bytes_planned\":2048"));
+        assertThat(json, containsString("\"bytes_scanned\":512"));
     }
 
     public void testAddExternalScanStatsIsAdditive() {
@@ -142,7 +196,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         profile.addExternalScanStats(3, 7, 500L);
         assertEquals(5, profile.filesScanned());
         assertEquals(12, profile.splitsScanned());
-        assertEquals(1500L, profile.bytesScanned());
+        assertEquals(1500L, profile.bytesPlanned());
     }
 
     public void testScanStatsOnlyEmittedWhenSplitsScanned() throws IOException {
@@ -154,7 +208,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         String json = toJson(withScan);
         assertThat(json, containsString("\"files_scanned\":2"));
         assertThat(json, containsString("\"splits_scanned\":4"));
-        assertThat(json, containsString("\"bytes_scanned\":2048"));
+        assertThat(json, containsString("\"bytes_planned\":2048"));
     }
 
     public void testFileAndByteScanStatsOmittedWhenSourceCannotReportThem() throws IOException {
@@ -164,6 +218,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         String json = toJson(connectorScan);
         assertThat(json, containsString("\"splits_scanned\":4"));
         assertThat(json, not(containsString("files_scanned")));
+        assertThat(json, not(containsString("bytes_planned")));
         assertThat(json, not(containsString("bytes_scanned")));
     }
 
@@ -206,7 +261,7 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
     }
 
     public void testResolutionIoFoldThenPlanningFold() {
-        ExternalPlanningReservation reservation = new ExternalPlanningReservation(new NoopCircuitBreaker("test"));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
         try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
             ExternalPlanningIo.addMetadataGet(93);
             ExternalPlanningIo.addStreamBytes(7);

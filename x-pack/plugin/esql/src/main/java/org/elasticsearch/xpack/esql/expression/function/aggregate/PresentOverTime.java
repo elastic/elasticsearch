@@ -47,6 +47,7 @@ public class PresentOverTime extends TimeSeriesAggregateFunction implements Aggr
         .name("present_over_time");
     public static final PromqlFunctionDefinition PROMQL_DEFINITION = PromqlFunctionDefinition.def()
         .withinSeriesOverTime(PresentOverTime::new)
+        .counterSupport(PromqlFunctionDefinition.CounterSupport.SUPPORTED)
         .description("Returns `1` for every series that has at least one sample in the range.")
         .example("present_over_time(http_requests_total[5m])")
         .stack(PromqlFunctionDefinition.STACK_PREVIEW_9_4_GA_9_5)
@@ -71,8 +72,12 @@ public class PresentOverTime extends TimeSeriesAggregateFunction implements Aggr
                 "boolean",
                 "cartesian_point",
                 "cartesian_shape",
+                "counter_double",
+                "counter_integer",
+                "counter_long",
                 "date",
                 "date_nanos",
+                "dense_vector",
                 "double",
                 "geo_point",
                 "geo_shape",

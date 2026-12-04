@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.common.Failure.fail;
+
 /**
  * Removes duplicate rows from the result set (similar in spirit to SQL {@code DISTINCT}).
  * <p>
@@ -61,10 +63,9 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
         Literal one = new Literal(source(), 1, DataType.INTEGER);
         List<Expression> groupings = new ArrayList<>();
         for (Attribute attr : child().output()) {
-            if (attr.dataType() == DataType.DOC_DATA_TYPE || attr instanceof UnsupportedAttribute) {
-                continue;
+            if (isDedupKey(attr)) {
+                groupings.add(attr);
             }
-            groupings.add(attr);
         }
         if (groupings.isEmpty()) {
             return new Limit(source(), one, child());
@@ -72,10 +73,30 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
         return new LimitBy(source(), one, child(), groupings);
     }
 
+    /**
+     * The columns DEDUP compares. Synthetic attributes (e.g. union-type conversions pushed into UnionAll branches)
+     * are dropped before the final output, so the user never dedups on them. Unsupported columns are always null,
+     * so they cannot tell rows apart. The {@code _unmapped_fields} column that {@code LOAD_ALL} adds is a key like
+     * any other: rows that differ only in unmapped fields are different rows. {@code _doc} is internal and
+     * implicitly dropped.
+     */
+    private static boolean isDedupKey(Attribute attr) {
+        return attr.dataType() != DataType.DOC_DATA_TYPE && attr instanceof UnsupportedAttribute == false && attr.synthetic() == false;
+    }
+
     @Override
     public void postAnalysisVerification(Failures failures) {
         for (Attribute attr : child().output()) {
-            Aggregate.checkUnsupportedGroupingType(attr, failures);
+            if (isDedupKey(attr) && Aggregate.isUnsupportedGrouping(attr)) {
+                failures.add(
+                    fail(
+                        attr,
+                        "cannot dedup on [{}] type for column [{}]; use a groupable type or drop it",
+                        attr.dataType().typeName(),
+                        attr.name()
+                    )
+                );
+            }
         }
     }
 

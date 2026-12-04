@@ -5,8 +5,6 @@
  * 2.0.
  */
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
@@ -72,7 +70,7 @@ ext.parquetFixtureOutputDir = file("${buildDir}/parquet-fixtures/iceberg-fixture
 def parquetFixtureDir = file("${ext.parquetFixtureOutputDir}/standalone")
 ext.testFixturesProject = project(xpackModule('esql:qa:testFixtures'))
 ext.testFixturesDataDir = ext.testFixturesProject.file('src/main/resources/data')
-ext.csvToParquetFixtures = ['employees', 'web_logs', 'books', 'nested_events', 'employees_no_mv', 'uint32_pushdown', 'uint64_pushdown', 'null_batch_keyword', 'md_collision', 'repro_zoo']
+ext.csvToParquetFixtures = ['employees', 'web_logs', 'books', 'nested_events', 'employees_no_mv', 'uint32_pushdown', 'uint64_pushdown', 'null_batch_keyword', 'md_collision', 'repro_zoo', 'pre_epoch_nanos', 'list_uint32', 'time_of_day', 'list_time', 'micros_timestamp']
 
 tasks.register('syncIcebergFixtures', Sync) {
   dependsOn testFixturesProject.tasks.named('processResources')
@@ -365,7 +363,7 @@ tasks.named('processCsvSpecTestResources').configure {
 // ElasticsearchCluster at the abstract-class level — INGEST fires exactly once for the
 // entire suite. Isolation from ClickBenchParquetSpecIT (which fires INGEST with an empty
 // indicesToLoad) is achieved by having the spec ITs live in the csvSpecTest source set.
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+def csvSpecTests = restTests.register('csvSpecTests') {
   dependsOn generateParquetFixtures
   dependsOn generateEsqlSpecTests
   usesDefaultDistribution("to be triaged")

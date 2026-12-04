@@ -28,10 +28,16 @@ import org.apache.orc.OrcFile;
 import org.apache.orc.TypeDescription;
 import org.apache.orc.Writer;
 import org.apache.orc.impl.OrcTail;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.time.DateFormatter;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -55,12 +61,14 @@ import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader.SplitRange;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -80,8 +88,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.allOf;
@@ -100,7 +112,7 @@ public class OrcFormatReaderTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /**
@@ -128,6 +140,54 @@ public class OrcFormatReaderTests extends ESTestCase {
     public void testDoesNotSupportWholeFileCompression() {
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
         assertFalse("ORC requires random access and cannot be wrapped in a whole-file compressor", reader.supportsWholeFileCompression());
+    }
+
+    /**
+     * A node-singleton reader stays on its construction factory. {@code withBlockFactory} copies
+     * decode onto a per-read factory and keeps the footer caches. The node breaker is one byte, so
+     * any page that still hit it would trip; success plus live usage on the per-read breaker is the
+     * proof. Cache identity is pinned in {@link OrcFormatReaderStateLifecycleTests}.
+     */
+    public void testWithBlockFactoryChargesThePerReadBreakerNotTheFooterCache() throws Exception {
+        LimitedBreaker nodeBreaker = new LimitedBreaker("node", ByteSizeValue.ofBytes(1));
+        CircuitBreaker[] readBreaker = new CircuitBreaker[1];
+        BlockFactory nodeFactory = new BlockFactory(nodeBreaker, BigArrays.NON_RECYCLING_INSTANCE);
+        BlockFactory readFactory = trackingBlockFactory(readBreaker);
+        OrcFormatReader nodeReader = new OrcFormatReader(nodeFactory);
+        assertSame("same factory is a no-op so the node singleton is unchanged", nodeReader, nodeReader.withBlockFactory(nodeFactory));
+        OrcFormatReader perRead = nodeReader.withBlockFactory(readFactory);
+        assertNotSame("a distinct factory must copy, not mutate the node singleton", nodeReader, perRead);
+        assertSame("footer byte cache stays the node instance", nodeReader.footerBytesForTests(), perRead.footerBytesForTests());
+
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("name", TypeDescription.createString());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 2;
+            LongColumnVector idCol = (LongColumnVector) batch.cols[0];
+            BytesColumnVector nameCol = (BytesColumnVector) batch.cols[1];
+            idCol.vector[0] = 1;
+            nameCol.setVal(0, "Alice".getBytes(StandardCharsets.UTF_8));
+            idCol.vector[1] = 2;
+            nameCol.setVal(1, "Bob".getBytes(StandardCharsets.UTF_8));
+        });
+        FormatReadContext context = FormatReadContext.builder().projectedColumns(List.of("id", "name")).batchSize(8).build();
+        try (CloseableIterator<Page> iterator = perRead.read(createStorageObject(orcData), context)) {
+            assertTrue(iterator.hasNext());
+            Page page = iterator.next();
+            assertThat("per-read page allocations must hit the bound factory", readBreaker[0].getUsed(), greaterThan(0L));
+            assertEquals("the node singleton must not see those allocations", 0L, nodeBreaker.getUsed());
+            page.releaseBlocks();
+        }
+        assertEquals(0L, readBreaker[0].getUsed());
+        assertEquals(0L, nodeBreaker.getUsed());
+    }
+
+    private static BlockFactory trackingBlockFactory(CircuitBreaker[] outBreaker) {
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(64)).withCircuitBreaking();
+        CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        outBreaker[0] = breaker;
+        return BlockFactory.builder(bigArrays).breaker(breaker).build();
     }
 
     /**
@@ -164,6 +224,147 @@ public class OrcFormatReaderTests extends ESTestCase {
         }
 
         assertEquals("3 data rows drained from the file", 3L, counters.snapshot().rowsEmitted());
+    }
+
+    /**
+     * A batch size at or above the external-source default (4,096 rows, or a larger {@code page_size} pragma) shapes the
+     * emitted pages exactly within one stripe.
+     */
+    public void testLargeBatchSizeShapesPages() throws Exception {
+        int batchSize = randomFrom(4096, 8192);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("tag", TypeDescription.createString());
+        byte[] orcData = createSingleStripeOrcFile(schema, totalRows, (batch, row, slot) -> {
+            ((LongColumnVector) batch.cols[0]).vector[slot] = row;
+            ((BytesColumnVector) batch.cols[1]).setVal(slot, ("tag-" + (row % 7)).getBytes(StandardCharsets.UTF_8));
+        });
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        List<Integer> pageSizes = new ArrayList<>();
+        long nextId = 0;
+        try (CloseableIterator<Page> iterator = reader.read(createStorageObject(orcData), FormatReadContext.of(null, batchSize))) {
+            while (iterator.hasNext()) {
+                Page page = iterator.next();
+                try {
+                    pageSizes.add(page.getPositionCount());
+                    LongBlock ids = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        assertEquals(nextId++, ids.getLong(ids.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
+    }
+
+    /**
+     * A string column's per-stripe size is its decoded bytes (the summed value lengths), not its bytes on disk, which ORC's
+     * encoding and compression can shrink to a fraction of what a reader copies into blocks.
+     */
+    public void testStripeStatisticsPublishDecodedStringBytes() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("tag", TypeDescription.createString());
+        int rows = 500;
+        byte[] value = "abcdefghij".repeat(10).getBytes(StandardCharsets.UTF_8);
+        byte[] orcData = createSingleStripeOrcFile(
+            schema,
+            rows,
+            (batch, row, slot) -> ((BytesColumnVector) batch.cols[0]).setVal(slot, value)
+        );
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+
+        Map<String, Object> stripeStats = reader.discoverSplitRanges(createStorageObject(orcData)).getFirst().statistics();
+        assertEquals((long) rows * value.length, ((Number) stripeStats.get("_stats.columns.tag.size_bytes")).longValue());
+    }
+
+    /** A string column of empty values has a real decoded size of zero, so it is published as measured. */
+    public void testStripeStatisticsPublishZeroDecodedBytesForEmptyStrings() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("tag", TypeDescription.createString());
+        byte[] empty = new byte[0];
+        byte[] orcData = createSingleStripeOrcFile(
+            schema,
+            50,
+            (batch, row, slot) -> ((BytesColumnVector) batch.cols[0]).setVal(slot, empty)
+        );
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+
+        Map<String, Object> stripeStats = reader.discoverSplitRanges(createStorageObject(orcData)).getFirst().statistics();
+        assertEquals(0L, ((Number) stripeStats.get("_stats.columns.tag.size_bytes")).longValue());
+    }
+
+    /** Nested types count their own vector and their children's: a struct has no value slot, a list has offsets and lengths. */
+    public void testRowBatchEstimateForNestedTypes() {
+        TypeDescription nested = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("point", TypeDescription.createStruct().addField("x", TypeDescription.createDouble()))
+            .addField("tags", TypeDescription.createList(TypeDescription.createString()));
+        // id: 8 + 1; point: 0 + 1, x: 8 + 1; tags: 16 + 1, element: 16 + 1.
+        long children = 0;
+        for (TypeDescription child : nested.getChildren()) {
+            children += OrcFormatReader.estimateRowBatchBytesPerRow(child);
+        }
+        assertEquals(9L + 10L + 34L, children);
+    }
+
+    /**
+     * The row batch ORC allocates for the file's whole schema is charged to the breaker before it is allocated, so an
+     * over-limit batch is rejected on open, and the charge is released on close.
+     */
+    public void testRowBatchChargedToBreakerAndReleasedOnClose() throws Exception {
+        int batchSize = 4096;
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("tag", TypeDescription.createString())
+            .addField("score", TypeDescription.createDouble());
+        byte[] orcData = createSingleStripeOrcFile(schema, 10, (batch, row, slot) -> {
+            ((LongColumnVector) batch.cols[0]).vector[slot] = row;
+            ((BytesColumnVector) batch.cols[1]).setVal(slot, "t".getBytes(StandardCharsets.UTF_8));
+            ((DoubleColumnVector) batch.cols[2]).vector[slot] = row;
+        });
+        // Per row: the 4-byte selection index, then long 8 + string 16 + double 8, with a null flag each (the root struct has
+        // no vector of its own).
+        long expected = batchSize * 39L;
+
+        long[] used = new long[1];
+        long[] rowBatchCharge = new long[1];
+        NoopCircuitBreaker tracking = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                used[0] += bytes;
+                if ("orc_row_batch".equals(label)) {
+                    rowBatchCharge[0] += bytes;
+                }
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                used[0] += bytes;
+            }
+        };
+        OrcFormatReader reader = new OrcFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tracking).build());
+        try (CloseableIterator<Page> iterator = reader.read(createStorageObject(orcData), FormatReadContext.of(null, batchSize))) {
+            while (iterator.hasNext()) {
+                iterator.next().releaseBlocks();
+            }
+        }
+        assertEquals(expected, rowBatchCharge[0]);
+        assertEquals(0L, used[0]);
+
+        NoopCircuitBreaker limited = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                throw new CircuitBreakingException("over limit", bytes, expected - 1, CircuitBreaker.Durability.TRANSIENT);
+            }
+        };
+        OrcFormatReader limitedReader = new OrcFormatReader(
+            BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build()
+        );
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> limitedReader.read(createStorageObject(orcData), FormatReadContext.of(null, batchSize))
+        );
     }
 
     /**
@@ -467,7 +668,7 @@ public class OrcFormatReaderTests extends ESTestCase {
                 assertEquals(3, page.getBlockCount());
                 assertTrue("absent column must be a null block", page.getBlock(2).isNull(0));
                 assertEquals(1, warnings.size());
-                assertEquals(SkipWarnings.absentDeclaredColumnMessage("department"), warnings.get(0));
+                assertEquals(SkipWarnings.absentColumnMessage("department"), warnings.get(0));
             } finally {
                 page.releaseBlocks();
             }
@@ -582,6 +783,31 @@ public class OrcFormatReaderTests extends ESTestCase {
 
         SourceMetadata metadata = reader.metadata(storageObject);
         assertEquals("orc", metadata.sourceType());
+    }
+
+    public void testDoubleStatisticsServeFiniteBoundsAndNeverANaNBound() throws Exception {
+        assertDoubleBounds(new double[] { 1.0, Double.NaN, 2.0 }, 1.0, 2.0);
+        assertDoubleBounds(new double[] { Double.NaN, 1.0, 2.0 }, null, null);
+        assertDoubleBounds(new double[] { Double.NaN, Double.NaN }, null, null);
+    }
+
+    private void assertDoubleBounds(double[] values, Double expectedMin, Double expectedMax) throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("d", TypeDescription.createDouble());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = values.length;
+            System.arraycopy(values, 0, ((DoubleColumnVector) batch.cols[0]).vector, 0, values.length);
+        });
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        String label = Arrays.toString(values);
+
+        SourceMetadata metadata = reader.metadata(createStorageObject(orcData));
+        SourceStatistics.ColumnStatistics d = metadata.statistics().get().columnStatistics().get().get("d");
+        assertEquals("file min of " + label, Optional.ofNullable(expectedMin), d.minValue());
+        assertEquals("file max of " + label, Optional.ofNullable(expectedMax), d.maxValue());
+
+        Map<String, Object> stripeStats = reader.discoverSplitRanges(createStorageObject(orcData)).getFirst().statistics();
+        assertEquals("stripe min of " + label, expectedMin, stripeStats.get("_stats.columns.d.min"));
+        assertEquals("stripe max of " + label, expectedMax, stripeStats.get("_stats.columns.d.max"));
     }
 
     public void testReadNullValuesInColumns() throws Exception {
@@ -1288,6 +1514,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         assertNotNull("Statistics should be present", range.statistics());
         assertEquals(3L, range.statistics().get("_stats.row_count"));
         assertEquals(0L, range.statistics().get("_stats.columns.id.null_count"));
+        assertEquals("primitive leaf value_count equals rowCount", 3L, range.statistics().get("_stats.columns.id.value_count"));
         assertNotNull("Column min should be present", range.statistics().get("_stats.columns.id.min"));
         assertNotNull("Column max should be present", range.statistics().get("_stats.columns.id.max"));
     }
@@ -1764,6 +1991,71 @@ public class OrcFormatReaderTests extends ESTestCase {
             assertEquals("no format must take the fused epoch-millis reinterpret", token, ((LongBlock) page.getBlock(0)).getLong(0));
             page.releaseBlocks();
         }
+    }
+
+    /**
+     * An ORC int64 column declared {@code date_nanos} reads a bare number as epoch MILLIS widened to nanos — the same
+     * unit as under {@code datetime} — and, with {@code format: epoch_second}, as epoch seconds. Both name the same
+     * instant here. A bare nanosecond count is out of range as millis and fails the strict read.
+     */
+    public void testLongDeclaredDateNanosReadsMillisOrDeclaredSeconds() throws Exception {
+        long expectedNanos = 1_719_828_000_000_000_000L; // 2024-07-01T10:00:00Z
+        List<Attribute> asDateNanos = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS));
+        TypeDescription schema = TypeDescription.createStruct().addField("ts", TypeDescription.createLong());
+        record Cell(long raw, Map<String, String> formats) {}
+        for (Cell cell : List.of(new Cell(1_719_828_000_000L, Map.of()), new Cell(1_719_828_000L, Map.of("ts", "epoch_second")))) {
+            byte[] orcData = createOrcFile(schema, batch -> {
+                batch.size = 1;
+                ((LongColumnVector) batch.cols[0]).vector[0] = cell.raw();
+            });
+            OrcFormatReader reader = (OrcFormatReader) declaredReader("ts").withDeclaredDateFormats(cell.formats());
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(orcData),
+                    new RangeReadContext(List.of("ts"), 10, 0, orcData.length, asDateNanos, ErrorPolicy.STRICT)
+                )
+            ) {
+                Page page = it.next();
+                assertEquals("formats " + cell.formats(), expectedNanos, ((LongBlock) page.getBlock(0)).getLong(0));
+                page.releaseBlocks();
+            }
+        }
+
+        byte[] nanosCount = createOrcFile(schema, batch -> {
+            batch.size = 2;
+            LongColumnVector col = (LongColumnVector) batch.cols[0];
+            col.vector[0] = expectedNanos;
+            col.vector[1] = 1_719_828_000_000L;
+        });
+        // null_field: the nanosecond count nulls with a Warning naming the column; the millis row survives.
+        try (
+            CloseableIterator<Page> it = declaredReader("ts").readRange(
+                createStorageObject(nanosCount),
+                new RangeReadContext(List.of("ts"), 10, 0, nanosCount.length, asDateNanos, ErrorPolicy.PERMISSIVE)
+            )
+        ) {
+            Page page = it.next();
+            LongBlock longs = (LongBlock) page.getBlock(0);
+            assertTrue("a nanosecond count is out of range as epoch millis", longs.isNull(0));
+            assertEquals(expectedNanos, longs.getLong(longs.getFirstValueIndex(1)));
+            page.releaseBlocks();
+        }
+        List<String> warnings = drainWarnings();
+        assertThat(warnings.toString(), allOf(containsString("[ts]"), containsString("date_nanos"), containsString("2262")));
+
+        Exception failure = expectThrows(Exception.class, () -> {
+            try (
+                CloseableIterator<Page> it = declaredReader("ts").readRange(
+                    createStorageObject(nanosCount),
+                    new RangeReadContext(List.of("ts"), 10, 0, nanosCount.length, asDateNanos, ErrorPolicy.STRICT)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(failure.getMessage(), allOf(containsString("[ts]"), containsString("2262")));
     }
 
     public void testLongDeclaredEpochSecondOverflowHonorsErrorPolicy() throws Exception {
@@ -2472,10 +2764,10 @@ public class OrcFormatReaderTests extends ESTestCase {
         assertTrue("fail_fast must not emit coercion warnings", drainWarnings().isEmpty());
     }
 
-    public void testListStringToDatetimeBadTokenNullsWholePosition() throws Exception {
-        // LIST<string> declared datetime: castBlock's bulk semantics on the fused list arm — a bad
-        // element nulls the WHOLE position + warns under the default policy, the clean row still
-        // decodes; under fail_fast the read fails.
+    public void testListStringToDatetimeBadTokenRemovesElement() throws Exception {
+        // LIST<string> declared datetime on the fused list arm: under null_field a bad element is
+        // removed from its position and the readable one kept, with the multi-value summary; the clean
+        // row still decodes; under fail_fast the read fails.
         TypeDescription schema = TypeDescription.createStruct()
             .addField("vals", TypeDescription.createList(TypeDescription.createString()));
         byte[] orcData = createOrcFile(schema, batch -> {
@@ -2504,11 +2796,13 @@ public class OrcFormatReaderTests extends ESTestCase {
             assertEquals(2, page.getPositionCount());
             LongBlock longs = (LongBlock) page.getBlock(0);
             assertEquals(971211336000L, longs.getLong(longs.getFirstValueIndex(0)));
-            assertTrue("bulk semantics null the whole position, not one element", longs.isNull(1));
+            assertEquals("only the bad element is removed", 1, longs.getValueCount(1));
+            assertEquals(971211338000L, longs.getLong(longs.getFirstValueIndex(1)));
             page.releaseBlocks();
         }
         List<String> warnings = drainWarnings();
         assertEquals("Expected summary + 1 detail, got: " + warnings, 2, warnings.size());
+        assertTrue(warnings.get(0), warnings.get(0).endsWith(SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME));
 
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -2523,6 +2817,185 @@ public class OrcFormatReaderTests extends ESTestCase {
             });
         }
         assertTrue("fail_fast must not emit coercion warnings", drainWarnings().isEmpty());
+    }
+
+    /**
+     * A DECLARED column whose type in the file cannot be read as declared (int for a declared boolean) is a read
+     * failure of the whole column in that file: {@code fail_fast} fails naming column, file, both types and
+     * {@code [error_mode]}; {@code null_field} nulls the column and warns; {@code skip_row} drops every row of the
+     * file, charged to the budget once from the stripe row counts.
+     */
+    public void testDeclaredUncoercibleColumnFollowsErrorMode() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("flag", TypeDescription.createInt())
+            .addField("id", TypeDescription.createInt());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 2;
+            LongColumnVector flag = (LongColumnVector) batch.cols[0];
+            LongColumnVector id = (LongColumnVector) batch.cols[1];
+            flag.vector[0] = 1;
+            flag.vector[1] = 0;
+            id.vector[0] = 1;
+            id.vector[1] = 2;
+        });
+        OrcFormatReader reader = declaredReader("flag");
+        List<Attribute> plannerSchema = List.of(
+            new ReferenceAttribute(Source.EMPTY, "flag", DataType.BOOLEAN),
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+        );
+        String location = createStorageObject(orcData).path().objectName();
+
+        Exception e = expectThrows(Exception.class, () -> {
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(orcData),
+                    new RangeReadContext(List.of("flag", "id"), 10, 0, orcData.length, plannerSchema, ErrorPolicy.STRICT)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(
+            e.getMessage(),
+            containsString("column [flag] in [" + location + "] is [integer] in the file and cannot be read as its declared type [boolean]")
+        );
+
+        List<String> warnings = new ArrayList<>();
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(orcData),
+                new RangeReadContext(List.of("flag", "id"), 10, 0, orcData.length, plannerSchema, ErrorPolicy.PERMISSIVE, warnings::add)
+            )
+        ) {
+            Page page = it.next();
+            assertEquals(2, page.getPositionCount());
+            assertTrue(page.getBlock(0).isNull(0));
+            assertTrue(page.getBlock(0).isNull(1));
+            assertEquals(2, ((IntBlock) page.getBlock(1)).getInt(1));
+            page.releaseBlocks();
+        }
+        assertEquals(
+            List.of(
+                DeclaredTypeCoercions.uncoercibleColumnsNullSummary(location),
+                "column [flag]: [integer] in the file, [boolean] in the query"
+            ),
+            warnings
+        );
+
+        warnings.clear();
+        ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 10, 0.0, false);
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(orcData),
+                new RangeReadContext(List.of("flag", "id"), 10, 0, orcData.length, plannerSchema, skipRow, warnings::add)
+            )
+        ) {
+            int rows = 0;
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+            assertEquals("every row of the file is dropped", 0, rows);
+        }
+        assertEquals(
+            List.of(
+                DeclaredTypeCoercions.uncoercibleColumnsDropSummary(location),
+                "column [flag]: [integer] in the file, [boolean] in the query"
+            ),
+            warnings
+        );
+
+        ErrorPolicy tight = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 1, 0.0, false);
+        Exception budget = expectThrows(Exception.class, () -> {
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(orcData),
+                    new RangeReadContext(List.of("flag", "id"), 10, 0, orcData.length, plannerSchema, tight, warnings::add)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(budget.getMessage(), containsString("column [flag]: [integer] in the file, [boolean] in the query"));
+    }
+
+    /**
+     * The {@code skip_row} whole-file drop of a declared uncoercible column charges the budget with the rows of the
+     * stripes a split covers, not the whole file's: a split over one 100-row stripe stays within {@code max_errors}
+     * 100 and exceeds 99.
+     */
+    public void testDeclaredUncoercibleColumnSkipRowChargesOnlyTheRangeRows() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("flag", TypeDescription.createInt())
+            .addField("id", TypeDescription.createInt());
+        int rowsPerStripe = 100;
+        byte[] orcData = createMultiStripeOrcFile(schema, 3, stripe -> {
+            VectorizedRowBatch batch = schema.createRowBatch();
+            batch.size = rowsPerStripe;
+            LongColumnVector flag = (LongColumnVector) batch.cols[0];
+            LongColumnVector id = (LongColumnVector) batch.cols[1];
+            for (int i = 0; i < rowsPerStripe; i++) {
+                flag.vector[i] = i % 2;
+                id.vector[i] = stripe * rowsPerStripe + i;
+            }
+            return batch;
+        });
+        OrcFormatReader reader = declaredReader("flag");
+        StorageObject storageObject = createStorageObject(orcData);
+        List<SplitRange> ranges = reader.discoverSplitRanges(storageObject);
+        assertTrue("the fixture must span several stripes", ranges.size() >= 2);
+        SplitRange first = ranges.get(0);
+        List<Attribute> plannerSchema = List.of(
+            new ReferenceAttribute(Source.EMPTY, "flag", DataType.BOOLEAN),
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+        );
+        List<String> warnings = new ArrayList<>();
+
+        ErrorPolicy withinBudget = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, rowsPerStripe, 0.0, false);
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                storageObject,
+                new RangeReadContext(
+                    List.of("flag", "id"),
+                    1024,
+                    first.offset(),
+                    first.offset() + first.length(),
+                    plannerSchema,
+                    withinBudget,
+                    warnings::add
+                )
+            )
+        ) {
+            assertFalse("every row of the split is dropped", it.hasNext());
+        }
+
+        ErrorPolicy overBudget = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, rowsPerStripe - 1, 0.0, false);
+        Exception e = expectThrows(Exception.class, () -> {
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    storageObject,
+                    new RangeReadContext(
+                        List.of("flag", "id"),
+                        1024,
+                        first.offset(),
+                        first.offset() + first.length(),
+                        plannerSchema,
+                        overBudget,
+                        warnings::add
+                    )
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(e.getMessage(), containsString("[" + rowsPerStripe + "]"));
     }
 
     public void testListDatetimeNullElementSkippedNotEpochZero() throws Exception {
@@ -2646,6 +3119,11 @@ public class OrcFormatReaderTests extends ESTestCase {
                 if (from == DataType.TEXT) {
                     continue; // no ORC leaf type maps to TEXT; the pair is unreachable from a file
                 }
+                if (from == DataType.DATE_NANOS) {
+                    // convertOrcTypeToEsql has no arm producing DATE_NANOS, so no ORC column can arrive as that
+                    // source type. Remove this skip if one ever does.
+                    continue;
+                }
                 TypeDescription schema = TypeDescription.createStruct();
                 BatchPopulator populator;
                 switch (from) {
@@ -2747,6 +3225,43 @@ public class OrcFormatReaderTests extends ESTestCase {
             VectorizedRowBatch batch = schema.createRowBatch();
             populator.populate(batch);
             writer.addRowBatch(batch);
+        }
+
+        return Files.readAllBytes(tempFile);
+    }
+
+    /** Sets one row's values at {@code slot} of a write batch. */
+    private interface RowWriter {
+        void write(VectorizedRowBatch batch, int row, int slot);
+    }
+
+    /** Writes {@code rows} rows into one stripe, in write batches of the ORC default size. */
+    private byte[] createSingleStripeOrcFile(TypeDescription schema, int rows, RowWriter rowWriter) throws IOException {
+        var tempFile = createTempFile();
+        Files.delete(tempFile);
+        Path orcPath = new Path(tempFile.toUri());
+
+        Configuration conf = new Configuration(false);
+        conf.set("orc.key.provider", "memory");
+        NoPermissionLocalFileSystem localFs = new NoPermissionLocalFileSystem();
+        localFs.setConf(conf);
+        OrcFile.WriterOptions writerOptions = OrcFile.writerOptions(conf)
+            .setSchema(schema)
+            .fileSystem(localFs)
+            .compress(CompressionKind.NONE);
+
+        try (Writer writer = OrcFile.createWriter(orcPath, writerOptions)) {
+            VectorizedRowBatch batch = schema.createRowBatch();
+            for (int row = 0; row < rows; row++) {
+                rowWriter.write(batch, row, batch.size++);
+                if (batch.size == batch.getMaxSize()) {
+                    writer.addRowBatch(batch);
+                    batch.reset();
+                }
+            }
+            if (batch.size > 0) {
+                writer.addRowBatch(batch);
+            }
         }
 
         return Files.readAllBytes(tempFile);
@@ -3123,7 +3638,8 @@ public class OrcFormatReaderTests extends ESTestCase {
         var evIdStats = colStats.get("event.id");
         assertEquals(java.util.Optional.of(0L), evIdStats.minValue());
         assertEquals(java.util.Optional.of(1049L), evIdStats.maxValue());
-        assertEquals(java.util.OptionalLong.of(0L), evIdStats.nullCount());
+        assertEquals(OptionalLong.of(0L), evIdStats.nullCount());
+        assertEquals("primitive nested leaf value_count equals rowCount", OptionalLong.of(100L), evIdStats.valueCount());
 
         // event.action min/max are STRING; just assert presence rather than exact value.
         var evActionStats = colStats.get("event.action");
@@ -3134,6 +3650,59 @@ public class OrcFormatReaderTests extends ESTestCase {
         var topIdStats = colStats.get("id");
         assertEquals(java.util.Optional.of(0L), topIdStats.minValue());
         assertEquals(java.util.Optional.of(1049L), topIdStats.maxValue());
+        assertEquals(OptionalLong.of(100L), topIdStats.valueCount());
+    }
+
+    /**
+     * Primitive ORC leaves publish {@code valueCount == getNumberOfValues()}. LIST/MAP leaves
+     * withhold it — {@code getNumberOfValues()} is element-level and is not a row-level COUNT.
+     */
+    public void testPrimitiveValueCountHarvestedAtFileAndStripeGrain() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("rare", TypeDescription.createDouble())
+            .addField("tags", TypeDescription.createList(TypeDescription.createLong()));
+
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 10;
+            LongColumnVector idCol = (LongColumnVector) batch.cols[0];
+            DoubleColumnVector rareCol = (DoubleColumnVector) batch.cols[1];
+            ListColumnVector tagsCol = (ListColumnVector) batch.cols[2];
+            LongColumnVector tagsChild = (LongColumnVector) tagsCol.child;
+            tagsChild.ensureSize(16, false);
+            rareCol.noNulls = false;
+            int tagSlot = 0;
+            for (int i = 0; i < 10; i++) {
+                idCol.vector[i] = i;
+                if (i < 4) {
+                    rareCol.vector[i] = i;
+                } else {
+                    rareCol.isNull[i] = true;
+                }
+                tagsCol.offsets[i] = tagSlot;
+                tagsCol.lengths[i] = 2;
+                tagsChild.vector[tagSlot++] = i;
+                tagsChild.vector[tagSlot++] = i + 100;
+            }
+            tagsCol.childCount = tagSlot;
+        });
+
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        StorageObject so = createStorageObject(orcData);
+        SourceMetadata metadata = reader.metadata(so);
+        var colStats = metadata.statistics().get().columnStatistics().orElseThrow();
+        assertEquals("no-null primitive: value_count == rowCount", OptionalLong.of(10L), colStats.get("id").valueCount());
+        assertEquals("primitive with nulls: value_count == numberOfValues", OptionalLong.of(4L), colStats.get("rare").valueCount());
+        assertEquals("LIST leaf must not publish value_count", OptionalLong.empty(), colStats.get("tags").valueCount());
+
+        List<SplitRange> ranges = reader.discoverSplitRanges(so);
+        assertFalse(ranges.isEmpty());
+        for (SplitRange range : ranges) {
+            Map<String, Object> stats = range.statistics();
+            assertEquals(10L, stats.get("_stats.columns.id.value_count"));
+            assertEquals(4L, stats.get("_stats.columns.rare.value_count"));
+            assertFalse("LIST stripe stats must not publish value_count", stats.containsKey("_stats.columns.tags.value_count"));
+        }
     }
 
     public void testReadNestedStructAncestorNullPropagation() throws Exception {
@@ -3171,8 +3740,57 @@ public class OrcFormatReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * An object overwritten in place with a file of the same length keeps its {@code (path, length)} footer key. The second
+     * read must return the new file's rows, not the rows of the footer cached for the first file. See elastic/esql-planning#2094.
+     */
+    public void testSameLengthOverwriteReadsNewFileRows() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("s", TypeDescription.createString());
+        byte[] before = createOrcFile(schema, batch -> fillFixedWidthStrings(batch, "a"));
+        byte[] after = createOrcFile(schema, batch -> fillFixedWidthStrings(batch, "b"));
+        assertEquals("the overwrite must keep the file length", before.length, after.length);
+
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        assertEquals(new BytesRef("a00000"), firstStringValue(reader, createStorageObject(before, "v1")));
+        assertEquals(
+            "the second read must return the new file's rows",
+            new BytesRef("b00000"),
+            firstStringValue(reader, createStorageObject(after, "v2"))
+        );
+    }
+
+    private static void fillFixedWidthStrings(VectorizedRowBatch batch, String prefix) {
+        batch.size = 100;
+        BytesColumnVector column = (BytesColumnVector) batch.cols[0];
+        for (int i = 0; i < batch.size; i++) {
+            column.setVal(i, String.format(Locale.ROOT, "%s%05d", prefix, i).getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private BytesRef firstStringValue(OrcFormatReader reader, StorageObject object) throws Exception {
+        BytesRef[] value = new BytesRef[1];
+        readFirstPage(reader, object, List.of("s"), page -> {
+            BytesRefBlock block = (BytesRefBlock) page.getBlock(0);
+            value[0] = BytesRef.deepCopyOf(block.getBytesRef(block.getFirstValueIndex(0), new BytesRef()));
+            page.releaseBlocks();
+        });
+        return value[0];
+    }
+
     private StorageObject createStorageObject(byte[] data) {
+        return createStorageObject(data, "v1");
+    }
+
+    private StorageObject createStorageObject(byte[] data, String version) {
         return new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return version;
+            }
+
             @Override
             public StorageIdentity storageIdentity() {
                 return NOOP_IDENTITY;

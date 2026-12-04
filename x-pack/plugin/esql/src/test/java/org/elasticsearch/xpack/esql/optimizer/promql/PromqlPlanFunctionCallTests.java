@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.capabilities.NonFiniteSupport;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -16,15 +18,20 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Avg;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Percentile;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PercentileOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.PresentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
-import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToCounter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToGauge;
@@ -37,10 +44,8 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
-import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 
 import java.time.Duration;
@@ -64,6 +69,24 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
         super(versionMode);
     }
 
+    /**
+     * A selector of a field missing from the mapping is still unresolved when PROMQL translates; under
+     * {@code unmapped_fields="nullify"} it must plan like any other.
+     */
+    public void testAbsentOverTimeOfUnmappedField() {
+        planPromql("PROMQL index=k8s step=5m result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))");
+        planPromql("PROMQL index=k8s step=5m result=(max by (cluster, pod) (absent_over_time(nonexistent{pod=\"one\"}[5m])))");
+    }
+
+    /** Without {@code unmapped_fields="nullify"} a missing field is a user error, not a server error. */
+    public void testAbsentOverTimeOfUnmappedFieldIsVerificationError() {
+        var analyzer = analyzerWithEnrichPolicies().addK8s();
+        expectThrows(
+            VerificationException.class,
+            () -> analyzer.statement("PROMQL index=k8s step=5m result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))")
+        );
+    }
+
     public void testConstantResults() {
         assertConstantResult("ceil(vector(3.14159))", equalTo(4.0));
         assertConstantResult("pi()", equalTo(Math.PI));
@@ -71,18 +94,12 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
         assertConstantResult("quantile(0.5, vector(1))", equalTo(1.0));
     }
 
-    /**
-     * Prometheus does not distinguish sample types: a presence or count function over a counter field returns one value per
-     * series like any other range function. Their ES|QL aggregates take gauges, so the counter converts on the way in.
-     */
-    public void testPresenceAndCountFunctionsAcceptCounters() {
-        for (String function : List.of("present_over_time", "absent_over_time", "count_over_time")) {
-            LogicalPlan plan = planPromql("PROMQL index=k8s step=1m result=(" + function + "(network.total_bytes_in[5m]))", false);
-            List<ToGauge> conversions = new ArrayList<>();
-            plan.forEachExpressionDown(ToGauge.class, conversions::add);
-            assertThat(function, conversions, hasSize(1));
-            assertThat(function, conversions.getFirst().field().dataType().isCounter(), equalTo(true));
-        }
+    /** Prometheus: a duration literal is a float literal in seconds - {@code 1h30m} is {@code 5400}, {@code 1ms} is {@code 0.001}. */
+    public void testDurationLiteralIsSeconds() {
+        assertConstantResult("1h30m", equalTo(5400.0));
+        assertConstantResult("2m + 30s", equalTo(150.0));
+        assertConstantResult("1ms", equalTo(0.001));
+        assertConstantResult("vector(1h) / 60", equalTo(60.0));
     }
 
     /**
@@ -326,6 +343,38 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
         assertTrue(isCounter(field.dataType()));
     }
 
+    /**
+     * Prometheus doesn't distinguish sample types, so the functions that only check whether samples exist take a counter as is.
+     */
+    public void testCountAndPresenceFunctionsTakeCountersAsIs() {
+        // network.total_bytes_in is mapped as a counter (k8s-mappings.json)
+        for (String function : List.of("present_over_time", "absent_over_time", "count_over_time")) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=1m result=(" + function + "(network.total_bytes_in[5m]))", false);
+
+            List<ToGauge> toGauges = new ArrayList<>();
+            plan.forEachExpressionDown(ToGauge.class, toGauges::add);
+            assertThat(function, toGauges, empty());
+
+            List<AggregateFunction> aggregates = new ArrayList<>();
+            plan.forEachExpressionDown(AggregateFunction.class, agg -> {
+                if (agg instanceof Count
+                    || agg instanceof Present
+                    || agg instanceof Absent
+                    || agg instanceof CountOverTime
+                    || agg instanceof PresentOverTime
+                    || agg instanceof AbsentOverTime) {
+                    aggregates.add(agg);
+                }
+            });
+            assertThat(function + ": " + plan, aggregates, not(empty()));
+            for (AggregateFunction aggregate : aggregates) {
+                FieldAttribute field = as(aggregate.fields().getFirst(), FieldAttribute.class);
+                assertThat(function, field.name(), equalTo("network.total_bytes_in"));
+                assertTrue(function, isCounter(field.dataType()));
+            }
+        }
+    }
+
     private Rate rateFromPromql(String query) {
         LogicalPlan analyzed = planPromql(query, false);
         TimeSeriesAggregate tsAggregate = analyzed.collect(TimeSeriesAggregate.class).getFirst();
@@ -353,35 +402,34 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
         assertFalse(isCounter(field.dataType()));
     }
 
+    public void testChangesSupportsPlainNumericInput() {
+        assumeTrue("Requires PROMQL_CHANGES capability", EsqlCapabilities.Cap.PROMQL_CHANGES.isEnabled());
+        Changes changes = changesFromPromql("PROMQL index=k8s step=5m changes=(changes(network.cost[5m]))");
+
+        FieldAttribute field = as(changes.field(), FieldAttribute.class);
+        assertThat(field.name(), equalTo("network.cost"));
+        assertFalse(isCounter(field.dataType()));
+    }
+
+    public void testChangesSupportsCounterInput() {
+        assumeTrue("Requires PROMQL_CHANGES capability", EsqlCapabilities.Cap.PROMQL_CHANGES.isEnabled());
+        Changes changes = changesFromPromql("PROMQL index=k8s step=5m changes=(changes(network.total_bytes_in[5m]))");
+
+        FieldAttribute field = as(changes.field(), FieldAttribute.class);
+        assertThat(field.name(), equalTo("network.total_bytes_in"));
+        assertTrue(isCounter(field.dataType()));
+    }
+
     private Avg avgOverTimeFromPromql(String query) {
         LogicalPlan analyzed = planPromql(query, false);
         TimeSeriesAggregate tsAggregate = analyzed.collect(TimeSeriesAggregate.class).getFirst();
         return tsAggregate.aggregates().getFirst().collect(Avg.class).getFirst();
     }
 
-    /**
-     * {@code absent_over_time} is the table of the query's steps minus the steps a series has a sample at, carrying the
-     * selector's equality-matcher labels (a label matched twice or otherwise is left out); {@code present_over_time} maps
-     * an absent series to null rather than 0, so it drops out of the result.
-     */
-    public void testPresenceOverTime() {
-        String range = "PROMQL index=k8s start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:10:00Z\" step=1m result=(";
-        LogicalPlan absent = planPromql(
-            range + "absent_over_time(network.bytes_in{pod=\"one\",cluster=~\"prod\",region=\"x\",region=\"y\"}[5m]))",
-            false
-        );
-        assertThat(absent.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", "pod")));
-        // the steps of the query unioned with the steps a series is present at, regrouped per step
-        assertThat(absent.collect(UnionAll.class), hasSize(1));
-        assertThat(absent.collect(MvExpand.class), hasSize(1));
-        LogicalPlan present = planPromql(range + "present_over_time(network.bytes_in[5m]))", false);
-        List<Case> cases = new ArrayList<>();
-        present.forEachExpressionDown(Case.class, cases::add);
-        assertThat(cases, hasSize(1));
-        // the time-series rule has already split the presence into its per-series phase
-        List<Present> presences = new ArrayList<>();
-        present.forEachExpressionDown(Present.class, presences::add);
-        assertThat(presences, hasSize(1));
+    private Changes changesFromPromql(String query) {
+        LogicalPlan analyzed = planPromql(query, false);
+        TimeSeriesAggregate tsAggregate = analyzed.collect(TimeSeriesAggregate.class).getFirst();
+        return tsAggregate.aggregates().getFirst().collect(Changes.class).getFirst();
     }
 
     /**

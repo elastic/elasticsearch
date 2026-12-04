@@ -19,11 +19,14 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.UnicodeUtil;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.time.DateFormatters;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -38,6 +41,7 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -50,6 +54,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
@@ -63,6 +68,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
@@ -70,6 +76,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -81,10 +88,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
+import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
+import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.BufferedReader;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -169,7 +178,7 @@ import java.util.regex.Pattern;
  *   <tr><td>{@code multi_value_syntax}</td><td>{@code none}</td>
  *       <td>Multi-value field syntax; see "Bracket multi-value syntax" below for the
  *           {@code brackets} opt-in and the element-splitter rules (always comma, even for TSV).</td></tr>
- *   <tr><td>{@code schema_sample_size}</td><td>20,000</td><td>Number of rows to sample for type inference</td></tr>
+ *   <tr><td>{@code schema_sample_size}</td><td>40,000</td><td>Number of rows to sample for type inference</td></tr>
  *   <tr><td>{@code header_row}</td><td>{@code true}</td>
  *       <td>When {@code true} (default), the first non-comment, non-blank record after
  *           {@code skip_rows} names the columns. When {@code false}, no header row is read;
@@ -188,6 +197,11 @@ import java.util.regex.Pattern;
  *       <td>When {@code true}, surrounding ASCII whitespace is trimmed from field values. Default
  *           {@code false} keeps values verbatim (RFC 4180 — spaces are part of a field). Applies to
  *           string content only; typed columns tolerate padding regardless.</td></tr>
+ *   <tr><td>{@code pad_short_rows}</td><td>{@code false}</td>
+ *       <td>When {@code true}, a row that stops before the file's width is read with its missing trailing fields
+ *           as {@code null}, and padded rows are reported by warnings, up to the warning cap. Default {@code false}: such a row is a
+ *           row error like a wider one, which {@code error_mode} then decides the fate of — a padded
+ *           {@code null} cannot be told from one the file carries, so padding is the user's to ask for.</td></tr>
  * </table>
  *
  * <h2>Mode, quote and escape — the override matrix</h2>
@@ -310,7 +324,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@code DateUtils.UTC_DATE_TIME_FORMATTER}). The downstream {@code DateFormatters.from} call
      * already defaults to {@link ZoneOffset#UTC} when the parsed accessor carries no zone, so the
      * extra {@code withZone} call would only allocate a second {@link DateFormatter} for no
-     * behavioural difference on this hot path.
+     * behavioural difference on this hot path. A zoned formatter also declines every
+     * {@link DateFormatter#tryParseMillis}, which would turn {@link #tryParseIsoDate} off.
      */
     private static final DateFormatter ISO_DATETIME_FAST_FORMATTER = DateFormatter.forPattern("strict_date_optional_time");
 
@@ -400,6 +415,40 @@ public class CsvFormatReader implements SegmentableFormatReader {
         return result;
     }
 
+    /** Longest cell {@link #tryParseIsoDate} takes: {@code YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM}. */
+    private static final int MAX_ISO_DATE_LENGTH = 35;
+
+    /**
+     * Allocation-free parse of a UTF-8 ISO-8601 date cell to the epoch millis or nanos the String path
+     * ({@code tryParseDatetime} / {@code tryParseDateNanos}) yields for a column without a format;
+     * {@link DateFormatter#DECLINED} defers to that path.
+     * Millis also take the {@link #tryParseSpaceSeparatedDatetimeMillis} shapes, with the space in {@code b} swapped
+     * for a {@code T} during the parse only.
+     */
+    static long tryParseIsoDate(byte[] b, int len, boolean nanos) {
+        if (nanos) {
+            return EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER.tryParseNanos(b, 0, len);
+        }
+        boolean space = (len == 19 || (len == 23 && b[19] == '.' && b[22] >= '0' && b[22] <= '9')) && b[10] == ' ';
+        if (space) {
+            b[10] = 'T';
+        }
+        long millis = ISO_DATETIME_FAST_FORMATTER.tryParseMillis(b, 0, len);
+        if (space) {
+            b[10] = ' ';
+        }
+        return millis;
+    }
+
+    /** Cheap necessary condition for {@link #tryParseIsoDate} to take a cell; one failing it is spared the UTF-8 copy. */
+    static boolean isIsoDateShaped(char[] buf, int start, int len, boolean nanos) {
+        return len >= 10
+            && len <= MAX_ISO_DATE_LENGTH
+            && buf[start + 4] == '-'
+            && (len == 10
+                || (len >= 19 && (buf[start + 10] == 'T' || (nanos == false && buf[start + 10] == ' ' && (len == 19 || len == 23)))));
+    }
+
     static final String CONFIG_DELIMITER = "delimiter";
     static final String CONFIG_MODE = "mode";
     static final String CONFIG_QUOTE = "quote";
@@ -415,6 +464,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
     static final String CONFIG_TRIM_SPACES = "trim_spaces";
     static final String CONFIG_SCHEMA_SAMPLE_SIZE = "schema_sample_size";
     static final String CONFIG_SKIP_ROWS = "skip_rows";
+    static final String CONFIG_SCHEMA_MAX_FIELDS = "schema_max_fields";
+    static final String CONFIG_MULTILINE_FIELDS = "multiline_fields";
+    static final String CONFIG_PAD_SHORT_ROWS = "pad_short_rows";
 
     /** Context prefix {@link ExternalFailures#surface} puts on an I/O failure of the record iterator. */
     static final String READ_RECORD_FAILURE = "Failed to read CSV record";
@@ -434,9 +486,31 @@ public class CsvFormatReader implements SegmentableFormatReader {
      */
     private static final Pattern JACKSON_CONSTRAINT_REFERENCE = Pattern.compile(",?\\s*from\\s+`?StreamReadConstraints[\\w.()]*`?");
 
+    /**
+     * What a row narrower than the file's width is called, in the error that rejects it and in the warning that
+     * reports it padded. One constant so the two cannot drift apart, and so a test can pin either by naming the
+     * fault rather than by quoting a sentence.
+     */
+    static final String MISSING_TRAILING_FIELDS = "missing trailing fields";
+
     /** Mode [escaped] plus an explicit [quote]: the PUT-time error and the read-time warning say the same thing. */
     static final String ESCAPED_WITH_QUOTE_MESSAGE =
         "[quote] turns off the [escaped] mode's \\N and \\t decoding; remove [quote] to decode them";
+
+    /** Bracketed multi-values are quoted cells that can span lines, so a promise that nothing does cannot hold. */
+    static final String MULTILINE_FALSE_WITH_BRACKETS_MESSAGE =
+        "[multiline_fields] [false] can't be combined with multi_value_syntax [brackets]: bracketed cells can span lines";
+
+    /**
+     * A plain dialect (no quoting, no escaping) has no syntax that could carry a line break inside a field, so declaring
+     * {@code multiline_fields: true} on one changes nothing: the file is still cut and read line by line. Worth a notice,
+     * since the user likely expects multi-line values to come through and they will instead surface as extra rows.
+     */
+    static final String PAD_SHORT_ROWS_HEADERLESS_MESSAGE =
+        "[pad_short_rows] [true] has no effect without a header row: a headerless file states no width, so no row of it is short";
+
+    static final String MULTILINE_TRUE_WITH_PLAIN_MESSAGE =
+        "[multiline_fields] [true] has no effect without quoting or escaping: no field of a plain file can span lines";
 
     /**
      * Upper bound on {@code skip_rows}. Preambles are a handful of lines; a larger cap would
@@ -461,19 +535,31 @@ public class CsvFormatReader implements SegmentableFormatReader {
         CONFIG_COLUMN_PREFIX,
         CONFIG_TRIM_SPACES,
         CONFIG_SCHEMA_SAMPLE_SIZE,
-        CONFIG_SKIP_ROWS
+        CONFIG_SKIP_ROWS,
+        CONFIG_SCHEMA_MAX_FIELDS,
+        CONFIG_MULTILINE_FIELDS,
+        CONFIG_PAD_SHORT_ROWS
     );
 
     private final BlockFactory blockFactory;
     private final CsvMapper sharedCsvMapper;
     private final CsvFormatOptions options;
+    /**
+     * The dataset's {@code multiline_fields}: whether a quoted field or an escaped line break may span lines. Unset is
+     * {@code false}, a contract that no record spans a raw newline; what follows from it is derived from this flag and
+     * {@link #options} on demand, see {@link #newlineSplitting()}.
+     */
+    private final boolean multilineFields;
     private final String format;
     private final List<String> extensions;
     private final List<Attribute> resolvedSchema;
     private final int schemaSampleSize;
+    private final long schemaSampleBytes;
+    private final int schemaMaxFields;
     /**
-     * Notices this reader can raise about its own {@code WITH} options (today one: {@code mode: escaped} with a
-     * {@code quote} override, which switches the escaped decode off). They are known when the options are parsed, but
+     * Notices this reader can raise about its own {@code WITH} options ({@code mode: escaped} with a {@code quote}
+     * override, which switches the escaped decode off; {@code multiline_fields} set where it conflicts with the
+     * multi-value syntax or has no effect). They are known when the options are parsed, but
      * parsing runs on the resolver's executor and again on every data node, and neither can reach the client. So they
      * are kept here and handed out through {@link #configWarnings()}, which the resolver reads once per path on every
      * resolve; they describe the options, not a file, so they never enter the per-file metadata or its cache. Empty
@@ -514,12 +600,20 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private final Map<String, String> declaredDateFormats;
     /**
      * True when the pinned schema's provenance is {@code DECLARED} (set by {@code FileSourceFactory} from
-     * {@link org.elasticsearch.xpack.esql.datasources.SchemaProvenance#DECLARED}), meaning the schema was explicitly
-     * declared by the user and its columns must bind to the file BY NAME rather than by position — see
-     * {@link org.elasticsearch.xpack.esql.datasources.spi.FormatReader#withDeclaredProvenanceBinding}.
-     * False (the default) means the schema is inferred; the file columns bind positionally.
+     * {@link org.elasticsearch.xpack.esql.datasources.SchemaProvenance#DECLARED}), see
+     * {@link org.elasticsearch.xpack.esql.datasources.spi.FormatReader#withDeclaredProvenanceBinding}. It decides only how
+     * a HEADERLESS file binds a pinned schema: a declared one by {@code col<N>} name, with no row-width bound either
+     * way -- such a file states no width, and the columns a mapping names are the positions to read rather than a
+     * count of the fields a row carries -- an inferred one by position, bounded from above by the schema's width. A
+     * headered file binds by its own header whatever the provenance.
      */
     private final boolean declaredProvenanceBinding;
+    /**
+     * True while a node that predates {@code esql_external_text_header_every_split} may read a sibling split of the same
+     * query, see {@link org.elasticsearch.xpack.esql.datasources.spi.FormatReader#withHeaderBindingByProvenance}. A
+     * headered file then binds as that node does: a declared schema by the header's names, an inferred one by position.
+     */
+    private final boolean headerBindingByProvenance;
 
     /**
      * When {@code true} (default), eligible non-bracket reads use the direct-to-block path that parses
@@ -539,13 +633,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             List.of(".csv", ".tsv"),
             null,
             CsvSchemaInferrer.DEFAULT_SAMPLE_SIZE,
+            ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes(),
+            ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
             ErrorPolicy.STRICT,
             "",
             "",
             true,
             Map.of(),
             false,
-            List.of()
+            false,
+            List.of(),
+            false
         );
     }
 
@@ -557,13 +655,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             null,
             CsvSchemaInferrer.DEFAULT_SAMPLE_SIZE,
+            ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes(),
+            ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
             ErrorPolicy.STRICT,
             "",
             "",
             true,
             Map.of(),
             false,
-            List.of()
+            false,
+            List.of(),
+            false
         );
     }
 
@@ -575,13 +677,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             null,
             CsvSchemaInferrer.DEFAULT_SAMPLE_SIZE,
+            ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes(),
+            ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
             ErrorPolicy.STRICT,
             "",
             "",
             true,
             Map.of(),
             false,
-            List.of()
+            false,
+            List.of(),
+            false
         );
     }
 
@@ -592,28 +698,89 @@ public class CsvFormatReader implements SegmentableFormatReader {
         List<String> extensions,
         List<Attribute> resolvedSchema,
         int schemaSampleSize,
+        long schemaSampleBytes,
+        int schemaMaxFields,
         ErrorPolicy effectivePolicy,
         String canonicalConfig,
         String readConfig,
         boolean directBlockEnabled,
         Map<String, String> declaredDateFormats,
         boolean declaredProvenanceBinding,
-        List<String> configWarnings
+        boolean headerBindingByProvenance,
+        List<String> configWarnings,
+        boolean multilineFields
     ) {
+        this(
+            blockFactory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields,
+            createMapper(options)
+        );
+    }
+
+    /**
+     * Same as the options-derived constructor, but keeps {@code sharedCsvMapper}. Use when the copy
+     * does not change {@link #options}: {@link #createMapper} is not cheap, and after the per-query
+     * factory is never the node factory, {@link #withBlockFactory} would otherwise rebuild the mapper
+     * on every file/split.
+     */
+    private CsvFormatReader(
+        BlockFactory blockFactory,
+        CsvFormatOptions options,
+        String format,
+        List<String> extensions,
+        List<Attribute> resolvedSchema,
+        int schemaSampleSize,
+        long schemaSampleBytes,
+        int schemaMaxFields,
+        ErrorPolicy effectivePolicy,
+        String canonicalConfig,
+        String readConfig,
+        boolean directBlockEnabled,
+        Map<String, String> declaredDateFormats,
+        boolean declaredProvenanceBinding,
+        boolean headerBindingByProvenance,
+        List<String> configWarnings,
+        boolean multilineFields,
+        CsvMapper sharedCsvMapper
+    ) {
+        this.multilineFields = multilineFields;
         this.blockFactory = blockFactory;
         this.options = options;
         this.format = format;
         this.extensions = extensions;
         this.resolvedSchema = resolvedSchema;
         this.schemaSampleSize = schemaSampleSize;
+        this.schemaSampleBytes = schemaSampleBytes;
+        this.schemaMaxFields = schemaMaxFields;
         this.effectivePolicy = effectivePolicy;
         this.canonicalConfig = canonicalConfig;
         this.readConfig = readConfig == null ? "" : readConfig;
         this.directBlockEnabled = directBlockEnabled;
         this.declaredDateFormats = declaredDateFormats != null ? Map.copyOf(declaredDateFormats) : Map.of();
         this.declaredProvenanceBinding = declaredProvenanceBinding;
+        this.headerBindingByProvenance = headerBindingByProvenance;
         this.configWarnings = List.copyOf(configWarnings);
-        this.sharedCsvMapper = createMapper(options);
+        this.sharedCsvMapper = sharedCsvMapper;
+    }
+
+    /** Visible for tests. Copies that do not change {@link #options} reuse this mapper. */
+    CsvMapper sharedCsvMapper() {
+        return sharedCsvMapper;
     }
 
     /**
@@ -631,13 +798,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             resolvedSchema,
             schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
             effectivePolicy,
             canonicalConfig,
             readConfig,
             enabled,
             declaredDateFormats,
             declaredProvenanceBinding,
-            configWarnings
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
         );
     }
 
@@ -661,7 +832,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * whitespace (unlike Jackson {@code SKIP_EMPTY_LINES}).
      */
     private boolean jacksonGrammarApplies() {
-        return options.trimSpaces() && options.decodesEscapes() == false;
+        // Every read of a newline-splitting reader goes through the record reader, the one place that sees a quoted line
+        // break and fails on it (see CsvLogicalRecordReader#failOnLineSpan); Jackson would silently parse the multi-line
+        // field.
+        return options.trimSpaces() && options.decodesEscapes() == false && newlineSplitting() == false;
     }
 
     private static CsvMapper createMapper(CsvFormatOptions opts) {
@@ -685,9 +859,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * What a dataset's {@code WITH} options resolve to: the parsed {@link CsvFormatOptions} ({@code null} when nothing
-     * differs from the baseline) and any notices about those options worth telling the user.
+     * differs from the baseline), the user's {@code multiline_fields} decision ({@code null} when unset) and any notices
+     * about those options worth telling the user.
      */
-    private record ParsedOptions(@Nullable CsvFormatOptions options, List<String> configWarnings) {}
+    private record ParsedOptions(@Nullable CsvFormatOptions options, @Nullable Boolean multilineFields, List<String> configWarnings) {}
 
     /**
      * Validates format-specific settings by running the same parser used at query time.
@@ -709,6 +884,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
             return;
         }
         parseOptionsFromConfig(config, baseline, true);
+        ExternalSourceSettings.parseDatasetSchemaMaxFields(
+            config.get(CONFIG_SCHEMA_MAX_FIELDS),
+            CONFIG_SCHEMA_MAX_FIELDS,
+            ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS
+        );
     }
 
     /**
@@ -782,6 +962,20 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     + "the bracket scanner honors quoted fields"
             );
         }
+        Boolean multilineFields = parseMultilineFields(config);
+        if (multiValueSyntax == CsvFormatOptions.MultiValueSyntax.BRACKETS && Boolean.FALSE.equals(multilineFields)) {
+            // Same split as the escaped-with-quote conflict below: rejected when the dataset is stored, a notice (and the
+            // proven walk) when a stored one is read.
+            if (strict) {
+                throw new IllegalArgumentException(MULTILINE_FALSE_WITH_BRACKETS_MESSAGE);
+            }
+            configWarnings.add(MULTILINE_FALSE_WITH_BRACKETS_MESSAGE);
+        }
+        if (Boolean.TRUE.equals(multilineFields) && quoting == false && escaping == false) {
+            // Not a conflict, so not rejected at PUT time: the flag is simply inert on this dialect. The notice tells
+            // the user why their multi-line values still read as separate rows.
+            configWarnings.add(MULTILINE_TRUE_WITH_PLAIN_MESSAGE);
+        }
         if (parsedMode == CsvFormatOptions.Mode.ESCAPED && quoting) {
             // mode=escaped asks for the C-style decode (\N to null, \t to tab), but setting a quote turns quoting
             // on, and the quoting parser does not decode escapes. So the user gets neither what they asked for nor a
@@ -813,6 +1007,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
         int skipRows = parseInt(CONFIG_SKIP_ROWS, config.get(CONFIG_SKIP_ROWS), baseline.skipRows());
         Check.clientError(skipRows >= 0, CONFIG_SKIP_ROWS + " must be non-negative, got: {}", skipRows);
         Check.clientError(skipRows <= SKIP_ROWS_MAX, CONFIG_SKIP_ROWS + " must be at most {}, got: {}", SKIP_ROWS_MAX, skipRows);
+        boolean padShortRows = parseBooleanOption(CONFIG_PAD_SHORT_ROWS, config.get(CONFIG_PAD_SHORT_ROWS), baseline.padShortRows());
+        if (padShortRows && headerRow == false) {
+            // Inert rather than conflicting, like multiline_fields on a plain dialect: accepted, and reported so the
+            // user does not take it for what keeps a headerless file's missing columns null.
+            configWarnings.add(PAD_SHORT_ROWS_HEADERLESS_MESSAGE);
+        }
 
         CsvFormatOptions merged = new CsvFormatOptions(
             delimiter,
@@ -829,9 +1029,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
             quoting,
             escaping,
             trimSpaces,
-            skipRows
+            skipRows,
+            padShortRows
         );
-        return new ParsedOptions(merged.equals(baseline) ? null : merged, configWarnings);
+        return new ParsedOptions(merged.equals(baseline) ? null : merged, multilineFields, configWarnings);
     }
 
     /**
@@ -864,7 +1065,21 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * A multi-character value beyond the four escapes is rejected only when {@code strict} (the PUT-time
+     * The user's {@code multiline_fields} decision, or {@code null} when unset, which is treated as {@code false}.
+     * {@code false} promises that no quoted field or escape spans a line break, so the file may be cut on plain newlines.
+     * The parser's fallback is unreachable (unset is handled first) and set to the same {@code false} so it cannot
+     * contradict that reading if the guard above ever changes.
+     */
+    private static Boolean parseMultilineFields(Map<String, Object> config) {
+        Object value = config.get(CONFIG_MULTILINE_FIELDS);
+        if (value == null || value.toString().trim().isEmpty()) {
+            return null;
+        }
+        return parseBooleanOption(CONFIG_MULTILINE_FIELDS, value, false);
+    }
+
+    /**
+     * A multi-character value beyond the two escapes is rejected only when {@code strict} (the PUT-time
      * validator): datasets registered before that gate existed carry values like {@code delimiter: "||"}
      * and read today by truncating to the first character, so the query path must keep truncating —
      * an upgrade cannot turn a working (if misconfigured) dataset into a query-time error. New
@@ -884,12 +1099,6 @@ public class CsvFormatReader implements SegmentableFormatReader {
         if ("\\t".equals(s)) {
             return '\t';
         }
-        if ("\\n".equals(s)) {
-            return '\n';
-        }
-        if ("\\r".equals(s)) {
-            return '\r';
-        }
         if ("\\\\".equals(s)) {
             return '\\';
         }
@@ -897,7 +1106,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             return s.charAt(0);
         }
         throw new IllegalArgumentException(
-            "Invalid character value for [" + settingName + "] [" + value + "]: expected a single character or one of \\t, \\n, \\r, \\\\"
+            "Invalid character value for [" + settingName + "] [" + value + "]: expected a single character or one of \\t, \\\\"
         );
     }
 
@@ -986,6 +1195,36 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
     }
 
+    /**
+     * Returns a copy of this reader whose schema inference refuses a file with more than {@code maxFields} columns.
+     * Threaded from the {@code esql.external.schema_max_fields} node setting at reader-construction time; a dataset's
+     * {@code schema_max_fields} then overrides it in {@link #withConfigTrackingConsumedKeys}.
+     */
+    public CsvFormatReader withSchemaMaxFields(int maxFields) {
+        if (maxFields == schemaMaxFields) {
+            return this;
+        }
+        return new CsvFormatReader(
+            blockFactory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            schemaSampleSize,
+            schemaSampleBytes,
+            maxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
+        );
+    }
+
     public CsvFormatReader withOptions(CsvFormatOptions newOptions) {
         return new CsvFormatReader(
             blockFactory,
@@ -994,13 +1233,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             resolvedSchema,
             schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
             effectivePolicy,
             canonicalConfig,
             readConfig,
             directBlockEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
-            configWarnings
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
         );
     }
 
@@ -1013,13 +1256,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             schema,
             schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
             effectivePolicy,
             canonicalConfig,
             readConfig,
             directBlockEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
-            configWarnings
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
         );
     }
 
@@ -1035,52 +1282,141 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             resolvedSchema,
             schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
             effectivePolicy,
             canonicalConfig,
             readConfig,
             directBlockEnabled,
             declaredDateFormats,
             binding,
-            configWarnings
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
         );
     }
 
     @Override
-    public boolean declaredNameBindingNeedsFileStart() {
-        // Headered + provenance-declared schema binds against the header line, which only the first split carries.
-        // Headerless binds from the names alone, so it stays splittable.
-        return declaredProvenanceBinding && options.headerRow();
+    public CsvFormatReader withHeaderBindingByProvenance(boolean byProvenance) {
+        if (byProvenance == headerBindingByProvenance) {
+            return this;
+        }
+        return new CsvFormatReader(
+            blockFactory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            byProvenance,
+            configWarnings,
+            multilineFields
+        );
     }
 
     /**
-     * How a declared (by-name) schema binds to ONE file: the raw field index per declared column
-     * ({@link #ABSENT_FIELD} where the file lacks it), and the file's own column count.
+     * How a pinned schema binds to ONE file: by name, as the raw field index per schema column ({@link #ABSENT_FIELD}
+     * where the file lacks it), and the widest row the file may carry. {@link #fileWidthOnly} carries the width with no
+     * index at all, where the schema reads by position and only the file's width is known.
      *
      * <p>They travel together because a route that supplied the index without the width would silently disable
      * row-width validation — the defect this type exists to make unrepresentable.
+     *
+     * @param maxRowWidth a headered file's header width, or {@link #NO_FILE_WIDTH} for a headerless file
      */
-    private record DeclaredBinding(int[] fieldIndex, int fileColumnCount) {
-        /** A headerless file's names ARE positions ({@code col4} -> field 4), so it states no width to bound rows by. */
+    private record HeaderBinding(@Nullable int[] fieldIndex, int maxRowWidth) {
+        /**
+         * A headerless file's names ARE positions ({@code col4} -> field 4), so it states no width at all -- neither
+         * a bound on rows from above, nor one from below, see {@link CsvBatchIterator#fileStatedRowWidth}.
+         */
         static final int NO_FILE_WIDTH = Integer.MAX_VALUE;
 
-        static DeclaredBinding headerless(int[] fieldIndex) {
-            return new DeclaredBinding(fieldIndex, NO_FILE_WIDTH);
+        static HeaderBinding withoutFileWidth(int[] fieldIndex) {
+            return new HeaderBinding(fieldIndex, NO_FILE_WIDTH);
+        }
+
+        /**
+         * The file's header width with no names bound: an inferred schema over a HEADERED file reads by position,
+         * so it binds no names, but the file's header still states how wide its rows are. That width has to come
+         * from this file rather than from the pinned schema, which cross-file resolution may have taken from a
+         * wider sibling -- {@code first_file_wins} over a three-column anchor would otherwise make every complete
+         * row of a two-column sibling fall short.
+         */
+        static HeaderBinding fileWidthOnly(int maxRowWidth) {
+            return new HeaderBinding(null, maxRowWidth);
         }
     }
 
     /**
-     * Maps each position of a pinned declared schema to the raw field index it reads, so each declared column
-     * binds the file column it names regardless of its position. Returns {@code null} for a pinned inferred schema
-     * ({@link #declaredProvenanceBinding} is false) — the caller then keeps the positional contract.
+     * What kind of fault dropped a row. It fixes two things at once, which is why it is one value and not two
+     * booleans: the way out the {@code fail_fast} error names, and whether the drop depends on the query's
+     * projection (the discriminator the statistics publish gate reads — see {@code projectionDependentDrop}).
+     */
+    private enum RowFault {
+        /**
+         * A tokeniser fault or a row wider than the file: unreadable whatever is projected, and {@code skip_row} is
+         * the way to keep reading.
+         */
+        STRUCTURAL("; set [error_mode] to [skip_row] to skip the row instead"),
+        /**
+         * A row narrower than the file: structural in the same way, with a second way out — {@code pad_short_rows}
+         * reads the fields it stops short of as null and keeps the row.
+         */
+        SHORT_ROW(
+            "; set [error_mode] to [skip_row] to skip the row instead, or ["
+                + CONFIG_PAD_SHORT_ROWS
+                + "] to read its missing fields as null"
+        ),
+        /** A projected column's value that will not coerce: {@code null_field} keeps the row with that cell null. */
+        FIELD("; set [error_mode] to [null_field] to return null instead");
+
+        private final String hint;
+
+        RowFault(String hint) {
+            this.hint = hint;
+        }
+
+        /** What a {@code fail_fast} error tells the user to set to read this file anyway. */
+        String hint() {
+            return hint;
+        }
+
+        /**
+         * Whether the surviving row set is independent of the query's projection. Only {@link #FIELD} is not: it is
+         * a failure to read a column this query happened to ask for.
+         */
+        boolean projectionIndependent() {
+            return this != FIELD;
+        }
+    }
+
+    /**
+     * A row the width rule refuses: why, in the user's words, and which way out the {@code fail_fast} error offers.
+     * One value, because the two are decided together and the call sites only relay them.
+     */
+    private record RowWidthFault(String message, RowFault fault) {}
+
+    /**
+     * Maps each position of a pinned schema to the raw field index it reads, so each column binds the file column it
+     * names regardless of its position. Returns {@code null} only when no schema is pinned.
      * <p>
      * Headerless files self-bind: the physical name IS the position ({@code col4} -> field 4), so no file content is
-     * needed and binding stays content-independent. Headered files bind against {@code headerFields}, which the caller
-     * has already read off the file.
+     * needed and binding stays content-independent. Only a declared headerless schema binds this way; an inferred one
+     * is read by position. Headered files bind against {@code headerFields}, which the caller has already read off the
+     * file, whatever the schema's provenance.
      *
      * @param headerFields the file's header names, or {@code null} for a headerless file
      */
-    private int[] declaredFieldIndexes(List<Attribute> readSchema, String[] headerFields, StorageObject object) {
-        if (declaredProvenanceBinding == false || readSchema == null) {
+    private int[] fieldIndexes(List<Attribute> readSchema, String[] headerFields, StorageObject object) {
+        if (readSchema == null) {
             return null;
         }
         int[] bound = new int[readSchema.size()];
@@ -1091,7 +1427,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         return bound;
     }
 
-    /** Sentinel raw field index for a declared column the file does not supply: the slot null-fills (see the emit paths). */
+    /** Sentinel raw field index for a schema column the file does not supply: the slot null-fills (see the emit paths). */
     static final int ABSENT_FIELD = -1;
 
     /** Largest headerless {@code col<N>} index that binds; a higher one is {@link #ABSENT_FIELD}. Bounds projection sizing. */
@@ -1101,20 +1437,25 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private static final int MAX_HEADERLESS_INDEX_DIGITS = 7;
 
     /**
-     * Emit one client-visible warning per declared column the file did not supply (bound to {@link #ABSENT_FIELD}).
+     * Emit one client-visible warning per schema column the file did not supply (bound to {@link #ABSENT_FIELD}).
      * The message carries NO file path or split, so a column absent from many files of a glob — or re-bound on every
      * headerless split — collapses to a single response warning through the identical-string dedup of the warning
      * layer, rather than flooding one per file.
      */
-    private static void warnAbsentDeclaredColumns(DeclaredBinding binding, List<Attribute> readSchema, Consumer<String> warningSink) {
+    private static void warnAbsentColumns(HeaderBinding binding, List<Attribute> readSchema, Consumer<String> warningSink) {
         if (binding == null || warningSink == null) {
             return;
         }
         int[] schemaFieldIndex = binding.fieldIndex();
+        if (schemaFieldIndex == null) {
+            // A binding carrying only the file's width (HeaderBinding#fileWidthOnly) bound no names, so no column of
+            // the schema can be absent from the file BY NAME -- there is nothing here to warn about.
+            return;
+        }
         for (int i = 0; i < schemaFieldIndex.length; i++) {
             if (schemaFieldIndex[i] == ABSENT_FIELD) {
                 String name = readSchema.get(i).name();
-                warningSink.accept(SkipWarnings.absentDeclaredColumnMessage(name));
+                warningSink.accept(SkipWarnings.absentColumnMessage(name));
             }
         }
     }
@@ -1125,7 +1466,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * NON-CANONICAL ({@code col007} is not how the file names field 7; inference produces exactly {@code col7}), or
      * names an index beyond {@link #MAX_HEADERLESS_COLUMN_INDEX}. The cap keeps a pathological declaration
      * ({@code col500000000}) from sizing a multi-gigabyte projection array or overflowing the bound; a real
-     * {@code col<N>} beyond the row's width still null-fills structurally at read time.
+     * {@code col<N>} beyond a row's trailing edge null-fills, a headerless file stating no width for the row to
+     * fall short of (see {@link CsvBatchIterator#fileStatedRowWidth}).
      */
     private int headerlessFieldIndex(String physical, StorageObject object) {
         String prefix = options.columnPrefix();
@@ -1142,9 +1484,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * A duplicate header name makes by-name binding ambiguous — a declared name could resolve to either column. The
-     * inference path rejects duplicate header names, so a declared read must too, rather than silently binding the
-     * first. This is a genuine error (a malformed file), not the absent-column null-fill case.
+     * A duplicate header name makes by-name binding ambiguous — a schema column could resolve to either file column.
+     * The inference path rejects duplicate header names, so binding does too, rather than silently binding the first.
+     * This is a genuine error (a malformed file), not the absent-column null-fill case.
      */
     private void rejectDuplicateHeaderNames(String[] headerNames, StorageObject object) {
         Set<String> seen = new HashSet<>(headerNames.length);
@@ -1154,8 +1496,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     "the header of ["
                         + object.path().objectName()
                         + "] has duplicate column name ["
-                        + name
-                        + "]; declared columns cannot bind by name"
+                        + ErrorExcerpts.summarize(name)
+                        + "]; columns cannot bind by name"
                 );
             }
         }
@@ -1163,7 +1505,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * The raw field index a headered physical name denotes, looked up in the file's own header line, or
-     * {@link #ABSENT_FIELD} when the header does not carry that name — a declared column the file does not supply, which
+     * {@link #ABSENT_FIELD} when the header does not carry that name — a schema column the file does not supply, which
      * reads null with a warning rather than failing.
      */
     private int headerFieldIndex(String physical, String[] headerFields, StorageObject object) {
@@ -1187,13 +1529,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             resolvedSchema,
             schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
             effectivePolicy,
             canonicalConfig,
             readConfig,
             directBlockEnabled,
             physicalNameToPattern,
             declaredProvenanceBinding,
-            configWarnings
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
         );
     }
 
@@ -1209,14 +1555,137 @@ public class CsvFormatReader implements SegmentableFormatReader {
             extensions,
             resolvedSchema,
             schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
             effectivePolicy,
             canonicalConfig,
             newReadConfig,
             directBlockEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
-            configWarnings
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields,
+            sharedCsvMapper
         );
+    }
+
+    @Override
+    public CsvFormatReader withBlockFactory(@Nullable BlockFactory factory) {
+        if (factory == null || factory == blockFactory) {
+            return this;
+        }
+        return new CsvFormatReader(
+            factory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields,
+            sharedCsvMapper
+        );
+    }
+
+    @Override
+    public CsvFormatReader withSchemaSampleShare(int files) {
+        int sharedRows = FormatReader.sharedSchemaSampleSize(schemaSampleSize, files);
+        // The schema-cache key is the effective row count. Divide the byte cap only when that count
+        // actually moves, so two listings that share a key also share the byte budget they inferred under.
+        long sharedBytes = sharedRows == schemaSampleSize
+            ? schemaSampleBytes
+            : FormatReader.sharedSchemaSampleBytes(schemaSampleBytes, files);
+        if (sharedRows == schemaSampleSize && sharedBytes == schemaSampleBytes) {
+            return this;
+        }
+        // canonicalConfig is kept: it is the harvest fingerprint, and the data node reads with the unshared sample.
+        return new CsvFormatReader(
+            blockFactory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            sharedRows,
+            sharedBytes,
+            schemaMaxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
+        );
+    }
+
+    /**
+     * Test wither: pins a decoded-byte sample cap without a dataset key. Production always uses
+     * {@link ExternalSourceSettings#DEFAULT_SCHEMA_SAMPLE_BYTES}, shared via {@link #withSchemaSampleShare}.
+     */
+    public CsvFormatReader withSchemaSampleBytes(long bytes) {
+        Check.clientError(bytes > 0, "schema sample bytes must be positive, got: {}", bytes);
+        if (bytes == schemaSampleBytes) {
+            return this;
+        }
+        return new CsvFormatReader(
+            blockFactory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            schemaSampleSize,
+            bytes,
+            schemaMaxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
+        );
+    }
+
+    /**
+     * Whether a quoting or escaping dialect is cut at plain newlines, which avoids proving record boundaries by walking the
+     * file: unless {@code multiline_fields} is {@code true}, on the contract that no record spans a raw newline. A quoting
+     * read stays quote-aware and fails on a record that breaks the contract, see {@link CsvLogicalRecordReader#failOnLineSpan()};
+     * Jackson cannot apply that guard, see {@link #jacksonGrammarApplies()}. {@code mode: escaped} (escaping on, quoting off)
+     * is cut here too when the flag is unset, but a raw newline already ends its records: an in-field newline is the two
+     * bytes {@code \}+{@code n}, so the flag does not change the rows. Bracketed multi-values can span lines by design, so
+     * they keep the quote-aware walk whatever the flag ({@link #parseOptionsFromConfig} rejects an explicit {@code false}
+     * with them, and only an explicit one: unset is {@code false} everywhere else, but here it is simply the walk the
+     * brackets need). A plain dialect (no quoting, no escaping) is cut at newlines regardless, as no record of it can span
+     * one; it is not this case.
+     */
+    private boolean newlineSplitting() {
+        return multilineFields == false
+            && (options.quoting() || options.escaping())
+            && options.multiValueSyntax() != CsvFormatOptions.MultiValueSyntax.BRACKETS;
+    }
+
+    @Override
+    public int schemaSampleSize() {
+        return schemaSampleSize;
+    }
+
+    @Override
+    public long schemaSampleBytes() {
+        return schemaSampleBytes;
     }
 
     @Override
@@ -1230,6 +1699,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
         CsvFormatOptions parsed = parsedOptions.options();
         int newSampleSize = parseInt(CONFIG_SCHEMA_SAMPLE_SIZE, config.get(CONFIG_SCHEMA_SAMPLE_SIZE), schemaSampleSize);
         Check.clientError(newSampleSize > 0, CONFIG_SCHEMA_SAMPLE_SIZE + " must be positive, got: {}", newSampleSize);
+        int newMaxFields = ExternalSourceSettings.parseDatasetSchemaMaxFields(
+            config.get(CONFIG_SCHEMA_MAX_FIELDS),
+            CONFIG_SCHEMA_MAX_FIELDS,
+            schemaMaxFields
+        );
         ErrorPolicy resolvedPolicy = ErrorPolicy.fromConfig(config, effectivePolicy);
         CsvFormatReader result = parsed != null ? withOptions(parsed) : this;
         // Pin the node-stable config identity from THIS query's WITH config. identityOf filters
@@ -1242,6 +1716,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // fingerprint, and since a contribution is matched to an entry on path, mtime and that fingerprint alone,
         // a lenient scan's count enriches a strict entry whose own scan aborts.
         String canon = Configured.fold(Configured.identityOf(config, RECOGNIZED_KEYS), resolvedPolicy.readIdentity());
+        // multiline_fields is a contract, not a guess from the data: unless the user sets it to true, no quoted field or
+        // escaped line break is assumed to span lines, see newlineSplitting(). Absent, it keeps the baseline like every
+        // other option.
+        boolean newMultilineFields = parsedOptions.multilineFields() != null ? parsedOptions.multilineFields() : multilineFields;
         result = new CsvFormatReader(
             result.blockFactory,
             result.options,
@@ -1249,13 +1727,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
             result.extensions,
             result.resolvedSchema,
             newSampleSize,
+            schemaSampleBytes,
+            newMaxFields,
             resolvedPolicy,
             canon,
             result.readConfig,
             result.directBlockEnabled,
             result.declaredDateFormats,
             result.declaredProvenanceBinding,
-            parsedOptions.configWarnings()
+            result.headerBindingByProvenance,
+            parsedOptions.configWarnings(),
+            newMultilineFields
         );
         // The vended identity IS canon — the same string this reader stamps on a harvest. The coordinator seeds a
         // cache entry with the former and the data node stamps the latter, and the reconcile gate enriches the entry
@@ -1271,7 +1753,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
     @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
         List<String> warnings = new ArrayList<>();
-        InferredSchema inferred = readSchema(object, warnings::add);
+        List<WidenedColumn> widenedColumns = new ArrayList<>();
+        InferredSchema inferred = readSchema(object, warnings::add, widenedColumns::add);
         List<Attribute> schema = inferred.schema();
         String location = object.path().objectName();
         // mtime required for cache participation; sizeInBytes best-effort (stream-only sources throw from length()).
@@ -1287,10 +1770,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     null,
                     SourceMetadata.withSample(Map.of(), inferred.sampleBytes(), inferred.sampleRows()),
                     null
-                ).withWarnings(warnings);
+                ).withWarnings(warnings).withWidenedColumns(widenedColumns);
             }
             mtimeMillis = mtime.toEpochMilli();
         } catch (IOException e) {
+            // The throwable stays out: a store's own message can quote the signed URL back.
+            logger.debug(
+                "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                ExternalFailures.redactHttpUrl(object.path().toString()),
+                e.getClass().getSimpleName()
+            );
             return new SimpleSourceMetadata(
                 schema,
                 formatName(),
@@ -1299,7 +1788,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 null,
                 SourceMetadata.withSample(Map.of(), inferred.sampleBytes(), inferred.sampleRows()),
                 null
-            ).withWarnings(warnings);
+            ).withWarnings(warnings).withWidenedColumns(widenedColumns);
         }
         OptionalLong cachedSize;
         try {
@@ -1311,7 +1800,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         String configFingerprint = computeConfigFingerprint();
         // Cold resolution publishes only the file size + identity (mtime, fingerprint); row/column
         // stats arrive later via the data-node capture → coordinator reconcile into SchemaCacheEntry.
-        SourceStatistics stats = TextFormatStats.build(Optional.empty(), sizeInBytes, schema);
+        // No cached stats, so this publishes no columns and the extremum width is never read.
+        SourceStatistics stats = TextFormatStats.build(Optional.empty(), sizeInBytes, schema, FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES);
         Map<String, Object> baseSourceMetadata = Map.of(
             ExternalStats.MTIME_MILLIS_KEY,
             mtimeMillis,
@@ -1323,7 +1813,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             inferred.sampleBytes(),
             inferred.sampleRows()
         );
-        return new SimpleSourceMetadata(schema, formatName(), location, stats, null, sourceMetadata, null).withWarnings(warnings);
+        return new SimpleSourceMetadata(schema, formatName(), location, stats, null, sourceMetadata, null).withWarnings(warnings)
+            .withWidenedColumns(widenedColumns);
     }
 
     /**
@@ -1345,7 +1836,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         return canonicalConfig;
     }
 
-    private InferredSchema readSchema(StorageObject object, Consumer<String> warningSink) throws IOException {
+    private InferredSchema readSchema(StorageObject object, Consumer<String> warningSink, Consumer<WidenedColumn> widenedColumnSink)
+        throws IOException {
         String sourceLocation = object.path().objectName();
         InputStream stream = object.newStream();
         // Abort rather than close: providers like S3 drain remaining bytes on close() to reuse
@@ -1354,30 +1846,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // so discarding the connection here is acceptable. The abort is wrapped in a Closeable
         // so try-with-resources attaches any abort-time error as a suppressed exception on the
         // primary failure rather than replacing it.
-        try (Closeable abortOnExit = () -> object.abortStream(stream)) {
-            BufferedReader reader = new BufferedReader(new InputStreamReader(stream, options.encoding()), READER_BUFFER_SIZE);
-            stripLeadingBomFromReader(reader);
-            CsvLogicalRecordReader recordReader = new CsvLogicalRecordReader(
-                reader,
-                options.quoteChar(),
-                options.delimiter(),
-                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
-                options.encoding(),
-                options.quoting()
-            );
-            skipLeadingContentRows(recordReader, options.skipRows(), options.commentPrefix());
+        try (stream) {
+            CsvLogicalRecordReader recordReader = openLeadingRecords(stream);
             if (options.headerRow() == false) {
-                return inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink);
+                return inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
             }
-            String headerLine = null;
-            String record;
-            while ((record = recordReader.readRecord(false)) != null) {
-                if (isLeadingBlankOrCommentRecord(record, options.commentPrefix())) {
-                    continue;
-                }
-                headerLine = record;
-                break;
-            }
+            String headerLine = consumeHeaderLine(recordReader);
             if (headerLine == null) {
                 // Names the format the user asked for, not the reader's class. This reader serves tsv as well as
                 // csv, so a hard-coded "CSV" told someone querying a .tsv about a format they never mentioned.
@@ -1395,7 +1869,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 checkUniqueAttributeNames(typedSchema);
                 return new InferredSchema(typedSchema, 0L, 0);
             }
-            InferredSchema inferred = inferSchemaFromSample(headerLine, recordReader, sourceLocation, warningSink);
+            InferredSchema inferred = inferSchemaFromSample(headerLine, recordReader, sourceLocation, warningSink, widenedColumnSink);
             checkUniqueAttributeNames(inferred.schema());
             return inferred;
         }
@@ -1405,55 +1879,96 @@ public class CsvFormatReader implements SegmentableFormatReader {
         String headerLine,
         CsvLogicalRecordReader recordReader,
         String sourceLocation,
-        Consumer<String> warningSink
+        Consumer<String> warningSink,
+        Consumer<WidenedColumn> widenedColumnSink
     ) throws IOException {
-        String[] columnNames = splitFieldsForOptions(headerLine, options);
+        // The names (and the attributes built from them, which columnBytes also covers) are charged while the header is
+        // split and held until the schema is built.
+        try (HeaderBudget budget = newHeaderBudget()) {
+            return inferSchemaFromSample(headerLine, recordReader, sourceLocation, warningSink, widenedColumnSink, budget);
+        }
+    }
+
+    /**
+     * Whether a row short of the file's header width never becomes a row of the result: dropped under a lenient
+     * policy, fatal under {@code fail_fast}. Padding fills such a row out and keeps it, so under padding it is data.
+     * This is the condition under which its vote on a column's type is withheld.
+     */
+    private boolean shortRowIsNotData() {
+        return options.headerRow() && options.padShortRows() == false;
+    }
+
+    /**
+     * The sampled rows type inference may read: the ones the reader goes on to keep. A row narrower than the file's
+     * header is not a row of that file (see {@link CsvBatchIterator#fileStatedRowWidth}), so where it never becomes
+     * data its values must not decide a column's type -- one short row would otherwise widen a numeric column to
+     * {@code keyword} and fail an aggregation over a file in which no surviving value is text. Under
+     * {@code fail_fast} that failure arrives before the read that would have refused the row: the query is rejected
+     * at analysis over the widened type, so the error naming the row and the two widths is never reached.
+     *
+     * <p>Only the VOTE is withheld, never the row: the sample is replayed as data unchanged, so a short row is still
+     * reported and still charged to the error budget. Padding keeps such rows, so under it they keep their vote. A
+     * sample whose every row is short leaves every column without a vote, which types it {@code keyword} as any
+     * column with no evidence is: a type taken from rows the read will refuse would null or drop the rows it keeps.
+     */
+    private static List<String[]> typeInferenceRows(List<String[]> rows, int fileWidth, boolean shortRowIsNotData) {
+        if (shortRowIsNotData == false) {
+            return rows;
+        }
+        // A zero-length row holds no value for any column, so standing in for a short row withholds that row's vote
+        // while leaving the rows after it at the sample positions the widening warnings name.
+        String[] noVote = Strings.EMPTY_ARRAY;
+        List<String[]> voting = null;
+        for (int i = 0; i < rows.size(); i++) {
+            if (rows.get(i).length < fileWidth) {
+                if (voting == null) {
+                    voting = new ArrayList<>(rows);
+                }
+                voting.set(i, noVote);
+            }
+        }
+        return voting == null ? rows : voting;
+    }
+
+    private InferredSchema inferSchemaFromSample(
+        String headerLine,
+        CsvLogicalRecordReader recordReader,
+        String sourceLocation,
+        Consumer<String> warningSink,
+        Consumer<WidenedColumn> widenedColumnSink,
+        HeaderBudget budget
+    ) throws IOException {
+        String[] columnNames = splitFieldsForOptions(headerLine, options, effectiveMaxFields(), budget);
         if (options.quoting()) {
             // No type annotations on this path, so the fields are bare names — unwrap RFC 4180 quoting.
             unquoteHeaderNames(columnNames, options.quoteChar());
         }
+        recordReader = sampleRecordReader(recordReader);
         Iterator<List<?>> csvIterator = newCsvIterator(recordReader);
         CircuitBreaker breaker = blockFactory.breaker();
-        SchemaSample sample = collectSampleRows(csvIterator, options.commentPrefix(), schemaSampleSize, breaker, effectivePolicy);
-        // Nested try/finally: sample bytes must be released even when wideningWindow collection throws.
-        // collectSampleRows self-releases its own bytes on failure, so only sample bytes need an
-        // outer guard here.
+        SchemaSample sample = collectSampleRows(
+            csvIterator,
+            options.commentPrefix(),
+            schemaSampleSize,
+            breaker,
+            effectivePolicy,
+            recordReader,
+            0L,
+            schemaSampleBytes
+        );
         try {
-            // Collect a widen window from rows beyond the initial sample (no offset tracking needed on
-            // the planning path). A second call on the same iterator is safe: collectSampleRows always
-            // exits with the iterator's pre-fetch slot null, so the new call picks up at the exact next row.
-            SchemaSample wideningWindow = collectSampleRows(
-                csvIterator,
-                options.commentPrefix(),
-                schemaSampleSize,
-                breaker,
-                effectivePolicy
+            maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
+            boolean[] sawUndecodableTemporal = new boolean[columnNames.length];
+            List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
+            List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+                columnNames,
+                typeInferenceRows(sample.rows(), columnNames.length, shortRowIsNotData()),
+                options.datetimeFormatter(),
+                sawUndecodableTemporal,
+                widenings
             );
-            try {
-                maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
-                // The same array both ways: a column the sample demoted off the date_nanos rail must
-                // stay off it even if the widening window holds a nanosecond value.
-                boolean[] sawUndecodableTemporal = new boolean[columnNames.length];
-                List<Attribute> schema = CsvSchemaInferrer.inferSchema(
-                    columnNames,
-                    sample.rows(),
-                    options.datetimeFormatter(),
-                    sawUndecodableTemporal
-                );
-                List<Attribute> widened = CsvSchemaInferrer.widenSchema(
-                    schema,
-                    wideningWindow.rows(),
-                    options.datetimeFormatter(),
-                    sawUndecodableTemporal
-                );
-                return new InferredSchema(
-                    widened,
-                    sample.reservedBytes() + wideningWindow.reservedBytes(),
-                    sample.rows().size() + wideningWindow.rows().size()
-                );
-            } finally {
-                breaker.addWithoutBreaking(-wideningWindow.reservedBytes());
-            }
+            reportWidenings(widenings, columnNames, sourceLocation, warningSink).forEach(widenedColumnSink);
+            return new InferredSchema(schema, sample.reservedBytes(), sample.rows().size());
         } finally {
             breaker.addWithoutBreaking(-sample.reservedBytes());
         }
@@ -1462,48 +1977,78 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private InferredSchema inferSchemaWithSyntheticNames(
         CsvLogicalRecordReader recordReader,
         String sourceLocation,
-        Consumer<String> warningSink
+        Consumer<String> warningSink,
+        Consumer<WidenedColumn> widenedColumnSink
     ) throws IOException {
+        recordReader = sampleRecordReader(recordReader);
         Iterator<List<?>> csvIterator = newCsvIterator(recordReader);
         CircuitBreaker breaker = blockFactory.breaker();
-        SchemaSample sample = collectSampleRows(csvIterator, options.commentPrefix(), schemaSampleSize, breaker, effectivePolicy);
+        SchemaSample sample = collectSampleRows(
+            csvIterator,
+            options.commentPrefix(),
+            schemaSampleSize,
+            breaker,
+            effectivePolicy,
+            recordReader,
+            0L,
+            schemaSampleBytes
+        );
         try {
-            SchemaSample wideningWindow = collectSampleRows(
-                csvIterator,
-                options.commentPrefix(),
-                schemaSampleSize,
-                breaker,
-                effectivePolicy
-            );
-            try {
-                if (sample.rows().isEmpty()) {
-                    throw new IOException("CSV file has no data rows");
-                }
-                maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
-                boolean[] sawUndecodableTemporal = new boolean[syntheticColumnCount(sample.rows())];
+            if (sample.rows().isEmpty()) {
+                throw new IOException("CSV file has no data rows");
+            }
+            maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
+            int columns = syntheticColumnCount(sample.rows());
+            checkColumnCap(columns, effectiveMaxFields());
+            try (Releasable charge = chargeSyntheticColumns(columns)) {
+                boolean[] sawUndecodableTemporal = new boolean[columns];
+                List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
                 List<Attribute> schema = inferSyntheticSchema(
                     sample.rows(),
                     options.columnPrefix(),
                     options.datetimeFormatter(),
-                    sawUndecodableTemporal
+                    sawUndecodableTemporal,
+                    widenings
                 );
-                List<Attribute> widened = CsvSchemaInferrer.widenSchema(
-                    schema,
-                    wideningWindow.rows(),
-                    options.datetimeFormatter(),
-                    sawUndecodableTemporal
-                );
-                return new InferredSchema(
-                    widened,
-                    sample.reservedBytes() + wideningWindow.reservedBytes(),
-                    sample.rows().size() + wideningWindow.rows().size()
-                );
-            } finally {
-                breaker.addWithoutBreaking(-wideningWindow.reservedBytes());
+                String[] columnNames = synthesizeColumnNames(columns, options.columnPrefix());
+                reportWidenings(widenings, columnNames, sourceLocation, warningSink).forEach(widenedColumnSink);
+                return new InferredSchema(schema, sample.reservedBytes(), sample.rows().size());
             }
         } finally {
             breaker.addWithoutBreaking(-sample.reservedBytes());
         }
+    }
+
+    /**
+     * Resolves raw {@link CsvSchemaInferrer.Widening}s (column index) into {@link WidenedColumn}s (column
+     * name), and emits a user-facing warning for each. Reuses the vocabulary
+     * {@code SchemaReconciliation}'s cross-file emitters ({@code emitKeywordFallbackWarnings} /
+     * {@code emitPrecisionLossWarnings}) use for the same shape of retype, so a within-file and a
+     * cross-file widen read alike. Returns the resolved list so the planning path can also attach it to
+     * {@link SourceMetadata#widenedColumns()} — the structured record {@code schema_resolution: strict}
+     * needs to refuse a widen even on a single-file dataset, where cross-file reconciliation otherwise
+     * has nothing to compare against.
+     */
+    private static List<WidenedColumn> reportWidenings(
+        List<CsvSchemaInferrer.Widening> widenings,
+        String[] columnNames,
+        String sourceLocation,
+        Consumer<String> warningSink
+    ) {
+        if (widenings.isEmpty()) {
+            return List.of();
+        }
+        List<WidenedColumn> resolved = new ArrayList<>(widenings.size());
+        for (CsvSchemaInferrer.Widening widening : widenings) {
+            String name = columnNames[widening.column()].trim();
+            // Cap before either consumer: value is unbounded user data, and both the warning text and
+            // the WidenedColumn (cached, and replayed into a schema_resolution: strict exception) must
+            // not carry it through verbatim. See WidenedColumn.MAX_VALUE_LENGTH.
+            String value = Strings.cleanTruncate(widening.value(), WidenedColumn.MAX_VALUE_LENGTH);
+            resolved.add(new WidenedColumn(name, widening.fromType(), widening.toType(), value, widening.row()));
+        }
+        WithinFileWideningWarnings.report(resolved, sourceLocation, "column", "row", warningSink);
+        return resolved;
     }
 
     /**
@@ -1589,12 +2134,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
         List<String[]> sampleRows,
         String prefix,
         @Nullable DateFormatter datetimeFormatter,
-        boolean[] sawUndecodableTemporal
+        boolean[] sawUndecodableTemporal,
+        List<CsvSchemaInferrer.Widening> widenings
     ) {
         assert sampleRows.isEmpty() == false : "sampleRows must be non-empty for synthetic schema inference";
         int columnCount = syntheticColumnCount(sampleRows);
         String[] columnNames = synthesizeColumnNames(columnCount, prefix);
-        return CsvSchemaInferrer.inferSchema(columnNames, sampleRows, datetimeFormatter, sawUndecodableTemporal);
+        return CsvSchemaInferrer.inferSchema(columnNames, sampleRows, datetimeFormatter, sawUndecodableTemporal, widenings);
     }
 
     static String[] synthesizeColumnNames(int count, String prefix) {
@@ -1635,7 +2181,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 ""
             );
             headerEx.setDetail(
-                "CSV header has duplicate column names " + rendered + "; if the file has no header row, set header_row=false"
+                "CSV header has duplicate column names "
+                    + ErrorExcerpts.summarize(rendered.toString())
+                    + "; if the file has no header row, set header_row=false"
             );
             throw headerEx;
         }
@@ -1653,6 +2201,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
      */
     private Iterator<List<?>> newCsvIterator(CsvLogicalRecordReader recordReader) throws IOException {
         return new CsvRecordIterator(recordReader, newCsvSchema());
+    }
+
+    /**
+     * A record that spans lines while {@code multiline_fields} is not {@code true} is not a bad row: it breaks the contract
+     * the file is read and split on, so no {@code error_mode} may count it as a skipped row and carry on with the tail of
+     * the value.
+     */
+    private static void rethrowIfLineSpanningRecord(RuntimeException e) {
+        if (ExceptionsHelper.unwrap(e, CsvLogicalRecordReader.LineSpanningRecordException.class) != null) {
+            throw e;
+        }
     }
 
     /**
@@ -1730,15 +2289,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@link CircuitBreaker#addWithoutBreaking(long)} when the rows are no longer needed.
      * <p>
      * {@link #rowStartBytes} carries each row's file-relative byte offset when the caller passed
-     * a non-null {@code recordReader} to {@link #collectSampleRows} (i.e. the data-path sampling
-     * sites that replay the prefetched rows). {@code null} otherwise — the planning-time
-     * {@code metadata()} path discards the sample after type inference, so the offsets are dead
-     * data and skipping their capture keeps that call site allocation-free.
+     * a non-null {@code recordReader} to {@link #collectSampleRows}. Planning-time {@code metadata()}
+     * now passes the record reader so the decoded-byte sample cap can see bytes consumed; the
+     * offsets it also captures are unused there and discarded with the sample.
      */
     record SchemaSample(List<String[]> rows, long reservedBytes, long[] rowStartBytes, boolean recordCapDropped) {}
 
     /** Schema plus the sample width used to size LIMIT cuts. */
     private record InferredSchema(List<Attribute> schema, long sampleBytes, int sampleRows) {}
+
+    /** The bracket elements {@code null_field} dropped from one cell, held until the row's width is accepted. */
+    private record DroppedElements(List<String> messages, String value, Attribute attr) {}
 
     /** Hard cap on consecutive parse failures during schema sampling, applied INDEPENDENTLY of
      *  the user's {@link ErrorPolicy}. Jackson's stream-based CSV parser cannot guarantee
@@ -1761,6 +2322,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      *   <li>{@code SKIP_ROW} / {@code NULL_FIELD}: skip bad rows, continue sampling, throw if
      *       the budget ({@code max_errors} / {@code max_error_ratio}) is exceeded.</li>
      * </ul>
+     * A {@link CircuitBreakingException} raised while reserving a sampled row is never a sampling error: it
+     * propagates unchanged regardless of the policy and is neither counted nor suppressed.
      * Independent of the policy, sampling bails after
      * {@link #MAX_CONSECUTIVE_SAMPLING_FAILURES} consecutive failures (Jackson resync guard),
      * and throws if zero rows could be collected.
@@ -1777,15 +2340,18 @@ public class CsvFormatReader implements SegmentableFormatReader {
         CircuitBreaker breaker,
         ErrorPolicy policy
     ) {
-        return collectSampleRows(csvIterator, commentPrefix, sampleSize, breaker, policy, null, 0L);
+        return collectSampleRows(csvIterator, commentPrefix, sampleSize, breaker, policy, null, 0L, Long.MAX_VALUE);
     }
 
     /**
      * Variant that additionally records the file-relative byte offset of each sampled row (split
-     * start byte added by the caller). Used by the data-path sampling sites so the prefetched
-     * rows can replay with their original {@code _rowPosition} value attached. {@code recordReader}
-     * must be the source reader feeding {@code csvIterator}; pass {@code null} to skip offset
-     * capture (planning-time {@code metadata()} call site).
+     * start byte added by the caller) and stops once {@code maxSampleBytes} of the source have been
+     * consumed. The first sampled record is still fully read; if that record itself is larger than
+     * {@code maxSampleBytes}, sampling refuses so a declared schema is required — matching NDJSON.
+     * Used by the data-path sampling sites so the prefetched rows can replay with their original
+     * {@code _rowPosition} value attached. {@code recordReader} must be the source reader feeding
+     * {@code csvIterator}; pass {@code null} to skip offset capture and the byte budget (the 5-arg
+     * overload used by unit tests).
      */
     static SchemaSample collectSampleRows(
         Iterator<List<?>> csvIterator,
@@ -1794,7 +2360,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         CircuitBreaker breaker,
         ErrorPolicy policy,
         CsvLogicalRecordReader recordReader,
-        long splitStartByte
+        long splitStartByte,
+        long maxSampleBytes
     ) {
         List<String[]> sampleRows = new ArrayList<>();
         boolean trackOffsets = recordReader != null;
@@ -1813,6 +2380,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
         try {
             boolean hasCommentFilter = commentPrefix != null && commentPrefix.isEmpty() == false;
             while (sampleRows.size() < sampleSize) {
+                if (recordReader != null && sampleRows.isEmpty() == false && recordReader.bytesRead() >= maxSampleBytes) {
+                    break;
+                }
+                int sampledBefore = sampleRows.size();
                 try {
                     if (csvIterator.hasNext() == false) {
                         break;
@@ -1841,7 +2412,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     }
                     sampleRows.add(row);
                     consecutiveFailures = 0;
+                } catch (CircuitBreakingException e) {
+                    // Out of memory is a resource failure, not a malformed row: it must not be counted against the
+                    // error budget, reported as bad data, or end the sample early. Propagate it (HTTP 429).
+                    throw e;
                 } catch (RuntimeException e) {
+                    rethrowIfLineSpanningRecord(e);
                     totalRowCount++;
                     errorCount++;
                     if (isRecordCapDrop(e)) {
@@ -1875,6 +2451,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         // check below converts it to an ExternalClientException.
                         break;
                     }
+                }
+                // Outside the row-parse catch: an oversized first record is a sample-budget
+                // refusal, not a skippable malformed row. CSV still fully reads that record
+                // (truncating it would look like FAIL_FAST malformed data).
+                if (recordReader != null && sampledBefore == 0 && sampleRows.size() == 1) {
+                    Check.clientError(
+                        recordReader.lastRecordBytes() <= maxSampleBytes,
+                        "schema inference reached the decoded-byte sample limit [{}] before reading a complete record; declare a schema",
+                        ByteSizeValue.ofBytes(maxSampleBytes)
+                    );
                 }
             }
             if (sampleRows.isEmpty() && capturedErrors != null) {
@@ -1943,7 +2529,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * The reason clause of a row the reader could not parse: the cause message without the
-     * {@link #READ_RECORD_FAILURE} prefix the record iterator adds, capped by {@link CsvErrorMessages#summarize}.
+     * {@link #READ_RECORD_FAILURE} prefix the record iterator adds, capped by {@link ErrorExcerpts#summarize}.
      * Jackson's over-{@code max_field_size} message is rendered as {@link #fieldSizeExceededDetail}, so the
      * Jackson arm and the house tokenizer report an over-long field in the same words. Any other message loses its
      * {@link #JACKSON_CONSTRAINT_REFERENCE}.
@@ -1958,12 +2544,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
             reason = JACKSON_CONSTRAINT_REFERENCE.matcher(reason).replaceAll("");
         }
-        return CsvErrorMessages.summarize(reason);
+        return ErrorExcerpts.summarize(reason);
     }
 
     /** The reason for a value that does not fit its column's type. */
     static String cannotRead(String value, DataType type) {
-        return "cannot read [" + CsvErrorMessages.summarize(value) + "] as [" + type.typeName() + "]";
+        return "cannot read [" + ErrorExcerpts.summarize(value) + "] as [" + type.typeName() + "]";
     }
 
     private static ExternalClientException zeroRowsSamplingError(List<String> capturedErrors, Throwable firstCause) {
@@ -2092,6 +2678,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 streamAfterBom = pb;
             }
         }
+        // A headerless file's names are positions and need no header read.
+        boolean readsLeadingRecordsHere = context.firstSplit() && context.readSchema() != null && options.headerRow();
+        // Under headerBindingByProvenance the first split reads its header through the escape-aware data reader, as main does
+        // (see the header step in the schema block below), so the leading pass is only for the default gate.
+        boolean leadingPass = readsLeadingRecordsHere && headerBindingByProvenance == false;
         InputStream capped = (useRecordReaderPath || useDirectBlock)
             ? streamAfterBom
             : new CsvRecordCappingInputStream(streamAfterBom, context.maxRecordBytes());
@@ -2115,8 +2706,34 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 options.encoding(),
                 options.quoting()
             );
-        if (bomBytesConsumed > 0) {
-            recordReader.setInitialByteOffset(bomBytesConsumed);
+        // Under the default gate, the read that owns a headered file's start steps over its skip_rows and header with the reader
+        // fileHeaderColumns uses for every later split, and names the columns from that same pass. The two cannot then disagree
+        // on where the header ends, which the data reader would when it is escape-aware and this one is not (an escaped quote
+        // before a line break), and every split binds the same names. That reader reads one character at a time, so the data
+        // reader below resumes exactly after
+        // the header, and nothing is buffered however many comment or skipped lines come first. With headerBindingByProvenance
+        // set, the header is read on the data reader instead, as main does; see the header step in the schema block.
+        List<String> leadingColumns = null;
+        long leadingBytes = bomBytesConsumed;
+        if (leadingPass) {
+            try {
+                CsvLogicalRecordReader leading = leadingRecordReader(reader);
+                leading.setInitialByteOffset(bomBytesConsumed);
+                skipLeadingContentRows(leading, options.skipRows(), options.commentPrefix());
+                leadingColumns = leadingColumns(leading);
+                leadingBytes = leading.bytesRead();
+            } catch (Exception e) {
+                abortRead(rawStream, e);
+                throw e;
+            }
+        }
+        if (leadingBytes > 0) {
+            recordReader.setInitialByteOffset(leadingBytes);
+        }
+        // Armed on every read, cut or not, so the file fails the same way whatever its size and however it is read; the
+        // schema sample applies the same guard, see leadingRecordReader.
+        if (newlineSplitting()) {
+            recordReader.failOnLineSpan();
         }
         // Bulk read-ahead is safe when this reader owns the stream end to end: the direct-to-block
         // path, and the house per-record path (useRecordReaderPath). The Jackson bulk path skips the
@@ -2137,69 +2754,96 @@ public class CsvFormatReader implements SegmentableFormatReader {
         ErrorPolicy effective = context.errorPolicy() != null ? context.errorPolicy() : effectivePolicy;
         List<Attribute> effectiveSchema;
         List<Attribute> readSchema = context.readSchema();
-        // Raw field index per declared column, or null for the positional contract. Set when provenance is DECLARED;
-        // see declaredFieldIndexes.
-        DeclaredBinding declaredBinding = null;
+        // Raw field index per schema column, or null for the positional contract. Set for a headered file that has columns
+        // to bind, and for a headerless file under a DECLARED schema; see fieldIndexes.
+        HeaderBinding headerBinding = null;
         if (logger.isDebugEnabled()) {
             logger.debug(
                 "CSV read [{}]: readSchema={}, firstSplit={}, recordAligned={}, projection={}",
-                object.path(),
+                ExternalFailures.redactHttpUrl(object.path().toString()),
                 readSchema == null ? "null" : "present(" + readSchema.size() + ")",
                 context.firstSplit(),
                 context.recordAligned(),
                 context.projectedColumns() == null ? "null" : context.projectedColumns().size()
             );
         }
-        if (context.firstSplit() && options.skipRows() > 0) {
+        if (context.firstSplit() && options.skipRows() > 0 && leadingPass == false) {
             try {
                 skipLeadingContentRows(recordReader, options.skipRows(), options.commentPrefix());
             } catch (Exception e) {
-                try {
-                    reader.close();
-                } catch (IOException suppressed) {
-                    e.addSuppressed(suppressed);
-                }
+                abortRead(rawStream, e);
                 throw e;
             }
         }
         if (readSchema != null) {
-            if (context.firstSplit() && options.headerRow()) {
-                // A declared (pinned) schema binds its columns to the header BY NAME (when declaredProvenanceBinding), which
-                // consumes the header line — so it is read here, not skipped. Runs before ownership of the stream chain
-                // transfers to the returned iterator, so the reader must be closed here or the file handle leaks
-                // (caught by LeakFS in CI).
-                try {
-                    declaredBinding = validateDeclaredHeaderBinding(consumeHeaderLine(recordReader), readSchema, object);
-                } catch (Exception e) {
-                    try {
-                        reader.close();
-                    } catch (IOException suppressed) {
-                        e.addSuppressed(suppressed);
-                    }
-                    throw e;
+            // While an older node may read a sibling split, an inferred schema binds a headered file by position, as that
+            // node does; see headerBindingByProvenance.
+            boolean headeredByName = options.headerRow() && (headerBindingByProvenance == false || declaredProvenanceBinding);
+            // Runs before ownership of the stream chain transfers to the returned iterator, so a failure must release the
+            // stream here or the file handle leaks (caught by LeakFS in CI). It is aborted rather than closed: a failure
+            // such as a duplicate header name says nothing about the rest of the file, which a close may drain.
+            try {
+                if (context.firstSplit() == false && context.recordAligned() == false) {
+                    // Byte-range split (bzip2 / zstd-indexed): its leading partial record was emitted by the prior split,
+                    // headered or not.
+                    skipLeadingPartialRecord(recordReader, effective);
                 }
-            }
-            if (options.headerRow() == false && declaredProvenanceBinding) {
-                // A headerless file's physical names ARE positions (col4 -> field 4), so binding needs no file
-                // content and runs on EVERY split — macro-splits past the first stay correctly bound.
-                declaredBinding = DeclaredBinding.headerless(declaredFieldIndexes(readSchema, null, object));
-            } else if (options.headerRow() && declaredProvenanceBinding && context.firstSplit() == false) {
-                // This read does not own the file's start, so the header is not in front of it. Bind by name
-                // against the header columns whoever cut the file up read once and passed down. Without them
-                // there is no way to know what this chunk's fields are called, and binding by position would
-                // shift every column silently — so fail loudly instead.
-                List<String> headerColumns = context.fileHeaderColumns();
-                if (headerColumns == null) {
-                    throw new IllegalStateException(
-                        "headered declared-provenance read of ["
-                            + object.path().objectName()
-                            + "] reached a non-first split without the file's header columns; cannot bind the declared "
-                            + "schema by name"
+                if (context.firstSplit() && options.headerRow() && leadingPass == false) {
+                    // Main's step and names: the escape-aware data reader consumes the header and names the columns, so an
+                    // inferred headered first split steps over it too, and a declared one binds the same names main does.
+                    leadingColumns = leadingColumns(recordReader);
+                }
+                if (headeredByName) {
+                    headerBinding = bindHeaderedColumns(
+                        context.firstSplit() ? leadingColumns : context.fileHeaderColumns(),
+                        context,
+                        object
                     );
+                } else if (options.headerRow() == false && declaredProvenanceBinding) {
+                    // A headerless file's physical names ARE positions (col4 -> field 4), so binding needs no file content
+                    // and runs on EVERY split. Such a file states no width, so its rows are bounded neither from above
+                    // nor from below -- a mapping over it declares which positions to read, not how many fields a row has.
+                    headerBinding = HeaderBinding.withoutFileWidth(fieldIndexes(readSchema, null, object));
+                } else if (options.headerRow()) {
+                    // An inferred schema over a HEADERED file binds by position under headerBindingByProvenance, so
+                    // no names bind. The file's own header still states its width, which is the floor; the schema's
+                    // width stays the limit.
+                    List<String> fileHeader = context.firstSplit() ? leadingColumns : context.fileHeaderColumns();
+                    if (fileHeader != null) {
+                        headerBinding = HeaderBinding.fileWidthOnly(fileHeader.size());
+                    }
                 }
-                declaredBinding = bindDeclaredToHeaderNames(headerColumns.toArray(new String[0]), readSchema, object);
+                // An inferred headerless schema binds positionally: no binding, and no width either way.
+            } catch (Exception e) {
+                abortRead(rawStream, e);
+                throw e;
             }
-            warnAbsentDeclaredColumns(declaredBinding, readSchema, context.informationalWarningSink());
+            if (headeredByName && context.firstSplit() == false && context.fileHeaderColumns() != null) {
+                if (context.fileHeaderColumns().isEmpty()) {
+                    // The file has no header record anywhere, so it has no rows to bind and this split holds only the
+                    // comment, blank or skipped lines that precede one. Reading them positionally would emit them as rows.
+                    try {
+                        rawStream.close();
+                    } catch (IOException e) {
+                        logger.debug("failed to abort the stream of a split of a file without columns", e);
+                    }
+                    return new CloseableIterator<>() {
+                        @Override
+                        public boolean hasNext() {
+                            return false;
+                        }
+
+                        @Override
+                        public Page next() {
+                            throw new NoSuchElementException();
+                        }
+
+                        @Override
+                        public void close() {}
+                    };
+                }
+            }
+            warnAbsentColumns(headerBinding, readSchema, context.informationalWarningSink());
             effectiveSchema = readSchema;
         } else if (context.firstSplit()) {
             // resolvedSchema from withSchema(...) is the projected output, not the file's column
@@ -2220,13 +2864,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // Byte-range macro-split (bzip2 / zstd-indexed); leading partial record was emitted by
             // the prior split.
             try {
-                recordReader.readRecord(
-                    options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS && options.delimiter() == ','
-                );
-            } catch (CsvRecordTooLargeException e) {
-                if (effective.isStrict()) {
-                    throw e;
-                }
+                skipLeadingPartialRecord(recordReader, effective);
+            } catch (Exception e) {
+                abortRead(rawStream, e);
+                throw e;
             }
             effectiveSchema = resolvedSchema;
         }
@@ -2240,7 +2881,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // the finalize marker is present.
         boolean wholeFileRead = context.firstSplit() && context.recordAligned() == false && context.lastSplit();
         boolean chunkMode = context.recordAligned();
-        boolean cacheable = wholeFileRead || chunkMode;
+        // Under NONE nothing is harvested, so take no cacheable identity: that skips the mtime probe below.
+        boolean cacheable = (wholeFileRead || chunkMode) && context.statsColumnScope() != StripeColumnScope.NONE;
         long pinnedMtimeMillis = -1L;
         if (cacheable) {
             try {
@@ -2253,6 +2895,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     chunkMode = false;
                 }
             } catch (IOException e) {
+                // The throwable stays out: a store's own message can quote the signed URL back.
+                logger.debug(
+                    "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                    ExternalFailures.redactHttpUrl(object.path().toString()),
+                    e.getClass().getSimpleName()
+                );
                 cacheable = false;
                 wholeFileRead = false;
                 chunkMode = false;
@@ -2267,7 +2915,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             context.projectedColumns(),
             context.batchSize(),
             effectiveSchema,
-            declaredBinding,
+            headerBinding,
+            readSchema != null,
             effective,
             object.path().toString(),
             object.path(),
@@ -2279,11 +2928,26 @@ public class CsvFormatReader implements SegmentableFormatReader {
             useDirectBlockPlain,
             useDirectBlockQuoted,
             context.splitStartByte(),
-            chunkMode ? context.statsStripeSize() : -1L,
+            cacheable && chunkMode ? context.statsStripeSize() : -1L,
             context.statsFileFinal(),
             context.statsColumnScope(),
+            context.statsMaxExtremumBytes(),
+            context.statsStripeSink(),
             context.informationalWarningSink()
         );
+    }
+
+    /** Discards the leading partial record of a byte-range split; an oversized one fails only a strict read. */
+    private void skipLeadingPartialRecord(CsvLogicalRecordReader recordReader, ErrorPolicy effective) throws IOException {
+        try {
+            recordReader.discardLeadingPartialRecord(
+                options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS && options.delimiter() == ','
+            );
+        } catch (CsvRecordTooLargeException e) {
+            if (effective.isStrict()) {
+                throw e;
+            }
+        }
     }
 
     @Override
@@ -2298,13 +2962,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     @Override
     public RecordSplitter recordSplitter(int maxRecordBytes) {
-        // Splitter chosen once, from the (quoting, escaping) pair - never a per-byte branch. Only plain
-        // data (no quoting, no escaping: every byte literal) has raw line terminators that are always
-        // record boundaries, so only it can use the cheap strided terminator scan. When quoting is on a
-        // raw newline can sit inside a quoted field, and when escaping is on a backslash-escaped raw
-        // newline is in-field content; either way boundary detection needs the quote/escape state machine
-        // and must be driven sequentially from a known record start.
-        if (options.quoting() == false && options.escaping() == false) {
+        // Splitter chosen once, from the (quoting, escaping) pair and multiline_fields - never a per-byte
+        // branch. Plain data (no quoting, no escaping: every byte literal) has raw line terminators that are
+        // always record boundaries, so it can use the cheap strided terminator scan. When quoting is on, a raw
+        // newline can sit inside a quoted field and a backslash can escape one; boundary detection then needs the
+        // quote/escape state machine and must be driven sequentially from a known record start. The exception is a
+        // dataset not declared multiline_fields: true (newlineSplitting): its newlines are presumed to be boundaries,
+        // so it is cut by the cheap scan too, and a quoting read fails loudly, via CsvLogicalRecordReader#failOnLineSpan,
+        // on a record that proves the presumption wrong. mode=escaped (escaping on, quoting off) is cut the same way
+        // when the flag is unset, but a raw newline already ends its records, so the rows do not change.
+        if ((options.quoting() == false && options.escaping() == false) || newlineSplitting()) {
             return new NewlineRecordSplitter(maxRecordBytes);
         }
         return new CsvRecordSplitter(options, maxRecordBytes);
@@ -2343,8 +3010,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * Consumes one header line from {@code reader}, skipping over leading empty lines and
      * comment lines, and returns it ({@code null} when the input has no non-comment line).
      * Used by {@link #read} when a schema is already bound but the input split still starts
-     * with the file header. Blank/comment classification is the same predicate as
-     * {@link #skipLeadingContentRows}.
+     * with the file header. Blank/comment classification is the same predicate as {@link #skipLeadingContentRows}.
      */
     private String consumeHeaderLine(CsvLogicalRecordReader recordReader) throws IOException {
         String record;
@@ -2390,16 +3056,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * Binds a declared schema to a file's columns by name, given the header column names rather than the
+     * Binds a pinned schema to a file's columns by name, given the header column names rather than the
      * header line itself. Used by a read that cannot see the header — a chunk after the first — where the
      * names were read once from the file's start and passed down. Identical binding to the first-chunk path,
      * including duplicate-header rejection, so the two cannot drift apart.
      */
-    private DeclaredBinding bindDeclaredToHeaderNames(String[] headerNames, List<Attribute> readSchema, StorageObject object) {
+    private HeaderBinding bindToHeaderNames(String[] headerNames, List<Attribute> readSchema, StorageObject object) {
         // Normalise here rather than trusting the caller: a read that owns the file's start derives these names
-        // from the header line, while a later chunk gets them from the reader's own metadata, and the two
-        // derivations trimmed surrounding whitespace differently. A header cell of [" value "] then bound on the
-        // first chunk and null-filled on every other one — the same column, read two ways, in one file.
+        // from the header line, while a later chunk gets them from whoever read the header for it, and a producer
+        // that trimmed surrounding whitespace differently would bind a header cell of [" value "] on the first chunk
+        // and null-fill it on every other one — the same column, read two ways, in one file.
         String[] normalised = new String[headerNames.length];
         for (int i = 0; i < headerNames.length; i++) {
             normalised[i] = headerNames[i] == null ? null : headerNames[i].trim();
@@ -2407,44 +3073,167 @@ public class CsvFormatReader implements SegmentableFormatReader {
         rejectDuplicateHeaderNames(normalised, object);
         // headerNames IS the file's header, so its length is the file's width — the binding and the bound are derived
         // from the same array here, and cannot disagree.
-        return new DeclaredBinding(declaredFieldIndexes(readSchema, normalised, object), normalised.length);
+        return new HeaderBinding(fieldIndexes(readSchema, normalised, object), normalised.length);
     }
 
     /**
-     * Dispatches header-based binding for a pinned schema at the start of a headered file.
-     *
-     * <p>When {@link #declaredProvenanceBinding} is true the schema is a user <em>declaration</em>: its columns
-     * bind to the file <b>by name</b>. This routes to {@link #bindDeclaredToHeaderNames} and the width of the
-     * declaration relative to the file is irrelevant (naming one column of a hundred-column file is legitimate).
-     *
-     * <p>When {@link #declaredProvenanceBinding} is false the schema is a <em>pinned inferred</em> schema (for
-     * example, a cached first-file schema being reused across a multi-file read). Binding is still positional, so
-     * a schema <em>wider</em> than the file's header is a signal that the file has drifted — fail loudly rather
-     * than null-splicing every row. A narrower schema leaves the trailing file columns unread.
-     *
-     * @return the declared binding (by-name field indexes plus the file's width), or {@code null} for positional
-     *         binding (pinned inferred schema whose width fits the file)
+     * Releases a read's stream after it failed before the returned iterator took ownership of it.
+     * Does not close the file-level {@link StorageObject}: a split parse error must not cancel
+     * sibling GETs. The leaf decides drain vs drop on stream close.
      */
-    private DeclaredBinding validateDeclaredHeaderBinding(String headerLine, List<Attribute> readSchema, StorageObject object) {
-        if (headerLine == null) {
-            return null; // empty file — nothing to validate, and nothing to read
+    private static void abortRead(InputStream rawStream, Exception cause) {
+        try {
+            rawStream.close();
+        } catch (IOException suppressed) {
+            cause.addSuppressed(suppressed);
         }
-        String[] fields = splitFieldsForOptions(headerLine, options);
-        if (declaredProvenanceBinding) {
-            return bindDeclaredToHeaderNames(headerColumnNames(headerLine, fields), readSchema, object);
+    }
+
+    /**
+     * Binds a pinned schema to one split of a HEADERED file: the file's columns are read by the read that owns the
+     * file's start, else passed down. Each column binds by header name, and the header's width bounds every row. A
+     * later split handed no columns fails loudly rather than bind by position, which would shift every column.
+     * <p>
+     * An empty list on a later split never reaches this method: {@link #read} returns no rows for it, since a file with no
+     * header record has no rows to bind.
+     *
+     * @param fileColumns the header's names; empty for a file with no header line, {@code null} when none were supplied
+     * @return the binding, or {@code null} for the first split of a file without columns — nothing to bind, and nothing to read
+     */
+    private HeaderBinding bindHeaderedColumns(@Nullable List<String> fileColumns, FormatReadContext context, StorageObject object) {
+        if (fileColumns != null && fileColumns.isEmpty()) {
+            return null;
         }
-        if (readSchema.size() > fields.length) {
-            throw new IllegalArgumentException(
-                "["
+        if (fileColumns == null) {
+            if (context.firstSplit()) {
+                return null;
+            }
+            throw new IllegalStateException(
+                "headered read of ["
                     + object.path().objectName()
-                    + "] has ["
-                    + fields.length
-                    + "] columns, the schema has ["
-                    + readSchema.size()
-                    + "]; set [header_row] to [false] if the file has no header"
+                    + "] reached a non-first split without the file's header columns; cannot bind the schema by name"
             );
         }
-        return null;
+        // The names are charged by whoever holds them; this charges the binding's own scratch, which a declared read
+        // does not cap by the file's width.
+        try (Releasable charged = chargeHeaderBinding(fileColumns.size())) {
+            return bindToHeaderNames(fileColumns.toArray(new String[0]), context.readSchema(), object);
+        }
+    }
+
+    @Override
+    public boolean readsHeaderLine() {
+        return options.headerRow();
+    }
+
+    /**
+     * The header's own column names via {@link #leadingColumns}, as the read that owns the file's start derives them;
+     * {@code null} for a headerless file, which has no header to read.
+     * <p>
+     * A header record that runs into the end of {@code file} without a line terminator reads as no header (an empty
+     * list): {@code file} may be a range or chunk that cut it short, and its names would then be a prefix of the real
+     * ones. A whole file ending in such a header has no rows to bind either.
+     * <p>
+     * Aborts the stream rather than closing it: providers like S3 drain the remaining bytes on close() to reuse the
+     * connection, which on a multi-GB file would block for the full transfer.
+     */
+    @Override
+    public List<String> fileHeaderColumns(StorageObject file) throws IOException {
+        if (options.headerRow() == false) {
+            return null;
+        }
+        InputStream stream = file.newStream();
+        try (stream) {
+            CsvLogicalRecordReader leading = openLeadingRecords(stream);
+            List<String> columns = leadingColumns(leading);
+            return columns.isEmpty() || leading.lastRecordTerminated() ? columns : List.of();
+        }
+    }
+
+    /**
+     * Opens a file's leading records, past a byte-order mark and {@code skip_rows}, the one way {@link #readSchema} and
+     * {@link #fileHeaderColumns} read them, so schema inference and the header columns handed to every split agree on
+     * where the header ends: the header record ends where the dialect's quoting says, never escape-aware, and a record
+     * is capped at {@link SegmentableFormatReader#DEFAULT_MAX_RECORD_BYTES}. An escaped quote therefore does not move
+     * the header boundary. Sampled data rows of a quoting and escaping dialect are read escape-aware afterwards, see
+     * {@link #sampleRecordReader}.
+     * <p>
+     * The data path of a read is not the same reader: for a quoting and escaping dialect it is escape-aware, and it caps
+     * records at the query's {@code maxRecordBytes}. So the read that owns a headered file's start steps over these
+     * records with {@link #leadingRecordReader} too, and only then hands the stream to its data reader: the names must be
+     * those inference resolved the schema from, and the header must end where those names were read.
+     */
+    private CsvLogicalRecordReader openLeadingRecords(InputStream stream) throws IOException {
+        BufferedReader reader = new BufferedReader(new InputStreamReader(stream, options.encoding()), READER_BUFFER_SIZE);
+        stripLeadingBomFromReader(reader);
+        CsvLogicalRecordReader recordReader = leadingRecordReader(reader);
+        skipLeadingContentRows(recordReader, options.skipRows(), options.commentPrefix());
+        return recordReader;
+    }
+
+    /**
+     * The reader of a file's leading records: never escape-aware, records capped at
+     * {@link SegmentableFormatReader#DEFAULT_MAX_RECORD_BYTES}, and without read-ahead, so a caller sharing {@code reader}
+     * resumes exactly after the last record it returned. Under {@link #newlineSplitting()} it fails on a record that spans
+     * lines, as every data read does, so a header that breaks the contract is reported at planning rather than by the
+     * first split read. It stays unaware of escapes so a backslash before a closing quote does not move where the header
+     * ends; sampled data rows are the escape-aware reader, see {@link #sampleRecordReader}. A cut inside a multi-line
+     * value whose tail is read without the split that owns the value's start goes unnoticed, hence the contract rather
+     * than a proof.
+     */
+    private CsvLogicalRecordReader leadingRecordReader(BufferedReader reader) {
+        CsvLogicalRecordReader leading = new CsvLogicalRecordReader(
+            reader,
+            options.quoteChar(),
+            options.delimiter(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            options.encoding(),
+            options.quoting()
+        );
+        return newlineSplitting() ? leading.failOnLineSpan() : leading;
+    }
+
+    /**
+     * The reader of rows sampled for schema inference, continuing on the stream {@code leading} has positioned.
+     * The header itself stays on {@code leading}, which is not escape-aware. Under {@link #newlineSplitting()} on a
+     * quoting and escaping dialect the sample is: a backslash-escaped newline is in-field content for the data read
+     * and fails the line-span contract, so the sample must fail the same way rather than as two short rows. Escaped
+     * mode (quoting off) is not this case — a raw newline already ends its records.
+     */
+    private CsvLogicalRecordReader sampleRecordReader(CsvLogicalRecordReader leading) {
+        if (newlineSplitting() == false || options.quoting() == false || options.escaping() == false) {
+            return leading;
+        }
+        CsvLogicalRecordReader sample = new CsvLogicalRecordReader(
+            leading.source(),
+            options.quoteChar(),
+            options.delimiter(),
+            options.escapeChar(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            options.encoding(),
+            true,
+            true
+        );
+        sample.setInitialByteOffset(leading.bytesRead());
+        return sample.failOnLineSpan();
+    }
+
+    /**
+     * A headered file's column names: its header's.
+     *
+     * @return the names in file order, or an empty list when the file has no header line
+     */
+    private List<String> leadingColumns(CsvLogicalRecordReader recordReader) throws IOException {
+        String headerLine = consumeHeaderLine(recordReader);
+        if (headerLine == null) {
+            return List.of();
+        }
+        // The breaker bounds the names as they are split, so a header of millions of columns trips part-way rather than
+        // after it is allocated; the cap counts only non-empty names, so a header of bare delimiters is bounded by the
+        // breaker alone. A declared schema is not capped by the file's width, only charged (see effectiveMaxFields).
+        try (HeaderBudget budget = newHeaderBudget()) {
+            return List.of(headerColumnNames(headerLine, splitFieldsForOptions(headerLine, options, effectiveMaxFields(), budget)));
+        }
     }
 
     /**
@@ -2469,11 +3258,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     private List<Attribute> parseSchema(String schemaLine) {
-        String[] columns = splitFieldsForOptions(schemaLine, options);
-        if (hasTypeAnnotations(columns)) {
-            return parseTypedSchema(columns);
+        try (HeaderBudget budget = newHeaderBudget()) {
+            String[] columns = splitFieldsForOptions(schemaLine, options, effectiveMaxFields(), budget);
+            if (hasTypeAnnotations(columns)) {
+                return parseTypedSchema(columns);
+            }
+            return null;
         }
-        return null;
     }
 
     private boolean hasTypeAnnotations(String[] columns) {
@@ -2502,7 +3293,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     "",
                     ""
                 );
-                schemaEx.setDetail("Invalid CSV schema format: [" + column + "]. Expected 'name:type'");
+                schemaEx.setDetail("Invalid CSV schema format: [" + ErrorExcerpts.summarize(column) + "]. Expected 'name:type'");
                 throw schemaEx;
             }
             String name = options.quoting() ? unquoteHeaderName(parts[0], options.quoteChar()) : parts[0].trim();
@@ -2544,7 +3335,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     "",
                     ""
                 );
-                dtEx.setDetail("illegal data type [" + typeName + "]");
+                dtEx.setDetail("illegal data type [" + ErrorExcerpts.summarize(typeName) + "]");
                 throw dtEx;
             }
         };
@@ -2710,7 +3501,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * or {@code \} inside the cell is data, not a quote toggle — otherwise real-world rows like
      * {@code [text",1,2013-...,38,-12345]} would look unclosed here, the splitter would treat the leading {@code [}
      * as literal, and the inner commas would become delimiters, yielding extra columns and the
-     * {@code "[N+k] columns, the schema has [N]"} failure.
+     * {@code "[N+k] columns, the header has [N]"} failure.
      */
     private static boolean hasMvcBracketClose(String line, int openBracketIndex) {
         if (openBracketIndex < 0 || openBracketIndex >= line.length() || line.charAt(openBracketIndex) != '[') {
@@ -2740,7 +3531,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * name is unquoted later, once that decision has been made). A non-quoting dialect ({@code mode: plain} /
      * {@code escaped}) treats a quote as literal data, so the raw delimiter split is correct there.
      */
-    private static String[] splitFieldsForOptions(String line, CsvFormatOptions options) {
+    private static String[] splitFieldsForOptions(String line, CsvFormatOptions options, int maxFields, @Nullable HeaderBudget budget) {
         // A BOM on a header line that is not the file's first character (e.g. after a comment block)
         // is not removed at the stream level; strip it here before splitting into field names.
         line = stripLeadingBom(line);
@@ -2751,14 +3542,145 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 options.quoteChar(),
                 options.escapeChar(),
                 options.escaping(),
-                options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS
+                options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS,
+                maxFields,
+                budget
             );
         }
         // Escape-aware split (no quoting): an escape char protects any following character,
         // so an escaped delimiter is not treated as a field boundary. Quotes are literal data.
         // Matches splitHeaderQuoteAware for the escape handling; trailing empty fields are dropped
         // to match String.split's default (limit 0).
-        return splitFieldsEscapeAware(line, options.delimiter(), options.escapeChar(), options.escaping());
+        return splitFieldsEscapeAware(line, options.delimiter(), options.escapeChar(), options.escaping(), maxFields, budget);
+    }
+
+    private static void addHeaderField(List<String> entries, String field, int maxFields, @Nullable HeaderBudget budget) {
+        // Trailing empty fields are dropped by the callers, so only a non-empty one can push the width over the cap.
+        if (field.isEmpty() == false) {
+            checkColumnCap(entries.size() + 1, maxFields);
+        }
+        if (budget != null) {
+            budget.add(field);
+        }
+        entries.add(field);
+    }
+
+    /**
+     * The cap on a file's columns for this reader. A declared schema names the columns it reads, so it is not capped
+     * by how many the file has; its header is bounded by the breaker through {@link HeaderBudget} instead.
+     */
+    private int effectiveMaxFields() {
+        return declaredProvenanceBinding ? Integer.MAX_VALUE : schemaMaxFields;
+    }
+
+    /**
+     * Charges the circuit breaker for the names and attributes a headerless file's schema synthesizes, one per column of
+     * the widest sampled row. The callers cap them at {@link #effectiveMaxFields}, so a declared dataset, which is not
+     * capped by the file's width, is bounded by this charge alone. Release the result once the schema is built.
+     */
+    private Releasable chargeSyntheticColumns(int columns) {
+        long bytes = (long) columns * HeapEstimates.columnBytes(options.columnPrefix().length() + SYNTHETIC_INDEX_DIGITS);
+        CircuitBreaker breaker = blockFactory.breaker();
+        breaker.addEstimateBytesAndMaybeBreak(bytes, HeaderBudget.LABEL);
+        return () -> breaker.addWithoutBreaking(-bytes);
+    }
+
+    /**
+     * Charges the circuit breaker for the scratch a split builds to bind a pinned schema against the {@code columns} header
+     * names, read from the file's start or passed down from chunk 0: two arrays of the names and the duplicate-name set.
+     * The names themselves are charged by whoever holds them. A declared read is not capped by the file's width, so this
+     * is all that bounds the binding. Release the result once the binding is built.
+     */
+    private Releasable chargeHeaderBinding(int columns) {
+        long bytes = (long) columns * (2 * Long.BYTES + HeaderBudget.SET_ENTRY_BYTES);
+        CircuitBreaker breaker = blockFactory.breaker();
+        breaker.addEstimateBytesAndMaybeBreak(bytes, HeaderBudget.LABEL);
+        return () -> breaker.addWithoutBreaking(-bytes);
+    }
+
+    /** Allowance for the digits of a synthesized column name, such as the {@code 12345} in {@code column_12345}. */
+    private static final int SYNTHETIC_INDEX_DIGITS = 6;
+
+    private HeaderBudget newHeaderBudget() {
+        return new HeaderBudget(blockFactory.breaker());
+    }
+
+    /**
+     * Charges the circuit breaker for a header's column names as they are split, in batches, so a header with millions
+     * of columns trips the breaker part-way through the split rather than after it has been allocated. Each name is
+     * charged {@link HeapEstimates#columnBytes} (an attribute shell plus the name, which also covers the attribute list
+     * inference builds from it) and a further {@link #SET_ENTRY_BYTES} for the duplicate-name set a declared binding
+     * keeps. Closing releases everything charged. An allowance, not a measured size.
+     */
+    static final class HeaderBudget implements Releasable {
+        static final String LABEL = "csv_header_columns";
+        /** Allowance for one entry of the {@code HashSet} that rejects duplicate header names. */
+        static final long SET_ENTRY_BYTES = 64L;
+        private static final long BATCH_BYTES = 64 * 1024;
+
+        private final CircuitBreaker breaker;
+        private long reserved;
+        private long pending;
+
+        HeaderBudget(CircuitBreaker breaker) {
+            this.breaker = breaker;
+        }
+
+        void add(String name) {
+            pending += HeapEstimates.columnBytes(name.length()) + SET_ENTRY_BYTES;
+            if (pending >= BATCH_BYTES) {
+                flush();
+            }
+        }
+
+        private void flush() {
+            long bytes = pending;
+            pending = 0;
+            breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
+            reserved += bytes;
+        }
+
+        @Override
+        public void close() {
+            if (reserved > 0) {
+                breaker.addWithoutBreaking(-reserved);
+                reserved = 0;
+            }
+            pending = 0;
+        }
+    }
+
+    /**
+     * Refuses a schema wider than {@code maxFields} columns. A small file can name far more columns than it has
+     * bytes, and the resolved schema is built on the coordinating node during planning, so the width is bounded
+     * while the header is split, before any per-column allocation. A 400, since retrying cannot help, but an
+     * {@link ExternalClientException} rather than an {@link IllegalArgumentException}: the file is not malformed, and
+     * {@code error_mode}, which treats an {@code IllegalArgumentException} as a bad row, must not suppress it.
+     * {@code columns} counts the columns seen so far, so this trips at the first column over the cap.
+     */
+    static void checkColumnCap(int columns, int maxFields) {
+        if (columns > maxFields) {
+            throw ExternalClientException.schemaTooWide(columnCapMessage(maxFields));
+        }
+    }
+
+    /**
+     * The refusal for a schema over {@code maxFields}. Below the ceiling the user can raise the cap. At the ceiling
+     * raising it is rejected too, so suggest declaring the columns, which lifts the cap.
+     */
+    static String columnCapMessage(int maxFields) {
+        if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
+            return "schema inference found more than ["
+                + maxFields
+                + "] columns, the most ["
+                + CONFIG_SCHEMA_MAX_FIELDS
+                + "] allows; declare the dataset's columns with [dynamic: false] to skip inference";
+        }
+        return "schema inference found more than ["
+            + maxFields
+            + "] columns; raise [esql.external.schema_max_fields] or the dataset's ["
+            + CONFIG_SCHEMA_MAX_FIELDS
+            + "] to infer a wider schema";
     }
 
     /**
@@ -2768,7 +3690,14 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * not a field boundary. Fields are trimmed; trailing empty fields are dropped to match
      * {@code String.split}'s default (limit 0), consistent with {@link #splitHeaderQuoteAware}.
      */
-    private static String[] splitFieldsEscapeAware(String line, char delim, char esc, boolean escapeAware) {
+    private static String[] splitFieldsEscapeAware(
+        String line,
+        char delim,
+        char esc,
+        boolean escapeAware,
+        int maxFields,
+        @Nullable HeaderBudget budget
+    ) {
         List<String> entries = new ArrayList<>();
         int start = 0;
         for (int i = 0; i < line.length(); i++) {
@@ -2778,11 +3707,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 continue;
             }
             if (c == delim) {
-                entries.add(line.substring(start, i).trim());
+                addHeaderField(entries, line.substring(start, i).trim(), maxFields, budget);
                 start = i + 1;
             }
         }
-        entries.add(line.substring(start).trim());
+        addHeaderField(entries, line.substring(start).trim(), maxFields, budget);
         int last = entries.size();
         while (last > 0 && entries.get(last - 1).isEmpty()) {
             last--;
@@ -2803,7 +3732,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
         char quote,
         char esc,
         boolean escapeAware,
-        boolean bracketsMode
+        boolean bracketsMode,
+        int maxFields,
+        @Nullable HeaderBudget budget
     ) {
         List<String> entries = new ArrayList<>();
         int start = 0;
@@ -2842,7 +3773,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 continue;
             }
             if (c == delim) {
-                entries.add(line.substring(start, i).trim());
+                addHeaderField(entries, line.substring(start, i).trim(), maxFields, budget);
                 start = i + 1;
                 fieldHasNonWhitespace = false;
                 continue;
@@ -2859,7 +3790,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 fieldHasNonWhitespace = true;
             }
         }
-        entries.add(line.substring(start).trim());
+        addHeaderField(entries, line.substring(start).trim(), maxFields, budget);
         // Match String.split's default (limit 0), which the plain/escaped header path still uses: drop
         // trailing empty fields so a trailing delimiter ("a,b,") yields the same column count everywhere,
         // not a spurious empty-named last column.
@@ -3481,6 +4412,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final List<String> projectedColumns;
         private final int batchSize;
         private final List<Attribute> preResolvedSchema;
+        /**
+         * Whether the schema was pinned by the plan rather than read off this file's own header. It is what a
+         * missing binding means: with no pinned schema the schema IS that header, so its size states this file's
+         * width; with one, a split that bound nothing was never told this file's width. See
+         * {@link #fileStatedRowWidth}.
+         */
+        private final boolean pinnedSchema;
         private final ErrorPolicy errorPolicy;
         private final int modeOrdinal;
         private final boolean logErrors;
@@ -3493,12 +4431,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * is NOT the empty string (its default is absent, which is also not {@code ""}). Setting
          * {@code null_value: ""} is the one opt-out: it names the blank as the null token and forces
          * {@code null} even on string columns. Any other {@code null_value} (or none at all) leaves this true.
-         * <p>Applies identically for inferred and declared reads — the schema provenance is not an input.
-         * The flag is decided once before any row is read.
+         * <p>The flag is decided once before any row is read.
          */
         private final boolean emptyCellIsEmptyString;
         private final DateFormatter datetimeFormatter;
         private final boolean bracketMultiValues;
+        /** The dataset's {@code pad_short_rows}; read per row, hence hoisted off {@link #options}. */
+        private final boolean padShortRows;
         private final String sourceLocation;
         /**
          * Object name (last path segment) used in user-facing messages; avoids leaking bucket/prefix for
@@ -3506,30 +4445,77 @@ public class CsvFormatReader implements SegmentableFormatReader {
          */
         private final String messageLocation;
         private final SkipWarnings skipWarnings;
+        /**
+         * The channel the padded short rows are reported on, or {@link SkipWarnings#NOOP} when padding is off.
+         * Deliberately NOT {@link SkipWarnings#of}, which vends {@code NOOP} for the strict policy: padding is
+         * orthogonal to {@code error_mode}, and a padded row has to be visible under {@code fail_fast} too — that
+         * is the mode where the user asked for nothing to be invented. Its cap, summary and overflow marker are
+         * the same machinery {@link #skipWarnings} uses, so a file of short rows cannot flood the response.
+         */
+        private final SkipWarnings padWarnings;
+
+        /**
+         * The pad notice this row staged, or {@code null} when it needed none. Staged rather than emitted at the
+         * width check because a short row is not yet a kept row: one of the fields it DOES carry can still fail
+         * conversion and drop it under {@code skip_row}, and a notice saying its missing fields were read as null
+         * would then describe a row the reader never returned. {@link #flushPadNotice()} emits it where the row is
+         * committed; the next width check overwrites it, so a dropped row's notice never reaches a later row.
+         */
+        private String pendingPadNotice;
         /** The read context's informational sink; the read-time null-marker hint goes here. */
         @Nullable
         private final Consumer<String> warningSink;
         private List<Attribute> schema;
         /**
-         * Raw field index per pinned-schema position, or {@code null} when the schema binds positionally (provenance
-         * is not DECLARED). Lets a declared column read the column it names rather than the column that happens to sit
-         * at its declaration position.
+         * Raw field index per pinned-schema position, or {@code null} when schema position and file position coincide:
+         * no schema is pinned and the reader's own inference is the schema, or the pinned schema was inferred for a
+         * headerless file and binds positionally. Lets a column read the file column it names rather than the column
+         * that happens to sit at its schema position.
          */
         @Nullable
         private final int[] schemaFieldIndex;
         private int[] projectedIdx;
         /**
-         * Widest row this schema accepts before it reads as drift — always the FILE's own width, never the
-         * declaration's, so naming 5 columns of a 105-column file still bounds rows at 105. Positional binding takes
-         * {@code schema.size()} (which IS the header's width, inference having derived it from that header); declared
-         * binding takes {@link #declaredFileColumnCount}. Short rows are not this field's concern — they null-fill.
+         * Widest row this schema accepts before it reads as drift — for a headered file always the FILE's own header
+         * width, never the schema's, so naming 5 columns of a 105-column file still bounds rows at 105. Positional
+         * binding (an inferred headerless schema) takes {@code schema.size()}; by-name binding takes
+         * {@link #bindingMaxRowWidth}, which is {@link HeaderBinding#NO_FILE_WIDTH} for a declared headerless schema.
+         * A row narrower than the file's width is {@link #rowWidthFloor}'s concern, not this field's.
          */
         private int rowWidthLimit;
-        /** The bound file's column count, or {@link DeclaredBinding#NO_FILE_WIDTH}; resolves {@link #rowWidthLimit}. */
-        private final int declaredFileColumnCount;
+        /** The floor for a file that states no width: every row clears it, so none of them is ever short. */
+        private static final int NO_ROW_WIDTH_FLOOR = 0;
+
+        /**
+         * Narrowest row this file accepts: the width the file states, which a row has to fill. Only a header states
+         * one, so this is the FILE's own header width wherever the file has a header, and {@link #NO_ROW_WIDTH_FLOOR}
+         * for a headerless file, whatever schema is pinned over it -- see {@link #fileStatedRowWidth}.
+         *
+         * <p>It is a field of its own rather than {@link #rowWidthLimit} read the other way, because the two are not
+         * the same number on every path: a headerless file bounded from above by its inferred schema's width still
+         * has no floor, that schema being a bound on what the sample saw rather than a width the file declares.
+         *
+         * <p>Set even when {@code pad_short_rows} turns the rejection off, because the padding warning names it.
+         */
+        private int rowWidthFloor;
+        /**
+         * Whether {@link #rowWidthLimit} is a width the FILE states rather than the pinned schema's own, which is what
+         * a width message names it after. {@link #rowWidthFloor} needs no such field: it is only ever a width the file
+         * states, see {@link #fileStatedRowWidth}.
+         */
+        private boolean rowWidthLimitIsFileStated;
+        /**
+         * Whether this split has reached a record of the width its file states. Taken as evidence that it is past
+         * the value a cut at its start could have landed inside -- evidence, not proof, since an inner line of such
+         * a value can carry that many delimiters itself. {@link #cutQuotedValueClause()} is the only reader, and
+         * weighs that against what the alternative costs.
+         */
+        private boolean pastCutTail;
+        /** The binding's widest row, or {@link HeaderBinding#NO_FILE_WIDTH}; resolves {@link #rowWidthLimit}. Unused when no binding. */
+        private final int bindingMaxRowWidth;
         /**
          * One past the widest raw field index any projected column binds — the addressable length of
-         * {@link #sourceToBufferIndex}. Equals the schema size under positional binding; a declared-provenance column
+         * {@link #sourceToBufferIndex}. Equals the schema size under positional binding; a by-name column
          * can push it beyond that (bind {@code col100} of a 105-column file) or leave it short of the file's width.
          */
         private int sourceIndexBound;
@@ -3613,12 +4599,26 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private boolean csvIteratorDeliversDecoded;
         private List<String[]> prefetchedRows;
         private long prefetchedRowsBytes;
+        /** Breaker bytes charged for the rows or lines of the batch being read; see {@link #chargeScratch}. */
+        private long batchScratchBytes;
+        /** Estimated bytes of the batch's rows or lines read so far; the part of {@link #batchScratchBytes} in use. */
+        private long batchScratchUsed;
+        private static final long SCRATCH_RESERVE_CHUNK_BYTES = 32 * 1024;
+        /** Breaker bytes charged for the reused direct-path keyword buffers; released on close. */
+        private long retainChargedBytes;
         // Inner close flag: gates hasNext() short-circuit after close and the one-shot teardown below. The base
         // BufferingPageIterator separately gates close()/closeInternal() re-entry; this one also stops iteration.
         private boolean closed = false;
         private long errorCount = 0;
         private long totalRowCount = 0;
         private String lastFieldError;
+        /**
+         * Errors of the bracket elements {@code null_field} dropped from the cell just converted, which kept its
+         * remaining elements or, with none left, reads null (see {@link #tryConvertMultiValue}). Every caller of
+         * {@link #tryConvertValue} drains it right after the call: reporting the drops, deferring them with the row's
+         * other errors, or discarding them.
+         */
+        private final List<String> droppedElementErrors = new ArrayList<>();
         /** Non-null iff the iterator is eligible to populate {@link ExternalStats} on close (whole-file read). */
         private final StorageObject cacheableObject;
         /** Non-null iff stats capture is enabled. Wraps the underlying stream so bytesRead is available at close. */
@@ -3634,7 +4634,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * whole-file path. Snapshotted at close alongside {@link #columnStats} — its superset wins per column.
          */
         private ColumnStatsAccumulator allFileColumnStats;
-        /** True when the direct path feeds {@link #columnStats} inline (cacheable read with tracked columns). */
+        /** True when the direct path feeds {@link #columnStats} inline (gridless PROJECTED cacheable read, tracked columns). */
         private boolean accumulateDirectStats;
         /** True when the most recent batch already accumulated stats inline, so {@link #captureBlockStats} must skip it. */
         private boolean lastBatchAccumulatedStats;
@@ -3651,7 +4651,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final boolean directBlockPlain;
         /** True when the direct-to-block quoted (RFC 4180) path is eligible (decided once in {@link #read}). */
         private final boolean directBlockQuoted;
-        /** Per-projected-column reusable UTF-8 scratch for keyword/text fields; null until first use. */
+        /** Per-projected-column reusable UTF-8 scratch for keyword/text and date fields; null until first use. */
         private BytesRef[] keywordScratch;
         /** Reusable accumulator for quoted/escaped field content on the direct quoted path. */
         private StringBuilder quotedBuf;
@@ -3701,6 +4701,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
         /** Canonical-stripe grid in bytes for per-stripe stats capture; {@code <= 0} disables it. */
         private final long statsStripeSize;
+        private final int statsMaxExtremumBytes;
         /**
          * How much per-stripe statistics this read harvests. {@link StripeColumnScope#NONE} harvests nothing;
          * {@link StripeColumnScope#COUNT} the per-stripe row count only; {@link StripeColumnScope#PROJECTED}
@@ -3770,7 +4771,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             List<String> projectedColumns,
             int batchSize,
             List<Attribute> preResolvedSchema,
-            @Nullable DeclaredBinding declaredBinding,
+            @Nullable HeaderBinding headerBinding,
+            boolean pinnedSchema,
             ErrorPolicy errorPolicy,
             String sourceLocation,
             StoragePath objectPath,
@@ -3785,6 +4787,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             long statsStripeSize,
             boolean statsFileFinal,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
+            @Nullable StripeStatsSink statsStripeSink,
             @Nullable Consumer<String> warningSink
         ) {
             this.reader = reader;
@@ -3793,8 +4797,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
             this.projectedColumns = projectedColumns;
             this.batchSize = batchSize;
             this.preResolvedSchema = preResolvedSchema;
-            this.schemaFieldIndex = declaredBinding == null ? null : declaredBinding.fieldIndex();
-            this.declaredFileColumnCount = declaredBinding == null ? DeclaredBinding.NO_FILE_WIDTH : declaredBinding.fileColumnCount();
+            this.schemaFieldIndex = headerBinding == null ? null : headerBinding.fieldIndex();
+            this.bindingMaxRowWidth = headerBinding == null ? HeaderBinding.NO_FILE_WIDTH : headerBinding.maxRowWidth();
+            this.pinnedSchema = pinnedSchema;
             this.errorPolicy = errorPolicy;
             this.modeOrdinal = errorPolicy.mode().ordinal();
             this.logErrors = errorPolicy.logErrors();
@@ -3804,6 +4809,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             this.emptyCellIsEmptyString = "".equals(options.nullValue()) == false;
             this.datetimeFormatter = options.datetimeFormatter();
             this.bracketMultiValues = options.multiValueSyntax() == CsvFormatOptions.MultiValueSyntax.BRACKETS;
+            this.padShortRows = options.padShortRows();
             this.sourceLocation = sourceLocation;
             this.messageLocation = objectPath.objectName();
             this.cacheableObject = cacheableObject;
@@ -3816,9 +4822,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
             this.maxFieldChars = options.maxFieldSize() > 0 ? options.maxFieldSize() : Integer.MAX_VALUE;
             this.splitStartByte = splitStartByte;
             this.statsStripeSize = statsStripeSize;
+            this.statsMaxExtremumBytes = statsMaxExtremumBytes;
             this.statsColumnScope = statsColumnScope != null ? statsColumnScope : StripeColumnScope.PROJECTED;
             this.statsFileFinal = statsFileFinal;
-            this.stripeHarvester = statsStripeSize > 0 ? new StripeStatsHarvester(statsStripeSize, statsFileFinal) : null;
+            this.stripeHarvester = statsStripeSize > 0
+                ? new StripeStatsHarvester(statsStripeSize, statsFileFinal, statsStripeSink, statsMaxExtremumBytes)
+                : null;
             // Same fallback as SkipWarnings, so a read context without a sink (tests, benchmarks) does not silence one
             // read-time channel while the other still reaches HeaderWarning. Production read paths always supply one.
             this.warningSink = warningSink != null ? warningSink : message -> HeaderWarning.addWarning(message);
@@ -3827,8 +4836,15 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 errorPolicy.mode() == ErrorPolicy.Mode.NULL_FIELD
                     ? "Some values in [" + messageLocation + "] cannot be read; returning null, and skipping rows that cannot be parsed"
                     : "Some rows in [" + messageLocation + "] cannot be read; skipping them",
+                "Some values in [" + messageLocation + "] cannot be read; " + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME,
                 this.warningSink
             );
+            this.padWarnings = options.padShortRows()
+                ? new SkipWarnings(
+                    "Some rows in [" + messageLocation + "] are " + MISSING_TRAILING_FIELDS + "; reading those fields as null",
+                    this.warningSink
+                )
+                : SkipWarnings.NOOP;
         }
 
         @Override
@@ -4038,6 +5054,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
         protected void closeInternal() throws IOException {
             if (closed == false) {
                 closed = true;
+                releaseScratch();
+                if (retainChargedBytes > 0) {
+                    blockFactory.breaker().addWithoutBreaking(-retainChargedBytes);
+                    retainChargedBytes = 0;
+                }
                 if (prefetchedRowsBytes > 0) {
                     blockFactory.breaker().addWithoutBreaking(-prefetchedRowsBytes);
                     prefetchedRowsBytes = 0;
@@ -4082,6 +5103,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         && projectionDependentDrop == false
                         && statsColumnScope != StripeColumnScope.NONE) {
                         if (statsStripeSize > 0) {
+                            assert columnStats == null : "the inline column fold must stay disarmed under a stripe grid";
                             // Chunk-parallel read: only per-stripe fragments are cacheable. Emit one
                             // stripe-addressed fragment per stripe this chunk touched (the coordinator
                             // interval-covers and folds them) if capture stayed aligned and non-empty;
@@ -4091,9 +5113,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
                                 emitPerStripe();
                             }
                         } else {
-                            // Non-chunk whole-file read. PROJECTED/COUNT commit columnStats (projected / none).
-                            // ALL additionally commits allFileColumnStats (every file column) → strict superset
-                            // of PROJECTED's set.
+                            // Non-chunk whole-file read. Only PROJECTED builds columnStats; COUNT and ALL
+                            // build none. ALL commits allFileColumnStats instead (every file column), a strict
+                            // superset of PROJECTED's set.
                             Map<String, ExternalStats.ColumnStats> cols = StripeStatsHarvester.mergeColumnStats(
                                 columnStats,
                                 allFileColumnStats
@@ -4142,7 +5164,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             List<Attribute> resolvedSchema,
             OptionalLong lengthSize
         ) {
-            SourceStatistics sourceStats = TextFormatStats.build(Optional.of(stats), lengthSize, resolvedSchema);
+            SourceStatistics sourceStats = TextFormatStats.build(Optional.of(stats), lengthSize, resolvedSchema, statsMaxExtremumBytes);
             Map<String, Object> base = new HashMap<>();
             base.put(ExternalStats.MTIME_MILLIS_KEY, mtimeMillis);
             base.put(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint);
@@ -4155,7 +5177,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // so a committed count is the physical record count for every declaration. Under the lenient policies dropped rows make a
             // committed count a survivor count for this read, not the file's physical record count.
             if (errorPolicy.isStrict()) {
-                base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+                base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
             }
             if (chunkMode) {
                 base.put(ExternalStats.PARTIAL_CHUNK_KEY, Boolean.TRUE);
@@ -4309,111 +5331,208 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 || (statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false);
             while (true) {
                 if (useFusedBracketPath && prefetchedRows == null && columnCount > 0) {
-                    List<String> lines = new ArrayList<>();
-                    List<Long> lineStartBytes = trackOffsets ? new ArrayList<>() : null;
-                    readLogicalLinesBracketAware(lines, lineStartBytes, batchSize);
-                    if (lines.isEmpty()) {
-                        return null;
+                    Page page;
+                    try {
+                        List<String> lines = new ArrayList<>();
+                        List<Long> lineStartBytes = trackOffsets ? new ArrayList<>() : null;
+                        readLogicalLinesBracketAware(lines, lineStartBytes, batchSize);
+                        if (lines.isEmpty()) {
+                            return null;
+                        }
+                        rowStartBytes = trackOffsets ? toLongArray(lineStartBytes) : null;
+                        trimScratchSlack();
+                        page = convertLinesToPage(lines);
+                    } finally {
+                        releaseScratch();
                     }
-                    rowStartBytes = trackOffsets ? toLongArray(lineStartBytes) : null;
-                    Page page = convertLinesToPage(lines);
                     if (page != null || modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
                         return page;
                     }
                 } else {
-                    List<String[]> rows = new ArrayList<>();
-                    List<Long> rowStartBytesList = trackOffsets ? new ArrayList<>() : null;
-                    if (prefetchedRows != null) {
-                        // Replay the schema-sample rows with the offsets captured during sampling.
-                        rows.addAll(prefetchedRows);
-                        if (trackOffsets && prefetchedRowStartBytes != null) {
-                            for (long offset : prefetchedRowStartBytes) {
-                                rowStartBytesList.add(offset);
+                    Page page;
+                    try {
+                        List<String[]> rows = new ArrayList<>();
+                        List<Long> rowStartBytesList = trackOffsets ? new ArrayList<>() : null;
+                        if (prefetchedRows != null) {
+                            // Replay the schema-sample rows with the offsets captured during sampling.
+                            rows.addAll(prefetchedRows);
+                            if (trackOffsets && prefetchedRowStartBytes != null) {
+                                for (long offset : prefetchedRowStartBytes) {
+                                    rowStartBytesList.add(offset);
+                                }
+                            }
+                            prefetchedRows = null;
+                            prefetchedRowStartBytes = null;
+                            // The replayed rows stay on the heap until the batch is converted: hand their charge to the batch.
+                            batchScratchBytes += prefetchedRowsBytes;
+                            batchScratchUsed += prefetchedRowsBytes;
+                            prefetchedRowsBytes = 0;
+                        }
+                        if (bracketAware) {
+                            readRowsBracketAware(rows, rowStartBytesList, batchSize - rows.size());
+                        } else {
+                            while (rows.size() < batchSize) {
+                                try {
+                                    if (csvIterator.hasNext() == false) {
+                                        break;
+                                    }
+                                    // Bulk path: read the row's start byte from the parser's char offset BEFORE
+                                    // next() advances it. Record-reader path: capture AFTER next(), when bytesRead /
+                                    // lastRecordBytes reflect the just-returned record (cumulative across any
+                                    // blank/comment lines this next() consumed on the way to it).
+                                    long rowStartByte = 0L;
+                                    if (bulkByteTracker != null) {
+                                        // The parser's current-token char offset is the row's first char (its
+                                        // location reports char offsets for CSV; byte offsets are always -1). If it
+                                        // is unavailable (-1) or non-monotonic, we cannot map this record to a byte
+                                        // offset, so disable stripe capture for the file — a safe miss; the query
+                                        // still runs and a warm query simply re-scans rather than serving stale stats.
+                                        long charOff = bulkRows.getParser().currentTokenLocation().getCharOffset();
+                                        if (charOff < 0 || charOff < bulkLastCharOffset) {
+                                            stripeCaptureDisabled = true;
+                                        } else {
+                                            bulkLastCharOffset = charOff;
+                                            rowStartByte = bulkByteTracker.byteOffsetAtChar(charOff);
+                                        }
+                                    }
+                                    List<?> rowList = csvIterator.next();
+                                    if (bulkByteTracker == null && trackOffsets) {
+                                        rowStartByte = splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes();
+                                    }
+                                    String[] row = new String[rowList.size()];
+                                    for (int i = 0; i < rowList.size(); i++) {
+                                        Object val = rowList.get(i);
+                                        // decodeFieldValue must run exactly once per field. Jackson bulk iterators
+                                        // deliver RAW values; CsvRecordIterator.parseRecord (house path, including
+                                        // escaped) already decoded. This seam therefore decodes only the raw arm.
+                                        // Decoding both would un-escape \t \n \\ twice and collapse a whole-field \N.
+                                        String value = val != null ? val.toString() : null;
+                                        row[i] = csvIteratorDeliversDecoded ? value : decodeFieldValue(value);
+                                    }
+                                    if (hasCommentFilter && row.length > 0 && row[0] != null) {
+                                        String trimmedFirstCell = row[0].trim();
+                                        if (trimmedFirstCell.startsWith(options.commentPrefix())) {
+                                            continue;
+                                        }
+                                    }
+                                    chargeScratch(estimateRowBytes(row));
+                                    rows.add(row);
+                                    if (trackOffsets) {
+                                        rowStartBytesList.add(rowStartByte);
+                                    }
+                                } catch (CircuitBreakingException e) {
+                                    // A breaker rejection is a resource failure, not a malformed row the error policy may skip.
+                                    throw e;
+                                } catch (RuntimeException e) {
+                                    rethrowIfLineSpanningRecord(e);
+                                    totalRowCount++;
+                                    if (isRecordCapDrop(e)) {
+                                        // An over-external_max_record_size record dropped by the record-reader path
+                                        // (rowPositionSlot >= 0): CsvRecordIterator.hasNext launders the typed
+                                        // CsvRecordTooLargeException through surfaceReadFailure, so it arrives
+                                        // here as the cause of an unchecked wrapper. Same survivor loss as
+                                        // readBracketAwareRecord's typed catch: the cap is a query pragma outside the
+                                        // cache fingerprint, so the whole publish must safe-miss rather than cache a
+                                        // pragma-dependent count.
+                                        recordCapDropped = true;
+                                    }
+                                    onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
+                                }
                             }
                         }
-                        prefetchedRows = null;
-                        prefetchedRowStartBytes = null;
-                        blockFactory.breaker().addWithoutBreaking(-prefetchedRowsBytes);
-                        prefetchedRowsBytes = 0;
-                    }
-                    if (bracketAware) {
-                        readRowsBracketAware(rows, rowStartBytesList, batchSize - rows.size());
-                    } else {
-                        while (rows.size() < batchSize) {
-                            try {
-                                if (csvIterator.hasNext() == false) {
-                                    break;
-                                }
-                                // Bulk path: read the row's start byte from the parser's char offset BEFORE
-                                // next() advances it. Record-reader path: capture AFTER next(), when bytesRead /
-                                // lastRecordBytes reflect the just-returned record (cumulative across any
-                                // blank/comment lines this next() consumed on the way to it).
-                                long rowStartByte = 0L;
-                                if (bulkByteTracker != null) {
-                                    // The parser's current-token char offset is the row's first char (its
-                                    // location reports char offsets for CSV; byte offsets are always -1). If it
-                                    // is unavailable (-1) or non-monotonic, we cannot map this record to a byte
-                                    // offset, so disable stripe capture for the file — a safe miss; the query
-                                    // still runs and a warm query simply re-scans rather than serving stale stats.
-                                    long charOff = bulkRows.getParser().currentTokenLocation().getCharOffset();
-                                    if (charOff < 0 || charOff < bulkLastCharOffset) {
-                                        stripeCaptureDisabled = true;
-                                    } else {
-                                        bulkLastCharOffset = charOff;
-                                        rowStartByte = bulkByteTracker.byteOffsetAtChar(charOff);
-                                    }
-                                }
-                                List<?> rowList = csvIterator.next();
-                                if (bulkByteTracker == null && trackOffsets) {
-                                    rowStartByte = splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes();
-                                }
-                                String[] row = new String[rowList.size()];
-                                for (int i = 0; i < rowList.size(); i++) {
-                                    Object val = rowList.get(i);
-                                    // decodeFieldValue must run exactly once per field. Jackson bulk iterators
-                                    // deliver RAW values; CsvRecordIterator.parseRecord (house path, including
-                                    // escaped) already decoded. This seam therefore decodes only the raw arm.
-                                    // Decoding both would un-escape \t \n \\ twice and collapse a whole-field \N.
-                                    String value = val != null ? val.toString() : null;
-                                    row[i] = csvIteratorDeliversDecoded ? value : decodeFieldValue(value);
-                                }
-                                if (hasCommentFilter && row.length > 0 && row[0] != null) {
-                                    String trimmedFirstCell = row[0].trim();
-                                    if (trimmedFirstCell.startsWith(options.commentPrefix())) {
-                                        continue;
-                                    }
-                                }
-                                rows.add(row);
-                                if (trackOffsets) {
-                                    rowStartBytesList.add(rowStartByte);
-                                }
-                            } catch (RuntimeException e) {
-                                totalRowCount++;
-                                if (isRecordCapDrop(e)) {
-                                    // An over-external_max_record_size record dropped by the record-reader path
-                                    // (rowPositionSlot >= 0): CsvRecordIterator.hasNext launders the typed
-                                    // CsvRecordTooLargeException through surfaceReadFailure, so it arrives
-                                    // here as the cause of an unchecked wrapper. Same survivor loss as
-                                    // readBracketAwareRecord's typed catch: the cap is a query pragma outside the
-                                    // cache fingerprint, so the whole publish must safe-miss rather than cache a
-                                    // pragma-dependent count.
-                                    recordCapDropped = true;
-                                }
-                                onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, true);
-                            }
+
+                        if (rows.isEmpty()) {
+                            return null;
                         }
-                    }
 
-                    if (rows.isEmpty()) {
-                        return null;
+                        rowStartBytes = trackOffsets ? toLongArray(rowStartBytesList) : null;
+                        trimScratchSlack();
+                        page = convertRowsToPage(rows);
+                    } finally {
+                        releaseScratch();
                     }
-
-                    rowStartBytes = trackOffsets ? toLongArray(rowStartBytesList) : null;
-                    Page page = convertRowsToPage(rows);
                     if (page != null || modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
                         return page;
                     }
                 }
+            }
+        }
+
+        /**
+         * Charges one retained row or line of a non-direct batch to the request breaker as it is read, so a large page of
+         * wide records trips the breaker before the whole batch is on the heap. The rows' size grows with the batch size,
+         * which the {@code page_size} pragma controls. Pair every batch read with {@link #releaseScratch} in a
+         * {@code finally}.
+         */
+        private void chargeScratch(long bytes) {
+            batchScratchUsed += bytes;
+            if (batchScratchUsed > batchScratchBytes) {
+                // Reserve in chunks so a narrow row does not reach the breaker (and its parent check) on its own, while a
+                // batch that outgrows the breaker still fails within one chunk of the limit.
+                long needed = batchScratchUsed - batchScratchBytes;
+                long reserve = Math.max(SCRATCH_RESERVE_CHUNK_BYTES, needed);
+                try {
+                    blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                } catch (CircuitBreakingException e) {
+                    if (reserve == needed) {
+                        throw e;
+                    }
+                    // Near the limit the chunk's slack must not reject a batch whose rows fit: reserve just what they need.
+                    reserve = needed;
+                    blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                }
+                batchScratchBytes += reserve;
+            }
+        }
+
+        /**
+         * Returns the unused part of the last chunk reservation before the batch is converted into blocks, so the slack is
+         * not held (and cannot make the blocks' own reservation fail) while the output is allocated.
+         */
+        private void trimScratchSlack() {
+            long slack = batchScratchBytes - batchScratchUsed;
+            if (slack > 0) {
+                blockFactory.breaker().addWithoutBreaking(-slack);
+                batchScratchBytes = batchScratchUsed;
+            }
+        }
+
+        private void releaseScratch() {
+            if (batchScratchBytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-batchScratchBytes);
+            }
+            batchScratchBytes = 0;
+            batchScratchUsed = 0;
+        }
+
+        /**
+         * Charges a replacement of the direct path's retained keyword buffer in full, before it is allocated, because the old
+         * array is still live while it is copied. The charge for the new array stays until {@link #closeInternal}; the
+         * old array's charge is returned by {@link #releaseRetained} once the copy has succeeded.
+         */
+        private void chargeRetainGrowth(long bytes) {
+            blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_retained_values");
+            retainChargedBytes += bytes;
+        }
+
+        private void releaseRetained(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-bytes);
+                retainChargedBytes -= bytes;
+            }
+        }
+
+        /** Charges the direct path's per-batch stripe-offset arrays up front; returns the bytes to release. */
+        private long reserveBatchBytes(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_batch_rows");
+            }
+            return bytes;
+        }
+
+        private void releaseBatchBytes(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-bytes);
             }
         }
 
@@ -4445,7 +5564,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 // loss is not reproducible from the cache key. Mark the scan uncacheable (safe-miss) so a warm
                 // query under a different cap re-scans rather than serving this pragma-dependent count.
                 recordCapDropped = true;
-                onRowError(e.getMessage(), e, EMPTY_ROW, true);
+                onRowError(e.getMessage(), e, EMPTY_ROW, RowFault.STRUCTURAL);
                 return "";
             }
         }
@@ -4462,13 +5581,14 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 long rowStartByte = trackOffsets ? splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes() : 0L;
                 try {
                     String[] row = splitLineBracketAware(record);
+                    chargeScratch(estimateRowBytes(row));
                     rows.add(row);
                     if (trackOffsets) {
                         rowStartBytesList.add(rowStartByte);
                     }
                 } catch (MalformedRowException e) {
                     totalRowCount++;
-                    onRowError(e.getMessage(), e, EMPTY_ROW, true);
+                    onRowError(e.getMessage(), e, EMPTY_ROW, RowFault.STRUCTURAL);
                 }
             }
         }
@@ -4500,7 +5620,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
 
         private List<Attribute> inferSchemaFromBatchReader(String headerLine) throws IOException {
-            String[] columnNames = splitFieldsForOptions(headerLine, options);
+            try (HeaderBudget budget = newHeaderBudget()) {
+                return inferSchemaFromBatchReader(headerLine, budget);
+            }
+        }
+
+        private List<Attribute> inferSchemaFromBatchReader(String headerLine, HeaderBudget budget) throws IOException {
+            String[] columnNames = splitFieldsForOptions(headerLine, options, effectiveMaxFields(), budget);
             if (options.quoting()) {
                 // No type annotations on this path, so the fields are bare names — unwrap RFC 4180 quoting.
                 unquoteHeaderNames(columnNames, options.quoteChar());
@@ -4513,7 +5639,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 blockFactory.breaker(),
                 errorPolicy,
                 recordReader,
-                splitStartByte
+                splitStartByte,
+                schemaSampleBytes
             );
             // Drop the per-record sampling iterator so the bulk Jackson path can pick up where the
             // sample left off. Without this reset, inferred-schema reads stay on the slow per-record
@@ -4523,16 +5650,19 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 blockFactory.breaker().addWithoutBreaking(-sample.reservedBytes());
                 return null;
             }
-            SchemaSample wideningWindow = collectWideningWindowAndPrefetch(sample);
+            prefetchSample(sample);
             maybeHintUndecodedNullMarker(sample.rows(), messageLocation, warningSink);
             boolean[] sawUndecodableTemporal = new boolean[columnNames.length];
+            List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
             List<Attribute> schema = CsvSchemaInferrer.inferSchema(
                 columnNames,
-                sample.rows(),
+                typeInferenceRows(sample.rows(), columnNames.length, shortRowIsNotData()),
                 options.datetimeFormatter(),
-                sawUndecodableTemporal
+                sawUndecodableTemporal,
+                widenings
             );
-            return CsvSchemaInferrer.widenSchema(schema, wideningWindow.rows(), options.datetimeFormatter(), sawUndecodableTemporal);
+            reportWidenings(widenings, columnNames, messageLocation, warningSink);
+            return schema;
         }
 
         private List<Attribute> inferSchemaHeaderlessFromBatchReader() throws IOException {
@@ -4544,89 +5674,90 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 blockFactory.breaker(),
                 errorPolicy,
                 recordReader,
-                splitStartByte
+                splitStartByte,
+                schemaSampleBytes
             );
             clearCsvIterator();
             if (sample.rows().isEmpty()) {
                 blockFactory.breaker().addWithoutBreaking(-sample.reservedBytes());
                 return null;
             }
-            SchemaSample wideningWindow = collectWideningWindowAndPrefetch(sample);
+            prefetchSample(sample);
             maybeHintUndecodedNullMarker(sample.rows(), messageLocation, warningSink);
-            boolean[] sawUndecodableTemporal = new boolean[syntheticColumnCount(sample.rows())];
-            List<Attribute> schema = inferSyntheticSchema(
-                sample.rows(),
-                options.columnPrefix(),
-                options.datetimeFormatter(),
-                sawUndecodableTemporal
-            );
-            return CsvSchemaInferrer.widenSchema(schema, wideningWindow.rows(), options.datetimeFormatter(), sawUndecodableTemporal);
+            int columns = syntheticColumnCount(sample.rows());
+            checkColumnCap(columns, effectiveMaxFields());
+            try (Releasable charge = chargeSyntheticColumns(columns)) {
+                boolean[] sawUndecodableTemporal = new boolean[columns];
+                List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
+                List<Attribute> schema = inferSyntheticSchema(
+                    sample.rows(),
+                    options.columnPrefix(),
+                    options.datetimeFormatter(),
+                    sawUndecodableTemporal,
+                    widenings
+                );
+                String[] columnNames = synthesizeColumnNames(columns, options.columnPrefix());
+                reportWidenings(widenings, columnNames, messageLocation, warningSink);
+                return schema;
+            }
         }
 
         /**
-         * Collects the widening window from rows immediately following {@code sample}, sets up the combined
-         * prefetch state ({@code prefetchedRows}, {@code prefetchedRowStartBytes}, {@code prefetchedRowsBytes}),
-         * and returns the window for use in schema widening.
-         * <p>
-         * {@code prefetchedRowsBytes} is assigned before any heap allocations in the non-empty branch so that
-         * {@link #closeInternal()} can release the correct byte total even if a subsequent allocation throws.
-         * <p>
-         * On failure, releases {@code sample.reservedBytes()} from the circuit breaker and re-throws.
+         * Sets up the prefetch state ({@code prefetchedRows}, {@code prefetchedRowStartBytes},
+         * {@code prefetchedRowsBytes}) from the schema sample, so its rows are replayed as the file's
+         * actual first rows of data rather than discarded after inference.
          */
-        private SchemaSample collectWideningWindowAndPrefetch(SchemaSample sample) throws IOException {
-            final SchemaSample wideningWindow;
-            try {
-                routeCsvIterator(newCsvIterator(recordReader), true);
-                wideningWindow = collectSampleRows(
-                    csvIterator,
-                    options.commentPrefix(),
-                    schemaSampleSize,
-                    blockFactory.breaker(),
-                    errorPolicy,
-                    recordReader,
-                    splitStartByte
-                );
-                clearCsvIterator();
-            } catch (Exception | Error t) {
-                clearCsvIterator();
-                blockFactory.breaker().addWithoutBreaking(-sample.reservedBytes());
-                throw t;
-            }
-            if (sample.recordCapDropped() || wideningWindow.recordCapDropped()) {
+        private void prefetchSample(SchemaSample sample) {
+            if (sample.recordCapDropped()) {
                 recordCapDropped = true; // cap-determined survivor loss during sampling — publish must safe-miss
             }
-            if (wideningWindow.rows().isEmpty()) {
-                prefetchedRows = sample.rows();
-                prefetchedRowStartBytes = sample.rowStartBytes();
-                prefetchedRowsBytes = sample.reservedBytes();
-            } else {
-                // Set prefetchedRowsBytes first so closeInternal() releases the right total
-                // even if the ArrayList or array allocation below throws OOM.
-                prefetchedRowsBytes = sample.reservedBytes() + wideningWindow.reservedBytes();
-                List<String[]> allRows = new ArrayList<>(sample.rows().size() + wideningWindow.rows().size());
-                allRows.addAll(sample.rows());
-                allRows.addAll(wideningWindow.rows());
-                long[] so = sample.rowStartBytes();
-                long[] wo = wideningWindow.rowStartBytes();
-                long[] allOffsets = new long[so.length + wo.length];
-                System.arraycopy(so, 0, allOffsets, 0, so.length);
-                System.arraycopy(wo, 0, allOffsets, so.length, wo.length);
-                prefetchedRows = allRows;
-                prefetchedRowStartBytes = allOffsets;
-            }
-            return wideningWindow;
+            prefetchedRows = sample.rows();
+            prefetchedRowStartBytes = sample.rowStartBytes();
+            prefetchedRowsBytes = sample.reservedBytes();
         }
 
         /**
-         * The width guard's message, naming the number the guard actually compared against: the schema's width under
-         * positional binding, the file's header width under declared binding (where the two differ).
+         * The width clause every width message carries: the row's own width, and the width it was measured against,
+         * named by where that width comes from -- the file's {@code header}, or the pinned {@code schema}.
+         *
+         * <p>The caller states which, because the two bounds do not always share a source: under a width-only
+         * binding ({@link HeaderBinding#fileWidthOnly}) the floor is the file's header while the limit is the
+         * pinned schema's own width, so a single test on the binding would mislabel one of them. A bound this
+         * class derived from the file's header is the header's however it reached it, including where no binding
+         * was made at all and the schema was inferred from that very header.
          */
-        private String rowTooWideMessage(int actualFields) {
-            // Discriminates on the binding, not on whether the two numbers happen to coincide: a declaration that names
-            // as many columns as the file still bound the row by the FILE's width, and should say so.
-            return schemaFieldIndex == null
-                ? "[" + actualFields + "] columns, the schema has [" + schemaColumnCount + "]"
-                : "[" + actualFields + "] columns, the header has [" + rowWidthLimit + "]";
+        private String rowWidthClause(int actualFields, int expectedFields, boolean fileStated) {
+            return "[" + actualFields + "] columns, the " + (fileStated ? "header" : "schema") + " has [" + expectedFields + "]";
+        }
+
+        /**
+         * The other thing a short row can be, where the file was cut at a plain newline: not a row that ends early,
+         * but the tail of a quoted value the cut landed inside, which {@code multiline_fields: true} would have read
+         * whole. The split that OWNS such a value's start does report the broken contract itself, see
+         * {@link CsvLogicalRecordReader#failOnLineSpan()} -- but a split that BEGINS inside the value reaches its own
+         * first record first, and nothing in that record distinguishes the two, so the message names both.
+         *
+         * <p>Empty unless this split could STILL be holding one. Its start has to be a quote-blind cut, which is a
+         * quoting dialect read under {@link #newlineSplitting()} from somewhere other than the file's first byte --
+         * an escaping dialect is excluded with it, no record of one spanning a raw newline -- and it has to be
+         * before {@link #pastCutTail}, the first record of the file's own width.
+         *
+         * <p>That second half is a heuristic, and so is its absence: a split reading blind to quotes cannot know
+         * where a value ends, which is what {@code multiline_fields: false} means. Both directions of the error
+         * exist. Without it, EVERY short row of every non-first split carries the clause, so row 500 of a perfectly
+         * well-formed split is sent after a setting that will not help it -- and most splits of a large file start
+         * after byte 0, so that is the ordinary case rather than a corner. With it, a cut value whose inner lines
+         * happen to carry exactly the file's delimiter count ends the clause early, and a genuinely cut row after
+         * one loses it. The first costs every reader of a ragged file wrong advice; the second costs a coincidence
+         * one hint, while the row is still refused, still named, and the split that OWNS the value's start still
+         * reports the broken contract through {@link CsvLogicalRecordReader#failOnLineSpan()}, whose own javadoc
+         * concedes the same limit. So it errs toward silence, which is the cheaper way to be wrong here.
+         */
+        private String cutQuotedValueClause() {
+            return pastCutTail == false && newlineSplitting() && options.quoting() && splitStartByte > 0
+                ? "; or a quoted value spans several lines while [multiline_fields] is not [true] and this split begins "
+                    + "inside one, in which case set [multiline_fields] to [true]"
+                : "";
         }
 
         /** The raw field index a pinned-schema position reads; the identity under positional binding. */
@@ -4634,14 +5765,58 @@ public class CsvFormatReader implements SegmentableFormatReader {
             return schemaFieldIndex == null ? schemaPosition : schemaFieldIndex[schemaPosition];
         }
 
+        /**
+         * The width this file states, which every row of it has to fill — {@link #rowWidthFloor}. Only the file's
+         * own header states one: its field count, which is also the number {@link #rowWidthLimit} bounds rows by from
+         * above, except under a width-only binding, where that limit stays a pinned schema's own size. So a row of a
+         * headered file must be exactly that wide unless such a pin is narrower, in which case no row can pass.
+         * It reaches this either as the schema's size, when an inferred schema was read off that header, or as the
+         * binding's width, when a pinned schema binds to it by name.
+         *
+         * <p>The width is always THIS file's, never the pinned schema's: cross-file resolution can take the schema
+         * from a wider sibling, and a complete row of a narrower file is not a short row.
+         *
+         * <p>A headerless file states no width and so gets no floor, whatever schema is pinned over it. A mapping
+         * is deliberately NOT an authority here: the reader is told only that the schema's provenance is
+         * {@code DECLARED}, which {@code ExternalSourceResolver} sets both for a {@code dynamic: false} mapping and
+         * for a non-strict overlay that appends the columns an inferred sample never reached. Those appended
+         * columns are contractually absent-and-null-filled rather than required, and nothing reaching this class
+         * tells the two apart -- so a floor taken from the bound columns would make one dataset's optional trailing
+         * column another's mandatory one. Being a function of the file alone also keeps the floor out of the
+         * read-configuration fingerprint: two datasets declaring different columns over one file still agree about
+         * which of its rows are well-formed.
+         */
+        private int fileStatedRowWidth(int schemaSize) {
+            if (bindingMaxRowWidth != HeaderBinding.NO_FILE_WIDTH) {
+                return bindingMaxRowWidth;
+            }
+            // Nothing bound. With no pinned schema the schema IS this file's header, read off it by this very read,
+            // so its size is that header's width. With one, this split was told neither the file's header nor its
+            // width: the width-only branch builds no binding where a later split arrives without the file's header
+            // columns, and the pinned schema's size is then a SIBLING's width under cross-file resolution, which no
+            // row of this file has to fill. So that file states no width here, and its rows keep the null-filling
+            // they had before this rule -- rather than being measured against a number that is not the file's and
+            // told it is the header's. A headerless file states none either way.
+            return pinnedSchema == false && schemaFieldIndex == null && options.headerRow() ? schemaSize : NO_ROW_WIDTH_FLOOR;
+        }
+
         private void initProjection() {
             int schemaSize = schema.size();
             schemaColumnCount = schemaSize;
-            rowWidthLimit = schemaFieldIndex == null ? schemaSize : declaredFileColumnCount;
-            // Schema position per projected slot, tracked alongside projectedIdx because a declared path makes the
+            rowWidthLimit = schemaFieldIndex == null ? schemaSize : bindingMaxRowWidth;
+            // Where that number came from, which is what a width message names it after. Where names bound it is the
+            // binding's file width. Where they did not it is the schema's own size, which is this file's header only
+            // when the schema was read off that header -- that is, when nothing bound AND nothing was pinned. A
+            // width-only binding is the case this separates: its floor is the file's header while its limit is a
+            // pinned schema's.
+            rowWidthLimitIsFileStated = schemaFieldIndex != null
+                ? bindingMaxRowWidth != HeaderBinding.NO_FILE_WIDTH
+                : bindingMaxRowWidth == HeaderBinding.NO_FILE_WIDTH && options.headerRow() && pinnedSchema == false;
+            rowWidthFloor = fileStatedRowWidth(schemaSize);
+            // Schema position per projected slot, tracked alongside projectedIdx because by-name binding makes the
             // two diverge: projectedIdx is the RAW FIELD INDEX to read out of the record, schemaPos names the
-            // declaring attribute. Without a declared path schemaFieldIndex is null, rawFieldIndex() is the
-            // identity, and the two arrays are equal — today's positional contract, unchanged.
+            // schema attribute. Where schemaFieldIndex is null (no pinned schema, or an inferred headerless one)
+            // rawFieldIndex() is the identity, and the two arrays are equal.
             int[] schemaPos;
             if (projectedColumns == null) {
                 // Identity projection — every slot maps 1:1 to a source column; no synthetic kinds.
@@ -4765,11 +5940,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 stageBool = new boolean[columnCount];
                 stageRef = new BytesRef[columnCount];
                 stageNull = new boolean[columnCount];
-                // For cacheable reads, fold the cache's per-column null/min/max stats into the parse
-                // loop (see appendStagedRow) instead of re-walking every built block. Build the
-                // accumulator eagerly here so the staging loop can feed it; captureBlockStats then skips
-                // direct-produced pages (lastBatchAccumulatedStats) to avoid double counting.
-                if (cacheableObject != null) {
+                // A gridless PROJECTED read is the only one that publishes this accumulator, so it is the only
+                // one that builds it. Folding per-column null/min/max into the parse loop (see appendStagedRow)
+                // beats re-walking every built block; captureBlockStats then skips direct-produced pages
+                // (lastBatchAccumulatedStats) to avoid double counting.
+                if (cacheableObject != null && statsColumnScope == StripeColumnScope.PROJECTED && statsStripeSize <= 0) {
                     columnStats = ColumnStatsAccumulator.forProjectedAttributes(projectedAttrs);
                     accumulateDirectStats = columnStats.isEmpty() == false;
                 }
@@ -4787,13 +5962,15 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 for (int rowIdx = 0; rowIdx < rows.size(); rowIdx++) {
                     String[] row = rows.get(rowIdx);
                     totalRowCount++;
-                    if (row.length > rowWidthLimit) {
-                        onRowError(rowTooWideMessage(row.length), null, row, true);
+                    RowWidthFault widthFault = checkRowWidth(row.length);
+                    if (widthFault != null) {
+                        onRowError(widthFault.message(), null, row, widthFault.fault());
                         continue;
                     }
                     // ALL scope: COUNT(*) projects zero columns, so the page carries no blocks — harvest
                     // every file column's min/max/null straight from the raw record here. rowIdx indexes
                     // rowStartBytes (built parallel to rows) so the stripe attribution is exact.
+                    flushPadNotice();
                     harvestAllColumns(row, rowIdx);
                     survivors.accept(rowIdx);
                     acceptedRows++;
@@ -4813,9 +5990,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 if (byteHintColumns.length > 0) {
                     for (String[] row : rows) {
                         for (int slot : byteHintColumns) {
-                            int si = projectedIdx[slot];
-                            if (si >= 0 && si < row.length && row[si] != null) {
-                                byteHints[slot] += UnicodeUtil.calcUTF16toUTF8Length(row[si], 0, row[si].length());
+                            String value = fieldOrNull(row, projectedIdx[slot]);
+                            if (value != null) {
+                                byteHints[slot] += UnicodeUtil.calcUTF16toUTF8Length(value, 0, value.length());
                             }
                         }
                     }
@@ -4833,11 +6010,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 for (int rowIdx = 0; rowIdx < rows.size(); rowIdx++) {
                     String[] row = rows.get(rowIdx);
                     totalRowCount++;
-                    if (row.length > rowWidthLimit) {
-                        onRowError(rowTooWideMessage(row.length), null, row, true);
+                    RowWidthFault widthFault = checkRowWidth(row.length);
+                    if (widthFault != null) {
+                        onRowError(widthFault.message(), null, row, widthFault.fault());
                         continue;
                     }
                     if (convertRowInPlace(row, rowIdx)) {
+                        flushPadNotice();
                         for (int i = 0; i < columnCount; i++) {
                             builders[i].append().accept(rowBuffer[i]);
                         }
@@ -4873,7 +6052,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     continue;
                 }
                 int si = projectedIdx[i];
-                String value = si >= 0 && si < row.length ? row[si] : null;
+                String value = fieldOrNull(row, si);
                 Object result = tryConvertValue(value, projectedTypes[i], i);
                 if (lastFieldError != null) {
                     if (mode == ErrorPolicy.Mode.NULL_FIELD.ordinal()) {
@@ -4883,11 +6062,15 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     } else {
                         String err = lastFieldError;
                         lastFieldError = null;
-                        onRowError(err, null, row, false);
+                        onRowError(err, null, row, RowFault.FIELD);
                         return false;
                     }
                 } else {
                     rowBuffer[i] = result;
+                    if (droppedElementErrors.isEmpty() == false) {
+                        onDroppedElements(List.copyOf(droppedElementErrors), value, projectedAttrs[i]);
+                        droppedElementErrors.clear();
+                    }
                 }
             }
             return true;
@@ -4933,7 +6116,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 // Read the raw field this schema position BINDS (a declared path makes the two differ), so the value
                 // is attributed to the column it belongs to rather than the column sitting at its position.
                 int fi = rawFieldIndex(si);
-                String value = fi >= 0 && fi < row.length ? row[fi] : null;
+                String value = fieldOrNull(row, fi);
                 // Stats-harvest accumulator over the full schema (S4 seam): declaredFormatters is projected-aligned, so
                 // the schema index si would misindex it. Pass -1 so this path uses the default datetime parse (no declared
                 // formatter). Full S4 fix (decline harvesting declared-format/retyped columns outright) lands separately.
@@ -4942,6 +6125,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     lastFieldError = null; // an unparseable file column contributes a null; never poisons the harvest
                     converted = null;
                 }
+                // The projected read reports dropped elements; the harvest only gathers stats.
+                droppedElementErrors.clear();
                 acc.acceptValueAt(si, converted);
             }
             lastFieldError = savedError;
@@ -4959,6 +6144,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 if (isBlankOrComment(record, options.commentPrefix(), options.delimiter())) {
                     continue;
                 }
+                chargeScratch(40L + (long) record.length() * 2);
                 lines.add(record);
                 if (trackOffsets) {
                     lineStartBytes.add(splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes());
@@ -4998,7 +6184,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                             acceptedRows++;
                         }
                     } catch (MalformedRowException e) {
-                        onRowError(e.getMessage(), e, line, true);
+                        onRowError(e.getMessage(), e, line, RowFault.STRUCTURAL);
                     }
                 }
                 acceptedRowStartBytes = survivors.finish();
@@ -5030,7 +6216,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 }
             } catch (CsvRecordTooLargeException e) {
                 totalRowCount++;
-                onRowError(e.getMessage(), e, EMPTY_ROW, true);
+                onRowError(e.getMessage(), e, EMPTY_ROW, RowFault.STRUCTURAL);
                 // Cap-determined survivor loss on the direct path — the harvested stats now under-count, so the
                 // whole-file/stripe publish must safe-miss (matches the bracket, Jackson-bulk, and sampling
                 // catch sites; the publish gate at closeInternal checks recordCapDropped == false).
@@ -5179,6 +6365,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * @return the page, or {@code null} when no rows were accepted (end of stream or all rows dropped)
          */
         private Page convertDirectBatchToPage(int batchSize) throws IOException {
+            final boolean captureStripeOffsets = statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false;
+            long offsetBytes = reserveBatchBytes(captureStripeOffsets ? (long) batchSize * (Long.BYTES + 1) : 0L);
+            try {
+                return convertDirectBatchToPage(batchSize, captureStripeOffsets);
+            } finally {
+                releaseBatchBytes(offsetBytes);
+            }
+        }
+
+        private Page convertDirectBatchToPage(int batchSize, boolean captureStripeOffsets) throws IOException {
             directBatchRecordsRead = 0;
             lastBatchAccumulatedStats = accumulateDirectStats;
             // Stripe capture on the direct path: record each data record's file-global byte start (the same
@@ -5186,7 +6382,6 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // the bulk reader once nextRecord() commits byte accounting), then hand the SURVIVING rows' offsets to
             // captureBlockStats->accumulateStripes via rowStartBytes/acceptedRowStartBytes. The emit-time
             // byte-exactness tripwire safe-misses on any skew, so a misattribution never serves a wrong value.
-            final boolean captureStripeOffsets = statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false;
             final long[] directOffsets = captureStripeOffsets ? new long[batchSize] : null;
             final boolean[] directSurvived = captureStripeOffsets ? new boolean[batchSize] : null;
             if (columnCount == 0) {
@@ -5330,7 +6525,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 int[] valueLen = kwRetainValueLen[slot];
                 if (valueLen == null || row >= valueLen.length) {
                     int newLen = valueLen == null ? Math.max(16, row + 1) : Math.max(row + 1, valueLen.length * 2);
+                    long oldLenBytes = valueLen == null ? 0L : (long) valueLen.length * Integer.BYTES;
+                    chargeRetainGrowth((long) newLen * Integer.BYTES);
                     valueLen = valueLen == null ? new int[newLen] : Arrays.copyOf(valueLen, newLen);
+                    releaseRetained(oldLenBytes);
                     kwRetainValueLen[slot] = valueLen;
                 }
                 if (stageNull[i]) {
@@ -5345,7 +6543,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     int need = used + v.length;
                     if (data == null || need > data.length) {
                         int newCap = data == null ? Math.max(64, need) : Math.max(need, data.length * 2);
+                        long oldDataBytes = data == null ? 0L : data.length;
+                        chargeRetainGrowth(newCap);
                         data = data == null ? new byte[newCap] : Arrays.copyOf(data, newCap);
+                        releaseRetained(oldDataBytes);
                         kwRetainData[slot] = data;
                     }
                     System.arraycopy(v.bytes, v.offset, data, used, v.length);
@@ -5490,6 +6691,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final List<String> pendingFieldErrors = new ArrayList<>();
         private final List<String> pendingFieldValues = new ArrayList<>();
         private final List<Attribute> pendingFieldAttrs = new ArrayList<>();
+        /** Bracket cells {@code null_field} dropped elements from; see {@link #onDroppedElements}. */
+        private final List<DroppedElements> pendingDroppedElements = new ArrayList<>();
         /** First coercion error on a row under SKIP_ROW/FAIL_FAST; the row is doomed, but the walk finishes to count it. */
         private String pendingRowError;
         private boolean hasPendingErrors;
@@ -5500,6 +6703,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 pendingFieldErrors.clear();
                 pendingFieldValues.clear();
                 pendingFieldAttrs.clear();
+                pendingDroppedElements.clear();
                 pendingRowError = null;
                 hasPendingErrors = false;
             }
@@ -5509,6 +6713,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * Reports the row's held coercion errors now that its width has been accepted. Returns false when the row
          * must be dropped. A row that failed BOTH its width and a conversion never reaches here: the width guard
          * clears the pending state and reports the structural error, which is the one the caller needs.
+         *
+         * @param rawLine the record text a row-level rejection hands on as its excerpt, or {@code null} from a caller
+         *                whose error mode has no reader for one. Only the row-error branch passes it on at all, and
+         *                only {@code FAIL_FAST} goes on to read it -- see {@link #rowExcerptIfRead()}.
          */
         private boolean flushPendingErrors(String rawLine) {
             if (hasPendingErrors == false) {
@@ -5517,14 +6725,26 @@ public class CsvFormatReader implements SegmentableFormatReader {
             String rowError = pendingRowError;
             if (rowError != null) {
                 clearPendingErrors();
-                onRowError(rowError, null, rawLine, false);
+                onRowError(rowError, null, rawLine, RowFault.FIELD);
                 return false;
             }
             for (int i = 0; i < pendingFieldErrors.size(); i++) {
                 onFieldError(pendingFieldErrors.get(i), pendingFieldValues.get(i), pendingFieldAttrs.get(i));
             }
+            for (DroppedElements dropped : pendingDroppedElements) {
+                onDroppedElements(dropped.messages(), dropped.value(), dropped.attr());
+            }
             clearPendingErrors();
             return true;
+        }
+
+        /** Holds the elements {@code null_field} dropped from the cell just converted, if any, like {@link #deferFieldError}. */
+        private void deferDroppedElements(String value, int bufIdx) {
+            if (droppedElementErrors.isEmpty() == false) {
+                hasPendingErrors = true;
+                pendingDroppedElements.add(new DroppedElements(List.copyOf(droppedElementErrors), value, projectedAttrs[bufIdx]));
+                droppedElementErrors.clear();
+            }
         }
 
         /** Holds a coercion error until {@link #flushPendingErrors}; returns true so the walk finishes the field count. */
@@ -5559,6 +6779,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 return deferFieldError(err, value, bufIdx);
             }
             stageConvertedValue(bufIdx, result);
+            deferDroppedElements(value, bufIdx);
             return true;
         }
 
@@ -5593,7 +6814,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * @return always {@code false}, so callers can {@code return rejectFieldTooLarge(len)} to drop the row
          */
         private boolean rejectFieldTooLarge(int valueLen) {
-            onRowError(fieldSizeExceededDetail(valueLen, maxFieldChars), null, EMPTY_ROW, true);
+            onRowError(fieldSizeExceededDetail(valueLen, maxFieldChars), null, EMPTY_ROW, RowFault.STRUCTURAL);
             return false;
         }
 
@@ -5646,7 +6867,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         try {
                             return splitAndConvertQuoted(buf, from, to);
                         } catch (MalformedRowException e) {
-                            onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, true);
+                            onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
                             return false;
                         }
                     }
@@ -5664,7 +6885,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     try {
                         return splitAndConvertQuoted(buf, from, to);
                     } catch (MalformedRowException e) {
-                        onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, true);
+                        onRowError(rowErrorReason(e.getMessage()), e, EMPTY_ROW, RowFault.STRUCTURAL);
                         return false;
                     }
                 }
@@ -5681,23 +6902,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 fieldStart = i + 1;
             }
             int totalFields = fieldIndex;
-            if (totalFields > rowWidthLimit) {
-                // The structural error wins: a row this wide has no meaningful columns to report field errors about.
-                clearPendingErrors();
-                onRowError(rowTooWideMessage(totalFields), null, directRawLine(), true);
-                return false;
-            }
-            // hasPendingErrors first: directRawLine() materialises the row as a String, and this path is meant to
-            // stay String-free on an accepted row.
-            if (hasPendingErrors && flushPendingErrors(directRawLine()) == false) {
-                return false;
-            }
-            for (int c = 0; c < columnCount; c++) {
-                if (projectedIdx[c] < 0 || projectedIdx[c] >= totalFields) {
-                    stageNullValue(c);
-                }
-            }
-            return true;
+            return finishDirectRow(totalFields);
         }
 
         /** Lazily materializes the current direct-path record as a String, for cold error/warning paths only. */
@@ -5706,10 +6911,174 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
 
         /**
+         * Whether anything goes on to read a row error's excerpt.
+         *
+         * <p>{@link #onRowErrorImpl} reads it in one place, the {@code FAIL_FAST} throw. Every other mode falls
+         * through to a warning and a log line carrying {@code message} alone -- {@code null_field} included, which
+         * reaches that branch for a width rejection even though a failed conversion never becomes a row error.
+         * Both {@code onRowError} overloads consult this before summarizing, so no caller can make a message out of
+         * an excerpt nobody reads.
+         */
+        private boolean excerptIsRead() {
+            return modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal();
+        }
+
+        /**
+         * Whether anything goes on to read a row error's MESSAGE: the {@code FAIL_FAST} throw, the per-row line
+         * {@code log_errors} writes, or a warning the collector is still taking details for
+         * ({@link SkipWarnings#acceptsDetail()}). False past all three, where {@link #onRowErrorImpl} hands the
+         * message to an {@code add} that discards its argument -- so a caller that BUILDS one per row can skip the
+         * formatting, as {@link #excerptIsRead} already lets it skip the excerpt. It answers about the message and
+         * never about the row: the row is still refused, still counted and still charged to the error budget.
+         *
+         * <p>It earns its place on the width path because a short row is the ordinary row of a ragged file rather
+         * than the rarity a wide row is, and {@code max_error_ratio} admits a budget that covers every row of it.
+         */
+        private boolean messageIsRead() {
+            return modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal() || logErrors || skipWarnings.acceptsDetail();
+        }
+
+        /**
+         * The record text for a row error on the direct path, or {@code null} where nothing reads one.
+         *
+         * <p>The consumers above already decline to summarize an unread excerpt; this declines to BUILD one. The
+         * direct walkers hold their record as a range of a reused buffer, so {@link #directRawLine()} is a copy of
+         * the whole record, and under {@code null_field} every row with a failed conversion would pay for it. The
+         * fused bracket walker needs none of this: it already holds its line, so passing it costs nothing.
+         */
+        private String rowExcerptIfRead() {
+            return excerptIsRead() ? directRawLine() : null;
+        }
+
+        /**
+         * The whole row-width rule, and the only place either bound is compared: why a row of {@code actualFields}
+         * fields is rejected, or {@code null} when its width is acceptable. A row is measured against the width the
+         * file states (see {@link #fileStatedRowWidth}) and is a structural fault either side of it — too many
+         * fields, or too few, which is the same drift seen from below and a null the reader invented rather than one
+         * the file carries.
+         *
+         * <p>A short row is instead kept, null-padded, when the dataset sets {@code pad_short_rows}; this reports
+         * each such row on {@link #padWarnings}, up to that collector's cap, after which one overflow line says more were
+         * suppressed; so padding is never silent, though past the cap it is no longer itemised.
+         *
+         * <p>It decides only that. A caller that gets a message still raises the error itself, because what a
+         * rejection costs differs: the materialized path has nothing staged to discard and moves to the next row,
+         * while a walker has to abandon the row it was midway through converting.
+         */
+        @Nullable
+        private RowWidthFault checkRowWidth(int actualFields) {
+            pendingPadNotice = null;
+            if (actualFields > rowWidthLimit) {
+                return new RowWidthFault(
+                    messageIsRead() ? rowWidthClause(actualFields, rowWidthLimit, rowWidthLimitIsFileStated) : "",
+                    RowFault.STRUCTURAL
+                );
+            }
+            if (actualFields < rowWidthFloor) {
+                if (padShortRows == false) {
+                    // Composed only while something still reads it, like the pad notice below and for the same
+                    // reason -- the difference being that the rejection spends the error budget, so what this
+                    // bounds is a ratio limit wide enough to carry a whole ragged file rather than an unbounded run.
+                    return new RowWidthFault(
+                        messageIsRead()
+                            ? MISSING_TRAILING_FIELDS + ": " + rowWidthClause(actualFields, rowWidthFloor, true) + cutQuotedValueClause()
+                            : "",
+                        RowFault.SHORT_ROW
+                    );
+                }
+                // Composed only while the collector would still deliver it. Padding keeps its rows without spending
+                // the error budget, so unlike a skip this runs on every short row of the file however many there
+                // are, long after the warning cap is gone -- and every one of those notices would be built to be
+                // dropped. It is the formatting that is skipped, not the padding, which is unconditional.
+                if (padWarnings.acceptsDetail()) {
+                    // Padding does not change what the row might be, only what happens to it: a split that begins
+                    // inside a quoted value reaches the same fragment here, and padding it hides the cut behind a
+                    // row of nulls rather than refusing it. So the reading that would have carried the hint is the
+                    // one that most needs it, and it is the same clause on the same terms.
+                    pendingPadNotice = "row ["
+                        + totalRowCount
+                        + "]: "
+                        + MISSING_TRAILING_FIELDS
+                        + ", read as null: "
+                        + rowWidthClause(actualFields, rowWidthFloor, true)
+                        + cutQuotedValueClause();
+                }
+            } else if (pastCutTail == false) {
+                // A record of the width the file states, taken as evidence that whatever cut this split's start is
+                // behind it -- evidence rather than proof, since an inner line of a cut value can carry that many
+                // delimiters itself. What it costs either way is weighed in cutQuotedValueClause.
+                pastCutTail = true;
+            }
+            return null;
+        }
+
+        /** Emits the notice {@link #checkRowWidth} staged, at the point the row it describes is kept. */
+        private void flushPadNotice() {
+            if (pendingPadNotice != null) {
+                padWarnings.add(pendingPadNotice);
+                pendingPadNotice = null;
+            }
+        }
+
+        /**
+         * The field a raw index addresses in a materialized row, or {@code null} where there is none.
+         *
+         * <p>Two distinct absences return the same {@code null}: a negative index, which is {@link #ABSENT_FIELD}
+         * for a schema column this file does not carry, and an index past the row's trailing edge, which is a row
+         * the width rule let through narrower than the file ({@code pad_short_rows}), or one whose binding states
+         * no width to fill. Both arms are reachable -- a by-name binding produces the negative one -- so they are
+         * guards rather than defensive habit. A caller that only needs to know whether the field is there asks for
+         * the value and compares it to {@code null}.
+         */
+        private static String fieldOrNull(String[] row, int idx) {
+            return idx >= 0 && idx < row.length ? row[idx] : null;
+        }
+
+        /**
+         * Closes out a direct-path row once its last field is consumed, which is the first moment the row is whole:
+         * enforce the width rule, surface any field errors the walk staged, then null-fill every projected column the
+         * row has no field for -- {@link #ABSENT_FIELD} because the file lacks that column, or past its trailing edge,
+         * which the width rule only lets through under {@code pad_short_rows} or where no width is stated.
+         *
+         * <p>The three direct walkers share this -- plain, and the quoted dialect's optimistic and full walkers. The
+         * fused projected walker does not, because it interleaves trailing-field handling with its own fill.
+         *
+         * <p>Allocation-sensitive: {@link #directRawLine()} materializes the record as a {@link String}, which only
+         * {@code fail_fast} goes on to read. {@link #rowExcerptIfRead()} is what keeps the other modes from building
+         * one, and the {@code hasPendingErrors} short-circuit keeps a clean row out of the call entirely.
+         *
+         * @param totalFields the number of fields the walker counted in this record
+         * @return {@code true} if the row was accepted, {@code false} if the error policy rejected it
+         */
+        private boolean finishDirectRow(int totalFields) {
+            RowWidthFault widthFault = checkRowWidth(totalFields);
+            if (widthFault != null) {
+                // The structural error wins: a row of the wrong width has no meaningful columns to report field
+                // errors about.
+                clearPendingErrors();
+                onRowError(widthFault.message(), null, rowExcerptIfRead(), widthFault.fault());
+                return false;
+            }
+            // hasPendingErrors keeps a clean row out of the call; rowExcerptIfRead() keeps every lenient mode from
+            // building a copy the flush will not read. Under null_field this row is reported and kept.
+            if (hasPendingErrors && flushPendingErrors(rowExcerptIfRead()) == false) {
+                return false;
+            }
+            flushPadNotice();
+            // Null-fill projected columns whose source index falls past the row's trailing edge.
+            for (int c = 0; c < columnCount; c++) {
+                if (projectedIdx[c] < 0 || projectedIdx[c] >= totalFields) {
+                    stageNullValue(c);
+                }
+            }
+            return true;
+        }
+
+        /**
          * Direct-to-block field splitting and typed conversion for the plain (unquoted, unescaped,
          * non-bracket) path. Walks the record range {@code [from, to)} once, splitting on the delimiter,
          * and converts each projected field straight from its character range into the typed staging
-         * slots, with no per-cell {@link String} for integers, longs, doubles, or keyword/text values.
+         * slots, with no per-cell {@link String} for integers, longs, doubles, ISO-8601 dates, or keyword/text values.
          *
          * @return {@code true} if the row was accepted, {@code false} if rejected by the error policy
          */
@@ -5735,24 +7104,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 }
             }
             int totalFields = fieldIndex;
-            if (totalFields > rowWidthLimit) {
-                // The structural error wins: a row this wide has no meaningful columns to report field errors about.
-                clearPendingErrors();
-                onRowError(rowTooWideMessage(totalFields), null, directRawLine(), true);
-                return false;
-            }
-            // hasPendingErrors first: directRawLine() materialises the row as a String, and this path is meant to
-            // stay String-free on an accepted row.
-            if (hasPendingErrors && flushPendingErrors(directRawLine()) == false) {
-                return false;
-            }
-            // Null-fill projected columns whose source index falls past the row's trailing edge.
-            for (int c = 0; c < columnCount; c++) {
-                if (projectedIdx[c] < 0 || projectedIdx[c] >= totalFields) {
-                    stageNullValue(c);
-                }
-            }
-            return true;
+            return finishDirectRow(totalFields);
         }
 
         /**
@@ -5777,8 +7129,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         /**
          * Converts the character range {@code [start, end)} of {@code line} for the given target type
          * and stores the result in the typed staging slot {@code bufIdx} (see {@link #appendStagedRow}).
-         * The hot numeric, double, and keyword types are parsed directly from the character range; the
-         * remaining types fall back to the shared {@link #emitConvertedStageField} path on a (cold)
+         * The hot numeric, double, keyword, and ISO-8601 date types are parsed directly from the character range; the
+         * remaining types and cells fall back to the shared {@link #emitConvertedStageField} path on a (cold)
          * substring so error handling and value semantics stay identical to the Jackson path.
          *
          * @return {@code true} if the field was accepted, {@code false} if a row-level error was
@@ -5878,8 +7230,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 case DOUBLE -> {
                     // Parse the double straight from the record's char range, skipping the substring.
                     // jackson-core's fast parser is bit-identical to Double.parseDouble on accepted
-                    // inputs; on rejection we fall back to the shared conversion path, which itself
-                    // uses Double.parseDouble, so the accepted/rejected boundary matches the baseline.
+                    // inputs. Text outside the plain number grammar (type suffix, hex float, non-ASCII) and any
+                    // rejection go to the shared conversion path, which refuses or parses it by the same rule.
+                    if (DeclaredTypeCoercions.isPlainNumberText(buf, start, len) == false) {
+                        return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
+                    }
                     try {
                         stageDoubleValue(bufIdx, NumberInput.parseDouble(buf, start, len, true));
                         return true;
@@ -5887,10 +7242,25 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                     }
                 }
+                case DATETIME, DATE_NANOS -> {
+                    // An ISO-8601 cell of a column without a format parses with no String; the rest keeps the String path.
+                    boolean nanos = dt == DataType.DATE_NANOS;
+                    if (datetimeFormatter == null
+                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)
+                        && isIsoDateShaped(buf, start, len, nanos)) {
+                        BytesRef utf8 = keywordRef(bufIdx, buf, start, len);
+                        long epoch = tryParseIsoDate(utf8.bytes, utf8.length, nanos);
+                        if (epoch != DateFormatter.DECLINED) {
+                            stageLongValue(bufIdx, epoch);
+                            return true;
+                        }
+                    }
+                    return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
+                }
                 // UNSIGNED_LONG must stay on this cold path: the LONG fast arm above accumulates a raw signed
                 // value and can neither sign-flip nor represent anything above Long.MAX_VALUE, so routing
                 // unsigned_long through it would silently corrupt exactly the (2^63, 2^64) values it exists for.
-                case UNSIGNED_LONG, DATETIME, DATE_NANOS, BOOLEAN, IP, VERSION, NULL -> {
+                case UNSIGNED_LONG, BOOLEAN, IP, VERSION, NULL -> {
                     return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                 }
                 default -> throw new IllegalArgumentException("Unsupported data type: " + dt);
@@ -5976,7 +7346,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * {@link BytesRef} and returns it. The caller stages the reference in a typed staging slot and
          * the page builder copies the bytes synchronously on append, so reusing one scratch per column
          * across rows is safe (a distinct scratch per column avoids in-row aliasing between two
-         * keyword columns).
+         * keyword columns). A date column only parses the bytes, right away.
          */
         private BytesRef keywordRef(int bufIdx, char[] buf, int start, int len) {
             BytesRef ref = keywordScratch[bufIdx];
@@ -6061,7 +7431,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         r++;
                     }
                     if (r < len && buf[r] != delim) {
-                        onRowError("unexpected content after a closing quote", null, EMPTY_ROW, true);
+                        onRowError("unexpected content after a closing quote", null, EMPTY_ROW, RowFault.STRUCTURAL);
                         return false;
                     }
                     if (projected) {
@@ -6110,23 +7480,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
 
             int totalFields = fieldIndex;
-            if (totalFields > rowWidthLimit) {
-                // The structural error wins: a row this wide has no meaningful columns to report field errors about.
-                clearPendingErrors();
-                onRowError(rowTooWideMessage(totalFields), null, directRawLine(), true);
-                return false;
-            }
-            // hasPendingErrors first: directRawLine() materialises the row as a String, and this path is meant to
-            // stay String-free on an accepted row.
-            if (hasPendingErrors && flushPendingErrors(directRawLine()) == false) {
-                return false;
-            }
-            for (int c = 0; c < columnCount; c++) {
-                if (projectedIdx[c] < 0 || projectedIdx[c] >= totalFields) {
-                    stageNullValue(c);
-                }
-            }
-            return true;
+            return finishDirectRow(totalFields);
         }
 
         /**
@@ -6400,10 +7754,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // excludes a tokenization that produced no fields at all; blank lines are skipped before tokenization.
             boolean presentTrailingEmpty = fieldIndex > 0;
             int totalFields = (trailingFieldHasContent || presentTrailingEmpty) ? fieldIndex + 1 : fieldIndex;
-            if (totalFields > rowWidthLimit) {
-                // The structural error wins (see the direct walkers).
+            RowWidthFault widthFault = checkRowWidth(totalFields);
+            if (widthFault != null) {
+                // The structural error wins: a row of the wrong width has no meaningful columns to report field
+                // errors about.
                 clearPendingErrors();
-                onRowError(rowTooWideMessage(totalFields), null, line, true);
+                onRowError(widthFault.message(), null, line, widthFault.fault());
                 return false;
             }
 
@@ -6425,6 +7781,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             if (flushPendingErrors(line) == false) {
                 return false;
             }
+            flushPadNotice();
 
             for (int c = 0; c < columnCount; c++) {
                 int si = projectedIdx[c];
@@ -6482,6 +7839,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 return deferFieldError(err, value, bufIdx);
             }
             rowBuffer[bufIdx] = result;
+            deferDroppedElements(value, bufIdx);
             return true;
         }
 
@@ -6566,7 +7924,14 @@ public class CsvFormatReader implements SegmentableFormatReader {
             for (String part : parts) {
                 Object elem = parseElement(part, dataType, columnIndex);
                 if (lastFieldError != null) {
-                    return null;
+                    if (modeOrdinal != ErrorPolicy.Mode.NULL_FIELD.ordinal()) {
+                        return null;
+                    }
+                    // null_field drops the failing element and keeps the rest, as the columnar readers do; a cell
+                    // left with none reads null. The caller reports the drops.
+                    droppedElementErrors.add(lastFieldError);
+                    lastFieldError = null;
+                    continue;
                 }
                 if (elem != null) {
                     result.add(elem);
@@ -6711,7 +8076,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // stringToDouble (StringUtils.parseDouble) rejects NaN/Infinity that the direct-block fast path
             // (NumberInput.parseDouble) accepts - routing here would break the direct-block parity contract.
             try {
-                return Double.parseDouble(value);
+                return DeclaredTypeCoercions.parseDoubleText(value);
             } catch (NumberFormatException e) {
                 lastFieldError = cannotRead(value, DataType.DOUBLE);
                 return null;
@@ -6839,8 +8204,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // only. Every rail goes through EsqlDataTypeConverter.dateNanosToLong — the SAME string -> date_nanos
             // conversion the columnar declared coercion (DeclaredTypeCoercions.scalarCoercer, which threads the
             // declared format) and the NDJSON decode arm use — so identical bytes with an identical declared format
-            // yield the same instant across every format. A bare numeric cell is epoch NANOS: the declared type names
-            // the numeric unit (datetime = millis, date_nanos = nanos; see DeclaredTypeCoercions).
+            // yield the same instant across every format. A bare numeric cell is epoch millis, exactly as under
+            // datetime, widened to nanos (the unit rule; see DeclaredTypeCoercions).
             if (columnIndex >= 0
                 && declaredFormatters != null
                 && columnIndex < declaredFormatters.length
@@ -6853,7 +8218,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 }
             }
             // See tryParseDatetime: the file-level pattern outranks the epoch shortcut when it matches the cell, and a
-            // numeric cell it does not match stays epoch nanos.
+            // numeric cell it does not match stays epoch millis.
             if (datetimeFormatter != null) {
                 if (looksNumeric(value) == false || datetimeFormatter.tryParse(value) != null) {
                     try {
@@ -6864,23 +8229,20 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     }
                 }
                 Long epoch = parseEpoch(value);
-                if (epoch == null || epoch < 0) {
-                    // A negative epoch has no date_nanos representation (the TO_DATE_NANOS range rule), so it fails the
-                    // cell through the error policy rather than ever emitting a negative nanos long.
+                Long nanos = epoch == null ? null : epochMillisToNanos(epoch);
+                if (nanos == null) {
                     lastFieldError = cannotRead(value, DataType.DATE_NANOS);
-                    return null;
                 }
-                return epoch;
+                return nanos;
             }
             if (looksNumeric(value)) {
                 Long epoch = parseEpoch(value);
-                if (epoch != null && epoch >= 0) {
-                    return epoch;
-                }
                 if (epoch != null) {
-                    // A negative epoch is not a representable date_nanos; fail the cell rather than emit it.
-                    lastFieldError = cannotRead(value, DataType.DATE_NANOS);
-                    return null;
+                    Long nanos = epochMillisToNanos(epoch);
+                    if (nanos == null) {
+                        lastFieldError = cannotRead(value, DataType.DATE_NANOS);
+                    }
+                    return nanos;
                 }
                 // Overflowed a long; fall through to the ISO fallback, which will report the failure.
             }
@@ -6905,44 +8267,41 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * Single point of truth for what happens to a row that failed structural parsing or
          * row-shape validation.
          *
-         * @param structural {@code true} for tokeniser errors (Jackson, bracket parser) and
-         *                   row-shape mismatches (column count) where {@code skip_row} is the
-         *                   natural escape hatch; {@code false} for field-type errors where
-         *                   {@code null_field} is the better suggestion. Besides selecting that hint, this is the
-         *                   discriminator the stats publish gate reads: a {@code false} here is a projected column's
-         *                   coercion failure, which makes the surviving row set a function of the query's
-         *                   projection, so the publish is suppressed (see {@code projectionDependentDrop}).
+         * @param fault which fault dropped the row: it names the way out the {@code fail_fast} error suggests, and
+         *              it is the discriminator the stats publish gate reads -- a {@link RowFault#FIELD} here is a
+         *              projected column's coercion failure, which makes the surviving row set a function of the
+         *              query's projection, so the publish is suppressed (see {@code projectionDependentDrop}).
          */
-        private void onRowError(String message, Exception cause, String[] row, boolean structural) {
-            onRowErrorImpl(message, cause, CsvErrorMessages.summarizeRow(row), structural);
+        private void onRowError(String message, Exception cause, String[] row, RowFault fault) {
+            onRowErrorImpl(message, cause, excerptIsRead() ? CsvErrorMessages.summarizeRow(row) : null, fault);
         }
 
         /**
          * Overload for the fused bracket-aware path where the row has not been split into a
          * {@code String[]}. Uses the raw CSV line for the error excerpt instead.
          */
-        private void onRowError(String message, Exception cause, String rawLine, boolean structural) {
-            onRowErrorImpl(message, cause, CsvErrorMessages.summarize(rawLine), structural);
+        private void onRowError(String message, Exception cause, String rawLine, RowFault fault) {
+            onRowErrorImpl(message, cause, excerptIsRead() ? ErrorExcerpts.summarize(rawLine) : null, fault);
         }
 
-        private void onRowErrorImpl(String message, Exception cause, String rowExcerpt, boolean structural) {
+        private void onRowErrorImpl(String message, Exception cause, String rowExcerpt, RowFault fault) {
             if (modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
-                String hint = structural
-                    ? "; set [error_mode] to [skip_row] to skip the row instead"
-                    : "; set [error_mode] to [null_field] to return null instead";
+                assert rowExcerpt != null : "fail_fast quotes the row, so a caller must supply its excerpt";
                 throw ExternalFailures.rowError(
                     cause,
-                    "Row [" + totalRowCount + "] of [" + messageLocation + "]: " + message + "; row: " + rowExcerpt + hint
+                    "Row [" + totalRowCount + "] of [" + messageLocation + "]: " + message + "; row: " + rowExcerpt + fault.hint()
                 );
             }
-            if (structural == false) {
+            if (fault.projectionIndependent() == false) {
                 // Reached only under SKIP_ROW: NULL_FIELD routes coercion failures to onFieldError and keeps the
-                // row, and FAIL_FAST threw above. A non-structural row error is precisely a projected column's
+                // row, and FAIL_FAST threw above. A field row error is precisely a projected column's
                 // coercion failure -- the projection-dependent drop the publish gate refuses to commit.
                 projectionDependentDrop = true;
             }
             errorCount++;
-            skipWarnings.add("row [" + totalRowCount + "]: " + message);
+            if (skipWarnings.acceptsDetail()) {
+                skipWarnings.add("row [" + totalRowCount + "]: " + message);
+            }
             if (logErrors) {
                 logger.warn(
                     "Skipping malformed CSV row [{}] (error {}/{}): {}",
@@ -6957,7 +8316,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
         private void onFieldError(String message, String value, Attribute attr) {
             errorCount++;
-            String summarizedValue = CsvErrorMessages.summarize(value);
+            String summarizedValue = ErrorExcerpts.summarize(value);
             skipWarnings.add("row [" + totalRowCount + "], column [" + attr.name() + "]: " + message);
             if (logErrors) {
                 logger.warn(
@@ -6968,6 +8327,30 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     errorCount,
                     errorPolicy.maxErrors(),
                     message
+                );
+            }
+            checkBudget(null);
+        }
+
+        /**
+         * Reports the bracket elements {@code null_field} dropped from one cell, which keeps the rest or, with none
+         * left, reads null. The cell costs the
+         * error budget once, however many of its elements failed, as a cell nulled by {@link #onFieldError} does.
+         */
+        private void onDroppedElements(List<String> messages, String value, Attribute attr) {
+            errorCount++;
+            for (String message : messages) {
+                skipWarnings.addRemovedFromMultiValue("row [" + totalRowCount + "], column [" + attr.name() + "]: " + message);
+            }
+            if (logErrors) {
+                logger.warn(
+                    "Removing unparseable values from multi-valued field [{}] value [{}] in row [{}] (error {}/{}): {}",
+                    attr.name(),
+                    ErrorExcerpts.summarize(value),
+                    totalRowCount,
+                    errorCount,
+                    errorPolicy.maxErrors(),
+                    messages
                 );
             }
             checkBudget(null);
@@ -7000,6 +8383,18 @@ public class CsvFormatReader implements SegmentableFormatReader {
             try {
                 return Long.parseLong(value);
             } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+
+        /**
+         * Widens a bare epoch-millis cell to a {@code date_nanos} value, or {@code null} when the instant is before the
+         * epoch or after 2262 and so has no {@code date_nanos} representation (the {@code TO_DATE_NANOS} range rule).
+         */
+        private static Long epochMillisToNanos(long millis) {
+            try {
+                return org.elasticsearch.common.time.DateUtils.toNanoSeconds(millis);
+            } catch (IllegalArgumentException e) {
                 return null;
             }
         }

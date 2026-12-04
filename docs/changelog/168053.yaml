@@ -1,0 +1,5 @@
+area: Geo
+issues: []
+pr: 168053
+summary: Fetch vector tiles for `geo_shape` fields from doc values
+type: enhancement

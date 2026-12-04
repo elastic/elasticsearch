@@ -43,12 +43,17 @@ public class AbsentOverTime extends TimeSeriesAggregateFunction implements Aggre
         .name("absent_over_time");
     public static final PromqlFunctionDefinition PROMQL_DEFINITION = PromqlFunctionDefinition.def()
         .withinSeriesOverTime(AbsentOverTime::new)
-        .description(
-            "Returns an empty vector if the range vector has any elements and a 1-element vector with the value `1`, "
-                + "labelled after the selector's equality matchers, if it has none."
-        )
+        .counterSupport(PromqlFunctionDefinition.CounterSupport.SUPPORTED)
+        .description("Returns `1` if the range vector has no elements, and nothing otherwise.")
         .example("absent_over_time(nonexistent_metric[5m])")
         .stack(PromqlFunctionDefinition.STACK_PREVIEW_9_4_GA_9_5)
+        .stdDivergence(
+            "Evaluated per series: returns `1` for a series that has documents in the range but no value of the field. "
+                + "{{prom}} instead reports a selector without any sample by synthesizing a single `1` from the "
+                + "selector labels. {{es}} evaluates only series that already exist in the data, so it cannot flag a "
+                + "metric that is entirely absent, nor a gap in a field mapped as a time series metric, because only "
+                + "documents with a value of such a field are read."
+        )
         .name("absent_over_time");
 
     @FunctionInfo(
@@ -70,8 +75,12 @@ public class AbsentOverTime extends TimeSeriesAggregateFunction implements Aggre
                 "boolean",
                 "cartesian_point",
                 "cartesian_shape",
+                "counter_double",
+                "counter_integer",
+                "counter_long",
                 "date",
                 "date_nanos",
+                "dense_vector",
                 "double",
                 "geo_point",
                 "geo_shape",

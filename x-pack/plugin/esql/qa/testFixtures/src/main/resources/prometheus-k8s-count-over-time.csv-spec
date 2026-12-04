@@ -29,7 +29,7 @@ count_over_time_of_counter_promql
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_ts_block_loader_passthrough_aliasing
-required_capability: promql_over_time_counters
+required_capability: count_present_absent_counter_support
 
 PROMQL index=prometheus-k8s step=10m bytes_in=(sum by (cluster) (count_over_time(network.total_bytes_in[10m])))
 | SORT bytes_in DESC, cluster, step | LIMIT 10;
@@ -162,7 +162,7 @@ events:double | step:datetime            | pod:keyword
 1.5           | 2024-05-10T00:06:00.000Z | three
 ;
 
-// In the remote-write layout a missing sample is no document at all, so windows without samples yield no row, as in Prometheus; the k8s original has documents with a null field and reports 0.
+// In the remote-write layout a missing sample is no document at all; the k8s original has documents with a null field. Either way a window without samples yields no row, as in Prometheus.
 count_over_time_null_values_promql
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2

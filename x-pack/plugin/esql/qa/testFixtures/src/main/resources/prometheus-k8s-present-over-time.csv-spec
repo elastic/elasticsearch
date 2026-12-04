@@ -10,7 +10,6 @@ required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_tstep_bucket_rounding
 required_capability: fix_ts_block_loader_passthrough_aliasing
-required_capability: promql_presence_over_time
 
 PROMQL index=prometheus-k8s step=2m start="2024-05-10T00:02:00.000Z" end="2024-05-10T00:22:00.000Z" events_received=(max by (pod) (present_over_time(events_received{cluster="prod",pod="two"}[2m])))
 | SORT step;
@@ -31,6 +30,28 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: fix_ts_block_loader_passthrough_aliasing
 
 PROMQL index=prometheus-k8s step=10m is_present=(max by (cluster) (present_over_time(network.bytes_in[10m])))
+| SORT cluster, step | LIMIT 10;
+
+is_present:double | step:datetime            | cluster:keyword
+1.0               | 2024-05-10T00:10:00.000Z | prod
+1.0               | 2024-05-10T00:20:00.000Z | prod
+1.0               | 2024-05-10T00:30:00.000Z | prod
+1.0               | 2024-05-10T00:10:00.000Z | qa
+1.0               | 2024-05-10T00:20:00.000Z | qa
+1.0               | 2024-05-10T00:30:00.000Z | qa
+1.0               | 2024-05-10T00:10:00.000Z | staging
+1.0               | 2024-05-10T00:20:00.000Z | staging
+1.0               | 2024-05-10T00:30:00.000Z | staging
+;
+
+// A counter field is present like a gauge: Prometheus does not distinguish sample types here.
+present_over_time_of_counter_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: count_present_absent_counter_support
+
+PROMQL index=prometheus-k8s step=10m is_present=(max by (cluster) (present_over_time(network.total_bytes_in[10m])))
 | SORT cluster, step | LIMIT 10;
 
 is_present:double | step:datetime            | cluster:keyword
@@ -129,7 +150,6 @@ required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_tstep_bucket_rounding
 required_capability: fix_ts_block_loader_passthrough_aliasing
-required_capability: promql_presence_over_time
 
 PROMQL index=prometheus-k8s step=2m start="2024-05-10T00:02:00.000Z" end="2024-05-10T00:22:00.000Z" events_received=(max by (pod) (present_over_time(events_received{cluster="prod",pod="two"}[2m])))
 | SORT step;

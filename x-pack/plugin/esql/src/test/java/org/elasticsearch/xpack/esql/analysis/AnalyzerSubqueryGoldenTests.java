@@ -14,7 +14,6 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
@@ -29,11 +28,12 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Golden (characterization) tests for the analyzed plans produced by subquery-in-{@code FROM} scenarios (the {@code UnionAll} /
- * {@code ViewUnionAll} planning). These were migrated from the per-node structural assertions in {@code AnalyzerSubqueryTests}.
+ * {@code BranchPlan} planning). These were migrated from the per-node structural assertions in {@code AnalyzerSubqueryTests}.
  */
 public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
 
@@ -53,26 +53,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
 
     private static final String SALARIES_INT_RESOURCE = "s3://bucket/salaries_int.parquet";
     private static final String SALARIES_LONG_RESOURCE = "s3://bucket/salaries_long.parquet";
-
-    private static void requireExternalDatasetSupport() {
-        assumeTrue("Requires external dataset in FROM command support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-    }
-
-    private static void requireRowSubquerySupport() {
-        assumeTrue("Requires subquery with row as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
-    }
-
-    private static void requireTsSubquerySupport() {
-        assumeTrue("Requires subquery with TS source support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
-    }
-
-    private static void requireTsMixedWithNonTsSourcesFix() {
-        assumeTrue("Requires fix for mixing TS with non-TS sources", EsqlCapabilities.Cap.FIX_TS_MIXED_WITH_NON_TS_SOURCES.isEnabled());
-    }
-
-    private static void requireNullifySupport() {
-        assumeTrue("Requires OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW", EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.isEnabled());
-    }
 
     // -- basic subquery / view in FROM --
 
@@ -227,7 +207,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     // -- mixed data types across subquery branches sourced from external datasets --
 
     public void testUnionAllWithConflictingTypesFromExternalDatasetSubqueries() {
-        requireExternalDatasetSupport();
         externalDatasetBuilder("""
             FROM (FROM salaries_int), (FROM salaries_long)
             | KEEP salary
@@ -235,14 +214,12 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionAllWithConflictingTypesFromExternalDatasetSubqueriesWithoutUsage() {
-        requireExternalDatasetSupport();
         externalDatasetBuilder("""
             FROM (FROM salaries_int), (FROM salaries_long)
             """).run();
     }
 
     public void testExternalDatasetSubqueryConflictResolvedByCastInSubqueries() {
-        requireExternalDatasetSupport();
         externalDatasetBuilder("""
             FROM (FROM salaries_int | EVAL salary = salary::long), (FROM salaries_long)
             | KEEP salary
@@ -250,7 +227,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testExternalDatasetSubqueryConflictResolvedByCastInMainQuery() {
-        requireExternalDatasetSupport();
         externalDatasetBuilder("""
             FROM (FROM salaries_int), (FROM salaries_long)
             | EVAL salary = salary::long
@@ -306,7 +282,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     // -- ROW source command inside a subquery in FROM --
 
     public void testRowSubqueryInFrom() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW x = 1)
             | WHERE emp_no > 10000
@@ -314,14 +289,12 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testRowSubqueryInFromWithProcessingCommandsInSubquery() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW x = 1 | EVAL y = x + 1 | WHERE y > 0)
             """, STAGES);
     }
 
     public void testRowSubqueryInFromWithoutMainIndexPattern() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW x = 1 | EVAL y = x + 1)
             | WHERE y > 0
@@ -329,7 +302,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMixedRowAndFromSubqueriesInFrom() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees
             , (ROW x = 1)
@@ -338,7 +310,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionAllWithConflictingTypesFromRowSubqueries() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW x = 1), (ROW x = "abc")
             | keep x
@@ -346,14 +317,12 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionAllWithConflictingTypesFromRowSubqueriesWithoutUsageInMainQuery() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW x = 1), (ROW x = "abc")
             """, STAGES);
     }
 
     public void testUnionAllWithConflictingTypesFromMixedRowAndFromSubqueries() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (FROM sample_data), (ROW client_ip = 1)
             | keep client_ip
@@ -361,7 +330,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionAllWithConflictingTypesFromRowSubqueryAndMainIndex() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW emp_no = "abc")
             | keep emp_no
@@ -369,7 +337,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMixedDataTypesInRowSubqueryWithExplicitCastingInside() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW emp_no = "1" | EVAL emp_no = emp_no::integer)
             | WHERE emp_no > 0
@@ -377,7 +344,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMixedDataTypesInRowSubqueryWithExplicitCastingOutside() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW emp_no = 1)
             | EVAL emp_no = emp_no::long
@@ -386,7 +352,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMixedDataTypesInRowSubqueryWithExplicitCastingInsideAndOutside() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW emp_no = "1" | EVAL emp_no = emp_no::integer)
             | EVAL emp_no_long = emp_no::long
@@ -395,7 +360,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultipleRowSubqueriesWithExplicitCastingInside() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW x = "1" | EVAL x = x::integer)
                , (ROW x = 1.5 | EVAL x = x::integer)
@@ -404,21 +368,18 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionAllWithMatchingTypesFromMultipleRowSubqueries() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW a = 1, b = "x"), (ROW a = 2, b = "y"), (ROW a = 3, b = "z")
             """, STAGES);
     }
 
     public void testTwoRowSubqueriesEachWithMixedScalarAndMultivalueFieldsMatchingTypes() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW a = 1, b = [10, 20]), (ROW a = [100, 200], b = 1)
             """, STAGES);
     }
 
     public void testTwoRowSubqueriesEachWithMixedScalarAndMultivalueFieldsConflictingTypes() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW a = 1, b = ["cat", "dog"]), (ROW a = [1.5, 2.5], b = true)
             | KEEP a, b
@@ -426,7 +387,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testThreeRowSubqueriesWithDisjointFieldNamesMixedScalarAndMultivalue() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM (ROW a = 1, b = [10, 20, 30])
                , (ROW c = "hello", d = [true, false])
@@ -435,7 +395,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testIndexPatternWithMixedRowSubqueriesAndConflictingTypes() {
-        requireRowSubquerySupport();
         runGoldenTest("""
             FROM employees, (ROW x = 1, y = ["cat", "dog"]), (ROW x = [1.5, -2.5], y = true)
             """, STAGES);
@@ -473,28 +432,24 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     // -- TS source inside a FROM subquery
 
     public void testTSSubqueryInFrom() {
-        requireTsSubquerySupport();
         runGoldenTest("""
             FROM employees, (TS k8s-downsampled | WHERE @timestamp > "2025-10-07")
             """, STAGES);
     }
 
     public void testTSSubqueryInFromWithoutMainIndexPattern() {
-        requireTsSubquerySupport();
         runGoldenTest("""
             FROM (TS k8s-downsampled | WHERE @timestamp > "2025-10-07")
             """, STAGES);
     }
 
     public void testTSSubqueryWithTimeSeriesAggregate() {
-        requireTsSubquerySupport();
         builder("""
             FROM employees, (TS k8s-downsampled | STATS m = max(rate(network.total_bytes_in)) BY cluster, pod)
             """).stages(STAGES).since(DimensionValues.DIMENSION_VALUES_VERSION).expectationChangesAt(PACK_DIMS_AGG).run();
     }
 
     public void testTSSubqueryInFromWithOuterTimeSeriesAggregate() {
-        requireTsSubquerySupport();
         builder("""
             FROM (TS k8s-downsampled)
             | STATS x = last_over_time(event) BY time_bucket = bucket(@timestamp, 1 day)
@@ -502,7 +457,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultipleSubqueriesInFromWithTS() {
-        requireTsSubquerySupport();
         builder("""
             FROM
                 employees,
@@ -512,8 +466,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultipleSubqueriesInFromWithMixedTsRowAndFromSubqueries() {
-        requireTsSubquerySupport();
-        requireRowSubquerySupport();
         builder("""
             FROM
                 employees,
@@ -524,7 +476,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTSSubqueryWithProcessingCommands() {
-        requireTsSubquerySupport();
         runGoldenTest("""
             FROM
                 employees,
@@ -536,21 +487,18 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNestedTSSubqueryInFrom() {
-        requireTsSubquerySupport();
         runGoldenTest("""
             FROM employees, (FROM sample_data, (TS k8s-downsampled | WHERE @timestamp > "2025-10-07"))
             """, STAGES);
     }
 
     public void testTSAndFromSubqueriesInFromWithoutMainIndexPattern() {
-        requireTsSubquerySupport();
         runGoldenTest("""
             FROM (TS k8s-downsampled | WHERE @timestamp > "2025-10-07"), (FROM sample_data)
             """, STAGES);
     }
 
     public void testTSSubqueryWithByWithoutAndFromSubquery() {
-        requireTsSubquerySupport();
         builder("""
             FROM
                 (TS k8s-downsampled | STATS m = max(rate(network.total_bytes_in)) BY WITHOUT(pod)),
@@ -559,7 +507,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTSSubqueryWithByWithoutInFromCommand() {
-        requireTsSubquerySupport();
         builder("""
             FROM
                 employees,
@@ -569,7 +516,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTSSubqueryWithConflictingTypesInUnionAll() {
-        requireTsSubquerySupport();
         builder("""
             FROM
                 (TS k8s-downsampled | STATS m = max(rate(network.total_bytes_in)) BY cluster),
@@ -578,7 +524,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTSSubqueryWithConflictingTypesAndExplicitCast() {
-        requireTsSubquerySupport();
         builder("""
             FROM
                 (TS k8s-downsampled | STATS m = max(rate(network.total_bytes_in)) BY cluster),
@@ -589,7 +534,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTSSubqueryWithNumericConflict() {
-        requireTsSubquerySupport();
         // Without an explicit cast: LONG vs DOUBLE -> UNSUPPORTED.
         runGoldenTest("""
             FROM (TS k8s-downsampled | STATS m = sum(last_over_time(network.bytes_in))),
@@ -598,7 +542,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTSSubqueryWithNumericConflictAndExplicitCast() {
-        requireTsSubquerySupport();
         // With explicit cast m::double: TODOUBLE is pushed into each branch.
         runGoldenTest("""
             FROM
@@ -612,28 +555,24 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     // -- TS subquery mixed with non-TS sources: outer STATS must produce plain Aggregate --
 
     public void testTsSubqueryMixedWithStandardSubquery() {
-        requireTsMixedWithNonTsSourcesFix();
         runGoldenTest("""
             FROM (TS k8s-downsampled), (FROM sample_data) | STATS count(*)
             """, STAGES);
     }
 
     public void testTwoTsSubqueriesInFrom() {
-        requireTsMixedWithNonTsSourcesFix();
         runGoldenTest("""
             FROM (TS k8s-downsampled), (TS k8s-downsampled) | STATS count(*)
             """, STAGES);
     }
 
     public void testTsSubqueryMixedWithDirectIndex() {
-        requireTsMixedWithNonTsSourcesFix();
         runGoldenTest("""
             FROM (TS k8s-downsampled), sample_data | STATS count(*)
             """, STAGES);
     }
 
     public void testTsSubqueryMixedWithView() {
-        requireTsMixedWithNonTsSourcesFix();
         runGoldenTest("""
             FROM (TS k8s-downsampled), my_view | STATS count(*)
             """, STAGES, Map.of("my_view", "FROM sample_data | STATS total = COUNT() BY message"));
@@ -642,8 +581,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     // -- subquery union of a regular index, a time-series rate, and an external dataset --
 
     public void testSubqueryUnionOfIndexTimeSeriesRateAndExternalDataset() {
-        requireTsSubquerySupport();
-        requireExternalDatasetSupport();
         // `cluster` is a time-series dimension, so the rate aggregation is rewritten to DIMENSIONVALUES or VALUES depending on the
         // negotiated cluster version; lower-bound this test at `dimension_values` so the snapshot stays deterministic. At
         // `pack_dims_agg` the PackDims node folds into the TimeSeriesAggregate as PACKDIMSAGG, so that older shape lives in
@@ -696,7 +633,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSubqueryRenameKeepOnMissingCounterFieldsWithNullifyAndSort() {
-        requireNullifySupport();
         runGoldenTest("""
             SET unmapped_fields="nullify";
             FROM k8s-downsampled, (FROM languages)
@@ -708,7 +644,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSubqueryRenameChainKeepStarOnMissingCounterFieldWithNullifyAndSort() {
-        requireNullifySupport();
         runGoldenTest("""
             SET unmapped_fields="nullify";
             FROM k8s-downsampled, (FROM languages)
@@ -720,7 +655,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSubqueryDoubleRenameDropStarOnMissingCounterFieldWithNullifyAndSort() {
-        requireNullifySupport();
         runGoldenTest("""
             SET unmapped_fields="nullify";
             FROM k8s-downsampled, (FROM languages)
@@ -764,7 +698,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSubqueryRenameKeepOnDateAndDateNanosTimestampWithNullify() {
-        requireNullifySupport();
         runGoldenTest("""
             SET unmapped_fields="nullify";
             FROM sample_data, (FROM sample_data_ts_nanos)
@@ -810,7 +743,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSubqueryRenameKeepOnDateAndLongTimestampWithExplicitCastAndNullify() {
-        requireNullifySupport();
         runGoldenTest("""
             SET unmapped_fields="nullify";
             FROM sample_data, (FROM sample_data_ts_long)
@@ -830,7 +762,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
      * {@code TO_DOUBLE}, so it stays above the union.
      */
     public void testDifferentConversionWithSameNameResolvedOnLaterPass() {
-        requireNullifySupport();
         runGoldenTest("""
             SET unmapped_fields="nullify";
             FROM (FROM sample_data), (FROM sample_data)
@@ -844,7 +775,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
      * field while the first branch computes it with an {@code Eval}. The later-resolved conversion reuses that column in both.
      */
     public void testSameConversionResolvedOnLaterPassOverPlainAndMultiTypedBranches() {
-        requireNullifySupport();
         builder("""
             SET unmapped_fields="nullify";
             FROM (FROM employees), (FROM employees, employees_incompatible)
@@ -855,7 +785,6 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSameConversionResolvedOnLaterPassOverMultiTypedBranches() {
-        requireNullifySupport();
         builder("""
             SET unmapped_fields="nullify";
             FROM (FROM employees, employees_incompatible), (FROM employees, employees_incompatible)
@@ -888,7 +817,8 @@ public class AnalyzerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceResolution externalSourceResolution() {
-        return new ExternalSourceResolution(
+        return externalResolutionFor(
+            datasetMetadata(),
             Map.of(
                 SALARIES_INT_RESOURCE,
                 externalSource(SALARIES_INT_RESOURCE, DataType.INTEGER),

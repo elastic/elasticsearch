@@ -821,6 +821,7 @@ public class VersionLookupTests extends ESTestCase {
         LeafReaderContext segment = reader.leaves().getFirst();
         PerThreadIDVersionAndSeqNoLookup lookup = new PerThreadIDVersionAndSeqNoLookup(segment.reader(), true);
         assertTrue(lookup.loadedTimestampRange);
+        assertFalse(lookup.hasTimestampRange());
         assertEquals(0L, lookup.minTimestamp);
         assertEquals(Long.MAX_VALUE, lookup.maxTimestamp);
         reader.close();
@@ -845,6 +846,25 @@ public class VersionLookupTests extends ESTestCase {
         assertNull(results[0]);
         assertNotNull(results[1]);
         assertEquals(10L, results[1].version);
+
+        reader.close();
+        writer.close();
+        dir.close();
+    }
+
+    public void testBatchTimeSeriesLookupWithMaxLongTimestamp() throws Exception {
+        Directory dir = newDirectory();
+        IndexWriter writer = newNoMergeWriter(dir);
+        String id = makeTsdbId(1, Long.MAX_VALUE);
+        writer.addDocument(makeDocWithTimestamp(id, Long.MAX_VALUE, 10L, 1L, 1L));
+        DirectoryReader reader = DirectoryReader.open(writer);
+        PerThreadIDVersionAndSeqNoLookup lookup = new PerThreadIDVersionAndSeqNoLookup(reader.leaves().getFirst().reader(), true);
+        assertTrue(lookup.hasTimestampRange());
+
+        DocIdAndVersion[] results = batchTimeSeriesLookup(reader, id);
+
+        assertNotNull(results[0]);
+        assertEquals(10L, results[0].version);
 
         reader.close();
         writer.close();

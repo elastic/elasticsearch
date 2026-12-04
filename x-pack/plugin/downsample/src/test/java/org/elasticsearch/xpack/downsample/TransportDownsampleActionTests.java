@@ -229,6 +229,7 @@ public class TransportDownsampleActionTests extends ESTestCase {
             .build();
 
         when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+        when(clusterService.state()).thenReturn(clusterState);
 
         Answer<Void> mockPersistentTask = invocation -> {
             ActionListener<PersistentTasksCustomMetadata.PersistentTask<?>> listener = invocation.getArgument(4);
@@ -419,6 +420,7 @@ public class TransportDownsampleActionTests extends ESTestCase {
             .build();
 
         when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+        when(clusterService.state()).thenReturn(clusterState);
 
         Answer<Void> mockPersistentTask = invocation -> {
             ActionListener<PersistentTasksCustomMetadata.PersistentTask<?>> listener = invocation.getArgument(4);

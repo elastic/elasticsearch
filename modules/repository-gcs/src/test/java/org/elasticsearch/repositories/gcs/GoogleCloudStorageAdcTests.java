@@ -152,12 +152,13 @@ public class GoogleCloudStorageAdcTests extends ESTestCase {
             .build();
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
 
-        final var storage = service.client(projectIdForClusterClient(), "default", "repo", new GcsRepositoryStatsCollector());
-        assertThat(storage.getOptions().getCredentials(), notNullValue());
-        assertTrue(
-            "GCP metadata server should have been contacted to obtain Application Default Credentials",
-            metadataServerContacted.get()
-        );
+        try (var clientRef = service.client(projectIdForClusterClient(), "default", "repo", new GcsRepositoryStatsCollector())) {
+            assertThat(clientRef.storage().getOptions().getCredentials(), notNullValue());
+            assertTrue(
+                "GCP metadata server should have been contacted to obtain Application Default Credentials",
+                metadataServerContacted.get()
+            );
+        }
     }
 
     private ProjectId projectIdForClusterClient() {

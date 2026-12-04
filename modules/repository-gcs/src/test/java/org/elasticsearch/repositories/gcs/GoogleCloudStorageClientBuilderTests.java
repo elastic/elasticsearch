@@ -81,7 +81,8 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
         assertSettingDeprecationsAndWarnings(
             new Setting<?>[] { GoogleCloudStorageClientSettings.APPLICATION_NAME_SETTING.getConcreteSettingForNamespace(clientName) }
         );
-        final var storage = clientBuilder.createClient(clientSettings, new GcsRepositoryStatsCollector());
+        final var transport = clientBuilder.createHttpTransport(clientSettings);
+        final var storage = clientBuilder.createClient(transport, clientSettings, new GcsRepositoryStatsCollector());
         assertThat(storage.getOptions().getApplicationName(), Matchers.containsString(applicationName));
         assertThat(storage.getOptions().getHost(), Matchers.is(endpoint));
         assertThat(storage.getOptions().getProjectId(), Matchers.is(projectIdName));

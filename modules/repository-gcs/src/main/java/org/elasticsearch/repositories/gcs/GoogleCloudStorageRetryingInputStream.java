@@ -68,10 +68,11 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
 
         @Override
         public SingleAttemptInputStream<Long> getInputStream(@Nullable Long lastGeneration, long start, long end) throws IOException {
-            final MeteredStorage client = blobStore.client();
+            var storageRef = blobStore.client();
+            var toRelease = storageRef;
             try {
                 try {
-                    final var meteredGet = client.meteredObjectsGet(purpose, blobId.getBucket(), blobId.getName());
+                    final var meteredGet = storageRef.storage().meteredObjectsGet(purpose, blobId.getBucket(), blobId.getName());
                     meteredGet.setReturnRawInputStream(true);
                     if (lastGeneration != null) {
                         meteredGet.setGeneration(lastGeneration);
@@ -90,7 +91,8 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                     }
 
                     final Long contentLength = resp.getHeaders().getContentLength();
-                    InputStream content = resp.getContent();
+                    InputStream content = new InputStreamWithStorageReference(resp.getContent(), storageRef);
+                    toRelease = null;
                     if (contentLength != null) {
                         content = new ContentLengthValidatingInputStream(content, contentLength);
                     }
@@ -118,6 +120,10 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                     );
                 }
                 throw storageException;
+            } finally {
+                if (toRelease != null) {
+                    toRelease.close();
+                }
             }
         }
 
@@ -161,6 +167,32 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                 "es_retry_action",
                 action.getPastTense()
             );
+        }
+    }
+
+    private static class InputStreamWithStorageReference extends FilterInputStream {
+        private final StorageReference storageReference;
+
+        private boolean closed;
+
+        protected InputStreamWithStorageReference(InputStream in, StorageReference storageReference) {
+            super(in);
+            this.storageReference = storageReference;
+            this.closed = false;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) {
+                return;
+            }
+
+            closed = true;
+            try {
+                super.close();
+            } finally {
+                storageReference.close();
+            }
         }
     }
 

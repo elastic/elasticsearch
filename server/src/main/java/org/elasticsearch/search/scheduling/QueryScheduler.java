@@ -13,11 +13,13 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.RemovedTaskListener;
 import org.elasticsearch.tasks.TaskId;
 
@@ -27,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
@@ -71,6 +75,13 @@ public final class QueryScheduler {
     private final LongSupplier clock;
     private final CircuitBreaker requestBreaker;
     private final ConcurrentHashMap<TaskId, Query> queries = new ConcurrentHashMap<>();
+    private final LongAdder totalMemory = new LongAdder();
+    /** Queries this node coordinates, admitted or exempt, and not yet forgotten. */
+    private final AtomicInteger coordinatingQueries = new AtomicInteger();
+    /** {@code -1} does not limit how many coordinating queries may be reserved. */
+    private volatile int maxInFlightQueries = -1;
+    /** Bytes the queries on this node may hold together. {@code -1} does not limit them. */
+    private volatile long maxQueryMemory = -1;
     /** The open parts owned by a task, by the id of the task on this node. */
     private final ConcurrentHashMap<Long, List<QueryPart>> partsByOwner = new ConcurrentHashMap<>();
 
@@ -132,19 +143,91 @@ public final class QueryScheduler {
      * Removing the owner after the part opened closes it too.
      */
     public QueryPart part(TaskId queryId, long ownerId) {
+        return openPart(queryId, ownerId, false);
+    }
+
+    /**
+     * Opens a part of a query this node coordinates without checking the limits, and counts it. A query under a tracked
+     * ancestor uses this, so the count can pass the limit. The count ends when the query is forgotten.
+     */
+    public QueryPart coordinate(TaskId queryId, long ownerId) {
+        coordinatingQueries.incrementAndGet();
+        return openPart(queryId, ownerId, true);
+    }
+
+    /**
+     * The most coordinating queries this node reserves at once. {@code -1} does not limit them.
+     */
+    public void setMaxInFlightQueries(int maxInFlightQueries) {
+        this.maxInFlightQueries = maxInFlightQueries;
+    }
+
+    /**
+     * Percentage of the heap available to this node that the queries on it may hold together. {@code -1} does not limit
+     * them.
+     */
+    public void setMaxQueryMemoryPercent(double maxQueryMemoryPercent) {
+        if (maxQueryMemoryPercent < 0) {
+            maxQueryMemory = -1;
+        } else {
+            long available = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
+            maxQueryMemory = (long) (available * (maxQueryMemoryPercent / 100.0d));
+        }
+    }
+
+    /**
+     * Reserves one coordinating query when this node is under its limits, opens its part, and counts it. A negative
+     * limit is not applied. Throws, and leaves the count unchanged, when that many coordinating queries are already
+     * counted or the queries tracked on this node already hold the configured percentage of the heap available to it.
+     * The query being reserved holds nothing yet. The count ends when the query is forgotten.
+     */
+    public QueryPart admit(TaskId queryId, org.elasticsearch.tasks.Task task) {
+        long ownerId = task.getId();
+        String action = task.getAction();
+        long maxMemory = maxQueryMemory;
+        long usedMemory = totalMemory.sum();
+        if (maxMemory >= 0 && usedMemory >= maxMemory) {
+            throw new EsRejectedExecutionException(
+                "rejected execution of [" + action + "]; query memory [" + usedMemory + "], limit [" + maxMemory + "]",
+                false
+            );
+        }
+        int maxQueries = maxInFlightQueries;
+        if (maxQueries >= 0) {
+            int current = coordinatingQueries.get();
+            while (current < maxQueries) {
+                if (coordinatingQueries.compareAndSet(current, current + 1)) {
+                    return openPart(queryId, ownerId, true);
+                }
+                current = coordinatingQueries.get();
+            }
+            throw new EsRejectedExecutionException(
+                "rejected execution of [" + action + "]; in-flight queries [" + current + "], limit [" + maxQueries + "]",
+                false
+            );
+        }
+        coordinatingQueries.incrementAndGet();
+        return openPart(queryId, ownerId, true);
+    }
+
+    private QueryPart openPart(TaskId queryId, long ownerId, boolean coordinatedByThisNode) {
         assert queryId.isSet() : "query id must be set";
         QueryPart part = new QueryPart(ownerId);
         while (true) {
-            Query query = queries.computeIfAbsent(queryId, Query::new);
+            Query query = query(queryId);
             synchronized (query) {
                 if (query.forgotten) {
                     // it was forgotten meanwhile: track the query again
                     queries.remove(queryId, query);
                     continue;
                 }
+                if (coordinatedByThisNode) {
+                    assert query.coordinatedByThisNode == false : "query [" + queryId + "] is already coordinated by this node";
+                    query.coordinatedByThisNode = true;
+                }
                 query.openParts++;
                 if (query.breaker == null) {
-                    query.breaker = new QueryCircuitBreaker(requestBreaker, () -> forgetIfIdle(query));
+                    query.breaker = new QueryCircuitBreaker(requestBreaker, totalMemory, () -> forgetIfIdle(query));
                 }
                 part.query = query;
                 part.breaker = query.breaker;
@@ -184,8 +267,43 @@ public final class QueryScheduler {
             return 0;
         }
         synchronized (query) {
-            return query.breaker == null ? 0 : query.breaker.usedBytes();
+            return query.forgotten || query.breaker == null ? 0 : query.breaker.usedBytes();
         }
+    }
+
+    /**
+     * The bytes every query tracked on this node holds together.
+     */
+    public long memoryBytes() {
+        return totalMemory.sum();
+    }
+
+    /**
+     * Whether {@code queryId} is tracked on this node.
+     */
+    public boolean tracks(TaskId queryId) {
+        Query query = queries.get(queryId);
+        if (query == null) {
+            return false;
+        }
+        synchronized (query) {
+            return query.forgotten == false;
+        }
+    }
+
+    private Query query(TaskId queryId) {
+        return queries.computeIfAbsent(queryId, Query::new);
+    }
+
+    /**
+     * Drops a query that has just been forgotten. One this node coordinates leaves {@link #coordinatingQueries}.
+     */
+    private void untrack(Query query) {
+        if (query.coordinatedByThisNode) {
+            int left = coordinatingQueries.decrementAndGet();
+            assert left >= 0 : left;
+        }
+        queries.remove(query.id, query);
     }
 
     /**
@@ -193,6 +311,13 @@ public final class QueryScheduler {
      */
     public int queries() {
         return queries.size();
+    }
+
+    /**
+     * Queries this node coordinates and has not forgotten, including those that skipped admission.
+     */
+    public int coordinatingQueries() {
+        return coordinatingQueries.get();
     }
 
     /**
@@ -212,7 +337,7 @@ public final class QueryScheduler {
             forget = query.forgetIfIdle();
         }
         if (forget) {
-            queries.remove(query.id, query);
+            untrack(query);
         }
     }
 
@@ -291,7 +416,7 @@ public final class QueryScheduler {
                 forget = query.forgetIfIdle();
             }
             if (forget) {
-                queries.remove(query.id, query);
+                untrack(query);
             }
             partsByOwner.computeIfPresent(owner, (id, parts) -> {
                 parts.remove(this);
@@ -353,7 +478,7 @@ public final class QueryScheduler {
     private void onQueued(Task task) {
         TaskId queryId = task.executor.queryId;
         while (true) {
-            Query query = queries.computeIfAbsent(queryId, Query::new);
+            Query query = query(queryId);
             synchronized (query) {
                 if (query.forgotten) {
                     // its last task completed or its last part closed meanwhile: track the query again
@@ -392,7 +517,7 @@ public final class QueryScheduler {
                 return;
             }
         }
-        queries.remove(query.id, query);
+        untrack(query);
     }
 
     /**
@@ -422,6 +547,8 @@ public final class QueryScheduler {
         Map<Object, QueuedShard> queuedShards;
         /** Parts of the query not closed. */
         int openParts;
+        /** Whether this query counts as one this node coordinates. */
+        boolean coordinatedByThisNode;
         /** Whether the query had no task, no open part and no memory left, and is no longer tracked. */
         boolean forgotten;
         /** Created by its first part. */

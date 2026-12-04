@@ -219,8 +219,9 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
             });
 
         ParkedQuery parked = null;
+        ActionFuture<EsqlQueryResponse> query = null;
         try {
-            ActionFuture<EsqlQueryResponse> query = client(coordinator).execute(
+            query = client(coordinator).execute(
                 EsqlQueryAction.INSTANCE,
                 syncEsqlQueryRequest(QUERY).allowPartialResults(allowPartialResults)
             );
@@ -281,7 +282,22 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
             if (parked != null) {
                 parked.unblockCoordinator();
             }
+            if (query != null) {
+                releaseAbandonedQuery(query);
+            }
             throw e;
+        }
+    }
+
+    /**
+     * Waits for the query a failed setup has left behind and closes its response, if it has one: once released, the query can
+     * succeed on the old node, and its unclosed response would leak and hide the failure of the setup.
+     */
+    private static void releaseAbandonedQuery(ActionFuture<EsqlQueryResponse> query) {
+        try {
+            query.actionGet(30, TimeUnit.SECONDS).close();
+        } catch (Exception ignored) {
+            // the query failed or did not finish, so there is no response to close; the failure of the setup is the one to report
         }
     }
 

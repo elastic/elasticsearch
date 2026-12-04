@@ -118,9 +118,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_PREFIX + "read_cpu_nanos", rollup.readCpuNanos());
             msg.field(PROFILE_PREFIX + "cpu_nanos", rollup.cpuNanos());
             msg.field(PROFILE_PREFIX + "driver_nanos", rollup.driverNanos());
-            msg.field(PROFILE_PREFIX + "search_load_nanos", rollup.searchLoad().loadNanos());
-            msg.field(PROFILE_PREFIX + "search_cpu_nanos", rollup.searchLoad().cpuNanos());
-            msg.field(PROFILE_PREFIX + "search_waiting_nanos", rollup.searchLoad().waitingNanos());
+            QueryLogging.addSearchLoad(msg, rollup.searchLoad());
             msg.field(PROFILE_PREFIX + "search_peak_memory_bytes", Math.max(rollup.peakMemoryBytes(), context.getFailedPeakMemoryBytes()));
         });
         if (rollupCounters.isEmpty() && context.getFailedPeakMemoryBytes() > 0) {

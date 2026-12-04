@@ -381,11 +381,6 @@ tests:
   - :qa:mixed-cluster:v8.19.26#yamlRestTest
   method: test {yaml=aggregations/sig_terms/Test background filter count}
   issue: https://github.com/elastic/elasticsearch/issues/165479
-- class: org.elasticsearch.upgrades.CombineDynamicMappingUpdatesRollingUpgradeIT
-  tasks:
-  - :qa:rolling-upgrade:v9.4.10#bwcTest
-  method: testTimeSeriesDataStreamDefault {upgradedNodes=1}
-  issue: https://github.com/elastic/elasticsearch/issues/165808
 - class: org.elasticsearch.search.aggregations.bucket.RandomSamplerIT
   tasks:
   - :server:internalClusterTest
@@ -426,3 +421,13 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.xpack.esql.CsvIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:k8s-timeseries-increase.increase_of_double_no_grouping_promql}
+  issue: https://github.com/elastic/elasticsearch/issues/168543
+- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
+  issue: https://github.com/elastic/elasticsearch/issues/164484

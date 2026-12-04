@@ -429,8 +429,12 @@ public class DLMConvertToFrozenMarkReadOnlyTests extends ESTestCase {
             Clock.systemUTC()
         );
 
-        ElasticsearchException exception = expectThrows(DLMUnrecoverableException.class, converter::checkIfEligibleForConvertToFrozen);
-        assertThat(exception.getMessage(), containsString(repoName));
+        DLMUnrecoverableException exception = expectThrows(DLMUnrecoverableException.class, converter::checkIfEligibleForConvertToFrozen);
+        assertEquals(
+            "Repository [" + repoName + "] required for convert-to-frozen steps is configured as read-only in project [" + projectId + "]",
+            exception.getMessage()
+        );
+        assertEquals(indexName, exception.getIndex().getName());
     }
 
     public void testIsEligibleThrowsWhenLicenseDoesNotAllowSearchableSnapshots() {

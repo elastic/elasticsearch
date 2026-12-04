@@ -609,3 +609,35 @@ PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sort(absent(no_such_met
 result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
 ;
+
+// The relabels turn the pods of a cluster into the buckets of one histogram: `le` from `pod`, then `pod` emptied. The
+// buckets regroup by the emptied `pod`, not by the pod the series stores, so each cluster has one histogram.
+instant_histogram_quantile_over_relabeled_label
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_histogram_quantile
+required_capability: promql_label_functions_v2
+required_capability: fix_promql_histogram_over_relabeled_label
+
+PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(round(sum by (cluster) (histogram_quantile(0.5, label_replace(label_replace(label_replace(label_replace({__name__="network.bytes_in", cluster=~"qa|staging"}, "le", "1", "pod", "one"), "le", "2", "pod", "three"), "le", "+Inf", "pod", "two"), "pod", "", "pod", ".*"))), 0.001))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.581         | 2024-05-10T00:03:00.000Z | qa
+2.0           | 2024-05-10T00:03:00.000Z | staging
+;
+
+instant_histogram_fraction_over_relabeled_label
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_label_functions_v2
+required_capability: fix_promql_histogram_over_relabeled_label
+
+PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(round(sum by (cluster) (histogram_fraction(0, 1.5, label_replace(label_replace(label_replace(label_replace({__name__="network.bytes_in", cluster=~"qa|staging"}, "le", "1", "pod", "one"), "le", "2", "pod", "three"), "le", "+Inf", "pod", "two"), "pod", "", "pod", ".*"))), 0.001))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+0.473         | 2024-05-10T00:03:00.000Z | qa
+0.227         | 2024-05-10T00:03:00.000Z | staging
+;

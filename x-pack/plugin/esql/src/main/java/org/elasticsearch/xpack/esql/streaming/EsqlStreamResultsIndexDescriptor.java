@@ -203,6 +203,14 @@ public final class EsqlStreamResultsIndexDescriptor {
             .build();
     }
 
+    /**
+     * The id of the document of one page: the stream id followed by the sequence number of the page. The metadata document of a
+     * stream has the stream id itself as its id. Whatever stores, reads or deletes a page names it with this.
+     */
+    public static String pageId(String streamId, long seq) {
+        return streamId + "_" + seq;
+    }
+
     public static Client createSystemIndexClient(Client client, ProjectId projectId) {
         return new OriginSettingClient(client.projectClient(projectId), ESQL_ORIGIN);
     }

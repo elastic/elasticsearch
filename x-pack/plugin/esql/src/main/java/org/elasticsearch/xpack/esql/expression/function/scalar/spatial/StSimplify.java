@@ -55,6 +55,8 @@ public class StSimplify extends SpatialDocValuesFunction implements AnyNullIsNul
     );
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(StSimplify.class)
         .binary(StSimplify::new)
+        // Multi-valued shape fields are combined into a collection of all their values, not of the first value repeated
+        .capabilities("multi_value_fix")
         .name("st_simplify");
     private static final SpatialGeometryBlockProcessor processor = new SpatialGeometryBlockProcessor(
         UNSPECIFIED,

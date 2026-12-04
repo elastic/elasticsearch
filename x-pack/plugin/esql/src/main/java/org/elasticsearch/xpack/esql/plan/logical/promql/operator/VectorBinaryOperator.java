@@ -346,7 +346,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             // aggregates twice, so it cannot share a single aggregate with the other operand either.
             boolean countValues = CountValuesAggregate.usesCountValues(left()) || CountValuesAggregate.usesCountValues(right());
             if (scalarOperand || (nestedMatch == false && countValues == false && hasMismatchedLabelSets() == false)) {
-                if (containerFunctions && requiresIndependentPipelines(context)) {
+                if (containerFunctions && (requiresIndependentPipelines(context) || context.joins(this))) {
                     return translateContainerJoin(context);
                 }
                 return translateAggregate(context);
@@ -762,12 +762,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             if (outer.enableTsMetaFunctions() && (sharesGrouping(left, right) == false || combines(left) || combines(right))) {
                 // Aggregates over different groupings, or grouping by a label container as a without does, or a join of
                 // operands of its own, pair like any match.
+                outer.joining(this);
                 return translateContainerJoin(outer);
             }
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
         } else if (outer.enableTsMetaFunctions() && joinsBesideSeries(left, right)) {
             // A join of operands of its own shares no aggregate with an operand that still reads its series either.
+            outer.joining(this);
             return translateContainerJoin(outer);
         } else {
             plan = left.kind().afterInitialAggregation ? left.plan() : right.plan();

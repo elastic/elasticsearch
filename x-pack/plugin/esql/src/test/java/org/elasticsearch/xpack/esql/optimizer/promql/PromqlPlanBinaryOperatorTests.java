@@ -567,6 +567,38 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
+     * An operator composed over an aggregate its operands share learns only from the translated operands that they share
+     * none, and the join it falls back to translates them again as pipelines of their own. The translation remembers that
+     * outcome per operator, so the operators below are not asked twice in each of the two translations, and a chain of such
+     * operators translates in a time polynomial in its length. Asked twice at every operator, the work doubled with each
+     * operand: the first operand of the 40 here would be translated more than 2^38 times, which no run of this test would
+     * see the end of. That is why the test is a long chain and not a count of translations: the count would need a hook in
+     * the translation, the chain needs none.
+     */
+    public void testChainOfJoinedOperandsDoesNotDoubleTheTranslation() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        int operands = 40;
+        String selector = "network.eth0.tx{cluster=\"qa\"}";
+        String range = "max_over_time(" + selector + "[10m])";
+        String without = "sum without (pod) (network.eth0.tx)";
+        // A raw operand beside one that joins operands of its own, and two aggregates that group by a label container.
+        String rawLeft = "(" + selector + " + " + range + ")";
+        String rawRight = rawLeft;
+        String withoutLeft = "(" + without + " + " + without + ")";
+        String withoutRight = withoutLeft;
+        for (int i = 2; i < operands; i++) {
+            rawLeft = rawLeft + " + " + range;
+            rawRight = range + " + (" + rawRight + ")";
+            withoutLeft = withoutLeft + " + " + without;
+            withoutRight = without + " + (" + withoutRight + ")";
+        }
+        for (String query : List.of(rawLeft, rawRight, withoutLeft, withoutRight)) {
+            var plan = planPromql("PROMQL index=k8s time=\"2024-05-10T00:26:00.000Z\" result=(" + query + ")", false);
+            assertThat(plan.collect(HashJoin.class), hasSize(operands - 1));
+        }
+    }
+
+    /**
      * A filter that reads only the scalar's side of its join, as the comparison of a constant vector with the scalar does,
      * stays above the join. Copied into the scalar's pipeline it sinks below the projection there, the join never looks
      * filtered, and the optimizer would copy it again on every pass until it gives up.

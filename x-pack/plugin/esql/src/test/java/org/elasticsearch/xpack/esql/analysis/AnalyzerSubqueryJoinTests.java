@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.analysis;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.index.EsIndex;
@@ -126,6 +125,18 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
+     * As in LOOKUP JOIN, only the left key may be {@code null} typed.
+     */
+    public void testNullTypedSubqueryKeyIsRejected() {
+        for (String join : List.of("LEFT OUTER", "INNER")) {
+            analyzer().error(
+                "ROW k = 1 | " + join + " JOIN (ROW k = null, v = 2) ON k",
+                containsString("JOIN subquery left field [k] of type [INTEGER] is incompatible with right field [k] of type [NULL]")
+            );
+        }
+    }
+
+    /**
      * The second key is checked as well as the first.
      */
     public void testIncompatibleSecondKey() {
@@ -172,7 +183,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      * a view without one, whatever mode the query reading the view sets.
      */
     public void testUnmappedFieldsModeOfView() {
-        assumeTrue("Requires branching views", EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING.isEnabled());
         String body = JOIN_LANGUAGES.strip();
         analyzer().addView("v", "SET unmapped_fields=\"nullify\";\n" + body)
             .statementError("FROM v", containsString("JOIN on a subquery is not supported with unmapped_fields=\"nullify\""));

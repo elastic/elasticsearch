@@ -94,6 +94,10 @@ public class GlobExpanderTests extends ESTestCase {
 
     /** Detection disabled via the canonical setting. */
     private static final Map<String, Object> HIVE_OFF = Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+
+    /** Two bare {@code *} directory levels: matches {@link #wideHiveTree}'s {@code year=/month=} files, naming neither key. */
+    private static final String BARE_STAR_GLOB = "s3://bucket/data/*/*/*.parquet";
+
     private static final Map<String, Object> TEMPLATE_YEAR = Map.of(
         PartitionConfig.CONFIG_PARTITIONING_DETECTION,
         "template",
@@ -1444,7 +1448,7 @@ public class GlobExpanderTests extends ESTestCase {
      * still drops other months, so the hint must join the cache key. A data-column equality must not.
      */
     public void testListingCacheDiscriminatorReflectsIntegerEqualsOnNonWalkableKeyedGlob() {
-        String pattern = "s3://bucket/data/*/month=*/*.parquet";
+        String pattern = "s3://bucket/data/region=*-x/month=*/*.parquet";
         String unhinted = GlobExpander.listingCacheDiscriminator(pattern, null, HIVE_ON);
         var six = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 6));
         var seven = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 7));
@@ -1465,6 +1469,35 @@ public class GlobExpanderTests extends ESTestCase {
             "a hive key absent from the glob cannot narrow this listing",
             unhinted,
             GlobExpander.listingCacheDiscriminator(pattern, flagged, HIVE_ON)
+        );
+    }
+
+    /**
+     * A bare {@code *} level matches {@code key=value} folders without naming the key, so a hint on any column may
+     * narrow the listing and must join the cache key, in a comma list too. Without partition detection nothing narrows.
+     */
+    public void testListingCacheDiscriminatorReflectsHintsOnBareStarGlob() {
+        var six = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 6));
+        var seven = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 7));
+        var user = List.of(hint("user_id", PartitionFilterHintExtractor.Operator.EQUALS, 42));
+        String unhinted = GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, null, HIVE_ON);
+        String sixKey = GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, six, HIVE_ON);
+        String commaList = "s3://bucket/b/plain.parquet," + BARE_STAR_GLOB;
+
+        assertNotEquals(unhinted, sixKey);
+        assertNotEquals(sixKey, GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, seven, HIVE_ON));
+        assertNotEquals(
+            "before the listing a data column cannot be told from a partition folder",
+            unhinted,
+            GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, user, HIVE_ON)
+        );
+        assertNotEquals(
+            GlobExpander.listingCacheDiscriminator(commaList, null, HIVE_ON),
+            GlobExpander.listingCacheDiscriminator(commaList, six, HIVE_ON)
+        );
+        assertEquals(
+            GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, null, HIVE_OFF),
+            GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, six, HIVE_OFF)
         );
     }
 
@@ -2690,7 +2723,7 @@ public class GlobExpanderTests extends ESTestCase {
 
     /**
      * {@code region=*-x} is Hive-keyed but not walkable. Integer {@code month == 6} must still drop
-     * {@code month=07} rather than list every month.
+     * {@code month=07} rather than list every month, and before the cap of 1 counts it.
      */
     public void testNonWalkableGlobbedHiveValueIntegerEqualsKeepsPaddedMonth() throws IOException {
         PrefixAwareStubProvider provider = new PrefixAwareStubProvider(
@@ -2704,7 +2737,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
         var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 6));
 
-        FileList result = GlobExpander.expand("s3://bucket/data/region=*-x/month=*/*.parquet", provider, hints, HIVE_ON, MAX, MAX);
+        FileList result = GlobExpander.expand("s3://bucket/data/region=*-x/month=*/*.parquet", provider, hints, HIVE_ON, 1, MAX);
 
         assertEquals(List.of("s3://bucket/data/region=us-x/month=06/a.parquet"), paths(result));
     }
@@ -2748,6 +2781,65 @@ public class GlobExpanderTests extends ESTestCase {
             () -> GlobExpander.expand("s3://bucket/data/*/month=*/*.parquet", provider, hints, HIVE_ON, 2, MAX)
         );
         assertThat(e.getMessage(), containsString("discovered too many files"));
+    }
+
+    /**
+     * A glob of bare {@code *} levels names no partition key, but the folders do. {@code month == 2} keeps the two
+     * {@code month=02} files of four under a cap of 2, off one flat listing of the prefix.
+     */
+    public void testBareStarGlobIntegerEqualsKeepsMatchingFoldersUnderCap() throws IOException {
+        TreeStubProvider provider = new TreeStubProvider(wideHiveTree(2, 2, 1));
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        FileList result = GlobExpander.expand(BARE_STAR_GLOB, provider, hints, HIVE_ON, 2, MAX);
+
+        assertEquals(
+            List.of("s3://bucket/data/year=2020/month=02/f0000.parquet", "s3://bucket/data/year=2021/month=02/f0000.parquet"),
+            paths(result)
+        );
+        assertEquals(List.of("s3://bucket/data/"), provider.listedPrefixes);
+        assertEquals("a bare * level does not walk", List.of(), provider.childListedPrefixes);
+    }
+
+    /** The matching partition itself over the cap still throws on a bare {@code *} glob. */
+    public void testBareStarGlobMatchingPartitionOverCapStillThrows() {
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> GlobExpander.expand(BARE_STAR_GLOB, new TreeStubProvider(wideHiveTree(2, 2, 1)), hints, HIVE_ON, 1, MAX)
+        );
+        assertThat(e.getMessage(), containsString("discovered too many files"));
+    }
+
+    /** No folder matches {@code month == 5}: one inference anchor under a cap of 1, not a cap failure. */
+    public void testBareStarGlobAllPrunedKeepsInferenceAnchor() throws IOException {
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 5));
+        assertAllPrunedBothModes(wideHiveTree(2, 2, 1), BARE_STAR_GLOB, hints, 1);
+    }
+
+    /** A glob match with no {@code month=} folder makes {@code month} file data, so the filter may drop nothing. */
+    public void testBareStarGlobWithStrayKeepsFullListing() throws IOException {
+        List<StorageEntry> tree = new ArrayList<>(wideHiveTree(2, 2, 1));
+        tree.add(entry("s3://bucket/data/year=2020/misc/stray.parquet", 100));
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        FileList result = GlobExpander.expand(BARE_STAR_GLOB, new TreeStubProvider(tree), hints, HIVE_ON, MAX, MAX);
+
+        assertEquals("a stray file means month is not a partition column", 5, result.fileCount());
+    }
+
+    /** Plain folders bind no Hive columns, so a partition hint cannot narrow a bare-star listing. */
+    public void testBareStarGlobOverPlainLayoutIgnoresPartitionHint() throws IOException {
+        List<StorageEntry> tree = List.of(
+            entry("s3://bucket/data/2020/06/a.parquet", 100),
+            entry("s3://bucket/data/2025/07/b.parquet", 100)
+        );
+        var hints = List.of(hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2025));
+
+        FileList result = GlobExpander.expand(BARE_STAR_GLOB, new TreeStubProvider(tree), hints, HIVE_ON, MAX, MAX);
+
+        assertEquals(List.of("s3://bucket/data/2020/06/a.parquet", "s3://bucket/data/2025/07/b.parquet"), paths(result));
     }
 
     /**
@@ -3654,7 +3746,8 @@ public class GlobExpanderTests extends ESTestCase {
             "s3://bucket/data/year=2025/",
             List.of(entry("s3://bucket/data/year=2025/b.parquet", 200), entry("s3://bucket/data/year=2025/.b.crc", 4))
         );
-        String pattern = "s3://bucket/data/year=*/*.parquet";
+        // The second glob names no key; its bare * level still binds the year= folders.
+        List<String> patterns = List.of("s3://bucket/data/year=*/*.parquet", "s3://bucket/data/*/*.parquet");
 
         List<List<PartitionFilterHintExtractor.PartitionFilterHint>> hintSets = List.of(
             List.of(),
@@ -3683,17 +3776,15 @@ public class GlobExpanderTests extends ESTestCase {
         }
 
         Map<String, List<String>> listingByDiscriminator = new HashMap<>();
-        for (var hints : hintSets) {
-            for (Map<String, Object> hive : configs) {
-                String discriminator = GlobExpander.listingCacheDiscriminator(pattern, hints, hive);
-                List<String> files = new ArrayList<>();
-                FileList expanded = GlobExpander.expand(pattern, new PrefixAwareStubProvider(tree), hints, hive, MAX, MAX);
-                for (int i = 0; i < expanded.fileCount(); i++) {
-                    files.add(expanded.path(i).toString());
-                }
-                List<String> previous = listingByDiscriminator.putIfAbsent(discriminator, files);
-                if (previous != null) {
-                    assertEquals("same discriminator must mean the same listing", previous, files);
+        for (String pattern : patterns) {
+            for (var hints : hintSets) {
+                for (Map<String, Object> hive : configs) {
+                    String discriminator = GlobExpander.listingCacheDiscriminator(pattern, hints, hive);
+                    List<String> files = paths(GlobExpander.expand(pattern, new PrefixAwareStubProvider(tree), hints, hive, MAX, MAX));
+                    List<String> previous = listingByDiscriminator.putIfAbsent(discriminator, files);
+                    if (previous != null) {
+                        assertEquals("same discriminator must mean the same listing", previous, files);
+                    }
                 }
             }
         }
@@ -5019,6 +5110,224 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     // -- `**` glob: partition-pruned listing walk --
+
+    private static final Map<String, Object> NDJSON_FOLDER = Map.of(
+        "partition_detection",
+        "none",
+        ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY,
+        List.of(".ndjson", ".ndjson.gz", ".jsonl")
+    );
+
+    private static List<StorageEntry> folderListing() {
+        return List.of(
+            entry("s3://bucket/data/", 0),
+            entry("s3://bucket/data/a.ndjson", 100),
+            entry("s3://bucket/data/index.ndjson.sha256", 64),
+            entry("s3://bucket/data/_SUCCESS", 0),
+            entry("s3://bucket/data/sub/", 0),
+            entry("s3://bucket/data/sub/b.ndjson.gz", 200),
+            entry("s3://bucket/data/sub/C.NDJSON", 300)
+        );
+    }
+
+    /**
+     * A folder resource lists recursively and keeps only the objects whose names imply the format, compressed and
+     * differently cased names included. The skipped ones come back in one notice, so a checksum beside the data does
+     * not fail the query.
+     */
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.datasources.glob.GlobExpander:DEBUG",
+        reason = "the skipped-object notice is logged at DEBUG when the listing has files"
+    )
+    public void testFolderResourceExpandsRecursivelyAndSkipsObjectsOfOtherFormats() throws IOException {
+        FileList result;
+        try (MockLog mockLog = MockLog.capture(GlobExpander.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "skipped",
+                    GlobExpander.class.getCanonicalName(),
+                    Level.DEBUG,
+                    "2 of 5 objects in the folder under [data] were skipped, excluded by the [file_exclusions] dataset setting or"
+                        + " because the name does not imply the dataset format, for example [index.ndjson.sha256]"
+                )
+            );
+            result = GlobExpander.expandGlob("s3://bucket/data/", new StubProvider(folderListing()), null, NDJSON_FOLDER);
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        assertEquals(
+            List.of("s3://bucket/data/a.ndjson", "s3://bucket/data/sub/b.ndjson.gz", "s3://bucket/data/sub/C.NDJSON"),
+            paths(result)
+        );
+        assertEquals("the notice is logged, not carried on a listing with files", List.of(), result.listingWarnings());
+    }
+
+    /** The notice does not blame one cause for a count that covers two, whichever skipped object comes first. */
+    public void testFolderNoticeNamesBothCausesWhicheverComesFirst() throws IOException {
+        FileList result = GlobExpander.expandGlob(
+            "s3://bucket/data/",
+            new StubProvider(List.of(entry("s3://bucket/data/_SUCCESS", 0), entry("s3://bucket/data/index.ndjson.sha256", 64))),
+            null,
+            NDJSON_FOLDER
+        );
+
+        assertEquals(
+            List.of(
+                "2 of 2 objects in the folder under [data] were skipped, excluded by the [file_exclusions] dataset setting or because"
+                    + " the name does not imply the dataset format, for example [_SUCCESS]"
+            ),
+            result.listingWarnings()
+        );
+    }
+
+    /**
+     * A folder is detected for partitions exactly as the explicit pattern is: the rewrite happens before detection, so a
+     * Hive-style layout under it binds {@code year} and {@code month}, and the checksum beside the data is not what
+     * decides it.
+     */
+    public void testFolderDetectsHivePartitionsLikeTheEquivalentPattern() throws IOException {
+        List<StorageEntry> listing = List.of(
+            entry("s3://bucket/data/year=2024/month=01/a.ndjson", 1),
+            entry("s3://bucket/data/year=2024/month=06/b.ndjson", 1),
+            entry("s3://bucket/data/year=2025/month=01/c.ndjson", 1),
+            entry("s3://bucket/data/year=2025/month=01/index.ndjson.sha256", 1)
+        );
+        Map<String, Object> config = Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".ndjson"));
+
+        FileList folder = GlobExpander.expandGlob("s3://bucket/data/", new StubProvider(listing), null, config);
+        FileList pattern = GlobExpander.expandGlob("s3://bucket/data/**", new StubProvider(listing), null, config);
+
+        assertEquals(Set.of("year", "month"), folder.partitionMetadata().partitionColumns().keySet());
+        assertEquals(folder.partitionMetadata().partitionColumns().keySet(), pattern.partitionMetadata().partitionColumns().keySet());
+        assertEquals(
+            List.of(
+                "s3://bucket/data/year=2024/month=01/a.ndjson",
+                "s3://bucket/data/year=2024/month=06/b.ndjson",
+                "s3://bucket/data/year=2025/month=01/c.ndjson"
+            ),
+            paths(folder)
+        );
+        assertEquals(paths(folder), paths(pattern));
+    }
+
+    /** The folder's own exclusions still apply: only the name filter is added, nothing is replaced. */
+    public void testFolderResourceWithOnlyExcludedObjectsIsEmpty() throws IOException {
+        FileList result = GlobExpander.expandGlob(
+            "s3://bucket/data/",
+            new StubProvider(List.of(entry("s3://bucket/data/index.ndjson.sha256", 64), entry("s3://bucket/data/_SUCCESS", 0))),
+            null,
+            NDJSON_FOLDER
+        );
+
+        assertEquals(0, result.fileCount());
+        assertEquals(
+            List.of(
+                "2 of 2 objects in the folder under [data] were skipped, excluded by the [file_exclusions] dataset setting or because"
+                    + " the name does not imply the dataset format, for example [index.ndjson.sha256]"
+            ),
+            result.listingWarnings()
+        );
+    }
+
+    /** Every folder of a comma list is expanded, not probed as a single object. */
+    public void testCommaListOfFoldersReadsBoth() throws IOException {
+        PrefixAwareStubProvider provider = new PrefixAwareStubProvider(
+            Map.of(
+                "s3://bucket/one/",
+                List.of(entry("s3://bucket/one/a.ndjson", 1), entry("s3://bucket/one/a.ndjson.sha256", 1)),
+                "s3://bucket/two/",
+                List.of(entry("s3://bucket/two/b.jsonl", 2))
+            )
+        );
+
+        FileList result = GlobExpander.expandCommaSeparated("s3://bucket/one/,s3://bucket/two/", provider, null, NDJSON_FOLDER);
+
+        assertEquals(List.of("s3://bucket/one/a.ndjson", "s3://bucket/two/b.jsonl"), paths(result));
+    }
+
+    public void testFolderResourceClassification() {
+        assertTrue(GlobExpander.isFolderResource("s3://bucket/data/"));
+        assertTrue(GlobExpander.isFolderResource("s3://bucket/"));
+        assertTrue(GlobExpander.isFolderResource("file:///tmp/data/"));
+        assertFalse("an object", GlobExpander.isFolderResource("s3://bucket/data/a.ndjson"));
+        assertFalse("a glob", GlobExpander.isFolderResource("s3://bucket/data/*/"));
+        assertFalse("http has no listing", GlobExpander.isFolderResource("https://example.com/data/"));
+        assertFalse(GlobExpander.isFolderResource(null));
+        assertFalse("a connector source is not a folder", GlobExpander.isFolderResource("flight://host:8815/"));
+        assertFalse("a comma list is not itself a folder", GlobExpander.isFolderResource("s3://a/one/,s3://a/two/"));
+        assertFalse(GlobExpander.isMultiFile("grpc://host:8815/"));
+        String flight = "flight://host:8815/";
+        assertSame(flight, GlobExpander.normalizeFolderResources(flight));
+
+        assertFalse("a folder is a multi-file source only once it is normalized", GlobExpander.isMultiFile("s3://bucket/data/"));
+        assertTrue(GlobExpander.isMultiFile(GlobExpander.normalizeFolderResources("s3://bucket/data/")));
+        assertFalse(GlobExpander.isMultiFile("https://example.com/data/"));
+        assertFalse(GlobExpander.isMultiFile("s3://bucket/data/a.ndjson"));
+
+        assertTrue(GlobExpander.isFoldersOnly("s3://bucket/one/,s3://bucket/two/"));
+        assertFalse(GlobExpander.isFoldersOnly("s3://bucket/one/,s3://bucket/two/*.csv"));
+        assertFalse(GlobExpander.isFoldersOnly("s3://bucket/one/,s3://bucket/two/a.csv"));
+        assertFalse("an empty list has no folder", GlobExpander.isFoldersOnly(","));
+
+        assertTrue(GlobExpander.isMixedFolderList("s3://bucket/one/,s3://bucket/two/a.csv"));
+        assertTrue(GlobExpander.isMixedFolderList("s3://bucket/one/,s3://bucket/two/*.csv"));
+        assertFalse(GlobExpander.isMixedFolderList("s3://bucket/one/,s3://bucket/two/"));
+        assertFalse(GlobExpander.isMixedFolderList("s3://bucket/one/"));
+        assertFalse(GlobExpander.isMixedFolderList("s3://bucket/a.csv,s3://bucket/b.csv"));
+    }
+
+    /**
+     * A trailing slash is a folder only once the resolver stamped the format filter. Without it, nothing is rewritten and a
+     * list segment ending in a slash is probed as the object it names, so no folder is ever listed unfiltered.
+     */
+    public void testFolderIsNotRewrittenWithoutTheFormatFilter() throws IOException {
+        String folder = "s3://bucket/data/";
+        assertSame(folder, GlobExpander.normalizeFolders(folder, HIVE_OFF));
+        assertSame(folder, GlobExpander.normalizeFolders(folder, null));
+        assertEquals("s3://bucket/data/**", GlobExpander.normalizeFolders(folder, NDJSON_FOLDER));
+
+        StubProvider provider = new StubProvider(List.of(entry("s3://bucket/data/a.ndjson", 1), entry("s3://bucket/data/index.sha256", 1)));
+        provider.existingPaths.add("s3://bucket/one.ndjson");
+
+        FileList result = GlobExpander.expandCommaSeparated("s3://bucket/one.ndjson,s3://bucket/data/", provider, null, HIVE_OFF);
+
+        assertEquals(List.of("s3://bucket/one.ndjson"), paths(result));
+        assertNotEquals(
+            "the key follows the rewrite",
+            GlobExpander.listingCacheDiscriminator(folder, null, HIVE_OFF),
+            GlobExpander.listingCacheDiscriminator(folder, null, NDJSON_FOLDER)
+        );
+    }
+
+    public void testNormalizeFolderResources() {
+        assertEquals("s3://bucket/data/**", GlobExpander.normalizeFolderResources("s3://bucket/data/"));
+        assertEquals(
+            "s3://bucket/one/**,s3://bucket/two/*.csv,s3://bucket/three/a.csv",
+            GlobExpander.normalizeFolderResources("s3://bucket/one/,s3://bucket/two/*.csv,s3://bucket/three/a.csv")
+        );
+        String untouched = "s3://bucket/data/*.csv";
+        assertSame(untouched, GlobExpander.normalizeFolderResources(untouched));
+        String http = "https://example.com/data/";
+        assertSame(http, GlobExpander.normalizeFolderResources(http));
+        String once = GlobExpander.normalizeFolderResources("s3://bucket/data/");
+        assertSame("idempotent", once, GlobExpander.normalizeFolderResources(once));
+    }
+
+    /** A folder and the pattern it means are one listing, and the format filter is part of which files it holds. */
+    public void testFolderListingCacheKeyMatchesItsPatternAndFollowsTheFormatFilter() {
+        String folder = GlobExpander.listingCacheDiscriminator("s3://bucket/data/", null, NDJSON_FOLDER);
+        String pattern = GlobExpander.listingCacheDiscriminator("s3://bucket/data/**", null, NDJSON_FOLDER);
+        String otherFormat = GlobExpander.listingCacheDiscriminator(
+            "s3://bucket/data/",
+            null,
+            Map.of("partition_detection", "none", ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".csv"))
+        );
+        String unfiltered = GlobExpander.listingCacheDiscriminator("s3://bucket/data/**", null, HIVE_OFF);
+
+        assertEquals(folder, pattern);
+        assertNotEquals(folder, otherFormat);
+        assertNotEquals(folder, unfiltered);
+    }
 
     /** The 4-file {@code year=/month=/} Hive tree under {@code s3://bucket/data/}, years x months = {2024,2025} x {01,06}. */
     private static TreeStubProvider hiveTree() {
@@ -7449,7 +7758,10 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals(List.of(), result.listingWarnings());
     }
 
-    /** Folder post-filters (closed ranges) apply to the fan-out's listing as they do to the flat one. */
+    /**
+     * Folder post-filters (closed ranges) apply to the fan-out's listing as they do to the flat one. The glob has no
+     * bare {@code *} level and no {@code key=} segment, so no value filter keeps it off the fan-out.
+     */
     public void testFanOutAppliesClosedRangeFolderFilters() throws Exception {
         List<StorageEntry> tree = wideHiveTree(6, 2, 2);
         var hints = List.of(
@@ -7457,12 +7769,30 @@ public class GlobExpanderTests extends ESTestCase {
             hint("year", PartitionFilterHintExtractor.Operator.LESS_THAN_OR_EQUAL, 2023)
         );
 
-        TreeStubProvider provider = assertAsyncMatchesSync("s3://bucket/data/*/*/*.parquet", tree, hints, MAX);
+        TreeStubProvider provider = assertAsyncMatchesSync("s3://bucket/data/y*/m*/*.parquet", tree, hints, MAX);
 
         assertThat("the fan-out must have drained more than one prefix", provider.listedPrefixes.size(), greaterThan(1));
-        FileList result = expandSync("s3://bucket/data/*/*/*.parquet", provider, hints, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        FileList result = expandSync("s3://bucket/data/y*/m*/*.parquet", provider, hints, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
         assertThat(result.fileCount(), greaterThan(0));
         assertTrue(paths(result).stream().allMatch(p -> p.contains("/year=2022/") || p.contains("/year=2023/")));
+    }
+
+    /**
+     * The folder drain applies no partition value filter, so a hinted bare {@code *} glob keeps the flat listing. An
+     * unhinted one still fans out.
+     */
+    public void testBareStarValueFilterKeepsTheFlatListingInsteadOfFanningOut() throws Exception {
+        List<StorageEntry> tree = wideHiveTree(4, 2, 2);
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        TreeStubProvider hinted = assertAsyncMatchesSync(BARE_STAR_GLOB, tree, hints, MAX);
+        assertEquals(List.of("s3://bucket/data/"), hinted.listedPrefixes);
+        FileList result = expandSync(BARE_STAR_GLOB, hinted, hints, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        assertEquals(8, result.fileCount());
+        assertTrue("only month=02 may survive", paths(result).stream().allMatch(p -> p.contains("/month=02/")));
+
+        TreeStubProvider unhinted = assertAsyncMatchesSync(BARE_STAR_GLOB, tree, null, MAX);
+        assertThat("an unhinted glob still fans out", unhinted.listedPrefixes.size(), greaterThan(1));
     }
 
     /**
@@ -7479,14 +7809,25 @@ public class GlobExpanderTests extends ESTestCase {
         );
 
         TreeStubProvider provider = new TreeStubProvider(tree);
-        FileList result = expandSync("s3://bucket/data/*/*/*.parquet", provider, hints, HIVE_ON, 8, MAX, MAX, MAX, 4, () -> false);
+        FileList result = expandSync("s3://bucket/data/y*/m*/*.parquet", provider, hints, HIVE_ON, 8, MAX, MAX, MAX, 4, () -> false);
         assertThat("the fan-out must have drained more than one prefix", provider.listedPrefixes.size(), greaterThan(1));
         assertEquals(8, result.fileCount());
         assertTrue(paths(result).stream().allMatch(p -> p.contains("/year=2022/") || p.contains("/year=2023/")));
 
         expectThrows(
             DiscoveredFilesLimitException.class,
-            () -> expandSync("s3://bucket/data/*/*/*.parquet", new TreeStubProvider(tree), hints, HIVE_ON, 7, MAX, MAX, MAX, 4, () -> false)
+            () -> expandSync(
+                "s3://bucket/data/y*/m*/*.parquet",
+                new TreeStubProvider(tree),
+                hints,
+                HIVE_ON,
+                7,
+                MAX,
+                MAX,
+                MAX,
+                4,
+                () -> false
+            )
         );
 
         var dataColumnHints = List.of(
@@ -7496,7 +7837,7 @@ public class GlobExpanderTests extends ESTestCase {
         DiscoveredFilesLimitException atTheCap = expectThrows(
             DiscoveredFilesLimitException.class,
             () -> expandSync(
-                "s3://bucket/data/*/*/*.parquet",
+                "s3://bucket/data/y*/m*/*.parquet",
                 new TreeStubProvider(tree),
                 dataColumnHints,
                 HIVE_ON,
@@ -7527,7 +7868,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
 
         TreeStubProvider provider = new TreeStubProvider(tree);
-        FileList result = expandSync("s3://bucket/data/*/*.parquet", provider, hints, HIVE_ON, 1, MAX, MAX, MAX, 4, () -> false);
+        FileList result = expandSync("s3://bucket/data/y*/*.parquet", provider, hints, HIVE_ON, 1, MAX, MAX, MAX, 4, () -> false);
         assertEquals("the file slots are the whole listing, so nothing is drained", List.of(), provider.listedPrefixes);
         assertEquals(1, result.fileCount());
         assertTrue(result.isInferenceAnchor());
@@ -9287,8 +9628,8 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
-     * A glob with no {@code key=} segment is not value-filtered in the drain; the closed range is applied by the
-     * folder post-filter. Thirty out-of-range files sort first. They must not fill the bound (the listing would be
+     * A glob with no bare {@code *} level and no {@code key=} segment is not value-filtered in the drain; the closed
+     * range is applied by the folder post-filter. Thirty out-of-range files sort first. They must not fill the bound (the listing would be
      * empty and truncated) nor count toward {@code max_discovered_files}: the drain stops counting them and keeps
      * going to the day the range keeps. Thirty is not a multiple of the bound, so the two days share a batch and
      * the bound is still four files of the day asked for. One pass, sync and async.
@@ -9308,7 +9649,7 @@ public class GlobExpanderTests extends ESTestCase {
 
         CountingStubProvider syncProvider = new CountingStubProvider(listing);
         FileList sync = GlobExpander.expand(
-            "s3://bucket/data/*/*.parquet",
+            "s3://bucket/data/d*/*.parquet",
             syncProvider,
             hints,
             HIVE_ON,
@@ -9319,7 +9660,7 @@ public class GlobExpanderTests extends ESTestCase {
             PlanningMemory.NONE
         );
         CountingStubProvider asyncProvider = new CountingStubProvider(listing);
-        FileList async = expandSync("s3://bucket/data/*/*.parquet", asyncProvider, hints, HIVE_ON, 8, MAX, MAX, 4, 4, () -> false);
+        FileList async = expandSync("s3://bucket/data/d*/*.parquet", asyncProvider, hints, HIVE_ON, 8, MAX, MAX, 4, 4, () -> false);
 
         for (FileList result : List.of(sync, async)) {
             assertEquals(4, result.fileCount());
@@ -9349,7 +9690,7 @@ public class GlobExpanderTests extends ESTestCase {
         for (ListingExtents extents : List.of(new ListingExtents(4), ListingExtents.UNBOUNDED)) {
             CountingStubProvider provider = new CountingStubProvider(listing);
             FileList result = GlobExpander.expand(
-                "s3://bucket/data/*/*.parquet",
+                "s3://bucket/data/d*/*.parquet",
                 provider,
                 hints,
                 HIVE_ON,
@@ -9361,7 +9702,7 @@ public class GlobExpanderTests extends ESTestCase {
             );
             CountingStubProvider asyncProvider = new CountingStubProvider(listing);
             FileList async = expandSync(
-                "s3://bucket/data/*/*.parquet",
+                "s3://bucket/data/d*/*.parquet",
                 asyncProvider,
                 hints,
                 HIVE_ON,
@@ -9401,7 +9742,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
         for (ListingExtents extents : List.of(new ListingExtents(8), ListingExtents.UNBOUNDED)) {
             FileList result = GlobExpander.expand(
-                "s3://bucket/data/*/*.parquet",
+                "s3://bucket/data/d*/*.parquet",
                 new CountingStubProvider(listing),
                 hints,
                 HIVE_ON,
@@ -9419,7 +9760,7 @@ public class GlobExpanderTests extends ESTestCase {
             expectThrows(
                 DiscoveredFilesLimitException.class,
                 () -> GlobExpander.expand(
-                    "s3://bucket/data/*/*.parquet",
+                    "s3://bucket/data/d*/*.parquet",
                     new CountingStubProvider(listing),
                     hints,
                     HIVE_ON,
@@ -9452,7 +9793,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
 
         FileList result = GlobExpander.expand(
-            "s3://bucket/data/*/*.parquet",
+            "s3://bucket/data/d*/*.parquet",
             new CountingStubProvider(listing),
             hints,
             HIVE_ON,
@@ -9463,7 +9804,7 @@ public class GlobExpanderTests extends ESTestCase {
             PlanningMemory.NONE
         );
         FileList unbounded = GlobExpander.expand(
-            "s3://bucket/data/*/*.parquet",
+            "s3://bucket/data/d*/*.parquet",
             new CountingStubProvider(listing),
             hints,
             HIVE_ON,
@@ -9479,7 +9820,7 @@ public class GlobExpanderTests extends ESTestCase {
         assertTrue(result.isTruncated());
 
         FileList capped = GlobExpander.expand(
-            "s3://bucket/data/*/*.parquet",
+            "s3://bucket/data/d*/*.parquet",
             new CountingStubProvider(listing),
             hints,
             HIVE_ON,
@@ -9493,7 +9834,7 @@ public class GlobExpanderTests extends ESTestCase {
         expectThrows(
             DiscoveredFilesLimitException.class,
             () -> GlobExpander.expand(
-                "s3://bucket/data/*/*.parquet",
+                "s3://bucket/data/d*/*.parquet",
                 new CountingStubProvider(listing),
                 hints,
                 HIVE_ON,
@@ -9526,7 +9867,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
         CountingStubProvider provider = new CountingStubProvider(listing);
         FileList result = GlobExpander.expand(
-            "s3://bucket/data/*/*.parquet",
+            "s3://bucket/data/d*/*.parquet",
             provider,
             hints,
             HIVE_ON,
@@ -9561,7 +9902,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
         for (ListingExtents extents : List.of(new ListingExtents(3), ListingExtents.UNBOUNDED)) {
             FileList result = GlobExpander.expand(
-                "s3://bucket/data/*/*.parquet",
+                "s3://bucket/data/x*/*.parquet",
                 new CountingStubProvider(listing),
                 hints,
                 HIVE_ON,

@@ -25,7 +25,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -39,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -63,6 +63,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_WARNINGS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
  * A {@link StoredStreamWriter} that keeps the stream in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
@@ -113,19 +114,19 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
 
     @Override
     public String createStarted(
-        TaskId taskId,
+        StreamId streamId,
         Instant expiration,
         ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings
     ) {
-        var streamId = StreamId.newStreamId(taskId).encoded();
+        var encodedStreamId = Objects.requireNonNull(streamId, "a stored stream needs an id").encoded();
         synchronized (this) {
-            started = StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings);
+            started = StreamMetadata.started(encodedStreamId, streamId.taskId(), expiration, zoneId, columns, headers, warnings);
             producer.add(new MetadataRow(started), true);
         }
-        return streamId;
+        return encodedStreamId;
     }
 
     @Override
@@ -232,10 +233,8 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
             stringField(row, STREAM_ID_FIELD, streamId);
             row.longField(PAGE_SEQ_FIELD, -1);
             stringField(row, STREAM_TASK, metadata.taskId().toString());
+            row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
             stringField(row, STREAM_ZONE_ID, metadata.zoneId().getId());
-            if (metadata.expiration() != null) {
-                row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
-            }
             stringField(row, STREAM_STATUS, metadata.status().name());
             jsonField(row, STREAM_COLUMNS, json -> {
                 json.startArray();
@@ -334,7 +333,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
 
         @Override
         public IndexRequest request(int row) {
-            return new IndexRequest(INDEX).id(streamId + "_" + seq).routing(streamId).opType(OpType.CREATE);
+            return new IndexRequest(INDEX).id(pageId(streamId, seq)).routing(streamId).opType(OpType.CREATE);
         }
     }
 }

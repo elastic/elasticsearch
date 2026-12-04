@@ -36,6 +36,8 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
@@ -53,6 +55,7 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
@@ -380,8 +383,9 @@ public class Reindexer {
         OpenPointInTimeRequest pitRequest = new OpenPointInTimeRequest(indices).indicesOptions(searchRequest.indicesOptions())
             .keepAlive(reindexSettings.pitKeepAlive())
             .allowPartialSearchResults(false);
+        // The PIT is opened in slice mode like its source; with no [_slice] that reads every slice.
         if (searchRequest.isRoutingFromSlice()) {
-            pitRequest.searchSlice(searchRequest.searchSlice());
+            pitRequest.routing(searchRequest.routing()).setRoutingFromSlice(true);
         }
         if (searchRequest.getProjectRouting() != null) {
             pitRequest.projectRouting(searchRequest.getProjectRouting());
@@ -1041,34 +1045,68 @@ public class Reindexer {
                 "reindex_bulk_batch",
                 "reindex_search_hits"
             );
-            this.destinationIndexIdMapper = destinationIndexMode(state).idTransformerForReindex();
-            this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && destinationSliceEnabled(state);
+            ProjectMetadata projectMetadata = state.metadata();
+            String destination = request.getDestination().index();
+            IndexAbstraction target = projectMetadata.getIndicesLookup().get(destination);
+            IndexMetadata writeIndexMetadata = writeIndexMetadata(projectMetadata, target);
+            // The first bulk request rolls a data stream that is marked for lazy rollover over before it writes, so the documents land
+            // in a backing index that is created from the current template and not in the write index that exists now. The id has to
+            // suit that new index, so the index mode comes from the template.
+            boolean awaitingLazyRollover = target instanceof DataStream dataStream && dataStream.rolloverOnWrite();
+            this.destinationIndexIdMapper = destinationIndexMode(
+                projectMetadata,
+                destination,
+                awaitingLazyRollover ? null : writeIndexMetadata
+            ).idTransformerForReindex();
+            // The slice decision stays with the current write index even then, because bulk checks the slice of every document against
+            // it before it rolls the data stream over. A request that fails that check is rejected without rolling over, so it would
+            // fail the same way on every retry.
+            this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()
+                && destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata);
         }
 
-        private boolean destinationSliceEnabled(ProjectState state) {
-            ProjectMetadata projectMetadata = state.metadata();
-            IndexMetadata destMeta = projectMetadata.index(mainRequest.getDestination().index());
-            if (destMeta != null) {
-                return IndexSettings.SLICE_ENABLED.get(destMeta.getSettings());
+        /**
+         * The metadata of the index that writes to the destination currently go to, so that an alias or a data stream is judged by its
+         * write index rather than by its own name. Returns {@code null} when there is no such index yet and it will be created from the
+         * templates matching the destination, in which case the caller reads the template settings instead.
+         */
+        @Nullable
+        private static IndexMetadata writeIndexMetadata(ProjectMetadata projectMetadata, @Nullable IndexAbstraction target) {
+            if (target == null) {
+                return null;
             }
-            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, mainRequest.getDestination().index(), false);
+            Index writeIndex = target.getWriteIndex();
+            return writeIndex == null ? null : projectMetadata.index(writeIndex);
+        }
+
+        private static boolean destinationSliceEnabled(
+            ProjectMetadata projectMetadata,
+            String destination,
+            @Nullable IndexMetadata metadata
+        ) {
+            if (metadata != null) {
+                return IndexSettings.SLICE_ENABLED.get(metadata.getSettings());
+            }
+            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false);
             if (template != null) {
                 return IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(projectMetadata, template));
             }
-            var v1Templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, mainRequest.getDestination().index(), null);
+            var v1Templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, destination, null);
             if (v1Templates.isEmpty()) {
                 return false;
             }
             return IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(v1Templates));
         }
 
-        private IndexMode destinationIndexMode(ProjectState state) {
-            ProjectMetadata projectMetadata = state.metadata();
-            IndexMetadata destMeta = projectMetadata.index(mainRequest.getDestination().index());
-            if (destMeta != null) {
-                return IndexSettings.MODE.get(destMeta.getSettings());
+        private static IndexMode destinationIndexMode(
+            ProjectMetadata projectMetadata,
+            String destination,
+            @Nullable IndexMetadata metadata
+        ) {
+            if (metadata != null) {
+                return IndexSettings.MODE.get(metadata.getSettings());
             }
-            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, mainRequest.getDestination().index(), false);
+            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false);
             if (template == null) {
                 return IndexMode.STANDARD;
             }

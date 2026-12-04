@@ -674,7 +674,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         ctx -> isEvalInlineStatsAggregateBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isForkAttributesInSubplansBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isEvalInlineStatsProjectBug(ctx.normalizedErrorMessage, ctx.query),
-        ctx -> isFillNullUnmappedFieldsPatternBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isRangeWithinNullRangeBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isUnionAllUnresolvedKeepWildcardBug(ctx.normalizedErrorMessage, ctx.query), };
 
@@ -1543,39 +1542,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
 
     private static final Pattern PROBLEM_LINE = Pattern.compile("line (-?\\d+):(-?\\d+)(?: \\(in view \\[[^\\]]*\\]\\))?: ");
 
-    private static final Pattern NO_MATCHES_FOR_PATTERN = Pattern.compile(
-        "No matches found for pattern \\[([^\\]]*)\\](?:, did you mean to match .*)?"
-    );
-
-    private static final Pattern FILLNULL_COMMAND_PATTERN = Pattern.compile("(?i)^\\s*\\(?\\s*\\|?\\s*fillnull\\b");
-
     private static final Pattern LATER_UNMAPPED_FIELDS_SETTING = Pattern.compile("(?i)set\\s+`?unmapped_fields`?\\s*=");
 
     private static final Object ANY_STRING = new Object();
-
-    // FILLNULL pattern that covers _unmapped_fields matches no resolvable field.
-    // https://github.com/elastic/elasticsearch/issues/162182
-    static boolean isFillNullUnmappedFieldsPatternBug(String errorMessage, String query) {
-        if (errorMessage == null || query == null || isLoadAllQuery(query) == false) {
-            return false;
-        }
-        Matcher problems = PROBLEM_LINE.matcher(errorMessage);
-        boolean any = false;
-        while (problems.find()) {
-            Matcher reported = NO_MATCHES_FOR_PATTERN.matcher(errorMessage.substring(problems.end()));
-            if (reported.lookingAt() == false) {
-                return false;
-            }
-            String pattern = reported.group(1);
-            int line = Integer.parseInt(problems.group(1));
-            int column = Integer.parseInt(problems.group(2));
-            if (patternCoversUnmappedFields(pattern) == false || fillNullPatternAt(query, line, column, pattern) == false) {
-                return false;
-            }
-            any = true;
-        }
-        return any;
-    }
 
     private static boolean isLoadAllQuery(String query) {
         if (query.startsWith(FromLoadGenerator.SET_LOAD_ALL_PREFIX) == false) {
@@ -1583,14 +1552,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         }
         String rest = query.substring(FromLoadGenerator.SET_LOAD_ALL_PREFIX.length());
         return LATER_UNMAPPED_FIELDS_SETTING.matcher(rest).find() == false;
-    }
-
-    private static boolean fillNullPatternAt(String query, int line, int column, String pattern) {
-        int offset = offsetInQuery(query, line, column);
-        if (offset < 0 || offset + pattern.length() > query.length() || query.startsWith(pattern, offset) == false) {
-            return false;
-        }
-        return isFillNullCommand(query, offset);
     }
 
     private static int offsetInQuery(String query, int line, int column) {
@@ -1609,40 +1570,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return -1;
         }
         return index + column - 1;
-    }
-
-    private static boolean isFillNullCommand(String query, int offset) {
-        int start = 0;
-        boolean inBacktick = false;
-        boolean inQuote = false;
-        for (int i = 0; i < offset && i < query.length(); i++) {
-            char c = query.charAt(i);
-            if (c == '`' && inQuote == false) {
-                inBacktick = inBacktick == false;
-            } else if (c == '"' && inBacktick == false) {
-                inQuote = inQuote == false;
-            } else if ((c == '|' || c == '(') && inBacktick == false && inQuote == false) {
-                start = i;
-            }
-        }
-        int end = query.length();
-        inBacktick = false;
-        inQuote = false;
-        for (int i = start; i < query.length(); i++) {
-            char c = query.charAt(i);
-            if (c == '`' && inQuote == false) {
-                inBacktick = inBacktick == false;
-            } else if (c == '"' && inBacktick == false) {
-                inQuote = inQuote == false;
-            } else if ((c == '|' || c == ')') && i > start && inBacktick == false && inQuote == false) {
-                end = i;
-                break;
-            }
-        }
-        if (offset >= end) {
-            return false;
-        }
-        return FILLNULL_COMMAND_PATTERN.matcher(query.substring(start, end)).find();
     }
 
     private static boolean patternCoversUnmappedFields(String pattern) {

@@ -743,7 +743,13 @@ public class RestEsqlIT extends RestEsqlTestCase {
             fromIndex() + " | STATS AVG(value), MAX(value), MIN(value) BY group1, group2 | SORT group1, group2 ASC | LIMIT 10"
         );
         // Lock to shard level partitioning, so we get consistent profile output
-        builder.pragmas(Settings.builder().put("data_partitioning", "shard").put("page_size", 10).build());
+        builder.pragmas(
+            Settings.builder()
+                .put("data_partitioning", "shard")
+                .put("page_size", 10)
+                .put("esql.agg.partitioning_count_threshold", 1_000_000)
+                .build()
+        );
         builder.profile(true);
         Map<String, Object> result = runEsql(builder);
         List<List<?>> expectedValues = new ArrayList<>();

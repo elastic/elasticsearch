@@ -41,7 +41,7 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.shardIdXCont
 import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecksum;
 
 /// The header of a [merge blob][MergeBlob]: a blob that is uploaded independently of the batched compound commits (BCCs) and that
-/// commits reference through [BlobLocation]s.
+/// commits reference through [BlobLocation]s. A merge blob has the files of one merged segment, and only of one.
 ///
 /// A blob is laid out like a compound commit without the commit information:
 ///

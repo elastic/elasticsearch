@@ -1233,26 +1233,56 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     /**
-     * The same short-bitset hazard as {@link #testRepeatLastRowBoolFalseTail()}, but on the promotion path:
-     * a {@code true} early on sizes the value bitset at 64 bits, a tail of present {@code false} rows carries
-     * the column past that, and then a value of another type promotes the column to a union. Walking the rows
-     * to build the type vector must not read past the end of the bitset.
+     * A bool column grows its value bitset only as far as its last {@code true}, so a column whose trues all
+     * fall early is longer than its own bitset and its tail has to be read as {@code false} rather than off
+     * the end. This sweeps every operation that walks a bool column's rows over the word boundaries where
+     * getting that wrong throws: a single {@code true} at a range of positions, and row counts running past it.
      */
-    public void testPromoteBoolWithFalseTailPastBitsetEnd() {
+    public void testBoolShortBitsetTailAcrossWordBoundaries() {
+        for (int trueRow : new int[] { 0, 1, 62, 63, 64, 65, 127, 128 }) {
+            for (int rows : new int[] { trueRow + 1, 64, 65, 66, 128, 129, 200 }) {
+                if (rows <= trueRow) {
+                    continue;
+                }
+                String shape = "true at " + trueRow + " of " + rows + " rows, ";
+
+                // finish: the column stays BOOL and is read back through the bitset directly
+                EscfColumn kept = EscfColumn.from(addBools(trueRow, rows).finish(rows));
+                assertEquals(shape + "kind", EscfColumnKind.BOOL, kept.kind());
+                for (int r = 0; r < rows; r++) {
+                    assertEquals(shape + "row " + r, r == trueRow, kept.getBooleanValue(r));
+                }
+
+                // promote: a trailing null makes the column a union, walking every row to build the type vector
+                EscfColumnBuilder promoting = addBools(trueRow, rows);
+                promoting.addNull();
+                EscfColumn promoted = EscfColumn.from(promoting.finish(rows + 1));
+                assertEquals(shape + "kind", EscfColumnKind.UNION, promoted.kind());
+                for (int r = 0; r < rows; r++) {
+                    byte expected = r == trueRow ? SourceValueType.TRUE : SourceValueType.FALSE;
+                    assertEquals(shape + "row " + r, expected, promoted.getTypeByte(r));
+                }
+                assertEquals(shape + "trailing null", SourceValueType.NULL, promoted.getTypeByte(rows));
+
+                // repeatLastRow: copies the last row, which is in the tail unless the true happens to be last
+                EscfColumnBuilder repeating = addBools(trueRow, rows);
+                repeating.repeatLastRow(3);
+                EscfColumn repeated = EscfColumn.from(repeating.finish(rows + 3));
+                for (int r = 0; r < rows + 3; r++) {
+                    boolean expected = r < rows ? r == trueRow : trueRow == rows - 1;
+                    assertEquals(shape + "row " + r, expected, repeated.getBooleanValue(r));
+                }
+            }
+        }
+    }
+
+    /** A bool builder holding {@code rows} values, {@code true} at {@code trueRow} and {@code false} elsewhere. */
+    private static EscfColumnBuilder addBools(int trueRow, int rows) {
         EscfColumnBuilder b = builder();
-        b.addBoolean(true);
-        for (int r = 1; r < 65; r++) {
-            b.addBoolean(false);
+        for (int r = 0; r < rows; r++) {
+            b.addBoolean(r == trueRow);
         }
-        b.addNull();
-        EscfColumnData data = b.finish(66);
-        assertEquals(EscfColumnKind.UNION, data.kind());
-        EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.TRUE, col.getTypeByte(0));
-        for (int r = 1; r < 65; r++) {
-            assertEquals("row " + r, SourceValueType.FALSE, col.getTypeByte(r));
-        }
-        assertEquals(SourceValueType.NULL, col.getTypeByte(65));
+        return b;
     }
 
     public void testRepeatLastRowArray() {

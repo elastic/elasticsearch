@@ -5089,6 +5089,36 @@ public class GlobExpanderTests extends ESTestCase {
         );
     }
 
+    /**
+     * A folder is detected for partitions exactly as the explicit pattern is: the rewrite happens before detection, so a
+     * Hive-style layout under it binds {@code year} and {@code month}, and the checksum beside the data is not what
+     * decides it.
+     */
+    public void testFolderDetectsHivePartitionsLikeTheEquivalentPattern() throws IOException {
+        List<StorageEntry> listing = List.of(
+            entry("s3://bucket/data/year=2024/month=01/a.ndjson", 1),
+            entry("s3://bucket/data/year=2024/month=06/b.ndjson", 1),
+            entry("s3://bucket/data/year=2025/month=01/c.ndjson", 1),
+            entry("s3://bucket/data/year=2025/month=01/index.ndjson.sha256", 1)
+        );
+        Map<String, Object> config = Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".ndjson"));
+
+        FileList folder = GlobExpander.expandGlob("s3://bucket/data/", new StubProvider(listing), null, config);
+        FileList pattern = GlobExpander.expandGlob("s3://bucket/data/**", new StubProvider(listing), null, config);
+
+        assertEquals(Set.of("year", "month"), folder.partitionMetadata().partitionColumns().keySet());
+        assertEquals(folder.partitionMetadata().partitionColumns().keySet(), pattern.partitionMetadata().partitionColumns().keySet());
+        assertEquals(
+            List.of(
+                "s3://bucket/data/year=2024/month=01/a.ndjson",
+                "s3://bucket/data/year=2024/month=06/b.ndjson",
+                "s3://bucket/data/year=2025/month=01/c.ndjson"
+            ),
+            paths(folder)
+        );
+        assertEquals(paths(folder), paths(pattern));
+    }
+
     /** The folder's own exclusions still apply: only the name filter is added, nothing is replaced. */
     public void testFolderResourceWithOnlyExcludedObjectsIsEmpty() throws IOException {
         FileList result = GlobExpander.expandGlob(

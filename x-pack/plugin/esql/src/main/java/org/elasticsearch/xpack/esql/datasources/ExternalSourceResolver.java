@@ -1650,7 +1650,7 @@ public class ExternalSourceResolver {
                     // The 760-per-file credit is already on the reservation. Further schema bytes charge only the overflow.
                     schemaInterner.setAllowance(listing.fileCount() * SCHEMA_MAP_BYTES_PER_FILE);
                     if (listing.fileCount() == 0) {
-                        listener.onFailure(noFilesMatched(path, listing));
+                        listener.onFailure(noFilesMatched(path, listing, fileConfig));
                         return;
                     }
                     if (datasetFormat != null) {
@@ -2341,9 +2341,13 @@ public class ExternalSourceResolver {
      * least actionable error this path produces; the exclusion notice is what makes it actionable, so it goes into
      * the message, along with the path's configure-time notices (see {@link #currentPathConfigWarnings}).
      */
-    private IllegalArgumentException noFilesMatched(String path, FileList listing) {
-        // The path is intentionally omitted from the message.
-        StringBuilder message = new StringBuilder("Glob pattern matched no files");
+    private IllegalArgumentException noFilesMatched(String path, FileList listing, Map<String, Object> config) {
+        // The path is intentionally omitted from the message. A folder resource carries the stamped format filter, and its
+        // user never wrote a glob, so it is told what the folder holds, not what a pattern matched.
+        boolean folder = config != null && config.containsKey(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY);
+        StringBuilder message = new StringBuilder(
+            folder ? "No files of the dataset format were found in the folder" : "Glob pattern matched no files"
+        );
         for (String notice : listing.listingWarnings()) {
             message.append(". ").append(notice);
         }
@@ -4109,11 +4113,9 @@ public class ExternalSourceResolver {
         @Nullable Map<String, Object> config,
         @Nullable DeclaredReadSpec declaredReadSpec
     ) {
-        // A folder is a multi-file source only under a declared format, as in resolveSource.
-        boolean folder = sourcePath != null
-            && config != null
-            && FormatNameResolver.explicitFormatName(config) != null
-            && GlobExpander.normalizeFolderResources(sourcePath).equals(sourcePath) == false;
+        // A folder is a multi-file source exactly when the listing rewrites it, so ask the listing's own gate: it rewrites
+        // only a resource whose config carries the stamped format filter.
+        boolean folder = sourcePath != null && GlobExpander.normalizeFolders(sourcePath, config).equals(sourcePath) == false;
         if (GlobExpander.isMultiFile(sourcePath) == false && folder == false) {
             return false;
         }
@@ -5407,7 +5409,7 @@ public class ExternalSourceResolver {
             recordDiscovery(listing, discoveryStartNanos, storagePath.scheme(), effectiveSchemaResolution(config));
             chargeListingPlanning(listing);
             if (listing.fileCount() == 0) {
-                listener.onFailure(noFilesMatched(path, listing));
+                listener.onFailure(noFilesMatched(path, listing, config));
                 return;
             }
 

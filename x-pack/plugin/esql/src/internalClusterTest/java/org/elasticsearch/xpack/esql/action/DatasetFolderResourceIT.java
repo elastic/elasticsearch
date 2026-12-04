@@ -11,6 +11,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.datasource.gzip.GzipDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -23,6 +24,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 /**
  * A dataset whose {@code resource} names a folder (ends in {@code /}, no glob characters) reads every file of the
@@ -36,7 +38,7 @@ public class DatasetFolderResourceIT extends AbstractExternalDataSourceIT {
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
-        return List.of(NdJsonDataSourcePlugin.class, GzipDataSourcePlugin.class);
+        return List.of(NdJsonDataSourcePlugin.class, GzipDataSourcePlugin.class, ParquetDataSourcePlugin.class);
     }
 
     public void testFolderReadsTheDataFilesOfTheFormatOnly() throws Exception {
@@ -55,6 +57,58 @@ public class DatasetFolderResourceIT extends AbstractExternalDataSourceIT {
             List<List<Object>> rows = getValuesList(response);
             assertThat(((Number) rows.get(0).get(0)).longValue(), equalTo(3L));
             assertThat(((Number) rows.get(0).get(1)).longValue(), equalTo(6L));
+        }
+    }
+
+    /**
+     * The folder is the recursive pattern plus a filter on the object names, so over a folder that holds nothing but data
+     * files and the default-excluded markers the two forms return the same rows.
+     */
+    public void testFolderReturnsTheSameRowsAsItsRecursivePattern() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("a.ndjson"), "{\"n\":1}\n{\"n\":2}\n", StandardCharsets.UTF_8);
+        Files.createDirectories(dir.resolve("sub"));
+        writeGzipped(dir.resolve("sub").resolve("b.ndjson.gz"), "{\"n\":3}\n");
+        Files.writeString(dir.resolve("_SUCCESS"), "", StandardCharsets.UTF_8);
+
+        registerDataSource("same_ds", Map.of());
+        registerDataset("same_folder", "same_ds", dir.toUri().toString(), Map.of("format", "ndjson"));
+        registerDataset("same_pattern", "same_ds", dir.toUri() + "**", Map.of("format", "ndjson"));
+
+        List<List<Object>> folder;
+        List<List<Object>> pattern;
+        try (var response = run(syncEsqlQueryRequest("FROM same_folder | SORT n | KEEP n"), TIMEOUT)) {
+            folder = getValuesList(response);
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM same_pattern | SORT n | KEEP n"), TIMEOUT)) {
+            pattern = getValuesList(response);
+        }
+
+        assertThat(folder, equalTo(List.of(List.of(1), List.of(2), List.of(3))));
+        assertThat(pattern, equalTo(folder));
+    }
+
+    /**
+     * The same folder under a footer-based format. {@code c.parquet.gz} cannot be opened by the Parquet reader, so the
+     * folder filter must skip it with the checksum and the marker rather than let it fail a query whose readable files
+     * are all there; the real reader is used so this is not a stub's idea of what it supports.
+     */
+    public void testParquetFolderReadsTheParquetFilesAndSkipsTheRest() throws Exception {
+        Path dir = createTempDir();
+        writeParquet(dir.resolve("a.parquet"), 3, 3);
+        Files.createDirectories(dir.resolve("sub"));
+        writeParquet(dir.resolve("sub").resolve("b.parquet"), 2, 2);
+        writeGzipped(dir.resolve("c.parquet.gz"), "not parquet");
+        Files.writeString(dir.resolve("index.parquet.sha256"), "checksum\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("_SUCCESS"), "", StandardCharsets.UTF_8);
+
+        registerDataSource("parquet_ds", Map.of());
+        registerDataset("parquet_rows", "parquet_ds", dir.toUri().toString(), Map.of("format", "parquet"));
+
+        try (var response = run(syncEsqlQueryRequest("FROM parquet_rows | STATS c = COUNT(*), s = SUM(id)"), TIMEOUT)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(((Number) rows.get(0).get(0)).longValue(), equalTo(5L));
+            assertThat(((Number) rows.get(0).get(1)).longValue(), equalTo(4L));
         }
     }
 
@@ -83,7 +137,12 @@ public class DatasetFolderResourceIT extends AbstractExternalDataSourceIT {
         registerDataset("nothing_rows", "nothing_ds", dir.toUri().toString(), Map.of("format", "ndjson"));
 
         Exception e = expectThrows(Exception.class, () -> run(syncEsqlQueryRequest("FROM nothing_rows | LIMIT 1"), TIMEOUT).close());
-        assertThat(e.getMessage(), containsString("Glob pattern matched no files"));
+        assertThat(
+            "a folder is told what it holds, not what a pattern matched",
+            e.getMessage(),
+            containsString("No files of the dataset format were found in the folder")
+        );
+        assertThat(e.getMessage(), not(containsString("Glob")));
     }
 
     /**

@@ -127,6 +127,18 @@ public interface GroupingAggregatorFunction extends Releasable {
                 add(positionOffset, groupIds);
             }
         }
+
+        /**
+         * Send a batch of consecutive group ids, which a hash does when every key of the batch was new. An implementation
+         * can write that range of its state instead of looking each group up. The result must equal what
+         * {@link #add(int, IntVector)} produces, and the default does exactly that.
+         *
+         * @param positionOffset offset into the {@link Page} used to build this {@link AddInput} of the first id
+         * @param groupIds the ids: position {@code i} has the id {@code groupIds.getInt(0) + i}
+         */
+        default void addRange(int positionOffset, IntVector groupIds) {
+            add(positionOffset, groupIds);
+        }
     }
 
     /**

@@ -93,6 +93,11 @@ class SumIntAggregator {
             }
 
             @Override
+            public void addRange(int positionOffset, IntVector groupIds) {
+                state.addExact(groupIds.getInt(0), values, positionOffset, groupIds.getPositionCount());
+            }
+
+            @Override
             public void addRuns(int positionOffset, GroupRuns runs) {
                 for (int run = 0; run < runs.runCount(); run++) {
                     long sum = 0;

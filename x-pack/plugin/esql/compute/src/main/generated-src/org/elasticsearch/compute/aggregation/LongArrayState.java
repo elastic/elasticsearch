@@ -84,6 +84,24 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
         trackGroupId(groupId);
     }
 
+    /** Adds {@code count} values, starting at {@code offset}, to as many consecutive groups starting at {@code firstGroupId}. */
+    void addExact(int firstGroupId, IntVector values, int offset, int count) {
+        final int end = firstGroupId + count;
+        if (end > capacity) {
+            grow(end);
+        }
+        for (int id = firstGroupId; id < end;) {
+            final long[] page = pages[id >>> PAGE_SHIFT];
+            final int start = id & PAGE_MASK;
+            final int stop = Math.min(page.length, start + end - id);
+            for (int i = start; i < stop; i++) {
+                page[i] = Math.addExact(page[i], values.getInt(offset++));
+            }
+            id += stop - start;
+        }
+        trackGroupIds(firstGroupId, end);
+    }
+
     void min(int groupId, long value) {
         if (groupId >= capacity) {
             grow(groupId + 1);

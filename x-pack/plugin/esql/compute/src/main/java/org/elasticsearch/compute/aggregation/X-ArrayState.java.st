@@ -146,6 +146,24 @@ $if(long)$
         page[index] = Math.addExact(page[index], value);
         trackGroupId(groupId);
     }
+
+    /** Adds {@code count} values, starting at {@code offset}, to as many consecutive groups starting at {@code firstGroupId}. */
+    void addExact(int firstGroupId, IntVector values, int offset, int count) {
+        final int end = firstGroupId + count;
+        if (end > capacity) {
+            grow(end);
+        }
+        for (int id = firstGroupId; id < end;) {
+            final $type$[] page = pages[id >>> PAGE_SHIFT];
+            final int start = id & PAGE_MASK;
+            final int stop = Math.min(page.length, start + end - id);
+            for (int i = start; i < stop; i++) {
+                page[i] = Math.addExact(page[i], values.getInt(offset++));
+            }
+            id += stop - start;
+        }
+        trackGroupIds(firstGroupId, end);
+    }
 $endif$
 
     void min(int groupId, $type$ value) {

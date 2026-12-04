@@ -127,6 +127,12 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             }
 
             @Override
+            public void addRange(int positionOffset, IntVector groupIds) {
+                final int from = groupIds.getInt(0);
+                incrementRange(from, from + groupIds.getPositionCount());
+            }
+
+            @Override
             public void addRuns(int positionOffset, GroupRuns runs) {
                 // Every position counts once here, so a run counts as many as it is long.
                 for (int run = 0; run < runs.runCount(); run++) {
@@ -336,6 +342,33 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         } else {
             migrateToLongCounts();
             accumulateLongCount(groupId, value);
+        }
+    }
+
+    private void incrementRange(int from, int to) {
+        if (longPages != null) {
+            for (int id = from; id < to; id++) {
+                accumulateLongCount(id, 1);
+            }
+            return;
+        }
+        if (to > capacity) {
+            growIntCounts(to - 1);
+        }
+        for (int id = from; id < to;) {
+            final int[] page = intPages[id >>> INT_PAGE_SHIFT];
+            final int start = id & INT_PAGE_MASK;
+            final int end = Math.min(page.length, start + to - id);
+            for (int i = start; i < end; i++) {
+                if (page[i] == Integer.MAX_VALUE) {
+                    for (int rest = id + i - start; rest < to; rest++) {
+                        accumulateCount(rest, 1);
+                    }
+                    return;
+                }
+                page[i]++;
+            }
+            id += end - start;
         }
     }
 

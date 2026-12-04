@@ -578,6 +578,16 @@ public class HashAggregationOperator implements Operator {
                     end();
                 }
 
+                @Override
+                public void addRange(int positionOffset, IntVector groupIds) {
+                    startAggEndHash();
+                    assert assertGroupAssignments(page, positionOffset, groupIds);
+                    for (GroupingAggregatorFunction.AddInput p : prepared) {
+                        p.addRange(positionOffset, groupIds);
+                    }
+                    end();
+                }
+
                 /**
                  * The sort-aware hash calls this instead of {@link #add(int, IntVector)} when it split its group ids into
                  * runs. Every aggregator gets the same ids either way: the ones that can combine a run at a time do, and

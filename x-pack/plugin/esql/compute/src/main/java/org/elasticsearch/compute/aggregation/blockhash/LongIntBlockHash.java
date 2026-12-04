@@ -113,9 +113,17 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             for (int i = 0; i < batchSize; i++) {
                 batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
             }
+            final int firstId = Math.toIntExact(hash.size());
             hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
-            try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
-                addInput.add(offset, groupIds);
+            if (hash.size() - firstId == batchSize) {
+                // every key was new, so the ids are consecutive
+                try (var groupIds = blockFactory.newIntRangeVector(firstId, firstId + batchSize)) {
+                    addInput.addRange(offset, groupIds);
+                }
+            } else {
+                try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
+                    addInput.add(offset, groupIds);
+                }
             }
             offset += batchSize;
         }

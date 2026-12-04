@@ -162,6 +162,8 @@ public record MergeBlobHeader(
             previousFile = file;
             contentLength = Math.addExact(contentLength, file.length());
         }
+        // the length of the blob has to fit in a long
+        Math.addExact(Math.addExact(headerSizeInBytes, replicatedRanges.dataSizeInBytes()), contentLength);
         for (var range : replicatedRanges.replicatedRanges()) {
             if (range.position() < 0 || range.length() <= 0 || range.position() > contentLength - range.length()) {
                 throw new IllegalArgumentException("replicated range " + range + " is out of the content of length " + contentLength);

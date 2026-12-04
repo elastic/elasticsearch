@@ -470,6 +470,11 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
                 null
             )
         );
+        // a blob that is too long once the header is added
+        expectThrows(
+            ArithmeticException.class,
+            () -> new MergeBlobHeader(shardId, blob, List.of(new InternalFile("file", Long.MAX_VALUE)), noRanges, null, 1)
+        );
         // a range out of the content
         expectThrows(
             IllegalArgumentException.class,

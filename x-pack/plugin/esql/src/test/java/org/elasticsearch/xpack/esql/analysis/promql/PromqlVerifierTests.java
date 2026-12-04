@@ -25,10 +25,17 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.DateEsField;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.TranslatePromqlToEsqlPlan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlAstTests;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -47,13 +54,16 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -1240,15 +1250,101 @@ public class PromqlVerifierTests extends ESTestCase {
                 + " \"labels.dst\", \"x\", \"\", \"\")",
             containsString("destination [labels.dst] in call to function [label_replace] names the label [dst] of its operand")
         );
-        // Under a `by(...)` the label is grouped on under the name the grouping gives it, as without the label container
-        // functions, and a prefixed name no label has is a new label.
-        assertTrue(
-            tsdb.query(
-                "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"labels.host\", \"h-$1\", \"host\", \"(.+)\"))"
-            ).resolved()
+        // A `by(...)` grouping on the label would group on the relabeled one, where Prometheus groups on the label the series
+        // held and drops the prefixed one. A grouping on other labels drops Prometheus' prefixed label, so the relabel changes
+        // nothing and is left out: no series it would leave alike fail the query. A prefixed name no label has is a new label.
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"labels.host\", \"h-$1\", \"host\", \"(.+)\"))",
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
+        );
+        // Where a function below the aggregate drops a label the relabel reads, the name here, its prefixed label may be what
+        // keeps two series apart at that function's duplicate check: it counts as shown. A relabel reading no dropped label
+        // stays out of it.
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (cluster) "
+                + "(abs(label_replace(network.bytes_in, \"labels.host\", \"$1\", \"__name__\", \"(.*)\")))",
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
         );
         assertTrue(
+            tsdb.query(
+                "PROMQL index=test step=5m sum by (cluster) (abs(label_replace(network.bytes_in, \"labels.host\", \"same\", \"\", \"\")))"
+            ).resolved()
+        );
+        // A relabel above that overwrites the label this one reads checks the series for duplicates too, below the aggregate.
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (cluster) (label_replace(label_replace(network.bytes_in, \"labels.host\", \"$1\", "
+                + "\"pod\", \"(.*)\"), \"pod\", \"same\", \"\", \"\"))",
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
+        );
+        // A label a relabel below wrote, which no node between drops, leaves the prefixed relabel out as any other.
+        assertTrue(
+            tsdb.query(
+                "PROMQL index=test step=5m sum by (cluster) (label_replace(label_replace(network.bytes_in, \"dst\", \"$1\", "
+                    + "\"pod\", \"(.*)\"), \"labels.host\", \"$1\", \"dst\", \"(.*)\"))"
+            ).resolved()
+        );
+        for (String value : List.of("h-$1", "same")) {
+            LogicalPlan plan = tsdb.query(
+                "PROMQL index=test step=5m sum by (cluster) "
+                    + "(label_replace(network.bytes_in, \"labels.host\", \""
+                    + value
+                    + "\", \"host\", \"(.+)\"))"
+            );
+            assertTrue(plan.resolved());
+            assertThat(value, plan.collect(DistinctBy.class), empty());
+        }
+        assertTrue(
             tsdb.query("PROMQL index=test step=5m label_replace(network.bytes_in, \"labels.dst\", \"$1\", \"host\", \"(.+)\")").resolved()
+        );
+    }
+
+    public void testRelabelPassthroughDestinationNamingHeldLabelOverLabelContainers() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        // Below the passthrough object attributes the series hold cpu, so a destination attributes.cpu names it, as labels.cpu
+        // does where labels is the object, while Prometheus writes a label of its own: rejected where it would show.
+        TestAnalyzer otel = analyzer().addIndex(passthroughOtelIndex());
+        otel.minimumTransportVersion(TransportVersion.current());
+        String relabel = "label_replace(metrics.system.cpu.time, \"attributes.cpu\", \"same\", \"cpu\", \".*\")";
+        for (String query : List.of(relabel, "sum by (cpu) (" + relabel + ")", "sum by (attributes.cpu) (" + relabel + ")")) {
+            otel.error(
+                "PROMQL index=otel-metrics step=1h " + query,
+                containsString("destination [attributes.cpu] in call to function [label_replace] names the label [cpu] of its operand")
+            );
+        }
+        // A by(...) that leaves cpu out drops Prometheus' attributes.cpu, so the relabel is left out.
+        LogicalPlan plan = otel.query("PROMQL index=otel-metrics step=1h sum by (state) (" + relabel + ")");
+        assertTrue(plan.resolved());
+        assertThat(plan.collect(DistinctBy.class), empty());
+        // A name below no passthrough object of the source is a label of its own.
+        assertTrue(
+            otel.query(
+                "PROMQL index=otel-metrics step=1h "
+                    + "label_replace(metrics.system.cpu.time, \"resource.attributes.cpu\", \"same\", \"cpu\", \".*\")"
+            ).resolved()
+        );
+    }
+
+    /** An OTel index whose attributes are a passthrough object, as the OTel mappings declare it: {@code cpu} below it. */
+    private static EsIndex passthroughOtelIndex() {
+        var attributes = new LinkedHashMap<String, EsField>();
+        for (String label : List.of("cpu", "state")) {
+            attributes.put(label, new KeywordEsField(label, Map.of(), true, 0, false, false, EsField.TimeSeriesFieldType.DIMENSION));
+        }
+        var metrics = new LinkedHashMap<String, EsField>();
+        metrics.put("system.cpu.time", new EsField("system.cpu.time", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC));
+        var mapping = new LinkedHashMap<String, EsField>();
+        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+        mapping.put(
+            "attributes",
+            new EsField("attributes", DataType.OBJECT, attributes, false, false, EsField.TimeSeriesFieldType.NONE, true)
+        );
+        mapping.put("metrics", new EsField("metrics", DataType.OBJECT, metrics, false, EsField.TimeSeriesFieldType.NONE));
+        return new EsIndex(
+            "otel-metrics",
+            mapping,
+            Map.of("otel-metrics", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+            Map.of(),
+            Map.of()
         );
     }
 

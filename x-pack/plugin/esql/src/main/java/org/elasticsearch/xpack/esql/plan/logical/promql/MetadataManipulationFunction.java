@@ -210,6 +210,18 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
             || concrete == false
                 && (context.cmd().child().output().stream().anyMatch(field -> PromqlLabels.labelName(field).equals(name))
                     || PromqlCommand.mayPackLabel(child(), name));
+        // A destination written with the prefix of the stored labels or below a passthrough object, as labels.pod or
+        // attributes.cpu, names the stored pod or cpu here, while Prometheus writes a label of its own beside it. Where the
+        // enclosing translation reads no such label, as a by(...) that leaves it out, that label changes nothing Prometheus
+        // answers, so the relabel is left out instead of overwriting the stored one.
+        String label = context.labelName(name);
+        if (context.enableTsMetaFunctions()
+            && (overwrites || context.cmd().storesLabel(label))
+            && destination().name().equals(label) == false
+            && context.required().holds(label) == false
+            && context.required().labels().stream().noneMatch(required -> context.labelName(required).equals(label))) {
+            return context.translate(child());
+        }
         if (context.enableTsMetaFunctions() && concrete == false) {
             childRequired = union(childRequired, TranslationSchema.open());
         }

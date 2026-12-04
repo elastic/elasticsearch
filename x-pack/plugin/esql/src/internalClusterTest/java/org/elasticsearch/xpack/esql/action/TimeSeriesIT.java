@@ -1843,6 +1843,22 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         String byName = "sum by (__name__, cluster) (tx or rx)";
         error = expectThrows(Exception.class, () -> run(promqlQuery(stored, byName + " / on (__name__, cluster) " + byName)));
         assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // A relabel to labels.host reading the name under abs: abs's duplicate check drops the name, and Prometheus' labels.host
+        // is what keeps tx and rx apart there, so the relabel cannot be left out of the sum.
+        error = expectThrows(
+            Exception.class,
+            () -> run(
+                promqlQuery(
+                    stored,
+                    "sum by (cluster) (abs(label_replace(sum by (__name__, cluster) (tx or rx), \"labels.host\", \"$1\", "
+                        + "\"__name__\", \"(.*)\")))"
+                )
+            )
+        );
+        assertThat(
+            error.getMessage(),
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host]")
+        );
         // A row without a value is no series: the two an operator folded over both metrics leaves, one for each name, do not
         // fail the query, with a value drop of the name or with a comparison.
         for (String folded : List.of(

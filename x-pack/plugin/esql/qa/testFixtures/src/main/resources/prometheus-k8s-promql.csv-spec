@@ -4232,6 +4232,78 @@ result:double | step:datetime            | c:keyword
 1200.0        | 2024-05-10T00:20:00.000Z | staging
 ;
 
+// A destination written as labels.pod is a label of its own in Prometheus, which sum by (cluster) drops: the relabel
+// changes nothing, and the series that differ in pod stay apart. The rows are Prometheus' own over the same samples.
+label_replace_prefixed_destination_under_sum_by_other_label
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (label_replace(network.eth0.tx{cluster!="prod"}, "labels.pod", "same", "", "")))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+1914.0        | 2024-05-10T00:10:00.000Z | qa
+4157.0        | 2024-05-10T00:20:00.000Z | qa
+1266.0        | 2024-05-10T00:10:00.000Z | staging
+2516.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+label_replace_prefixed_destination_under_function_under_sum_by
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (abs(label_replace(network.eth0.tx{cluster!="prod"}, "labels.pod", "same", "", ""))))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+1914.0        | 2024-05-10T00:10:00.000Z | qa
+4157.0        | 2024-05-10T00:20:00.000Z | qa
+1266.0        | 2024-05-10T00:10:00.000Z | staging
+2516.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A label named like the object that holds the stored labels on remote write: inside a by(...) it is a column of the
+// aggregation, as Prometheus groups on it. The rows are Prometheus' own.
+label_replace_destination_named_labels_under_sum_by
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (labels) (label_replace(network.eth0.tx{cluster!="prod"}, "labels", "$1", "cluster", "(.*)")))
+| KEEP result, step, labels
+| SORT labels, step;
+
+result:double | step:datetime            | labels:keyword
+1914.0        | 2024-05-10T00:10:00.000Z | qa
+4157.0        | 2024-05-10T00:20:00.000Z | qa
+1266.0        | 2024-05-10T00:10:00.000Z | staging
+2516.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A label named like the object that holds the stored labels, carried to the by(...) through an operator with a scalar.
+// The rows are Prometheus' own.
+label_replace_destination_named_labels_times_scalar_under_sum_by
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (labels) (label_replace(network.eth0.tx{cluster="qa"}, "labels", "$1", "pod", "(.*)") * 2))
+| KEEP result, step, labels
+| SORT labels, step;
+
+result:double | step:datetime            | labels:keyword
+1012.0        | 2024-05-10T00:10:00.000Z | one
+2496.0        | 2024-05-10T00:20:00.000Z | one
+1000.0        | 2024-05-10T00:10:00.000Z | three
+2400.0        | 2024-05-10T00:20:00.000Z | three
+1816.0        | 2024-05-10T00:10:00.000Z | two
+3418.0        | 2024-05-10T00:20:00.000Z | two
+;
+
 label_join_new_label_count_by_keeps_series_with_equal_samples
 required_capability: promql_command_v0
 required_capability: fix_ts_block_loader_passthrough_aliasing

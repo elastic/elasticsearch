@@ -252,15 +252,15 @@ final class DoubleArrayState extends AbstractArrayState implements GroupingAggre
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class DoublePartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class DoublePartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(DoublePartitionedState.class);
         private static final String LABEL = "DoubleArrayState#partition";
 
         private final long baseBytes;
-        private final double[][] values;
-        private final boolean[][] seen;
+        final double[][] values;
+        final boolean[][] seen;
 
-        private DoublePartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
+        DoublePartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);
             long pageBytes = bytesUsedByPartitionPage(partitionSize) + (trackSeen ? bytesUsedBySeenPage(partitionSize) : 0);
             breaker.addEstimateBytesAndMaybeBreak(baseBytes + NUM_PARTITIONS * pageBytes, LABEL);
@@ -271,6 +271,24 @@ final class DoubleArrayState extends AbstractArrayState implements GroupingAggre
         @Override
         public boolean hasAllValues(int partition) {
             return seen == null;
+        }
+
+        void ensureCapacity(CircuitBreaker breaker, int partition, int minSize) {
+            final double[] oldValues = values[partition];
+            if (oldValues.length >= minSize) {
+                return;
+            }
+            final int newSize = ArrayUtil.oversize(minSize, Double.BYTES);
+            breaker.addEstimateBytesAndMaybeBreak(bytesUsedByPartitionPage(newSize), LABEL);
+            values[partition] = Arrays.copyOf(oldValues, newSize);
+            breaker.addWithoutBreaking(-bytesUsedByPartitionPage(oldValues.length));
+
+            if (seen != null) {
+                final boolean[] oldSeen = seen[partition];
+                breaker.addEstimateBytesAndMaybeBreak(bytesUsedBySeenPage(newSize), LABEL);
+                seen[partition] = Arrays.copyOf(oldSeen, newSize);
+                breaker.addWithoutBreaking(-bytesUsedBySeenPage(oldSeen.length));
+            }
         }
 
         @Override
@@ -326,7 +344,7 @@ final class DoubleArrayState extends AbstractArrayState implements GroupingAggre
                     continue;
                 }
                 final int offset = partitionOffsets[p];
-                ensurePartitionCapacity(p, offset + count);
+                partitionedState.ensureCapacity(partitionBreaker, p, offset + count);
                 final int base = p * PARTITION_WRITE_BATCH;
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
@@ -346,31 +364,13 @@ final class DoubleArrayState extends AbstractArrayState implements GroupingAggre
                     continue;
                 }
                 final int offset = partitionOffsets[p];
-                ensurePartitionCapacity(p, offset + count);
+                partitionedState.ensureCapacity(partitionBreaker, p, offset + count);
                 final int base = p * PARTITION_WRITE_BATCH;
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
                     assert id < capacity : id + ">=" + capacity;
                     partitionedState.values[p][offset + i] = get(id);
                 }
-            }
-        }
-
-        private void ensurePartitionCapacity(int partition, int minSize) {
-            final double[] oldValues = partitionedState.values[partition];
-            if (oldValues.length >= minSize) {
-                return;
-            }
-            final int newSize = ArrayUtil.oversize(minSize, Double.BYTES);
-            partitionBreaker.addEstimateBytesAndMaybeBreak(bytesUsedByPartitionPage(newSize), DoublePartitionedState.LABEL);
-            partitionedState.values[partition] = Arrays.copyOf(oldValues, newSize);
-            partitionBreaker.addWithoutBreaking(-bytesUsedByPartitionPage(oldValues.length));
-
-            if (partitionedState.seen != null) {
-                final boolean[] oldSeen = partitionedState.seen[partition];
-                partitionBreaker.addEstimateBytesAndMaybeBreak(bytesUsedBySeenPage(newSize), DoublePartitionedState.LABEL);
-                partitionedState.seen[partition] = Arrays.copyOf(oldSeen, newSize);
-                partitionBreaker.addWithoutBreaking(-bytesUsedBySeenPage(oldSeen.length));
             }
         }
 

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.aggregation;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.ann.Aggregator;
 import org.elasticsearch.compute.ann.GroupingAggregator;
 import org.elasticsearch.compute.ann.IntermediateState;
@@ -63,6 +64,48 @@ class SumIntAggregator {
 
     public static void combine(LongArrayState state, int groupId, long v) {
         state.addExact(groupId, v);
+    }
+
+    public static GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(LongArrayState state, CircuitBreaker breaker) {
+        return state.createIntPartitioningSplitter(breaker);
+    }
+
+    public static void combinePartition(
+        LongArrayState state,
+        GroupingAggregatorFunction.PartitionedState source,
+        int partition,
+        boolean appendOnly,
+        int[] dstIds,
+        int length
+    ) {
+        if (length == 0) {
+            return;
+        }
+        if (source instanceof IntArrayState.IntPartitionedState ints) {
+            final int[] values = ints.values[partition];
+            final boolean[] seen = ints.seen == null ? null : ints.seen[partition];
+            if (seen == null && appendOnly) {
+                state.appendIntPartition(values, dstIds[0], length);
+                return;
+            }
+            for (int i = 0; i < length; i++) {
+                if (seen == null || seen[i]) {
+                    state.addExact(dstIds[i], values[i]);
+                }
+            }
+            return;
+        }
+        final long[] values = state.partitionValues(source, partition);
+        final boolean[] seen = state.partitionSeen(source, partition);
+        if (seen == null && appendOnly) {
+            state.appendPartition(values, dstIds[0], length);
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            if (seen == null || seen[i]) {
+                state.addExact(dstIds[i], values[i]);
+            }
+        }
     }
 
     /**

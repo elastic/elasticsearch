@@ -436,6 +436,29 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
 
+    public void testClosedShardConcludesAttemptWithoutNotifyingMaster() {
+        // IndicesService closes the shard without clearing the InFlight ticket, and then a delayed recovery failure
+        // arrives, expect same outcome as ABORT
+        ShardRouting shardRouting = applyInitializingPrimary();
+        MockIndexShard shard = indicesService.getShardOrNull(shardRouting.shardId());
+        assertNotNull(shard);
+        final var inFlight = currentInFlight(shardRouting);
+        final int retries = inFlight.localRecoveryRetries();
+        shard.setState(IndexShardState.CLOSED);
+
+        indicesClusterStateService.handleRecoveryFailure(
+            shardRouting,
+            FAIL_SEND,
+            primaryTerm(shardRouting),
+            new Exception("simulated recovery failure after close"),
+            inFlight
+        );
+
+        assertThat(attemptConcludedRetryCount(shardRouting), equalTo(retries));
+        assertFalse(isFailureReported(shardRouting));
+        verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
+    }
+
     public void testAbortIgnoredWhenTicketSuperseded() {
         ShardRouting shardRouting = applyInitializingPrimary();
         RecoveryListener supersededListener = indicesService.lastRecoveryListener;

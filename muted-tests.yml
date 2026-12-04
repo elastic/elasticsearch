@@ -753,11 +753,6 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
-- class: org.elasticsearch.xpack.rank.rrf.RRFRetrieverSliceIT
-  tasks:
-  - :x-pack:plugin:rank-rrf:internalClusterTest
-  method: testSliceOfTheRequestOverACallerOpenedPointInTime
-  issue: https://github.com/elastic/elasticsearch/issues/168705
 - class: org.elasticsearch.index.SliceRoutingRequiredIT
   tasks:
   - :server:internalClusterTest

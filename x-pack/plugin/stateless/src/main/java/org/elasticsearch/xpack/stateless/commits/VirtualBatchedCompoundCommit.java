@@ -1179,7 +1179,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         }
 
         /**
-         * @return the translog file before which the translog files can be released once the commit is uploaded
+         * @return the translog file which must be kept once the commit is uploaded, the ones before it can be released
          */
         public long getTranslogReleaseEndFile() {
             return translogReleaseEndFile;

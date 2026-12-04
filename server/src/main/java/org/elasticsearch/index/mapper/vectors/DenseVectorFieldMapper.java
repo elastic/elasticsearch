@@ -45,6 +45,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
@@ -3817,11 +3818,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             if (context != null && context.getIndexSettings().isSliceEnabled()) {
                 final SliceSelection slices = context.sliceSelection();
                 if (slices.isRestricted() == false) {
-                    throw new IllegalArgumentException(
-                        "to perform knn search on field ["
-                            + name()
-                            + "], the slices to search must be selected by name: its index is slice-enabled"
-                    );
+                    throw new SearchSliceMissingException("knn search on field [" + name() + "]");
                 }
                 if (indexOptions instanceof BBQIVFIndexOptions && resolved instanceof ResolvedVector.Bits == false) {
                     sliceIds = toSliceIds(slices);

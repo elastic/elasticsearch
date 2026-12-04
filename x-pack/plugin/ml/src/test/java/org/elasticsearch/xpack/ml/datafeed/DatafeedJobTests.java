@@ -149,6 +149,7 @@ public class DatafeedJobTests extends ESTestCase {
     public void setup() throws Exception {
         auditor = mock(AnomalyDetectionAuditor.class);
         dataExtractorFactory = mock(DataExtractorFactory.class);
+        when(dataExtractorFactory.esqlRowLimit()).thenReturn(EsqlDataExtractor.INJECTED_ROW_LIMIT);
         dataExtractor = mock(DataExtractor.class);
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         timingStatsReporter = mock(DatafeedTimingStatsReporter.class);

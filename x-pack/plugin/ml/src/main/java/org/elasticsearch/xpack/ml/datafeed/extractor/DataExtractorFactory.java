@@ -26,7 +26,9 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.AggregationData
 import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.CompositeAggregationDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.RollupDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlRowLimit;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 
 public interface DataExtractorFactory {
@@ -43,6 +45,11 @@ public interface DataExtractorFactory {
      */
     default long timeBucketMillis() {
         return 0;
+    }
+
+    /** The most rows an ES|QL extractor from this factory gets back for one query. A result with this many rows is truncated. */
+    default long esqlRowLimit() {
+        return EsqlDataExtractor.INJECTED_ROW_LIMIT;
     }
 
     /**
@@ -67,6 +74,33 @@ public interface DataExtractorFactory {
         DatafeedSearchTelemetry searchTelemetry,
         ActionListener<DataExtractorFactory> listener
     ) {
+        create(
+            client,
+            cloudCredentialManager,
+            datafeed,
+            extraFilters,
+            job,
+            xContentRegistry,
+            timingStatsReporter,
+            searchTelemetry,
+            EsqlRowLimit.DEFAULT,
+            listener
+        );
+    }
+
+    /** As above, with the ES|QL row limit that ES|QL datafeeds read from the cluster settings. */
+    static void create(
+        Client client,
+        CloudCredentialManager cloudCredentialManager,
+        DatafeedConfig datafeed,
+        QueryBuilder extraFilters,
+        Job job,
+        NamedXContentRegistry xContentRegistry,
+        DatafeedTimingStatsReporter timingStatsReporter,
+        DatafeedSearchTelemetry searchTelemetry,
+        EsqlRowLimit rowLimit,
+        ActionListener<DataExtractorFactory> listener
+    ) {
         final Client searchClient = cloudCredentialManager.wrapClient(client, datafeed.getCloudInternalCredential());
 
         ActionListener<DataExtractorFactory> factoryHandler = listener.delegateFailureAndWrap(
@@ -78,7 +112,7 @@ public interface DataExtractorFactory {
         );
 
         if (datafeed.getEsqlQuery() != null) {
-            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
+            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, rowLimit, factoryHandler);
             return;
         }
 

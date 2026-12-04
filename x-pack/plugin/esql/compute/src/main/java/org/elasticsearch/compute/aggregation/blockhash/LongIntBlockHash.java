@@ -46,6 +46,14 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     final int[] batchIds;
     // defaults to false, switch to true if we ever see input blocks
     boolean seenBlocks = false;
+    /**
+     * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
+     * keys, see {@link LongLongRecentKeys}. The table that looked every key up tells how many keys a row adds, and the
+     * hash goes back to looking keys up for good, marked by a negative value here, once it stores an eighth more.
+     */
+    private double keysPerRow;
+    private long rows;
+    private boolean split;
 
     public LongIntBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
         super(blockFactory);
@@ -74,6 +82,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void add(Page page, GroupingAggregatorFunction.AddInput addInput) {
+        rows += page.getPositionCount();
         LongBlock longBlock = page.getBlock(longChannel);
         IntBlock intBlock = page.getBlock(intChannel);
         LongVector longVector = longBlock.asVector();
@@ -586,7 +595,24 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void clear() {
+        final long keys = hash.size();
         hash.clear();
+        if (split && keysPerRow >= 0) {
+            if (hash instanceof LongLongSwissHash) {
+                keysPerRow = (double) keys / rows;
+                replaceHash(new LongLongRecentKeys(blockFactory.breaker()));
+            } else if (keys - rows * keysPerRow > keys / 8) {
+                keysPerRow = -1;
+                replaceHash(HashImplFactory.newLongLongHash(blockFactory));
+            }
+        }
+        split = false;
+        rows = 0;
+    }
+
+    private void replaceHash(LongLongHashTable newHash) {
+        hash.close();
+        hash = newHash;
     }
 
     private record PartitionedHashKeysWithSeenBlocks(PartitionedHashKeys delegate, boolean seenBlocks) implements PartitionedHashKeys {
@@ -607,17 +633,8 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     @Override
-    public boolean mostlyAppendOnly() {
-        if (hash instanceof LongLongSwissHash) {
-            final var recent = new LongLongRecentKeys(blockFactory.breaker());
-            hash.close();
-            hash = recent;
-        }
-        return hash instanceof LongLongRecentKeys;
-    }
-
-    @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
+        split = true;
         if (hash instanceof LongLongSwissHash swiss) {
             return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
         }
@@ -629,6 +646,11 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+        if (hash instanceof LongLongRecentKeys) {
+            // combining looks every key up
+            assert hash.size() == 0 : hash.size();
+            replaceHash(HashImplFactory.newLongLongHash(blockFactory));
+        }
         if (hash instanceof LongLongSwissHash swiss) {
             PartitionedHashKeysWithSeenBlocks withSeenBlocks = (PartitionedHashKeysWithSeenBlocks) keys;
             seenBlocks |= withSeenBlocks.seenBlocks;

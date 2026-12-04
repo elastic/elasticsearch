@@ -390,14 +390,6 @@ public class HashAggregationOperator implements Operator {
     private final TopAggregation topAggregation;
     private final boolean partitionedPartialOutput;
     private boolean emittedPartitionedOutput;
-    /**
-     * A batch large enough to be partitioned has mostly new keys, so after the first one the hash stops looking keys up
-     * among all keys of a batch, see {@link PartitionedBlockHash#mostlyAppendOnly()}. It goes back for good when that
-     * may store too many bytes of repeated keys.
-     */
-    private boolean mostlyAppendOnly;
-    private boolean leftMostlyAppendOnly;
-    private boolean switchMostlyAppendOnly;
     final List<PartitionedAggregationBlock> partitionedAggregationBlocks = new ArrayList<>();
 
     protected long rowsAddedInCurrentBatch;
@@ -694,20 +686,13 @@ public class HashAggregationOperator implements Operator {
         rowsAddedInCurrentBatch = 0;
         // hashes that keep id 0 for the null key hand out ids up to and including their number of keys
         final int groups = blockHash.numKeys() + 1;
-        final boolean leave = mostlyAppendOnly && switchMostlyAppendOnly;
-        if (leave == false && blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
+        if (blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
             partitionedBlockHash.clear();
-            if (switchMostlyAppendOnly) {
-                mostlyAppendOnly = partitionedBlockHash.mostlyAppendOnly();
-            }
         } else {
-            mostlyAppendOnly = false;
-            leftMostlyAppendOnly = leave;
             blockHash.close();
             blockHash = null;
             blockHash = blockHashSupplier.apply(driverContext);
         }
-        switchMostlyAppendOnly = false;
         for (int i = 0; i < aggregators.size(); i++) {
             if (aggregators.get(i).aggregatorFunction().reset(groups) == false) {
                 Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
@@ -723,14 +708,6 @@ public class HashAggregationOperator implements Operator {
         PreparedForEvaluation prepared = null;
         try {
             if (shouldEmitPartitionedPartialOutput()) {
-                if (mostlyAppendOnly) {
-                    // every repeated row may have stored its key again: tolerate that up to a quarter of a full batch
-                    final long repeated = rowsAddedInCurrentBatch - blockHash.numKeys();
-                    switchMostlyAppendOnly = estimatedBytesForPartitioning() * repeated
-                        / rowsAddedInCurrentBatch > partitioningMemoryThreshold / 4;
-                } else {
-                    switchMostlyAppendOnly = leftMostlyAppendOnly == false;
-                }
                 var partitionedBlock = PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this);
                 output = ReleasableIterator.single(new Page(partitionedBlock));
                 emittedPartitionedOutput = true;

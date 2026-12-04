@@ -16,6 +16,7 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
@@ -523,6 +524,8 @@ public class RootObjectMapper extends ObjectMapper {
 
     private static void validateDynamicTemplate(MappingParserContext parserContext, DynamicTemplate template) {
 
+        validateTemplateForEnabledFalse(parserContext, template);
+
         if (containsSnippet(template.getMapping(), "{name}")) {
             // Can't validate template, because field names can't be guessed up front.
             return;
@@ -575,6 +578,51 @@ public class RootObjectMapper extends ObjectMapper {
                     message,
                     lastError.getMessage()
                 );
+            }
+        }
+    }
+
+    private static void validateTemplateForEnabledFalse(MappingParserContext parserContext, DynamicTemplate template) {
+        // This check runs before the full validation below, which is skipped for templates containing {name}. Otherwise the
+        // error would only surface when the first document matches the template.
+        if (template.isRuntimeMapping() == false
+            && parserContext.getIndexSettings().getMode().isStrictColumnar()
+            && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS)
+            && Arrays.asList(template.getXContentFieldTypes()).contains(XContentFieldType.OBJECT)) {
+            // Render the mapping the way it would be for an object, so that placeholders such as {dynamic_type} in "type" resolve
+            // to "object" instead of being read literally.
+            Map<String, Object> objectMapping = template.mappingForName(
+                "__dynamic__" + template.name(),
+                XContentFieldType.OBJECT.defaultMappingType()
+            );
+            rejectEnabledFalse(template, parserContext.getIndexSettings().getMode(), objectMapping);
+        }
+    }
+
+    /**
+     * Rejects {@code enabled: false} on an object (or nested) mapping of a dynamic template, recursing into {@code properties}.
+     * The mapping must already be rendered for the object dynamic type. Mappings whose {@code type} is not an object type are left alone.
+     */
+    private static void rejectEnabledFalse(DynamicTemplate template, IndexMode mode, Map<?, ?> mapping) {
+        Object type = mapping.get("type");
+        boolean objectLike = type == null || "object".equals(type) || "nested".equals(type);
+        if (objectLike) {
+            Object enabled = mapping.get("enabled");
+            if (Boolean.FALSE.equals(enabled) || "false".equals(enabled)) {
+                throw new MapperParsingException(
+                    "parameter [enabled] cannot be [false] on object in dynamic template ["
+                        + template.name()
+                        + "] in index using ["
+                        + mode
+                        + "] index mode"
+                );
+            }
+        }
+        if (mapping.get("properties") instanceof Map<?, ?> properties) {
+            for (Object child : properties.values()) {
+                if (child instanceof Map<?, ?> childMapping) {
+                    rejectEnabledFalse(template, mode, childMapping);
+                }
             }
         }
     }
@@ -729,6 +777,18 @@ public class RootObjectMapper extends ObjectMapper {
                 Object enabledVal = facets.get("enabled");
                 if (enabledVal != null) {
                     enabled = parsePrefixEnabled(prefix, enabledVal);
+                    // Same gate as for [enabled] on regular objects: older indices keep accepting it so they stay readable.
+                    if (enabled == false
+                        && parserContext.getIndexSettings().getMode().isStrictColumnar()
+                        && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS)) {
+                        throw new MapperParsingException(
+                            "parameter [enabled] cannot be [false] on prefix_properties ["
+                                + prefix
+                                + "] in index using ["
+                                + parserContext.getIndexSettings().getMode()
+                                + "] index mode"
+                        );
+                    }
                 }
                 builder.prefixProperties.put(prefix, new PrefixProperties(dynamic, passthrough, enabled));
             }

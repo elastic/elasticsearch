@@ -1027,7 +1027,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
             // Columnar's per-prefix flattening facets (enabled:false, heterogeneous dynamic) are captured on the root
             // object only. Inside a nested scope that capture would be lost, so they are rejected rather than silently
             // mishandled - the single nested level stays plain (flat leaves, no per-prefix facets), which is simpler to
-            // reason about. enabled:false is accepted at the root (see testStrictColumnarModesAllowEnabledFalse).
+            // reason about. enabled:false is rejected everywhere in columnar modes (see testStrictColumnarModesRejectsEnabledFalse).
             MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, mapping(b -> {
                 b.startObject("comments");
                 {
@@ -1047,7 +1047,34 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 }
                 b.endObject();
             })));
-            assertThat(e.getMessage(), containsString("the value of [enabled] is [false]"));
+            assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object [meta]"));
+        }
+    }
+
+    public void testStrictColumnarModesRejectEnabledFalseInsidePlainObject() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            // enabled:false is rejected on each object in columnar modes, also below a plain object.
+            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, mapping(b -> {
+                b.startObject("comments");
+                {
+                    b.field("type", "object");
+                    b.startObject("properties");
+                    {
+                        b.startObject("meta");
+                        {
+                            b.field("enabled", false);
+                            b.startObject("properties");
+                            b.startObject("host").field("type", "keyword").endObject();
+                            b.endObject();
+                        }
+                        b.endObject();
+                    }
+                    b.endObject();
+                }
+                b.endObject();
+            })));
+            assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object [meta]"));
         }
     }
 
@@ -1476,10 +1503,10 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         );
     }
 
-    public void testStrictColumnarModesAllowEnabledFalse() throws Exception {
+    public void testStrictColumnarModesAllowEnabledFalseBeforeGateVersion() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("attributes");
                 {
                     b.field("enabled", false);
@@ -1489,15 +1516,28 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 }
                 b.endObject();
             }));
-            // The disabled object is flattened away — no ObjectMapper in the tree
+            // The disabled object is flattened away and its prefix captured in prefixProperties
             assertNull(mapperService.mappingLookup().objectMappers().get("attributes"));
-            // No children are flattened — the entire subtree is disabled.
-            assertNull("children of an enabled:false object must not appear as indexed fields", mapperService.fieldType("attributes.host"));
-            // The enabled:false prefix is captured in prefixProperties
+            assertNull(mapperService.fieldType("attributes.host"));
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
             assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
-            // No dynamic facet for the disabled prefix
-            assertNull(root.getPrefixProperties().get("attributes").dynamic());
+        }
+    }
+
+    public void testStrictColumnarModesRejectsEnabledFalse() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, mapping(b -> {
+                b.startObject("attributes");
+                {
+                    b.field("enabled", false);
+                    b.startObject("properties");
+                    b.startObject("host").field("type", "keyword").endObject();
+                    b.endObject();
+                }
+                b.endObject();
+            })));
+            assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object [attributes]"));
         }
     }
 

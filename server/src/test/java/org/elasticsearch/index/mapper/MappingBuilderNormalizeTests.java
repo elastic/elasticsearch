@@ -363,7 +363,7 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
      */
     public void testPrefixPropertiesBelowADisabledObjectAreNotRecorded() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
+        MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {}));
         String disabledObject = """
             {
               "_doc": {

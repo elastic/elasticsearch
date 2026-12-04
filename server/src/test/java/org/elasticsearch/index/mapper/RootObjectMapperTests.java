@@ -952,7 +952,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testEnabledByPrefixSerializationRoundTrip() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("attributes").field("enabled", false).endObject();
                 b.startObject("resource").field("enabled", false).endObject();
             }));
@@ -960,7 +960,8 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             String mappingJson1 = mapperService.documentMapper().mappingSource().string();
 
             // Re-parse and re-serialize — must be identical (idempotence)
-            MapperService mapperService2 = createMapperService(settings, mappingJson1);
+            MapperService mapperService2 = createMapperService(beforeEnabledFalseRejection(), settings, () -> true);
+            merge(mapperService2, mappingJson1);
             String mappingJson2 = mapperService2.documentMapper().mappingSource().string();
             assertEquals("prefix_properties.enabled must survive round-trip for " + indexMode, mappingJson1, mappingJson2);
 
@@ -979,7 +980,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testEnabledByPrefixMergeAddsEntry() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("attributes").field("enabled", false).endObject();
             }));
 
@@ -994,7 +995,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testEnabledAndDynamicCoexistInPrefixProperties() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("attributes");
                 {
                     b.field("dynamic", "false");
@@ -1009,7 +1010,8 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             String mappingJson = mapperService.documentMapper().mappingSource().string();
 
             // Round-trip must be identical
-            MapperService mapperService2 = createMapperService(settings, mappingJson);
+            MapperService mapperService2 = createMapperService(beforeEnabledFalseRejection(), settings, () -> true);
+            merge(mapperService2, mappingJson);
             assertEquals(mappingJson, mapperService2.documentMapper().mappingSource().string());
 
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
@@ -1034,6 +1036,121 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             })));
             assertThat(e.getMessage(), containsString("prefix_properties.attributes.enabled"));
         }
+    }
+
+    public void testStrictColumnarRejectsPrefixPropertiesEnabledFalse() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
+            })));
+            assertThat(
+                e.getMessage(),
+                containsString("parameter [enabled] cannot be [false] on prefix_properties [attributes] in index using [" + indexMode + "]")
+            );
+        }
+    }
+
+    public void testStrictColumnarAcceptsPrefixPropertiesEnabledTrue() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", true).endObject();
+                b.endObject();
+            }));
+            assertEquals(
+                Boolean.TRUE,
+                mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get("attributes").enabled()
+            );
+        }
+    }
+
+    public void testStrictColumnarBeforeGateAcceptsPrefixPropertiesEnabledFalse() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            // Indices created before the gate must stay readable.
+            MapperService mapperService = createMapperService(beforeEnabledFalseRejection(), settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
+            }));
+            assertEquals(
+                Boolean.FALSE,
+                mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get("attributes").enabled()
+            );
+        }
+    }
+
+    private static XContentBuilder objectTemplateMapping(boolean withNameSnippet) throws IOException {
+        return topMapping(b -> {
+            b.startArray("dynamic_templates");
+            b.startObject().startObject("obj_template");
+            b.field("match_mapping_type", "object");
+            b.startObject("mapping");
+            b.field("type", "object");
+            b.field("enabled", false);
+            if (withNameSnippet) {
+                b.startObject("properties").startObject("child").field("type", "keyword").field("copy_to", "{name}_copy").endObject();
+                b.endObject();
+            }
+            b.endObject();
+            b.endObject().endObject();
+            b.endArray();
+        });
+    }
+
+    public void testStrictColumnarRejectsEnabledFalseInDynamicTemplate() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            // A {name} snippet elsewhere in the template skips the full validation, but the literal must still be rejected up front.
+            for (boolean withNameSnippet : new boolean[] { false, true }) {
+                MapperParsingException e = expectThrows(
+                    MapperParsingException.class,
+                    () -> createMapperService(settings, objectTemplateMapping(withNameSnippet))
+                );
+                assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object in dynamic template"));
+            }
+        }
+    }
+
+    /**
+     * A template with {@code match_mapping_type: object} and {@code type: "{dynamic_type}"} renders to an object mapping, so its
+     * {@code enabled: false} must be rejected when the template is registered, not only when the first object matches it.
+     * The {@code {name}} snippet in a child skips the full validation, so the up-front check is the only thing that can catch it.
+     */
+    public void testStrictColumnarRejectsEnabledFalseInDynamicTypeTemplate() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, topMapping(b -> {
+                b.startArray("dynamic_templates");
+                b.startObject().startObject("obj");
+                b.field("match_mapping_type", "object");
+                b.startObject("mapping");
+                b.field("type", "{dynamic_type}");
+                b.field("enabled", false);
+                b.startObject("properties");
+                b.startObject("child").field("type", "keyword").field("copy_to", "{name}_copy").endObject();
+                b.endObject();
+                b.endObject();
+                b.endObject().endObject();
+                b.endArray();
+            })));
+            assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object in dynamic template"));
+        }
+    }
+
+    public void testStrictColumnarBeforeGateAcceptsEnabledFalseInDynamicTemplate() throws IOException {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            createMapperService(beforeEnabledFalseRejection(), settings, objectTemplateMapping(true));
+        }
+    }
+
+    public void testNonColumnarAcceptsEnabledFalseInDynamicTemplate() throws IOException {
+        createMapperService(objectTemplateMapping(true));
     }
 
     public void testColumnarRejectsRootEnabledFalse() {

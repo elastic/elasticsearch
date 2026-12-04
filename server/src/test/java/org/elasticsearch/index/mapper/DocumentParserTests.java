@@ -1223,7 +1223,7 @@ public class DocumentParserTests extends MapperServiceTestCase {
     public void testColumnarEnabledFalseDropsDottedNotation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            DocumentMapper mapper = createMapperService(settings, mapping(b -> {
+            DocumentMapper mapper = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("@timestamp").field("type", "date").endObject();
                 b.startObject("attributes");
                 {
@@ -1245,7 +1245,7 @@ public class DocumentParserTests extends MapperServiceTestCase {
     public void testColumnarEnabledFalseDropsObjectNotation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            DocumentMapper mapper = createMapperService(settings, mapping(b -> {
+            DocumentMapper mapper = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("@timestamp").field("type", "date").endObject();
                 b.startObject("attributes");
                 {
@@ -1271,7 +1271,7 @@ public class DocumentParserTests extends MapperServiceTestCase {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             // Even with a declared host:keyword child, no leaf mapper is created and no field is indexed.
-            DocumentMapper mapper = createMapperService(settings, mapping(b -> {
+            DocumentMapper mapper = createMapperService(beforeEnabledFalseRejection(), settings, mapping(b -> {
                 b.startObject("@timestamp").field("type", "date").endObject();
                 b.startObject("attributes");
                 {

@@ -521,8 +521,7 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                             join.leftFields(),
                             join.rightFields(),
                             added,
-                            join.unique(),
-                            join.config().type()
+                            join.kind()
                         );
                     }
                     default -> throw new IllegalStateException("cannot carry a value through [" + rewritten.nodeName() + "]");

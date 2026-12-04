@@ -62,6 +62,8 @@ import static org.hamcrest.Matchers.sameInstance;
 public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
 
     private static final Source SOURCE = Source.EMPTY;
+    /** The source of these plans has no passthrough object, so a label is named by the path of its field. */
+    private static final List<String> ROOTS = List.of();
 
     private final FieldAttribute cluster = dimension("cluster");
     private final FieldAttribute pod = dimension("pod");
@@ -124,10 +126,11 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
             "rewritten",
             new TimeSeriesMetadataSet(
                 SOURCE,
-                new TimeSeriesMetadataFilter(SOURCE, labels.toAttribute(), List.of(Literal.keyword(SOURCE, "cluster")), true),
+                new TimeSeriesMetadataFilter(SOURCE, labels.toAttribute(), List.of(Literal.keyword(SOURCE, "cluster")), true, ROOTS),
                 Literal.keyword(SOURCE, "region"),
                 cluster,
-                List.of("region")
+                List.of("region"),
+                ROOTS
             )
         );
         Eval writes = new Eval(SOURCE, aggregate, List.of(rewritten));
@@ -164,7 +167,8 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
                 labels.toAttribute(),
                 Literal.keyword(SOURCE, "copy"),
                 path(labels.toAttribute(), "pod"),
-                List.of("copy")
+                List.of("copy"),
+                ROOTS
             )
         );
         Eval copies = new Eval(SOURCE, aggregate, List.of(copied));
@@ -185,7 +189,14 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
         Alias written = new Alias(
             SOURCE,
             "written",
-            new TimeSeriesMetadataSet(SOURCE, Literal.keyword(SOURCE, "{}"), Literal.keyword(SOURCE, "shard"), text, List.of("shard"))
+            new TimeSeriesMetadataSet(
+                SOURCE,
+                Literal.keyword(SOURCE, "{}"),
+                Literal.keyword(SOURCE, "shard"),
+                text,
+                List.of("shard"),
+                ROOTS
+            )
         );
         Eval writes = new Eval(SOURCE, aggregate, List.of(written));
         LogicalPlan plan = scalarize(new Eval(SOURCE, writes, List.of(read("shard", written.toAttribute(), "shard"))));
@@ -198,7 +209,7 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
     public void testReadThroughAKeepFilter() {
         Alias labels = labels();
         TimeSeriesAggregate aggregate = timeSeriesAggregate(labels);
-        Expression kept = new TimeSeriesMetadataFilter(SOURCE, labels.toAttribute(), List.of(Literal.keyword(SOURCE, "pod")), false);
+        Expression kept = new TimeSeriesMetadataFilter(SOURCE, labels.toAttribute(), List.of(Literal.keyword(SOURCE, "pod")), false, ROOTS);
         LogicalPlan plan = scalarize(new Eval(SOURCE, aggregate, List.of(read("pod", kept, "pod"), read("cluster", kept, "cluster"))));
 
         assertThat(reads(plan), empty());
@@ -213,20 +224,22 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
     public void testReadThroughWhatIsNotKnownStays() {
         Alias labels = labels();
         TimeSeriesAggregate aggregate = timeSeriesAggregate(labels, cluster);
-        Expression filtered = new TimeSeriesMetadataFilter(SOURCE, labels.toAttribute(), List.of(cluster), true);
+        Expression filtered = new TimeSeriesMetadataFilter(SOURCE, labels.toAttribute(), List.of(cluster), true, ROOTS);
         Expression written = new TimeSeriesMetadataSet(
             SOURCE,
             labels.toAttribute(),
             cluster,
             Literal.keyword(SOURCE, "a"),
-            List.of("cluster")
+            List.of("cluster"),
+            ROOTS
         );
         Expression values = new TimeSeriesMetadataSet(
             SOURCE,
             labels.toAttribute(),
             Literal.keyword(SOURCE, "pod"),
             new Literal(SOURCE, List.of(new BytesRef("a"), new BytesRef("")), DataType.KEYWORD),
-            List.of("pod")
+            List.of("pod"),
+            ROOTS
         );
         LogicalPlan plan = new Eval(
             SOURCE,
@@ -265,7 +278,13 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
         Eval right = new Eval(SOURCE, timeSeriesAggregate(rightLabels), List.of(rightContainer));
         Attribute leftValue = left.output().getFirst();
         Attribute rightValue = right.output().getFirst();
-        HashJoin join = new HashJoin(SOURCE, left, right, List.of(leftValue), List.of(rightValue), List.of(rightValue), false);
+        // every vector match the translation joins with: the rule rebuilds the join as the match it was
+        HashJoin.Kind kind = randomFrom(
+            HashJoin.Kind.PROMQL_ONE_TO_ONE,
+            HashJoin.Kind.PROMQL_MANY_TO_ONE,
+            HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER
+        );
+        HashJoin join = new HashJoin(SOURCE, left, right, List.of(leftValue), List.of(rightValue), List.of(rightValue), kind);
         LogicalPlan plan = scalarize(
             new Eval(
                 SOURCE,
@@ -280,6 +299,7 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
         assertEquals(pod, definitionOrSelf(plan, leftPod));
         assertEquals(pod, definitionOrSelf(plan, rightPod));
         HashJoin scalarized = plan.collect(HashJoin.class).getFirst();
+        assertEquals(kind, scalarized.kind());
         Eval above = as(plan instanceof Project project ? project.child() : plan, Eval.class);
         List<Attribute> carried = above.fields().stream().map(f -> as(f.child(), Attribute.class)).toList();
         assertThat(carried, hasSize(2));
@@ -450,7 +470,7 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
     }
 
     private static Expression path(Expression container, String label) {
-        return new TimeSeriesMetadataPath(SOURCE, container, Literal.keyword(SOURCE, label));
+        return new TimeSeriesMetadataPath(SOURCE, container, Literal.keyword(SOURCE, label), ROOTS);
     }
 
     /** What the alias named {@code name} in the plan's top {@link Eval} evaluates to, looked through temporary names. */

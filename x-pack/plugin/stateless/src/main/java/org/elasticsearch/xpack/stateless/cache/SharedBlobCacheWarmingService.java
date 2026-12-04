@@ -2396,12 +2396,12 @@ public class SharedBlobCacheWarmingService {
         @Override
         public boolean equals(Object o) {
             if (!(o instanceof AbstractWarmingTask that)) return false;
-            return position == that.position && type == that.type;
+            return position == that.position && type == that.type && blobOffset() == that.blobOffset();
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(type, position);
+            return Objects.hash(type, position, blobOffset());
         }
     }
 }

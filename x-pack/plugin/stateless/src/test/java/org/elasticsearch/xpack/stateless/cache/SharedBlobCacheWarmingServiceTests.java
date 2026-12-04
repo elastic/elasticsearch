@@ -874,9 +874,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     uploadedBlobLocations.putAll(vbcc.lastCompoundCommit().commitFiles());
                 }
             }
-            var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             for (var vbcc : vbccs) {
                 // make sure cache is clean
@@ -1071,9 +1069,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // start counting reads only for the vbcc blob, after upload, to avoid noise from setup
             trackedBlobName.set(vbcc.getBlobName());
 
-            var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             BccBlob bccBlob = new BccBlob(vbcc.getBlobName(), vbcc.getPrimaryTermAndGeneration());
             PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
@@ -1226,9 +1222,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var blobFileA = new BccBlob(blobNameA, new PrimaryTermAndGeneration(primaryTerm, generationA));
             var blobFileB = new BccBlob(blobNameB, new PrimaryTermAndGeneration(primaryTerm, generationB));
 
-            var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
@@ -1274,6 +1268,59 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
+    /// The region 0 of a later recovery is read before the region 1 of an earlier one, rather than after all of its regions.
+    public void testRegion0OfLaterRecoveryIsReadBeforeRegion1OfEarlierRecovery() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long blobSize = 4 * regionSizeInBytes;
+        final String earlierBlob = BccBlob.blobNameFromGeneration(1);
+        final String laterBlob = BccBlob.blobNameFromGeneration(2);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var reads = Collections.synchronizedList(new ArrayList<String>());
+        final var earlierRegion0ReadStarted = new CountDownLatch(1);
+        final var releaseEarlierRegion0Read = new CountDownLatch(1);
+
+        try (
+            var fakeNode = newCapturingWarmingNode(
+                primaryTerm,
+                regionSizeInBytes,
+                earlyRegionsFirstOneRegionAtATimeSettings(),
+                capturedTasks,
+                (name, position) -> {
+                    reads.add(name + "@" + position);
+                    if (name.equals(earlierBlob) && position == 0) {
+                        earlierRegion0ReadStarted.countDown();
+                        safeAwait(releaseEarlierRegion0Read);
+                    }
+                }
+            )
+        ) {
+            try {
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
+                final var indexShard = mockSearchShard(fakeNode);
+
+                final var earlierFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(earlierRegion0ReadStarted);
+
+                // the earlier region 0 holds the only slot, so the regions of both blobs are queued when it is released
+                final var laterFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
+                capturedTasks.remove().onResponse(() -> {});
+                releaseEarlierRegion0Read.countDown();
+                safeGet(earlierFuture);
+                safeGet(laterFuture);
+
+                final int laterRegion0 = reads.indexOf(laterBlob + "@0");
+                final int earlierRegion1 = reads.indexOf(earlierBlob + "@" + regionSizeInBytes);
+                assertThat("later region 0 was not read; reads=" + reads, laterRegion0, greaterThanOrEqualTo(0));
+                assertThat("earlier region 1 must be read after later region 0; reads=" + reads, earlierRegion1, greaterThan(laterRegion0));
+            } finally {
+                releaseEarlierRegion0Read.countDown();
+            }
+        }
+    }
+
     /**
      * While the reads of a blob are blocked, the task that warms its byte range has released its slot only if the early regions are warmed
      * first, so that the blobs of newer recoveries do not wait for a slot behind the blobs that are being warmed. Otherwise it holds the
@@ -1284,7 +1331,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         final long primaryTerm = randomLongBetween(10, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
         final long generation = 1L;
-        final String blobName = BccBlob.blobNameFromGeneration(generation);
         final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
         // the reads are blocked until the test has checked whether the slot was released
         final var readsMayProceed = new CountDownLatch(1);
@@ -1385,9 +1431,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             final long blobSize = 3L * cacheRegions * regionSizeInBytes;
             writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, generation, blobSize);
 
-            final var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             final PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
             fakeNode.warmingService.warmBlobOffsets(
@@ -1401,6 +1445,53 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
             // fails with "no free region found" if all the regions of the blob are allocated at once
             safeGet(warmFuture);
+        }
+    }
+
+    /// Regions still queued in the ordered runner when the recovery is cancelled are skipped rather than fetched.
+    public void testRegionsQueuedInTheOrderedRunnerAreNotFetchedOnceCancelled() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long blobSize = 5 * regionSizeInBytes;
+        final String blobName = BccBlob.blobNameFromGeneration(1);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var reads = Collections.synchronizedList(new ArrayList<String>());
+        final var region0ReadStarted = new CountDownLatch(1);
+        final var releaseRegion0Read = new CountDownLatch(1);
+
+        try (
+            var fakeNode = newCapturingWarmingNode(
+                primaryTerm,
+                regionSizeInBytes,
+                earlyRegionsFirstOneRegionAtATimeSettings(),
+                capturedTasks,
+                (name, position) -> {
+                    reads.add(name + "@" + position);
+                    if (position == 0) {
+                        region0ReadStarted.countDown();
+                        safeAwait(releaseRegion0Read);
+                    }
+                }
+            )
+        ) {
+            try {
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                // mocked because a real shard would need a full recovery in flight to accept a cancellation request
+                final var indexShard = mockSearchShard(fakeNode);
+                fakeNode.warmingService.shardsAwaitingRecoveryWarming.add(indexShard);
+
+                final var warmFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(region0ReadStarted);
+
+                when(indexShard.isRecoveryCancellationRequested()).thenReturn(true);
+                releaseRegion0Read.countDown();
+
+                safeGet(warmFuture);
+                assertThat(reads, equalTo(List.of(blobName + "@0")));
+            } finally {
+                releaseRegion0Read.countDown();
+            }
         }
     }
 
@@ -1526,106 +1617,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             future
         );
         return future;
-    }
-
-    /// The region 0 of a later recovery is read before the region 1 of an earlier one, rather than after all of its regions.
-    public void testRegion0OfLaterRecoveryIsReadBeforeRegion1OfEarlierRecovery() throws Exception {
-        final long primaryTerm = randomLongBetween(10, 42);
-        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
-        final long blobSize = 4 * regionSizeInBytes;
-        final String earlierBlob = BccBlob.blobNameFromGeneration(1);
-        final String laterBlob = BccBlob.blobNameFromGeneration(2);
-        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
-        final var reads = Collections.synchronizedList(new ArrayList<String>());
-        final var earlierRegion0ReadStarted = new CountDownLatch(1);
-        final var releaseEarlierRegion0Read = new CountDownLatch(1);
-
-        try (
-            var fakeNode = newCapturingWarmingNode(
-                primaryTerm,
-                regionSizeInBytes,
-                earlyRegionsFirstOneRegionAtATimeSettings(),
-                capturedTasks,
-                (name, position) -> {
-                    reads.add(name + "@" + position);
-                    if (name.equals(earlierBlob) && position == 0) {
-                        earlierRegion0ReadStarted.countDown();
-                        safeAwait(releaseEarlierRegion0Read);
-                    }
-                }
-            )
-        ) {
-            try {
-                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
-                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
-                final var indexShard = mockSearchShard(fakeNode);
-
-                final var earlierFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
-                capturedTasks.remove().onResponse(() -> {});
-                safeAwait(earlierRegion0ReadStarted);
-
-                // the earlier region 0 holds the only slot, so the regions of both blobs are queued when it is released
-                final var laterFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
-                capturedTasks.remove().onResponse(() -> {});
-                releaseEarlierRegion0Read.countDown();
-                safeGet(earlierFuture);
-                safeGet(laterFuture);
-
-                final int laterRegion0 = reads.indexOf(laterBlob + "@0");
-                final int earlierRegion1 = reads.indexOf(earlierBlob + "@" + regionSizeInBytes);
-                assertThat("later region 0 was not read; reads=" + reads, laterRegion0, greaterThanOrEqualTo(0));
-                assertThat("earlier region 1 must be read after later region 0; reads=" + reads, earlierRegion1, greaterThan(laterRegion0));
-            } finally {
-                releaseEarlierRegion0Read.countDown();
-            }
-        }
-    }
-
-    /// Regions still queued in the ordered runner when the recovery is cancelled are skipped rather than fetched.
-    public void testRegionsQueuedInTheOrderedRunnerAreNotFetchedOnceCancelled() throws Exception {
-        final long primaryTerm = randomLongBetween(10, 42);
-        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
-        final long blobSize = 5 * regionSizeInBytes;
-        final String blobName = BccBlob.blobNameFromGeneration(1);
-        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
-        final var reads = Collections.synchronizedList(new ArrayList<String>());
-        final var region0ReadStarted = new CountDownLatch(1);
-        final var releaseRegion0Read = new CountDownLatch(1);
-
-        try (
-            var fakeNode = newCapturingWarmingNode(
-                primaryTerm,
-                regionSizeInBytes,
-                earlyRegionsFirstOneRegionAtATimeSettings(),
-                capturedTasks,
-                (name, position) -> {
-                    reads.add(name + "@" + position);
-                    if (position == 0) {
-                        region0ReadStarted.countDown();
-                        safeAwait(releaseRegion0Read);
-                    }
-                }
-            )
-        ) {
-            try {
-                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
-                // mocked because a real shard would need a full recovery in flight to accept a cancellation request
-                final var indexShard = mockSearchShard(fakeNode);
-                fakeNode.warmingService.shardsAwaitingRecoveryWarming.add(indexShard);
-
-                final var warmFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
-                capturedTasks.remove().onResponse(() -> {});
-                safeAwait(region0ReadStarted);
-
-                when(indexShard.isRecoveryCancellationRequested()).thenReturn(true);
-                releaseRegion0Read.countDown();
-
-                safeGet(warmFuture);
-                assertThat(reads, equalTo(List.of(blobName + "@0")));
-            } finally {
-                releaseRegion0Read.countDown();
-            }
-        }
     }
 
     /**
@@ -2751,9 +2742,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 fakeNode.clusterService.localNode().getId()
             );
 
-            var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             final var blobFile = new BccBlob(vbcc.getBlobName(), vbcc.getPrimaryTermAndGeneration());
             final long knownTimestamp = randomLongBetween(1, Long.MAX_VALUE);
@@ -2871,9 +2860,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 }
             }
         ) {
-            var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             record WarmTarget(BccBlob blobFile, long endOffset, long blobSize) {
                 double ratio() {
@@ -3085,9 +3072,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 }
             }
         ) {
-            var indexShard = mock(IndexShard.class);
-            when(indexShard.store()).thenReturn(fakeNode.searchStore);
-            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+            final var indexShard = mockSearchShard(fakeNode);
 
             final Map<BccBlob, SharedBlobCacheWarmingService.WarmTarget> warmTargets = new HashMap<>();
             for (int i = 0; i < numBlobs; i++) {

@@ -75,6 +75,27 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
     }
 
     /**
+     * Analysis doesn't follow an {@code EVAL} copy, as it doesn't for a field of a {@code LOOKUP JOIN}. The optimizer replaces the
+     * copy with the column it copies, so the search is rejected then, and the error names that column.
+     */
+    public void testFullTextFunctionOnEvalCopyOfSubqueryColumn() {
+        VerificationException e = expectThrows(VerificationException.class, () -> optimizedJoinPlan("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL l = language_name
+            | WHERE MATCH(l, "French")
+            """));
+        assertThat(
+            e.getMessage(),
+            containsString(
+                "line 4:12: [MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+    }
+
+    /**
      * The optimizer replaces the join with a hash join, which is the only join on a subquery the mapper can plan.
      */
     public void testMapperRejectsJoinThatWasNotReplaced() {

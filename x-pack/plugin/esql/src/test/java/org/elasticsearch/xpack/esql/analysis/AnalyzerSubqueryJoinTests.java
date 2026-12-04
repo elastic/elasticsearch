@@ -18,6 +18,8 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -26,6 +28,7 @@ import org.junit.Before;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.core.enrich.EnrichPolicy.MATCH_TYPE;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -212,6 +215,126 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | LEFT OUTER JOIN (FROM languages) ON language_code
             | WHERE MATCH(first_name, "x")
             """, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    /**
+     * A subquery column holds the subquery's result, not a field of the indices the main query reads, so it can't be searched, as a
+     * field of a {@code LOOKUP JOIN} can't.
+     */
+    public void testFullTextFunctionOnSubqueryColumn() {
+        Map<String, String> searches = Map.of(
+            "MATCH(language_name, \"French\")",
+            "[MATCH] function",
+            "MATCH_PHRASE(language_name, \"French\")",
+            "[MATCH_PHRASE] function",
+            "language_name : \"French\"",
+            "[:] operator"
+        );
+        for (String join : List.of("LEFT OUTER", "INNER")) {
+            for (Map.Entry<String, String> search : searches.entrySet()) {
+                analyzer().error(
+                    Strings.format("""
+                        FROM test
+                        | EVAL language_code = languages
+                        | %s JOIN (FROM languages) ON language_code
+                        | WHERE %s
+                        """, join, search.getKey()),
+                    containsString(
+                        search.getValue()
+                            + " cannot operate on [language_name], supplied by a JOIN on a subquery ["
+                            + join
+                            + " JOIN (FROM languages) ON language_code]"
+                    )
+                );
+            }
+        }
+    }
+
+    public void testKnnOnSubqueryColumn() {
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (ROW language_code = 1, v = TO_DENSE_VECTOR([1.0, 2.0])) ON language_code
+            | WHERE KNN(v, [1.0, 2.0])
+            """, containsString("[KNN] function cannot operate on [v], supplied by a JOIN on a subquery"));
+    }
+
+    /**
+     * The searched column is followed back to the join through the commands after it, as a field of a {@code LOOKUP JOIN} is,
+     * however the subquery defines the column. A conversion that doesn't change how the values match still searches the column.
+     */
+    public void testFullTextFunctionOnSubqueryColumnThroughCommands() {
+        for (String query : List.of(
+            JOIN_LANGUAGES + "| RENAME language_name AS l | WHERE MATCH(l, \"French\")",
+            JOIN_LANGUAGES + "| MV_EXPAND language_name | WHERE MATCH(language_name, \"French\")",
+            JOIN_LANGUAGES + "| WHERE MATCH(TO_STRING(language_name), \"French\")",
+            JOIN_LANGUAGES.replace("(FROM languages)", "(FROM languages | RENAME language_name AS l)") + "| WHERE MATCH(l, \"French\")",
+            JOIN_LANGUAGES.replace("(FROM languages)", "(FROM languages | EVAL l = language_name)") + "| WHERE MATCH(l, \"French\")"
+        )) {
+            analyzer().error(query, containsString("supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages"));
+        }
+    }
+
+    /**
+     * The subquery's column replaces the left column of the same name, so the search is of the subquery's column.
+     */
+    public void testFullTextFunctionOnSubqueryColumnThatShadowsLeftField() {
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages | RENAME language_name AS first_name) ON language_code
+            | WHERE MATCH(first_name, "French")
+            """, containsString("[MATCH] function cannot operate on [first_name], supplied by a JOIN on a subquery"));
+    }
+
+    /**
+     * A search that filters or scores rows can't search a subquery column, wherever it is. {@code HIGHLIGHT} only analyzes the
+     * values of each row, so it accepts the column, as it accepts a field of a {@code LOOKUP JOIN}.
+     */
+    public void testFullTextFunctionOnSubqueryColumnByCommand() {
+        TestAnalyzer coordinatorEnrich = analyzer().addEnrichPolicy(
+            Enrich.Mode.COORDINATOR,
+            MATCH_TYPE,
+            "languages",
+            "language_code",
+            "languages_idx",
+            "mapping-languages.json"
+        );
+        for (String command : List.of(
+            "| STATS c = COUNT(*) WHERE MATCH(language_name, \"French\")",
+            "| EVAL s = SCORE(MATCH(language_name, \"French\"))",
+            "| ENRICH _coordinator:languages ON language_code WITH l = language_name | WHERE MATCH(language_name, \"French\")"
+        )) {
+            coordinatorEnrich.error(
+                JOIN_LANGUAGES + command,
+                containsString("[MATCH] function cannot operate on [language_name], supplied by a JOIN on a subquery")
+            );
+        }
+        analyzer().minimumTransportVersion(Highlight.ESQL_HIGHLIGHT)
+            .query(JOIN_LANGUAGES + "| HIGHLIGHT MATCH(language_name, \"French\") ON language_name");
+    }
+
+    /**
+     * A conversion that changes how the values match searches the converted values, row by row, as it does for a field of a
+     * {@code LOOKUP JOIN}. A column that {@code FILLNULL} fills holds computed values, which are searched the same way.
+     */
+    public void testFullTextFunctionOnComputedSubqueryColumn() {
+        findJoin(analyzer().query(JOIN_LANGUAGES + "| WHERE MATCH(TO_TEXT(language_name), \"French\")"));
+        findJoin(analyzer().query(JOIN_LANGUAGES + "| FILLNULL \"none\" ON language_name | WHERE MATCH(language_name, \"French\")"));
+    }
+
+    /**
+     * {@code QSTR} and {@code KQL} search the whole index, and the rows after the join aren't only the index's.
+     */
+    public void testQueryStringAfterJoin() {
+        for (String join : List.of("LEFT OUTER", "INNER")) {
+            for (String function : List.of("QSTR", "KQL")) {
+                analyzer().error(
+                    JOIN_LANGUAGES.replace("LEFT OUTER", join) + "| WHERE " + function + "(\"first_name: Georgi\")",
+                    containsString("[" + function + "] function cannot be used after " + join + " JOIN")
+                );
+            }
+        }
     }
 
     public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {

@@ -10,6 +10,8 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 
@@ -29,6 +31,12 @@ public interface StringColumnSource {
 
     /** Whether a document's blob is its one value's own bytes rather than a payload of its slots. */
     boolean singleValued();
+
+    /** What a segment remembers of the queries run on its columns, or null when it remembers nothing. */
+    @Nullable
+    default BlockPredicateCache predicateCache() {
+        return null;
+    }
 
     /** {@link #denseTermOrdinal} answer: the document holds no value. */
     int NO_VALUE = -1;

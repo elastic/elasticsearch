@@ -19,6 +19,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOSupplier;
+import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnPrefetcher;
 import org.elasticsearch.core.Nullable;
@@ -48,6 +49,8 @@ public final class ColumnarNumericBinaryDocValues extends BinaryDocValues implem
     private final IndexInput skipIndex;
     @Nullable
     private final IOSupplier<NumericColumnReader> prefetchColumn;
+    @Nullable
+    private final BlockPredicateCache predicateCache;
     private ColumnPrefetcher prefetcher;
 
     private final BytesRefBuilder payload = new BytesRefBuilder();
@@ -79,6 +82,20 @@ public final class ColumnarNumericBinaryDocValues extends BinaryDocValues implem
         IndexInput skipIndex,
         @Nullable IOSupplier<NumericColumnReader> prefetchColumn
     ) {
+        this(reader, iterator, maxDoc, skipperMeta, skipIndex, prefetchColumn, null);
+    }
+
+    /** @param predicateCache what the segment remembers of the queries run on its columns, shared by all of them */
+    public ColumnarNumericBinaryDocValues(
+        NumericColumnReader reader,
+        ColumnIterator iterator,
+        int maxDoc,
+        NumericColumnMetadata.Skipper skipperMeta,
+        IndexInput skipIndex,
+        @Nullable IOSupplier<NumericColumnReader> prefetchColumn,
+        @Nullable BlockPredicateCache predicateCache
+    ) {
+        this.predicateCache = predicateCache;
         this.reader = reader;
         this.prefetchColumn = prefetchColumn;
         this.iterator = iterator;
@@ -92,6 +109,11 @@ public final class ColumnarNumericBinaryDocValues extends BinaryDocValues implem
         this.blockMask = reader.blockSize() - 1;
         this.skipperMeta = skipperMeta;
         this.skipIndex = skipIndex;
+    }
+
+    @Override
+    public BlockPredicateCache predicateCache() {
+        return predicateCache;
     }
 
     /** Prefetches through a reader of its own, opened on first use; nothing without {@code prefetchColumn}. */

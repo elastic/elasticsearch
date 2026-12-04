@@ -26,6 +26,7 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.predicatecache.BlockCachingTwoPhase;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.StringColumnSource;
@@ -113,11 +114,12 @@ public final class ColumnarStringTermQuery extends Query {
                         if (values instanceof StringColumnSource columnar) {
                             assert columnar.singleValued() == singleValued : "framing of [" + field + "] differs between query and column";
                             final StringColumnReader column = columnar.reader();
-                            return switch (where) {
+                            final DocIdSetIterator matches = switch (where) {
                                 case WHOLE -> column.matchTerm(term);
                                 case START -> column.matchPrefix(term);
                                 case ANYWHERE -> column.matchContains(term);
                             };
+                            return BlockCachingTwoPhase.wrap(columnar.predicateCache(), ColumnarStringTermQuery.this, matches);
                         }
 
                         // An overlay rather than the column, as an updated field is: the values are read one

@@ -25,6 +25,7 @@ import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericColumnSource;
+import org.elasticsearch.columnar.predicatecache.BlockCachingTwoPhase;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -65,7 +66,12 @@ public final class ColumnarNumericRangeQuery extends Query {
                 if (values instanceof NumericColumnSource column) {
                     final DocIdSetIterator iterator = column.rangeIterator(lowerValue, upperValue);
                     if (iterator != null) {
-                        return ConstantScoreScorerSupplier.fromIterator(iterator, score(), scoreMode, reader.maxDoc());
+                        return ConstantScoreScorerSupplier.fromIterator(
+                            BlockCachingTwoPhase.wrap(column.predicateCache(), ColumnarNumericRangeQuery.this, iterator),
+                            score(),
+                            scoreMode,
+                            reader.maxDoc()
+                        );
                     }
                 }
 
@@ -89,8 +95,13 @@ public final class ColumnarNumericRangeQuery extends Query {
                         return 2f;
                     }
                 };
+                // Cached when the values are the column's, as for a multi-valued column; an overlay of layers has no column.
                 return ConstantScoreScorerSupplier.fromIterator(
-                    TwoPhaseIterator.asDocIdSetIterator(twoPhase),
+                    BlockCachingTwoPhase.wrap(
+                        values instanceof NumericColumnSource column ? column.predicateCache() : null,
+                        ColumnarNumericRangeQuery.this,
+                        TwoPhaseIterator.asDocIdSetIterator(twoPhase)
+                    ),
                     score(),
                     scoreMode,
                     reader.maxDoc()

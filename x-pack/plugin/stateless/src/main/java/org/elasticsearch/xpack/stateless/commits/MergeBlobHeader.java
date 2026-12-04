@@ -264,7 +264,7 @@ public record MergeBlobHeader(
     public long contentLength() {
         long contentLength = 0;
         for (var file : files) {
-            contentLength += file.length();
+            contentLength = Math.addExact(contentLength, file.length());
         }
         return contentLength;
     }

@@ -67,7 +67,9 @@ import java.util.Map;
  *     other type, such as {@code 1.0} coerced into a {@code long}, is not in its doc values.</li>
  *     <li>The value gets a temporary name where it is defined and goes up to the read as Trino's dereference pushdown carries
  *     a field: a {@link Project} on the way projects it, a node that keeps its input's output passes it, and either side of a
- *     {@link HashJoin} passes it, the temporary name keeping it apart from the other side's labels. An aggregate keyed by a
+ *     {@link HashJoin} passes it, the temporary name keeping it apart from the other side's labels. A join that keeps a left
+ *     row no right row matches gives that row null right columns, so a label written as a literal on its right side is not
+ *     followed through it: the container there is null, and so is the read. An aggregate keyed by a
  *     {@link PackDims} of the container passes it as one more input of that pack and output of its {@link UnpackDims}: the
  *     container determines the label, so the groups stay, and no pack is added. Any other {@link Aggregate} stops it, as a
  *     key of several values would split the aggregate's rows; so does any other node.</li>
@@ -274,8 +276,13 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                         crossed.removeLast();
                         return definition(join.left(), attribute, label);
                     }
+                    if (join.right().outputSet().contains(attribute) == false) {
+                        return null;
+                    }
                     // the join adds what it names of its right side
-                    return join.right().outputSet().contains(attribute) ? definition(join.right(), attribute, label) : null;
+                    Expression value = definition(join.right(), attribute, label);
+                    // a row the join keeps without a match has a null container, so a read of it is null, not what was written
+                    return value instanceof Literal literal && literal.value() != null && keepsUnmatched(join) ? null : value;
                 }
                 case UnaryPlan unary when unary.outputSet().containsAll(unary.child().outputSet()) -> {
                     crossed.removeLast();
@@ -533,6 +540,14 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                 rewritten = new Eval(node.source(), rewritten, List.copyOf(named.values()));
             }
             return rewritten;
+        }
+
+        /** Whether {@code join} keeps a row of its left side that no row of its right side matches, with null right columns. */
+        private static boolean keepsUnmatched(HashJoin join) {
+            return switch (join.kind()) {
+                case PROMQL_MANY_TO_ONE_OUTER, ESQL_LEFT_OUTER_JOIN -> true;
+                case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE, ESQL_INNER_JOIN -> false;
+            };
         }
 
         /** Whether the text of every value of {@code type} has a character, as a write keeps only such text. */

@@ -311,6 +311,51 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
     }
 
     /**
+     * A label written as a literal on the right side of a join reads as that literal only where every row of the join has a
+     * right row: a join that keeps an unmatched left row, as {@code unless} and {@code scalar()} do, gives it a null right
+     * container, whose read is null.
+     */
+    public void testReadOfALiteralWrittenOnTheRightSideOfAJoin() {
+        Alias leftLabels = labels();
+        Eval left = new Eval(SOURCE, timeSeriesAggregate(leftLabels), List.of(new Alias(SOURCE, "$left", leftLabels.toAttribute())));
+        Alias rightLabels = labels();
+        Alias rightContainer = new Alias(
+            SOURCE,
+            "$right",
+            new TimeSeriesMetadataSet(
+                SOURCE,
+                rightLabels.toAttribute(),
+                Literal.keyword(SOURCE, "region"),
+                Literal.keyword(SOURCE, "eu"),
+                List.of("region"),
+                ROOTS
+            )
+        );
+        Eval right = new Eval(SOURCE, timeSeriesAggregate(rightLabels), List.of(rightContainer));
+        Attribute leftValue = left.output().getFirst();
+        Attribute rightValue = right.output().getFirst();
+        HashJoin.Kind kind = randomFrom(HashJoin.Kind.values());
+        HashJoin join = new HashJoin(
+            SOURCE,
+            left,
+            right,
+            List.of(leftValue),
+            List.of(rightValue),
+            List.of(rightValue, rightContainer.toAttribute()),
+            kind
+        );
+        LogicalPlan plan = scalarize(new Eval(SOURCE, join, List.of(read("right_region", rightContainer.toAttribute(), "region"))));
+
+        switch (kind) {
+            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE, ESQL_INNER_JOIN -> {
+                assertThat(reads(plan), empty());
+                assertEquals(Literal.keyword(SOURCE, "eu"), valueOf(plan, "right_region"));
+            }
+            case PROMQL_MANY_TO_ONE_OUTER, ESQL_LEFT_OUTER_JOIN -> assertThat(reads(plan), hasSize(1));
+        }
+    }
+
+    /**
      * A read of a union's container is a read of each branch's container at the same position, as a projection commutes
      * with a union: when every branch has the value, the union outputs it as one more column.
      */

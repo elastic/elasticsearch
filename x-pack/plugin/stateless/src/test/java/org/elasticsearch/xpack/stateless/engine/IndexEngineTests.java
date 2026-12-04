@@ -94,6 +94,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.IntToLongFunction;
 import java.util.stream.LongStream;
 
@@ -1176,9 +1177,19 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         assertThat(store.refCount(), equalTo(1));
 
         final StatelessCommitService commitService = mockCommitService(config.getIndexSettings().getNodeSettings());
-        final CommitBCCResolver failingCommitBCCResolver = generation -> {
-            throw new IllegalStateException("simulated failure to resolve BCCs for generation [" + generation + "]");
-        };
+        // Fail either early, when most of the IndexEngine fields are not set yet, or late, when tracking the initial local reader
+        final boolean failEarly = randomBoolean();
+        final RefreshManagerService refreshManagerService = failEarly ? new RefreshManagerService.Noop() {
+            @Override
+            public RefreshManager createRefreshManager(IndexSettings indexSettings, Consumer<RefreshManager.Request> refresh) {
+                throw new IllegalStateException("simulated failure to create the refresh manager");
+            }
+        } : new RefreshManagerService.Noop();
+        final CommitBCCResolver commitBCCResolver = failEarly
+            ? commitService.getCommitBCCResolverForShard(config.getShardId())
+            : generation -> {
+                throw new IllegalStateException("simulated failure to resolve BCCs for generation [" + generation + "]");
+            };
         final IllegalStateException e = expectThrows(
             IllegalStateException.class,
             () -> new IndexEngine(
@@ -1188,16 +1199,16 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 commitService,
                 mock(HollowShardsService.class),
                 mock(SharedBlobCacheWarmingService.class),
-                new RefreshManagerService.Noop(),
+                refreshManagerService,
                 mockReshardIndexService(),
-                failingCommitBCCResolver,
+                commitBCCResolver,
                 DocumentParsingProvider.EMPTY_INSTANCE,
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                 newIndexEngineDynamicSettings(config.getIndexSettings().getNodeSettings()),
                 commitService.getShardLocalCommitsTracker(config.getShardId()).shardLocalReadersTracker()
             )
         );
-        assertThat(e.getMessage(), containsString("simulated failure to resolve BCCs"));
+        assertThat(e.getMessage(), containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve BCCs"));
         assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
 
         // the index writer lock must have been released as well, so that a new engine can be opened on the same store

@@ -2,8 +2,6 @@ steps:
   - label: part-3
     command: .ci/scripts/run-gradle.sh -Dignore.tests.seed checkPart3
     timeout_in_minutes: 300
-    env:
-      ES_RUNTIME_JAVA: openjdk21
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404

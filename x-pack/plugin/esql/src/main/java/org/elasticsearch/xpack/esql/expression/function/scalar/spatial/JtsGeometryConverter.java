@@ -105,13 +105,28 @@ final class JtsGeometryConverter implements GeometryVisitor<org.locationtech.jts
         if (rectangle.isEmpty()) {
             return factory.createPolygon();
         }
-        Coordinate bottomLeft = new Coordinate(rectangle.getMinX(), rectangle.getMinY());
+        double minY = rectangle.getMinY();
+        double maxY = rectangle.getMaxY();
+        if (rectangle.getMinX() > rectangle.getMaxX()) {
+            // Only geo rectangles can have minX > maxX, which means they cross the dateline, so split them there as
+            // the geo indexer does, instead of covering the rest of the world between maxX and minX
+            return factory.createMultiPolygon(
+                new org.locationtech.jts.geom.Polygon[] {
+                    box(rectangle.getMinX(), 180, minY, maxY),
+                    box(-180, rectangle.getMaxX(), minY, maxY) }
+            );
+        }
+        return box(rectangle.getMinX(), rectangle.getMaxX(), minY, maxY);
+    }
+
+    private org.locationtech.jts.geom.Polygon box(double minX, double maxX, double minY, double maxY) {
+        Coordinate bottomLeft = new Coordinate(minX, minY);
         return factory.createPolygon(
             new Coordinate[] {
                 bottomLeft,
-                new Coordinate(rectangle.getMaxX(), rectangle.getMinY()),
-                new Coordinate(rectangle.getMaxX(), rectangle.getMaxY()),
-                new Coordinate(rectangle.getMinX(), rectangle.getMaxY()),
+                new Coordinate(maxX, minY),
+                new Coordinate(maxX, maxY),
+                new Coordinate(minX, maxY),
                 bottomLeft.copy() }
         );
     }

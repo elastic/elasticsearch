@@ -153,6 +153,15 @@ public class SpatialCoordinateTypesTests extends ESTestCase {
         );
     }
 
+    /** A geo rectangle with {@code minX > maxX} crosses the dateline, so it is split there, as in the fused transforms. */
+    public void testJtsConversionOfRectangleCrossingDateline() throws Exception {
+        Rectangle rectangle = new Rectangle(170, -170, 10, -10);
+        String multiPolygon =
+            "MULTIPOLYGON (((170 -10, 180 -10, 180 10, 170 10, 170 -10)), ((-180 -10, -170 -10, -170 10, -180 10, -180 -10)))";
+        assertJtsEquals(multiPolygon, rectangle);
+        assertJtsEquals("GEOMETRYCOLLECTION (" + multiPolygon + ")", new GeometryCollection<>(List.of(rectangle)));
+    }
+
     private static void assertJtsEquals(String expectedWkt, Geometry geometry) throws Exception {
         BytesRef wkb = new BytesRef(WellKnownBinary.toWKB(geometry, ByteOrder.LITTLE_ENDIAN));
         org.locationtech.jts.geom.Geometry jts = SpatialCoordinateTypes.UNSPECIFIED.wkbToJtsGeometry(wkb);

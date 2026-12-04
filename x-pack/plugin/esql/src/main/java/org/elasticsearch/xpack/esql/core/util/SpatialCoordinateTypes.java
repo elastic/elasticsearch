@@ -13,6 +13,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.GeometryCollection;
 import org.elasticsearch.geometry.LinearRing;
+import org.elasticsearch.geometry.MultiPolygon;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.geometry.Rectangle;
@@ -226,13 +227,14 @@ public enum SpatialCoordinateTypes {
             if (rectangle.isEmpty()) {
                 return Polygon.EMPTY;
             }
-            double minX = rectangle.getMinX();
-            double maxX = rectangle.getMaxX();
             double minY = rectangle.getMinY();
             double maxY = rectangle.getMaxY();
-            return new Polygon(
-                new LinearRing(new double[] { minX, maxX, maxX, minX, minX }, new double[] { minY, minY, maxY, maxY, minY })
-            );
+            if (rectangle.getMinX() > rectangle.getMaxX()) {
+                // Only geo rectangles can have minX > maxX, which means they cross the dateline, so split them there as
+                // the geo indexer does, instead of covering the rest of the world between maxX and minX
+                return new MultiPolygon(List.of(box(rectangle.getMinX(), 180, minY, maxY), box(-180, rectangle.getMaxX(), minY, maxY)));
+            }
+            return box(rectangle.getMinX(), rectangle.getMaxX(), minY, maxY);
         }
         if (geometry instanceof GeometryCollection<?> collection && collection.type() == ShapeType.GEOMETRYCOLLECTION) {
             List<Geometry> children = new ArrayList<>(collection.size());
@@ -242,6 +244,10 @@ public enum SpatialCoordinateTypes {
             return new GeometryCollection<>(children);
         }
         return geometry;
+    }
+
+    private static Polygon box(double minX, double maxX, double minY, double maxY) {
+        return new Polygon(new LinearRing(new double[] { minX, maxX, maxX, minX, minX }, new double[] { minY, minY, maxY, maxY, minY }));
     }
 
     public BytesRef jtsGeometryToWkb(org.locationtech.jts.geom.Geometry jtsGeometry) {

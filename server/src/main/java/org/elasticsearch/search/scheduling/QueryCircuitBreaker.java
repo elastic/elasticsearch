@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.LongAdder;
 /**
  * The memory of one query on a node. Every byte it counts is also on the {@link CircuitBreaker#REQUEST} breaker, which
  * decides whether a charge breaks. Callers see the request breaker: {@link #getUsed()} and {@link #getLimit()} are its.
- * The query's own bytes are {@link #usedBytes()}.
+ * The query's own bytes are {@link #usedBytes()}. Admission's memory total is the sum of these per-query bytes. A
+ * charge that skips this breaker is not in that total.
  */
 final class QueryCircuitBreaker implements CircuitBreaker {
     private final CircuitBreaker parent;

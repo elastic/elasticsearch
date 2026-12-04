@@ -75,12 +75,13 @@ public final class QueryScheduler {
     private final LongSupplier clock;
     private final CircuitBreaker requestBreaker;
     private final ConcurrentHashMap<TaskId, Query> queries = new ConcurrentHashMap<>();
+    /** Sum of the bytes charged through each query's {@link QueryCircuitBreaker}. */
     private final LongAdder totalMemory = new LongAdder();
     /** Queries this node coordinates, admitted or exempt, and not yet forgotten. */
     private final AtomicInteger coordinatingQueries = new AtomicInteger();
     /** {@code -1} does not limit how many coordinating queries may be reserved. */
     private volatile int maxInFlightQueries = -1;
-    /** Bytes the queries on this node may hold together. {@code -1} does not limit them. */
+    /** Byte limit for memory charged through query circuit breakers. {@code -1} does not limit them. */
     private volatile long maxQueryMemory = -1;
     /** The open parts owned by a task, by the id of the task on this node. */
     private final ConcurrentHashMap<Long, List<QueryPart>> partsByOwner = new ConcurrentHashMap<>();
@@ -163,8 +164,8 @@ public final class QueryScheduler {
     }
 
     /**
-     * Percentage of the heap available to this node that the queries on it may hold together. {@code -1} does not limit
-     * them.
+     * Percentage of the heap available to this node that memory charged through query circuit breakers may reach.
+     * {@code -1} does not limit them. Bytes charged straight to the node request breaker are not counted.
      */
     public void setMaxQueryMemoryPercent(double maxQueryMemoryPercent) {
         if (maxQueryMemoryPercent < 0) {
@@ -178,7 +179,8 @@ public final class QueryScheduler {
     /**
      * Reserves one coordinating query when this node is under its limits, opens its part, and counts it. A negative
      * limit is not applied. Throws, and leaves the count unchanged, when that many coordinating queries are already
-     * counted or the queries tracked on this node already hold the configured percentage of the heap available to it.
+     * counted or memory charged through the query circuit breakers already holds the configured percentage of the heap
+     * available to this node.
      * The query being reserved holds nothing yet. The count ends when the query is forgotten.
      */
     public QueryPart admit(TaskId queryId, org.elasticsearch.tasks.Task task) {
@@ -272,7 +274,7 @@ public final class QueryScheduler {
     }
 
     /**
-     * The bytes every query tracked on this node holds together.
+     * The bytes charged through the query circuit breakers on this node.
      */
     public long memoryBytes() {
         return totalMemory.sum();

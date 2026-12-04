@@ -329,8 +329,9 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     );
 
     /**
-     * Percentage of the heap available to this node that the queries on it may hold together.
-     * {@code -1} does not limit them.
+     * Percentage of the heap available to this node that memory charged through query circuit breakers may reach.
+     * Bytes charged straight to the node request breaker are not counted. A multi-search does that for the aggregation
+     * bytes it keeps after each child search returns. {@code -1} does not limit them.
      */
     public static final Setting<Double> MAX_IN_FLIGHT_QUERY_MEMORY = Setting.doubleSetting(
         "search.max_in_flight_query_memory",
@@ -3442,7 +3443,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
      * listener completes, and at the latest when {@code task} is removed.
      * <p>
      * A query with no tracked ancestor on this node is rejected when this node already coordinates
-     * {@link #MAX_IN_FLIGHT_QUERIES}, or when the queries tracked here already hold
+     * {@link #MAX_IN_FLIGHT_QUERIES}, or when memory charged through the query circuit breakers already holds
      * {@link #MAX_IN_FLIGHT_QUERY_MEMORY} of the heap available to this node. Both default to no limit. A query under a
      * tracked ancestor skips that check and is still counted, so the count can pass the limit.
      */

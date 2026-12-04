@@ -416,7 +416,8 @@ public abstract class TransportVersionResourcesService implements BuildService<T
             return branchName;
         }
 
-        gitCommand("fetch", elasticRemote, branchName);
+        // fetch into an explicit ref, since the default refspec of a single branch clone does not include other branches
+        gitCommand("fetch", elasticRemote, "+refs/heads/" + branchName + ":refs/remotes/" + elasticRemote + "/" + branchName);
 
         return elasticRemote + "/" + branchName;
     }

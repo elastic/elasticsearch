@@ -605,6 +605,21 @@ class TransportVersionValidationFuncTest extends AbstractTransportVersionFuncTes
         assertSingleBaseMode(result)
     }
 
+    def "a release branch target does not need main"() {
+        given:
+        execute("git checkout -b 9.1 main")
+        execute("git checkout -b test_9.1")
+        // there is no merge-base with main to find, but it must not be needed for a release branch
+        execute("git branch -m main renamed_main")
+
+        when:
+        def result = validateRunner("9.1").build()
+
+        then:
+        assertValidateSucceeded(result)
+        assertSingleBaseMode(result)
+    }
+
     def "reverting a branch only change to main's version is accepted in two base mode"() {
         given:
         execute("git checkout -b lucene_snapshot main")

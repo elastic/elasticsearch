@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168860
+summary: Histogram functions over a relabeled label
+type: bug

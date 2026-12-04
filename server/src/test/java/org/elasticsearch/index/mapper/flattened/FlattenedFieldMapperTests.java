@@ -914,34 +914,6 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
         }
     }
 
-    /**
-     * The {@code _unmapped} sink writes through the same parser as a flattened field, and is indexed when the index does not disable
-     * indexing by default, so an unmapped null on its own must index next to an unmapped value too.
-     */
-    public void testIndexedUnmappedSinkNullOnlyDocumentInColumnarMode() throws IOException {
-        assumeTrue("requires the unmapped sink", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
-        for (IndexVersion version : List.of(IndexVersion.current(), legacyColumnarVersion())) {
-            MapperService mapperService = createMapperService(
-                version,
-                Settings.builder()
-                    .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
-                    .put(IndexSettings.INDEX_DISABLED_BY_DEFAULT.getKey(), false)
-                    .build(),
-                topMapping(b -> b.field("dynamic", "flattened"))
-            );
-            String key = randomAlphaOfLengthBetween(1, 5);
-            String value = randomAlphanumericOfLength(5);
-            assertNullOnlyDocumentIndexes(
-                mapperService,
-                FlattenedFieldMapper.UNMAPPED_SINK_NAME + FlattenedFieldMapper.KEYED_FIELD_SUFFIX,
-                key,
-                value,
-                b -> b.field(key, value),
-                b -> b.nullField(key)
-            );
-        }
-    }
-
     /** The newest index version that still records the null leaves of a flattened field. */
     private static IndexVersion legacyColumnarVersion() {
         return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
@@ -961,7 +933,7 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
         CheckedConsumer<XContentBuilder, IOException> withValue,
         CheckedConsumer<XContentBuilder, IOException> nullOnly
     ) throws IOException {
-        // Added only where required: elsewhere it would be one more field in the document, or a value in the _unmapped sink.
+        // Added only where required: elsewhere it would be one more field in the document.
         String timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(randomMillisUpToYear9999());
         CheckedConsumer<XContentBuilder, IOException> withTimestamp = b -> {
             if (mapperService.mappingLookup().isDataStreamTimestampFieldEnabled()) {

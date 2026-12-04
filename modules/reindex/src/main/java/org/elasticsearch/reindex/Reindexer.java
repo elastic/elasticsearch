@@ -36,6 +36,8 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
@@ -53,6 +55,7 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
@@ -380,8 +383,9 @@ public class Reindexer {
         OpenPointInTimeRequest pitRequest = new OpenPointInTimeRequest(indices).indicesOptions(searchRequest.indicesOptions())
             .keepAlive(reindexSettings.pitKeepAlive())
             .allowPartialSearchResults(false);
+        // The PIT is opened in slice mode like its source; with no [_slice] that reads every slice.
         if (searchRequest.isRoutingFromSlice()) {
-            pitRequest.searchSlice(searchRequest.searchSlice());
+            pitRequest.routing(searchRequest.routing()).setRoutingFromSlice(true);
         }
         if (searchRequest.getProjectRouting() != null) {
             pitRequest.projectRouting(searchRequest.getProjectRouting());
@@ -1038,36 +1042,71 @@ public class Reindexer {
                 maxTaskShutdownGracePeriod,
                 reindexSettings,
                 requestBreaker,
-                "reindex_bulk_batch"
+                "reindex_bulk_batch",
+                "reindex_search_hits"
             );
-            this.destinationIndexIdMapper = destinationIndexMode(state).idTransformerForReindex();
-            this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && destinationSliceEnabled(state);
+            ProjectMetadata projectMetadata = state.metadata();
+            String destination = request.getDestination().index();
+            IndexAbstraction target = projectMetadata.getIndicesLookup().get(destination);
+            IndexMetadata writeIndexMetadata = writeIndexMetadata(projectMetadata, target);
+            // The first bulk request rolls a data stream that is marked for lazy rollover over before it writes, so the documents land
+            // in a backing index that is created from the current template and not in the write index that exists now. The id has to
+            // suit that new index, so the index mode comes from the template.
+            boolean awaitingLazyRollover = target instanceof DataStream dataStream && dataStream.rolloverOnWrite();
+            this.destinationIndexIdMapper = destinationIndexMode(
+                projectMetadata,
+                destination,
+                awaitingLazyRollover ? null : writeIndexMetadata
+            ).idTransformerForReindex();
+            // The slice decision stays with the current write index even then, because bulk checks the slice of every document against
+            // it before it rolls the data stream over. A request that fails that check is rejected without rolling over, so it would
+            // fail the same way on every retry.
+            this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()
+                && destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata);
         }
 
-        private boolean destinationSliceEnabled(ProjectState state) {
-            ProjectMetadata projectMetadata = state.metadata();
-            IndexMetadata destMeta = projectMetadata.index(mainRequest.getDestination().index());
-            if (destMeta != null) {
-                return IndexSettings.SLICE_ENABLED.get(destMeta.getSettings());
+        /**
+         * The metadata of the index that writes to the destination currently go to, so that an alias or a data stream is judged by its
+         * write index rather than by its own name. Returns {@code null} when there is no such index yet and it will be created from the
+         * templates matching the destination, in which case the caller reads the template settings instead.
+         */
+        @Nullable
+        private static IndexMetadata writeIndexMetadata(ProjectMetadata projectMetadata, @Nullable IndexAbstraction target) {
+            if (target == null) {
+                return null;
             }
-            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, mainRequest.getDestination().index(), false);
+            Index writeIndex = target.getWriteIndex();
+            return writeIndex == null ? null : projectMetadata.index(writeIndex);
+        }
+
+        private static boolean destinationSliceEnabled(
+            ProjectMetadata projectMetadata,
+            String destination,
+            @Nullable IndexMetadata metadata
+        ) {
+            if (metadata != null) {
+                return IndexSettings.SLICE_ENABLED.get(metadata.getSettings());
+            }
+            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false);
             if (template != null) {
                 return IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(projectMetadata, template));
             }
-            var v1Templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, mainRequest.getDestination().index(), null);
+            var v1Templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, destination, null);
             if (v1Templates.isEmpty()) {
                 return false;
             }
             return IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(v1Templates));
         }
 
-        private IndexMode destinationIndexMode(ProjectState state) {
-            ProjectMetadata projectMetadata = state.metadata();
-            IndexMetadata destMeta = projectMetadata.index(mainRequest.getDestination().index());
-            if (destMeta != null) {
-                return IndexSettings.MODE.get(destMeta.getSettings());
+        private static IndexMode destinationIndexMode(
+            ProjectMetadata projectMetadata,
+            String destination,
+            @Nullable IndexMetadata metadata
+        ) {
+            if (metadata != null) {
+                return IndexSettings.MODE.get(metadata.getSettings());
             }
-            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, mainRequest.getDestination().index(), false);
+            String template = MetadataIndexTemplateService.findV2Template(projectMetadata, destination, false);
             if (template == null) {
                 return IndexMode.STANDARD;
             }
@@ -1233,20 +1272,21 @@ public class Reindexer {
          * Override the simple copy behavior to allow more fine grained control.
          */
         @Override
-        protected void copyRouting(RequestWrapper<?> request, String routing) {
+        protected void copyRouting(RequestWrapper<?> request, PaginatedHitSource.Hit doc) {
             final IndexRequest dest = mainRequest.getDestination();
+            final String routing = doc.getRouting();
             // A destination [_slice] routes every reindexed document to the given slice value.
             if (dest.isRoutingFromSlice()) {
-                super.copyRouting(request, dest.routing());
+                request.setRouting(dest.routing());
                 request.setRoutingFromSlice(true);
                 return;
             }
-            // When the source is read in slice mode and the user did not explicitly request a [routing] behavior, decide based on the
-            // destination: a slice-enabled destination preserves each document's source slice; a non-slice-enabled destination drops the
-            // slice value so it is not silently persisted as ordinary routing.
-            if (mainRequest.getSearchRequest().isRoutingFromSlice() && dest.routing() == null) {
+            // When the hit is a slice of a slice-enabled index and the user did not explicitly request a [routing] behavior, decide
+            // based on the destination: a slice-enabled destination preserves each document's source slice; a non-slice-enabled
+            // destination drops the slice value so it is not silently persisted as ordinary routing.
+            if (doc.isRoutingFromSlice() && dest.routing() == null) {
                 if (destinationSliceEnabled) {
-                    super.copyRouting(request, routing);
+                    request.setRouting(routing);
                     request.setRoutingFromSlice(true);
                 } else {
                     // Dropping the slice value means documents that were kept distinct by their slice in the source (a slice-enabled
@@ -1254,7 +1294,7 @@ public class Reindexer {
                     // overwrite each other. This is expected: reindexing several source slices into a single unsliced index cannot
                     // preserve that separation, and it differs from the [routing: discard] case below where collisions only happen
                     // when the colliding ids route to the same shard.
-                    super.copyRouting(request, null);
+                    request.setRouting(null);
                     request.setRoutingFromSlice(false);
                 }
                 return;
@@ -1262,23 +1302,23 @@ public class Reindexer {
             // Otherwise fall back to the standard [routing] handling. Slice provenance never applies on this path.
             String routingSpec = dest.routing();
             if (routingSpec == null) {
-                super.copyRouting(request, routing);
+                request.setRouting(routing);
                 // Prevent saying "routing from slice" on empty routing on write, as this is invalid
                 request.setRoutingFromSlice(false);
                 return;
             }
             if (routingSpec.startsWith("=")) {
-                super.copyRouting(request, routingSpec.substring(1));
+                request.setRouting(routingSpec.substring(1));
                 request.setRoutingFromSlice(false);
                 return;
             }
             switch (routingSpec) {
                 case "keep" -> {
-                    super.copyRouting(request, routing);
+                    request.setRouting(routing);
                     request.setRoutingFromSlice(false);
                 }
                 case "discard" -> {
-                    super.copyRouting(request, null);
+                    request.setRouting(null);
                     request.setRoutingFromSlice(false);
                 }
                 default -> throw new IllegalArgumentException("Unsupported routing command");
@@ -1299,7 +1339,7 @@ public class Reindexer {
             }
 
             @Override
-            protected CtxMap<ReindexMetadata> execute(PaginatedHitSource.Hit doc, Map<String, Object> source) {
+            protected CtxMap<ReindexMetadata> execute(PaginatedHitSource.Hit doc, Map<String, Object> source, boolean routingFromSlice) {
                 if (reindex == null) {
                     reindex = scriptService.compile(script, ReindexScript.CONTEXT);
                 }
@@ -1310,6 +1350,7 @@ public class Reindexer {
                         doc.getId(),
                         doc.getVersion(),
                         doc.getRouting(),
+                        routingFromSlice,
                         INDEX,
                         nowInMillisSupplier.getAsLong()
                     )
@@ -1340,7 +1381,9 @@ public class Reindexer {
                  * Its important that routing comes after parent in case you want to
                  * change them both.
                  */
-                if (metadata.routingChangedWithSlice(request.isRoutingFromSlice())) {
+                // The prepared routing stays unless the script changes it, also on an _index change: a target that does not accept a
+                // slice rejects it rather than the slice being silently dropped, and the script can clear it explicitly.
+                if (metadata.routingChangedWithSlice()) {
                     request.setRouting(metadata.getRouting());
                     request.setRoutingFromSlice(metadata.isRoutingFromSlice());
                 }

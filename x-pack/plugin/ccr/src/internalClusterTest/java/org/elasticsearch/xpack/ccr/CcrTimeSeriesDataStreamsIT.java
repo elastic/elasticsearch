@@ -62,7 +62,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
-@LuceneTestCase.SuppressCodecs("*") // SyntheticIdTermsEnum breaks the strict TermsEnum spec
+// SyntheticIdTermsEnum breaks the strict TermsEnum spec
+// https://github.com/elastic/elasticsearch/issues/168777
+@LuceneTestCase.SuppressCodecs("*")
 public class CcrTimeSeriesDataStreamsIT extends CcrIntegTestCase {
 
     @Override

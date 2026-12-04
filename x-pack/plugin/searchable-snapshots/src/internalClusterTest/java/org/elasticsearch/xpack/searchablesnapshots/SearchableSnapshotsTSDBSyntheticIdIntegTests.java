@@ -56,7 +56,9 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
  * A snapshot is created of the index, the index is deleted and the snapshot is mounted.
  * All tests run against the mounted snapshot.
  */
-@LuceneTestCase.SuppressCodecs("*") // TSDBSyntheticIdFieldsProducer doesn't implement dotFreq and totalTermFreq to spec
+// TSDBSyntheticIdFieldsProducer doesn't implement dotFreq and totalTermFreq to spec
+// SyntheticIdTermsEnum breaks the strict TermsEnum spec
+@LuceneTestCase.SuppressCodecs("*")
 public class SearchableSnapshotsTSDBSyntheticIdIntegTests extends BaseFrozenSearchableSnapshotsIntegTestCase {
     private static final String REPOSITORY = "synthetic-id-repository";
     private final String INDEX = "synthetic-id-index";

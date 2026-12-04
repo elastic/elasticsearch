@@ -75,6 +75,7 @@ import static org.mockito.Mockito.verify;
 
 // spy(StatelessSharedBlobCacheService) records every invocation - with AssertingFormats,
 // it uses less efficient format search methods that result in the invocation record blowing the heap
+// https://github.com/elastic/elasticsearch/issues/168811
 @LuceneTestCase.SuppressCodecs("*")
 public class BoostedDataEvictionIT extends AbstractStatelessPluginIntegTestCase {
 

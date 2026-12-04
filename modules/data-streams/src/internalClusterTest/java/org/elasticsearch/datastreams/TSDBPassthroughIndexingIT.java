@@ -58,7 +58,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 
-@LuceneTestCase.SuppressCodecs("*") // TSDBSyntheticIdFieldsProducer doesn't implement dotFreq and totalTermFreq to spec
+// TSDBSyntheticIdFieldsProducer doesn't implement dotFreq and totalTermFreq to spec
+// https://github.com/elastic/elasticsearch/issues/168777
+@LuceneTestCase.SuppressCodecs("*")
 public class TSDBPassthroughIndexingIT extends ESSingleNodeTestCase {
 
     public static final String MAPPING_TEMPLATE = """

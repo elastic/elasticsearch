@@ -1461,6 +1461,42 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
+     * The routing lists an active copy on a node that the state does not list, e.g. one that has just left. The copy is not a
+     * candidate: the node is never asked and the retry goes to the copies on listed nodes, or, when every one of those was tried,
+     * to the active copies on listed nodes, as a stall always did.
+     */
+    public void testCopyOnNodeMissingFromTheStateIsNotUsed() {
+        DiscoveryNode departed = DiscoveryNodeUtils.builder("departed").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        publish(
+            Map.of(
+                shard1.shardId(),
+                List.of(started(node1, "allocation-1"), started(departed, "allocation-2"), started(node2, "allocation-3"))
+            )
+        );
+        ComputeResponse response = safeGet(setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            runWithDelay(() -> listener.onResponse(node.equals(node1) ? shardNotFound(shard1) : ok()));
+        }).allowPartialResults(randomBoolean()).start());
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1)));
+
+        sent.clear();
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"), started(departed, "allocation-2"))));
+        var future = setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            runWithDelay(() -> listener.onResponse(shardNotFound(shard1)));
+        }).attempts(2).start();
+        expectThrows(NoShardAvailableActionException.class, containsString("no such shard"), () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(
+            "the copy on the listed node is asked again until the attempts are spent, and the departed node never",
+            sent,
+            contains(nodeRequest(node1, shard1), nodeRequest(node1, shard1), nodeRequest(node1, shard1))
+        );
+    }
+
+    /**
      * Resolution does not depend on the thread context after the sender started: the project comes from the header of the request
      * and the responses are handled on threads that do not carry it. Not the default project, which such a thread would fall back
      * to, and which the state here does not have.

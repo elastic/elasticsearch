@@ -129,7 +129,9 @@ abstract class DataNodeRequestSender {
     /**
      * The copies of a shard that a request failed on, by allocation id. Only a shard that failed as unavailable is resolved again, so
      * only those entries are read. The value says whether the routing showed the copy active when the request was sent: a copy tried
-     * while it was the target of a relocation is untried again once it is active.
+     * while it was the target of a relocation is untried again once it is active. The latest send wins: for one allocation id the
+     * routing only goes from relocation target to active, and the sender keeps one request per node outstanding, so a later send
+     * shows the copy at least as active as an earlier one.
      * <p>
      * Copies are told apart by allocation id and not by node, so that a shard that comes back on a node that failed it before, under
      * a new allocation, is tried there again, while the same copy is not asked twice under unchanged routing.
@@ -555,7 +557,7 @@ abstract class DataNodeRequestSender {
         };
         if (sentCopy != null) {
             triedCopies.computeIfAbsent(shardId, ignored -> ConcurrentCollections.newConcurrentMap())
-                .merge(sentCopy.allocationId, sentCopy.active, Boolean::logicalOr);
+                .put(sentCopy.allocationId, sentCopy.active);
         }
         // A node that could not be reached, without holding results, sends the shard elsewhere, and the failure of an earlier copy
         // says more than this one. If the node may hold results the shard fails here, with this failure.

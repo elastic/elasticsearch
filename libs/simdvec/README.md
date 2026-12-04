@@ -26,8 +26,8 @@ libs/simdvec/
 
 - **`libs/foreign-library`** — the FFM binding framework. `SimdVecLibrary` (in this module) declares
   libvec's functions with its annotations, and the build generates the implementation.
-- **`libs/native/libraries`** — collects the built (or published) libvec alongside the other native
-  libraries, for tests and the distribution.
+- **`distribution`** — the `:distribution:archives` and `:distribution:packages` projects copy the built
+  (or published) libvec into `lib/platform`, with the other native libraries.
 - **`libs/native-toolchain`** — the cross-compilation toolchain image used to build libvec.
 
 ## Native code tiers
@@ -91,12 +91,22 @@ A problem occurred starting process 'command 'docker''
 ```
 add `--no-daemon` to the Gradle command line.
 
+The `Makefile` uses `clang++-21`, the version in the toolchain image. For a Linux host build on a
+machine without it, set `CLANG_CXX`, for example
+`CLANG_CXX=clang++ VEC_NATIVE_BUILD=host SIMDJSON_NATIVE_BUILD=host ./gradlew --no-daemon :libs:simdvec:test`.
+Gradle forwards `CLANG_CXX` to the build, and makes it part of the hash (see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library)). simdjson forwards it too,
+and the tests depend on it (through `:test:framework`), so it needs a build mode as well.
+
+`make` only rebuilds what is out of date relative to the sources: delete `native/build` when the
+outputs must be rebuilt for another reason, such as a new toolchain image.
+
 When `VEC_NATIVE_BUILD` is unset (or set to `artifactory`), the binary is
 fetched from Artifactory (no compiler or Docker required).
 
 Building from source **replaces** the published artifact rather than
 complementing it.
-In `host` mode that means `libs/native/libraries/build/platform/` holds libvec
+In `host` mode that means `libs/simdvec/build/native-libs/` holds libvec
 for your platform only. Anything that needs other platforms (e.g. assembling
 a distribution for a different OS or architecture) needs `docker` mode or the
 published artifact.

@@ -10,8 +10,11 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.score;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.geo.GeoDistance;
 import org.elasticsearch.common.geo.GeoPoint;
 import org.elasticsearch.common.unit.DistanceUnit;
+import org.elasticsearch.geometry.Point;
 import org.elasticsearch.script.ScoreScriptUtils;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -21,18 +24,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.expression.function.AbstractScalarFunctionTestCase;
 import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
-import org.elasticsearch.xpack.esql.expression.function.scalar.score.Decay.DecayFunction;
 import org.hamcrest.Matcher;
 
-import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.math.RoundingMode;
 import java.time.Duration;
-import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
+import java.time.Period;
 import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -44,7 +42,6 @@ import static org.elasticsearch.xpack.esql.core.util.NumericUtils.asLongUnsigned
 import static org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes.CARTESIAN;
 import static org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes.GEO;
 import static org.hamcrest.Matchers.closeTo;
-import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.startsWith;
 
 public class DecayTests extends AbstractScalarFunctionTestCase {
@@ -254,6 +251,9 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         testCaseSuppliers.addAll(
             cartesianPointTestCase("POINT (1000.0 2000.0)", "POINT (0 0)", 10000.0, null, null, null, 0.8881966011250104)
         );
+
+        // CartesianPoint random
+        testCaseSuppliers.addAll(cartesianPointRandomTestCases());
 
         // Datetime Linear
         testCaseSuppliers.addAll(
@@ -629,6 +629,25 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         // Datenanos random
         testCaseSuppliers.addAll(dateNanosRandomTestCases());
 
+        // Day-based periods: distance 3.5 days minus a 1 day offset, scale 7 days, so (14 - 2.5) / 14
+        long periodOrigin = LocalDateTime.of(2023, 1, 1, 0, 0, 0).atZone(ZoneOffset.UTC).toInstant().toEpochMilli();
+        long periodValue = LocalDateTime.of(2023, 1, 4, 12, 0, 0).atZone(ZoneOffset.UTC).toInstant().toEpochMilli();
+        testCaseSuppliers.addAll(
+            temporalPeriodTestCase(DataType.DATETIME, periodValue, periodOrigin, Period.ofWeeks(1), Period.ofDays(1), 0.8214285714285714)
+        );
+        testCaseSuppliers.addAll(
+            temporalPeriodTestCase(
+                DataType.DATE_NANOS,
+                periodValue * 1_000_000L,
+                periodOrigin * 1_000_000L,
+                Period.ofDays(7),
+                Period.ofDays(1),
+                0.8214285714285714
+            )
+        );
+
+        testCaseSuppliers.addAll(distanceEqualToScaleTestCases());
+
         return parameterSuppliersFromTypedData(testCaseSuppliers);
     }
 
@@ -676,17 +695,15 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             int randomOrigin = randomInt();
             // scale must be > 0
             int randomScale = randomIntBetween(1, Integer.MAX_VALUE);
-            int randomOffset = randomInt();
+            int randomOffset = randomNonNegativeInt();
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = getRandomType();
 
-            double scoreScriptNumericResult = intDecayWithScoreScript(
-                randomValue,
-                randomOrigin,
+            double expected = referenceDecay(
+                randomType,
+                referenceDistance(BigInteger.valueOf(randomValue), BigInteger.valueOf(randomOrigin), BigInteger.valueOf(randomOffset)),
                 randomScale,
-                randomOffset,
-                randomDecay,
-                randomType
+                randomDecay
             );
 
             return new TestCaseSupplier.TestCase(
@@ -699,22 +716,13 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 ),
                 startsWith("DecayIntEvaluator["),
                 DataType.DOUBLE,
-                decayValueMatcher(scoreScriptNumericResult)
+                decayValueMatcher(expected)
             );
         }));
     }
 
     private static String getRandomType() {
         return randomFrom("linear", "gauss", "exp");
-    }
-
-    private static double intDecayWithScoreScript(int value, int origin, int scale, int offset, double decay, String type) {
-        return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
-            case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
-            case "exp" -> new ScoreScriptUtils.DecayNumericExp(origin, scale, offset, decay).decayNumericExp(value);
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
     }
 
     private static List<TestCaseSupplier> longTestCase(
@@ -750,17 +758,15 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             long randomValue = randomLong();
             long randomOrigin = randomLong();
             long randomScale = randomLongBetween(1L, Long.MAX_VALUE);
-            long randomOffset = randomLong();
+            long randomOffset = randomNonNegativeLong();
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = randomFrom("linear", "gauss", "exp");
 
-            double scoreScriptNumericResult = longDecayWithScoreScript(
-                randomValue,
-                randomOrigin,
+            double expected = referenceDecay(
+                randomType,
+                referenceDistance(BigInteger.valueOf(randomValue), BigInteger.valueOf(randomOrigin), BigInteger.valueOf(randomOffset)),
                 randomScale,
-                randomOffset,
-                randomDecay,
-                randomType
+                randomDecay
             );
 
             return new TestCaseSupplier.TestCase(
@@ -773,18 +779,9 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 ),
                 startsWith("DecayLongEvaluator["),
                 DataType.DOUBLE,
-                decayValueMatcher(scoreScriptNumericResult)
+                decayValueMatcher(expected)
             );
         }));
-    }
-
-    private static double longDecayWithScoreScript(long value, long origin, long scale, long offset, double decay, String type) {
-        return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
-            case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
-            case "exp" -> new ScoreScriptUtils.DecayNumericExp(origin, scale, offset, decay).decayNumericExp(value);
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
     }
 
     private static BigInteger ul(long v) {
@@ -836,13 +833,11 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 double randomDecay = randomDecayOpenUnitInterval();
                 String randomType = randomFrom("linear", "gauss", "exp");
 
-                double scoreScriptNumericResult = unsignedLongDecayWithScoreScript(
-                    randomValue,
-                    randomOrigin,
-                    randomScale,
-                    randomOffset,
-                    randomDecay,
-                    randomType
+                double expected = referenceDecay(
+                    randomType,
+                    referenceDistance(randomValueBig, randomOriginBig, randomOffsetBig),
+                    randomScaleBig.doubleValue(),
+                    randomDecay
                 );
 
                 return new TestCaseSupplier.TestCase(
@@ -858,39 +853,32 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                     ),
                     startsWith("DecayUnsignedLongEvaluator["),
                     DataType.DOUBLE,
-                    equalTo(scoreScriptNumericResult)
+                    decayValueMatcher(expected)
                 );
             })
         );
     }
 
-    private static double unsignedLongDecayWithScoreScript(long value, long origin, long scale, long offset, double decay, String type) {
-        var valueUnsignedLongAsDouble = NumericUtils.unsignedLongToDouble(value);
-        var originUnsignedLongAsDouble = NumericUtils.unsignedLongToDouble(origin);
-        var scaleUnsignedLongAsDouble = NumericUtils.unsignedLongToDouble(scale);
-        var offsetUnsignedLongAsDouble = NumericUtils.unsignedLongToDouble(offset);
-
+    /**
+     * The expected score from the decay formulas in the {@code function_score} docs, written independently of the
+     * production code: linear {@code 1 - (1 - decay) * d / scale} floored at 0, exp {@code decay ^ (d / scale)} and
+     * gauss {@code decay ^ ((d / scale) ^ 2)}, where {@code d} is the distance minus the offset, floored at 0.
+     */
+    private static double referenceDecay(String type, double distance, double scale, double decay) {
+        double ratio = distance / scale;
         return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayNumericLinear(
-                originUnsignedLongAsDouble,
-                scaleUnsignedLongAsDouble,
-                offsetUnsignedLongAsDouble,
-                decay
-            ).decayNumericLinear(valueUnsignedLongAsDouble);
-            case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(
-                originUnsignedLongAsDouble,
-                scaleUnsignedLongAsDouble,
-                offsetUnsignedLongAsDouble,
-                decay
-            ).decayNumericGauss(valueUnsignedLongAsDouble);
-            case "exp" -> new ScoreScriptUtils.DecayNumericExp(
-                originUnsignedLongAsDouble,
-                scaleUnsignedLongAsDouble,
-                offsetUnsignedLongAsDouble,
-                decay
-            ).decayNumericExp(valueUnsignedLongAsDouble);
+            case "linear" -> Math.max(0.0, 1.0 - (1.0 - decay) * ratio);
+            case "exp" -> Math.pow(decay, ratio);
+            case "gauss" -> Math.pow(decay, ratio * ratio);
             default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
         };
+    }
+
+    /**
+     * The exact distance minus the offset, floored at 0, before any rounding to a double.
+     */
+    private static double referenceDistance(BigInteger value, BigInteger origin, BigInteger offset) {
+        return value.subtract(origin).abs().subtract(offset).max(BigInteger.ZERO).doubleValue();
     }
 
     private static List<TestCaseSupplier> doubleTestCase(
@@ -926,17 +914,15 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             double randomValue = randomLong();
             double randomOrigin = randomLong();
             double randomScale = randomLongBetween(1L, Long.MAX_VALUE);
-            double randomOffset = randomLong();
+            double randomOffset = randomNonNegativeLong();
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = randomFrom("linear", "gauss", "exp");
 
-            double scoreScriptNumericResult = doubleDecayWithScoreScript(
-                randomValue,
-                randomOrigin,
+            double expected = referenceDecay(
+                randomType,
+                Math.max(0.0, Math.abs(randomValue - randomOrigin) - randomOffset),
                 randomScale,
-                randomOffset,
-                randomDecay,
-                randomType
+                randomDecay
             );
 
             return new TestCaseSupplier.TestCase(
@@ -949,18 +935,9 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 ),
                 startsWith("DecayDoubleEvaluator["),
                 DataType.DOUBLE,
-                decayValueMatcher(scoreScriptNumericResult)
+                decayValueMatcher(expected)
             );
         }));
-    }
-
-    private static double doubleDecayWithScoreScript(double value, double origin, double scale, double offset, double decay, String type) {
-        return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
-            case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
-            case "exp" -> new ScoreScriptUtils.DecayNumericExp(origin, scale, offset, decay).decayNumericExp(value);
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
     }
 
     private static List<TestCaseSupplier> geoPointTestCase(
@@ -1023,8 +1000,8 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         return List.of(new TestCaseSupplier(List.of(DataType.GEO_POINT, DataType.GEO_POINT, DataType.KEYWORD, DataType.SOURCE), () -> {
             GeoPoint randomValue = randomGeoPoint();
             GeoPoint randomOrigin = randomGeoPoint();
-            String randomScale = randomDistance();
-            String randomOffset = randomDistance();
+            String randomScale = randomDistance(1);
+            String randomOffset = randomDistance(0);
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = randomDecayType();
 
@@ -1068,11 +1045,11 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         return randomDoubleBetween(-90.0, 90.0, true);
     }
 
-    private static String randomDistance() {
+    private static String randomDistance(int min) {
         return String.format(
             Locale.ROOT,
             "%d%s",
-            randomNonNegativeInt(),
+            randomIntBetween(min, Integer.MAX_VALUE),
             randomFrom(
                 DistanceUnit.INCH,
                 DistanceUnit.YARD,
@@ -1200,7 +1177,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             long randomOrigin = randomLongBetween(minEpoch, maxEpoch);
 
             // Max 1 year
-            long randomScaleMillis = randomNonNegativeLong() % (365L * 24 * 60 * 60 * 1000);
+            long randomScaleMillis = randomLongBetween(1L, 365L * 24 * 60 * 60 * 1000);
             // Max 30 days
             long randomOffsetMillis = randomNonNegativeLong() % (30L * 24 * 60 * 60 * 1000);
             Duration randomScale = Duration.ofMillis(randomScaleMillis);
@@ -1208,13 +1185,15 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = randomFrom("linear", "gauss", "exp");
 
-            double scoreScriptNumericResult = datetimeDecayWithScoreScript(
-                randomValue,
-                randomOrigin,
-                randomScale.toMillis(),
-                randomOffset.toMillis(),
-                randomDecay,
-                randomType
+            double expected = referenceDecay(
+                randomType,
+                referenceDistance(
+                    BigInteger.valueOf(randomValue),
+                    BigInteger.valueOf(randomOrigin),
+                    BigInteger.valueOf(randomOffsetMillis)
+                ),
+                randomScaleMillis,
+                randomDecay
             );
 
             return new TestCaseSupplier.TestCase(
@@ -1227,24 +1206,9 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 ),
                 startsWith("DecayDatetimeEvaluator["),
                 DataType.DOUBLE,
-                decayValueMatcher(scoreScriptNumericResult)
+                decayValueMatcher(expected)
             );
         }));
-    }
-
-    private static double datetimeDecayWithScoreScript(long value, long origin, long scale, long offset, double decay, String type) {
-        String originStr = String.valueOf(origin);
-        String scaleStr = scale + "ms";
-        String offsetStr = offset + "ms";
-
-        ZonedDateTime valueDateTime = Instant.ofEpochMilli(value).atZone(ZoneId.of("UTC"));
-
-        return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayDateLinear(originStr, scaleStr, offsetStr, decay).decayDateLinear(valueDateTime);
-            case "gauss" -> new ScoreScriptUtils.DecayDateGauss(originStr, scaleStr, offsetStr, decay).decayDateGauss(valueDateTime);
-            case "exp" -> new ScoreScriptUtils.DecayDateExp(originStr, scaleStr, offsetStr, decay).decayDateExp(valueDateTime);
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
     }
 
     private static List<TestCaseSupplier> dateNanosTestCase(
@@ -1286,7 +1250,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 long randomOrigin = randomLongBetween(minEpochNanos, maxEpochNanos);
 
                 // Max 1 year in milliseconds
-                long randomScaleMillis = randomNonNegativeLong() % (365L * 24 * 60 * 60 * 1000);
+                long randomScaleMillis = randomLongBetween(1L, 365L * 24 * 60 * 60 * 1000);
                 // Max 30 days in milliseconds
                 long randomOffsetMillis = randomNonNegativeLong() % (30L * 24 * 60 * 60 * 1000);
                 Duration randomScale = Duration.ofMillis(randomScaleMillis);
@@ -1295,13 +1259,15 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 double randomDecay = randomDecayOpenUnitInterval();
                 String randomType = randomFrom("linear", "gauss", "exp");
 
-                double scoreScriptNumericResult = expectedDateNanosTemporalDecay(
-                    randomValue,
-                    randomOrigin,
+                double expected = referenceDecay(
+                    randomType,
+                    referenceDistance(
+                        BigInteger.valueOf(randomValue),
+                        BigInteger.valueOf(randomOrigin),
+                        BigInteger.valueOf(randomOffset.toNanos())
+                    ),
                     randomScale.toNanos(),
-                    randomOffset.toNanos(),
-                    randomDecay,
-                    randomType
+                    randomDecay
                 );
 
                 return new TestCaseSupplier.TestCase(
@@ -1314,30 +1280,36 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                     ),
                     startsWith("DecayDateNanosEvaluator["),
                     DataType.DOUBLE,
-                    decayValueMatcher(scoreScriptNumericResult)
+                    decayValueMatcher(expected)
                 );
             })
         );
     }
 
-    private static double expectedDateNanosTemporalDecay(
-        long valueNanos,
-        long originNanos,
-        long scaleNanos,
-        long offsetNanos,
-        double decay,
-        String type
+    private static List<TestCaseSupplier> temporalPeriodTestCase(
+        DataType type,
+        long value,
+        long origin,
+        Period scale,
+        Period offset,
+        double expected
     ) {
-        return decayFunctionForType(type).temporalDecay(valueNanos, originNanos, scaleNanos, offsetNanos, decay);
-    }
-
-    private static DecayFunction decayFunctionForType(String type) {
-        return switch (type) {
-            case "linear" -> DecayFunction.LINEAR;
-            case "gauss" -> DecayFunction.GAUSSIAN;
-            case "exp" -> DecayFunction.EXPONENTIAL;
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
+        return List.of(
+            new TestCaseSupplier(
+                List.of(type, type, DataType.DATE_PERIOD, DataType.SOURCE),
+                () -> new TestCaseSupplier.TestCase(
+                    List.of(
+                        new TestCaseSupplier.TypedData(value, type, "value"),
+                        new TestCaseSupplier.TypedData(origin, type, "origin").forceLiteral(),
+                        new TestCaseSupplier.TypedData(scale, DataType.DATE_PERIOD, "scale").forceLiteral(),
+                        new TestCaseSupplier.TypedData(createOptionsMap(offset, 0.5, "linear"), DataType.SOURCE, "options").forceLiteral()
+                    ),
+                    startsWith(type == DataType.DATETIME ? "DecayDatetimeEvaluator[" : "DecayDateNanosEvaluator["),
+                    DataType.DOUBLE,
+                    closeTo(expected, Math.ulp(expected))
+                )
+            )
+        );
     }
 
     private static double randomDecayOpenUnitInterval() {
@@ -1361,6 +1333,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 case Double value -> keyValuePairs.add(Literal.fromDouble(Source.EMPTY, value));
                 case String value -> keyValuePairs.add(Literal.text(Source.EMPTY, value));
                 case Duration value -> keyValuePairs.add(Literal.timeDuration(Source.EMPTY, value));
+                case Period value -> keyValuePairs.add(new Literal(Source.EMPTY, value, DataType.DATE_PERIOD));
                 default -> {
                 }
             }
@@ -1381,11 +1354,91 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         return new MapExpression(Source.EMPTY, keyValuePairs);
     }
 
-    private static Matcher<Double> decayValueMatcher(Double value) {
-        if (value == Double.POSITIVE_INFINITY || value == Double.NEGATIVE_INFINITY) {
-            return equalTo(value);
-        }
+    /**
+     * Relative tolerance of 1e-9, with an absolute floor for results near 0 where both sides round differently.
+     */
+    private static Matcher<Double> decayValueMatcher(double value) {
+        return closeTo(value, Math.max(1e-9 * Math.abs(value), 1e-12));
+    }
 
-        return closeTo(BigDecimal.valueOf(value).setScale(4, RoundingMode.CEILING).doubleValue(), 0.001);
+    private static List<TestCaseSupplier> cartesianPointRandomTestCases() {
+        return List.of(
+            new TestCaseSupplier(List.of(DataType.CARTESIAN_POINT, DataType.CARTESIAN_POINT, DataType.DOUBLE, DataType.SOURCE), () -> {
+                Point randomValue = new Point(randomDoubleBetween(-1000, 1000, true), randomDoubleBetween(-1000, 1000, true));
+                Point randomOrigin = new Point(randomDoubleBetween(-1000, 1000, true), randomDoubleBetween(-1000, 1000, true));
+                double randomScale = randomDoubleBetween(1, 1000, true);
+                double randomOffset = randomDoubleBetween(0, 1000, true);
+                double randomDecay = randomDecayOpenUnitInterval();
+                String randomType = randomDecayType();
+
+                double distance = Math.hypot(randomValue.getX() - randomOrigin.getX(), randomValue.getY() - randomOrigin.getY());
+                double expected = referenceDecay(randomType, Math.max(0.0, distance - randomOffset), randomScale, randomDecay);
+
+                return new TestCaseSupplier.TestCase(
+                    List.of(
+                        new TestCaseSupplier.TypedData(CARTESIAN.asWkb(randomValue), DataType.CARTESIAN_POINT, "value"),
+                        new TestCaseSupplier.TypedData(CARTESIAN.asWkb(randomOrigin), DataType.CARTESIAN_POINT, "origin").forceLiteral(),
+                        new TestCaseSupplier.TypedData(randomScale, DataType.DOUBLE, "scale").forceLiteral(),
+                        new TestCaseSupplier.TypedData(createOptionsMap(randomOffset, randomDecay, randomType), DataType.SOURCE, "options")
+                            .forceLiteral()
+                    ),
+                    startsWith("DecayCartesianPointEvaluator["),
+                    DataType.DOUBLE,
+                    decayValueMatcher(expected)
+                );
+            })
+        );
+    }
+
+    /**
+     * At a distance equal to the scale every decay type returns exactly the {@code decay} option, for every value type.
+     */
+    private static List<TestCaseSupplier> distanceEqualToScaleTestCases() {
+        long origin = LocalDateTime.of(2023, 1, 1, 0, 0, 0).atZone(ZoneOffset.UTC).toInstant().toEpochMilli();
+        Duration day = Duration.ofDays(1);
+        long value = origin + day.toMillis();
+        String oneDegreeAtEquator = GeoDistance.ARC.calculate(0, 0, 0, 1, DistanceUnit.METERS) + "m";
+        BytesRef cartesianValue = CARTESIAN.wktToWkb("POINT (20 0)");
+        BytesRef cartesianOrigin = CARTESIAN.wktToWkb("POINT (10 0)");
+        BytesRef geoValue = GEO.wktToWkb("POINT (1 0)");
+        BytesRef geoOrigin = GEO.wktToWkb("POINT (0 0)");
+        List<TestCaseSupplier> suppliers = new ArrayList<>();
+        for (String type : List.of("linear", "exp", "gauss")) {
+            suppliers.add(atScale(type, DataType.INTEGER, 20, 10, DataType.INTEGER, 10));
+            suppliers.add(atScale(type, DataType.LONG, 20L, 10L, DataType.LONG, 10L));
+            suppliers.add(atScale(type, DataType.UNSIGNED_LONG, ul(20), ul(10), DataType.UNSIGNED_LONG, ul(10)));
+            suppliers.add(atScale(type, DataType.DOUBLE, 20.0, 10.0, DataType.DOUBLE, 10.0));
+            suppliers.add(atScale(type, DataType.CARTESIAN_POINT, cartesianValue, cartesianOrigin, DataType.DOUBLE, 10.0));
+            suppliers.add(atScale(type, DataType.GEO_POINT, geoValue, geoOrigin, DataType.KEYWORD, oneDegreeAtEquator));
+            suppliers.add(atScale(type, DataType.DATETIME, value, origin, DataType.TIME_DURATION, day));
+            suppliers.add(atScale(type, DataType.DATE_NANOS, value * 1_000_000L, origin * 1_000_000L, DataType.TIME_DURATION, day));
+        }
+        return suppliers;
+    }
+
+    private static TestCaseSupplier atScale(
+        String type,
+        DataType valueType,
+        Object value,
+        Object origin,
+        DataType scaleType,
+        Object scale
+    ) {
+        double decay = 0.3;
+        return new TestCaseSupplier(
+            type + " at scale for " + valueType.typeName(),
+            List.of(valueType, valueType, scaleType, DataType.SOURCE),
+            () -> new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(value, valueType, "value"),
+                    new TestCaseSupplier.TypedData(origin, valueType, "origin").forceLiteral(),
+                    new TestCaseSupplier.TypedData(scale, scaleType, "scale").forceLiteral(),
+                    new TestCaseSupplier.TypedData(createOptionsMap(null, decay, type), DataType.SOURCE, "options").forceLiteral()
+                ),
+                startsWith("Decay"),
+                DataType.DOUBLE,
+                closeTo(decay, 1e-12)
+            )
+        );
     }
 }

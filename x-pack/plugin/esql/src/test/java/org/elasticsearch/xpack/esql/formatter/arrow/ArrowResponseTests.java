@@ -12,11 +12,15 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.NullVector;
 import org.apache.arrow.vector.TimeStampMilliVector;
 import org.apache.arrow.vector.TimeStampNanoVector;
 import org.apache.arrow.vector.TimeStampVector;
+import org.apache.arrow.vector.UInt1Vector;
+import org.apache.arrow.vector.UInt4Vector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.ValueVector;
 import org.apache.arrow.vector.VarBinaryVector;
@@ -27,11 +31,13 @@ import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.complex.impl.UnionListWriter;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.TriFunction;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
@@ -42,6 +48,9 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -51,23 +60,36 @@ import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder.DoubleRange;
+import org.elasticsearch.compute.data.ExponentialHistogramBlock;
+import org.elasticsearch.compute.data.ExponentialHistogramScratch;
+import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder.LongRange;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.TDigestBlock;
+import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.exponentialhistogram.BucketIterator;
+import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
+import org.elasticsearch.exponentialhistogram.ExponentialHistogramCircuitBreaker;
+import org.elasticsearch.exponentialhistogram.ZeroBucket;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.utils.StandardValidator;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.aggregations.bucket.geogrid.GeoTileUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -80,12 +102,14 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -132,12 +156,26 @@ public class ArrowResponseTests extends ESTestCase {
         BigIntVector::get
     );
 
-    static final ValueType ULONG_VALUES = new ValueTypeImpl<LongBlock.Builder, LongBlock, UInt8Vector>(
-        "ulong",
+    /**
+     * Unsigned long blocks with the sign bit flipped, used for {@link DataType#UNSIGNED_LONG}.
+     */
+    static final ValueType ULONG_FLIPPED_SIGN_VALUES = new ValueTypeImpl<LongBlock.Builder, LongBlock, UInt8Vector>(
+        "ulong_flipped_sign",
         factory -> factory.newLongBlockBuilder(0),
         block -> block.appendLong(randomLong()),
         // Blocks store unsigned longs with the sign bit flipped
         (block, i, scratch) -> block.getLong(i) ^ NumericUtils.TWOS_COMPLEMENT_BITMASK,
+        UInt8Vector::get
+    );
+
+    /**
+     * Long blocks holding raw unsigned 64-bit values, with no sign bit flipping, as done for {@link DataType#GEOHASH} cell ids.
+     */
+    static final ValueType ULONG_VALUES = new ValueTypeImpl<LongBlock.Builder, LongBlock, UInt8Vector>(
+        "ulong",
+        factory -> factory.newLongBlockBuilder(0),
+        block -> block.appendLong(randomLong()),
+        (block, i, scratch) -> block.getLong(i),
         UInt8Vector::get
     );
 
@@ -165,6 +203,14 @@ public class ArrowResponseTests extends ESTestCase {
         Float8Vector::get
     );
 
+    static final ValueType DENSE_VECTOR_VALUES = new ValueTypeImpl<FloatBlock.Builder, FloatBlock, Float4Vector>(
+        "dense_vector",
+        factory -> factory.newFloatBlockBuilder(0),
+        block -> block.appendFloat(randomFloat()),
+        (block, i, scratch) -> block.getFloat(i),
+        Float4Vector::get
+    );
+
     static final ValueType BOOLEAN_VALUES = new ValueTypeImpl<BooleanBlock.Builder, BooleanBlock, BitVector>(
         "boolean",
         factory -> factory.newBooleanBlockBuilder(0),
@@ -186,7 +232,11 @@ public class ArrowResponseTests extends ESTestCase {
         factory -> factory.newBytesRefBlockBuilder(0),
         block -> block.appendBytesRef(new BytesRef("{\"foo\": " + randomIntBetween(-42, 42) + "}")),
         (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
-        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8)
+        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
+        metadata -> {
+            assertEquals("arrow.json", metadata.get("ARROW:extension:name"));
+            assertEquals("", metadata.get("ARROW:extension:metadata"));
+        }
     );
 
     static final ValueType FLATTENED_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarCharVector>(
@@ -194,7 +244,11 @@ public class ArrowResponseTests extends ESTestCase {
         factory -> factory.newBytesRefBlockBuilder(0),
         block -> block.appendBytesRef(new BytesRef("{\"foo\": " + randomIntBetween(-42, 42) + "}")),
         (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
-        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8)
+        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
+        metadata -> {
+            assertEquals("arrow.json", metadata.get("ARROW:extension:name"));
+            assertEquals("", metadata.get("ARROW:extension:metadata"));
+        }
     );
 
     static final ValueType IP_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarBinaryVector>(
@@ -309,13 +363,291 @@ public class ArrowResponseTests extends ESTestCase {
         )
     );
 
+    // GEOTILE: struct with non-nullable "zoom" uint8, "x" and "y" uint32 children. Values are [zoom, x, y] as longs.
+    static final ValueType GEOTILE_VALUES = new ValueTypeImpl<LongBlock.Builder, LongBlock, StructVector>(
+        "geotile",
+        factory -> factory.newLongBlockBuilder(0),
+        block -> {
+            int zoom = randomIntBetween(0, GeoTileUtils.MAX_ZOOM);
+            int tiles = 1 << zoom;
+            block.appendLong(GeoTileUtils.longEncodeTiles(zoom, randomIntBetween(0, tiles - 1), randomIntBetween(0, tiles - 1)));
+        },
+        (block, i, scratch) -> {
+            int[] zxy = GeoTileUtils.parseHash(block.getLong(i));
+            return List.of((long) zxy[0], (long) zxy[1], (long) zxy[2]);
+        },
+        (vec, position) -> List.of(
+            (long) ((UInt1Vector) vec.getChild("zoom")).get(position) & 0xFFL,
+            ((UInt4Vector) vec.getChild("x")).get(position) & 0xFFFFFFFFL,
+            ((UInt4Vector) vec.getChild("y")).get(position) & 0xFFFFFFFFL
+        )
+    );
+
+    static final ValueType AGGREGATE_METRIC_DOUBLE_VALUES = new ValueType() {
+        @Override
+        public Block.Builder createBlockBuilder(BlockFactory factory) {
+            return factory.newAggregateMetricDoubleBlockBuilder(0);
+        }
+
+        @Override
+        public void addValue(Block.Builder builder, Density density) {
+            if (density.nextIsNull()) {
+                builder.appendNull();
+            } else {
+                int metrics = randomIntBetween(1, 15);
+                ((AggregateMetricDoubleBlockBuilder) builder).appendLiteral(
+                    new AggregateMetricDoubleLiteral(
+                        (metrics & 1) != 0 ? randomDouble() : null,
+                        (metrics & 2) != 0 ? randomDouble() : null,
+                        (metrics & 4) != 0 ? randomDouble() : null,
+                        (metrics & 8) != 0 ? randomIntBetween(0, Integer.MAX_VALUE) : null
+                    )
+                );
+            }
+        }
+
+        @Override
+        public Object valueAt(Block block, int position, BytesRef scratch) {
+            AggregateMetricDoubleBlock aggregate = (AggregateMetricDoubleBlock) block;
+            DoubleBlock min = aggregate.minBlock();
+            DoubleBlock max = aggregate.maxBlock();
+            DoubleBlock sum = aggregate.sumBlock();
+            IntBlock count = aggregate.countBlock();
+            return new AggregateMetricDoubleLiteral(
+                min.isNull(position) ? null : min.getDouble(min.getFirstValueIndex(position)),
+                max.isNull(position) ? null : max.getDouble(max.getFirstValueIndex(position)),
+                sum.isNull(position) ? null : sum.getDouble(sum.getFirstValueIndex(position)),
+                count.isNull(position) ? null : count.getInt(count.getFirstValueIndex(position))
+            );
+        }
+
+        @Override
+        public Object valueAt(ValueVector arrowVec, int position) {
+            StructVector vector = (StructVector) arrowVec;
+            Float8Vector min = (Float8Vector) vector.getChild("min");
+            Float8Vector max = (Float8Vector) vector.getChild("max");
+            Float8Vector sum = (Float8Vector) vector.getChild("sum");
+            IntVector count = (IntVector) vector.getChild("value_count");
+            return new AggregateMetricDoubleLiteral(
+                min.isNull(position) ? null : min.get(position),
+                max.isNull(position) ? null : max.get(position),
+                sum.isNull(position) ? null : sum.get(position),
+                count.isNull(position) ? null : count.get(position)
+            );
+        }
+    };
+
+    /**
+     * TDIGEST: struct with nullable min/max/sum float64 children, and centroids/counts list children.
+     * Values are compared as {@link TDigestHolder}s. A fifth of the digests are empty ones, which must be valid structs.
+     */
+    static final ValueType TDIGEST_VALUES = new ValueType() {
+        @Override
+        public Block.Builder createBlockBuilder(BlockFactory factory) {
+            return factory.newTDigestBlockBuilder(0);
+        }
+
+        @Override
+        public void addValue(Block.Builder builder, Density density) {
+            if (density.nextIsNull()) {
+                builder.appendNull();
+            } else if (randomInt(4) == 0) {
+                TDigestHolder empty = new TDigestHolder();
+                empty.reset(EncodedTDigest.encodeCentroids(List.of(), List.of()), Double.NaN, Double.NaN, Double.NaN, 0L);
+                ((TDigestBlock.Builder) builder).appendTDigest(empty);
+            } else {
+                ((TDigestBlock.Builder) builder).appendTDigest(EsqlTestUtils.randomTDigest());
+            }
+        }
+
+        @Override
+        public Object valueAt(Block block, int position, BytesRef scratch) {
+            TDigestHolder holder = ((TDigestBlock) block).getTDigestHolder(block.getFirstValueIndex(position), new TDigestHolder());
+            // Copy the encoded digest, as it refers to the block's memory
+            TDigestHolder copy = new TDigestHolder();
+            copy.reset(BytesRef.deepCopyOf(holder.getEncodedDigest()), holder.getMin(), holder.getMax(), holder.getSum(), holder.size());
+            return copy;
+        }
+
+        @Override
+        public Object valueAt(ValueVector arrowVec, int position) {
+            StructVector vector = (StructVector) arrowVec;
+            Float8Vector min = (Float8Vector) vector.getChild("min");
+            Float8Vector max = (Float8Vector) vector.getChild("max");
+            Float8Vector sum = (Float8Vector) vector.getChild("sum");
+            ListVector centroidsVector = (ListVector) vector.getChild("centroids");
+            ListVector countsVector = (ListVector) vector.getChild("counts");
+            assertFalse(centroidsVector.isNull(position));
+            assertFalse(countsVector.isNull(position));
+            @SuppressWarnings("unchecked")
+            List<Double> centroids = (List<Double>) (List<?>) centroidsVector.getObject(position);
+            @SuppressWarnings("unchecked")
+            List<Long> counts = (List<Long>) (List<?>) countsVector.getObject(position);
+            assertEquals(centroids.size(), counts.size());
+            TDigestHolder holder = new TDigestHolder();
+            holder.reset(
+                EncodedTDigest.encodeCentroids(centroids, counts),
+                min.isNull(position) ? Double.NaN : min.get(position),
+                max.isNull(position) ? Double.NaN : max.get(position),
+                sum.isNull(position) ? Double.NaN : sum.get(position),
+                counts.stream().mapToLong(Long::longValue).sum()
+            );
+            return holder;
+        }
+    };
+
+    private record HistogramValue(List<Double> values, List<Long> counts) {}
+
+    private record BucketValues(List<Long> indices, List<Long> counts) {}
+
+    private record ExponentialHistogramValue(
+        int scale,
+        Double sum,
+        Double min,
+        Double max,
+        long zeroCount,
+        double zeroThreshold,
+        BucketValues positive,
+        BucketValues negative
+    ) {}
+
+    static final ValueType HISTOGRAM_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, StructVector>(
+        "histogram",
+        factory -> factory.newBytesRefBlockBuilder(0),
+        builder -> {
+            int size = randomIntBetween(0, 4);
+            List<Double> values = new ArrayList<>(size);
+            List<Long> counts = new ArrayList<>(size);
+            for (int i = 0; i < size; i++) {
+                values.add(randomDouble());
+                counts.add(randomLongBetween(1, 1000));
+            }
+            builder.appendBytesRef(EncodedTDigest.encodeCentroids(values, counts));
+        },
+        (block, index, scratch) -> {
+            EncodedTDigest digest = new EncodedTDigest(block.getBytesRef(index, scratch));
+            List<Double> values = new ArrayList<>();
+            List<Long> counts = new ArrayList<>();
+            var centroids = digest.centroidIterator();
+            while (centroids.next()) {
+                values.add(centroids.currentMean());
+                counts.add(centroids.currentCount());
+            }
+            return new HistogramValue(values, counts);
+        },
+        (vector, position) -> new HistogramValue(
+            doubleList((ListVector) vector.getChild("values"), position),
+            longList((ListVector) vector.getChild("counts"), position)
+        )
+    );
+
+    static final ValueType EXPONENTIAL_HISTOGRAM_VALUES = new ValueTypeImpl<
+        ExponentialHistogramBlock.Builder,
+        ExponentialHistogramBlock,
+        StructVector>("exponential_histogram", factory -> factory.newExponentialHistogramBlockBuilder(0), builder -> {
+            if (randomInt(4) == 0) {
+                builder.append(ExponentialHistogram.empty());
+            } else {
+                var histogramBuilder = ExponentialHistogram.builder(randomIntBetween(-2, 4), ExponentialHistogramCircuitBreaker.noop());
+                int negativeBuckets = randomIntBetween(0, 5);
+                long bucketIndex = randomLongBetween(-10, 10);
+                for (int i = 0; i < negativeBuckets; i++) {
+                    histogramBuilder.setNegativeBucket(bucketIndex, randomLongBetween(1, 1000));
+                    bucketIndex += randomIntBetween(1, 5);
+                }
+                int positiveBuckets = randomIntBetween(0, 5);
+                bucketIndex = randomLongBetween(-10, 10);
+                for (int i = 0; i < positiveBuckets; i++) {
+                    histogramBuilder.setPositiveBucket(bucketIndex, randomLongBetween(1, 1000));
+                    bucketIndex += randomIntBetween(1, 5);
+                }
+                double zeroThreshold = randomBoolean() ? 0.0 : randomDouble() * 10;
+                long zeroCount = randomBoolean() ? 0 : randomLongBetween(1, 100);
+                histogramBuilder.zeroBucket(ZeroBucket.create(zeroThreshold, zeroCount));
+                try (var histogram = histogramBuilder.build()) {
+                    builder.append(histogram);
+                }
+            }
+        },
+            (block, index, scratch) -> exponentialValue(block.getExponentialHistogram(index, new ExponentialHistogramScratch())),
+            (vector, position) -> {
+                IntVector scale = (IntVector) vector.getChild("scale");
+                Float8Vector sum = (Float8Vector) vector.getChild("sum");
+                Float8Vector min = (Float8Vector) vector.getChild("min");
+                Float8Vector max = (Float8Vector) vector.getChild("max");
+                StructVector zero = (StructVector) vector.getChild("zero");
+                StructVector positive = (StructVector) vector.getChild("positive");
+                StructVector negative = (StructVector) vector.getChild("negative");
+                return new ExponentialHistogramValue(
+                    scale.get(position),
+                    sum.isNull(position) ? null : sum.get(position),
+                    min.isNull(position) ? null : min.get(position),
+                    max.isNull(position) ? null : max.get(position),
+                    ((BigIntVector) zero.getChild("count")).get(position),
+                    ((Float8Vector) zero.getChild("threshold")).get(position),
+                    bucketValues(positive, position),
+                    bucketValues(negative, position)
+                );
+            }
+        );
+
+    private static ExponentialHistogramValue exponentialValue(ExponentialHistogram histogram) {
+        return new ExponentialHistogramValue(
+            histogram.scale(),
+            histogram.isEmpty() || Double.isNaN(histogram.sum()) ? null : histogram.sum(),
+            Double.isNaN(histogram.min()) ? null : histogram.min(),
+            Double.isNaN(histogram.max()) ? null : histogram.max(),
+            histogram.zeroBucket().count(),
+            histogram.zeroBucket().zeroThreshold(),
+            bucketValues(histogram.positiveBuckets().iterator()),
+            bucketValues(histogram.negativeBuckets().iterator())
+        );
+    }
+
+    private static BucketValues bucketValues(BucketIterator buckets) {
+        List<Long> indices = new ArrayList<>();
+        List<Long> counts = new ArrayList<>();
+        while (buckets.hasNext()) {
+            indices.add(buckets.peekIndex());
+            counts.add(buckets.peekCount());
+            buckets.advance();
+        }
+        return new BucketValues(indices, counts);
+    }
+
+    private static BucketValues bucketValues(StructVector buckets, int position) {
+        return new BucketValues(
+            longList((ListVector) buckets.getChild("indices"), position),
+            longList((ListVector) buckets.getChild("counts"), position)
+        );
+    }
+
+    private static List<Double> doubleList(ListVector vector, int position) {
+        Float8Vector values = (Float8Vector) vector.getDataVector();
+        List<Double> result = new ArrayList<>();
+        for (int i = vector.getElementStartIndex(position); i < vector.getElementEndIndex(position); i++) {
+            result.add(values.get(i));
+        }
+        return result;
+    }
+
+    private static List<Long> longList(ListVector vector, int position) {
+        BigIntVector values = (BigIntVector) vector.getDataVector();
+        List<Long> result = new ArrayList<>();
+        for (int i = vector.getElementStartIndex(position); i < vector.getElementEndIndex(position); i++) {
+            result.add(values.get(i));
+        }
+        return result;
+    }
+
     static final Map<DataType, ValueType> VALUE_TYPES = Map.ofEntries(
         Map.entry(DataType.INTEGER, INTEGER_VALUES),
         Map.entry(DataType.COUNTER_INTEGER, INTEGER_VALUES),
         Map.entry(DataType.LONG, LONG_VALUES),
         Map.entry(DataType.COUNTER_LONG, LONG_VALUES),
-        Map.entry(DataType.UNSIGNED_LONG, ULONG_VALUES),
+        Map.entry(DataType.UNSIGNED_LONG, ULONG_FLIPPED_SIGN_VALUES),
         Map.entry(DataType.DOUBLE, DOUBLE_VALUES),
+        Map.entry(DataType.DENSE_VECTOR, DENSE_VECTOR_VALUES),
         Map.entry(DataType.COUNTER_DOUBLE, DOUBLE_VALUES),
 
         Map.entry(DataType.TEXT, TEXT_VALUES),
@@ -339,16 +671,31 @@ public class ArrowResponseTests extends ESTestCase {
         Map.entry(DataType.CARTESIAN_POINT, CARTESIAN_POINT_VALUES),
         Map.entry(DataType.CARTESIAN_SHAPE, CARTESIAN_SHAPE_VALUES),
 
+        // Geo grid cell ids are longs. Geohash uses all 64 bits so it is unsigned. random longs also exercise bit 63.
+        Map.entry(DataType.GEOHASH, ULONG_VALUES),
+        Map.entry(DataType.GEOTILE, GEOTILE_VALUES),
+        Map.entry(DataType.GEOHEX, LONG_VALUES),
+
         Map.entry(DataType.DATE_RANGE, DATE_RANGE_VALUES),
-        Map.entry(DataType.DOUBLE_RANGE, DOUBLE_RANGE_VALUES)
+        Map.entry(DataType.DOUBLE_RANGE, DOUBLE_RANGE_VALUES),
+        Map.entry(DataType.AGGREGATE_METRIC_DOUBLE, AGGREGATE_METRIC_DOUBLE_VALUES),
+        Map.entry(DataType.HISTOGRAM, HISTOGRAM_VALUES),
+        Map.entry(DataType.EXPONENTIAL_HISTOGRAM, EXPONENTIAL_HISTOGRAM_VALUES),
+        Map.entry(DataType.TDIGEST, TDIGEST_VALUES)
     );
+
+    /**
+     * Types whose blocks are always single-valued, so tests can't build multivalued columns of them. Kept independent of
+     * the formatters so that a formatter that wrongly rejects multivalued columns fails the tests instead of skipping them.
+     */
+    static final Set<DataType> SINGLE_VALUED_TYPES = EnumSet.of(DataType.AGGREGATE_METRIC_DOUBLE, DataType.TDIGEST);
 
     // ---------------------------------------------------------------------------------------------
     // Tests
 
     /**
-     * Every response type must have an Arrow formatter or an explicit pending implementation. Compare the enum values
-     * rather than their output names, which can be shared by different types, and include types under construction.
+     * Every response type must have an Arrow formatter. Compare the enum values rather than their output names, which can
+     * be shared by different types.
      */
     public void testTypeSupportConsistency() {
         var responseTypes = EnumSet.noneOf(DataType.class);
@@ -358,12 +705,7 @@ public class ArrowResponseTests extends ESTestCase {
             }
         }
 
-        var arrowTypes = EnumSet.noneOf(DataType.class);
-        arrowTypes.addAll(ArrowResponse.ESQL_FORMATTERS.keySet());
-        for (DataType type : ArrowResponse.TO_BE_IMPLEMENTED_FORMATTERS) {
-            assertTrue("Formatter is both implemented and pending for [" + type + "]", arrowTypes.add(type));
-        }
-        assertEquals("Arrow formatters must cover exactly the response types", responseTypes, arrowTypes);
+        assertEquals("Arrow formatters must cover exactly the response types", responseTypes, ArrowResponse.ESQL_FORMATTERS.keySet());
     }
 
     public void testOutputTypesHaveTextSupport() {
@@ -407,26 +749,6 @@ public class ArrowResponseTests extends ESTestCase {
                     exception.getMessage()
                 );
             }
-        }
-    }
-
-    public void testPendingResponseTypesRejected() {
-        for (DataType type : ArrowResponse.TO_BE_IMPLEMENTED_FORMATTERS) {
-            assertTrue("Pending formatter must be for a response type [" + type + "]", DataType.isRepresentableInOutput(type));
-            assertFalse(
-                "Pending formatter must not be registered as implemented [" + type + "]",
-                ArrowResponse.ESQL_FORMATTERS.containsKey(type)
-            );
-            IllegalArgumentException exception = expectThrows(
-                IllegalArgumentException.class,
-                "Expected Arrow output to reject pending type [" + type + "]",
-                () -> new ArrowResponse(List.of(new ArrowResponse.Column(type, "pending")), List.of())
-            );
-            assertEquals(
-                "Unexpected rejection for pending type [" + type + "]",
-                "ES|QL type [" + type.outputType() + "] is not supported by the Arrow format",
-                exception.getMessage()
-            );
         }
     }
 
@@ -483,6 +805,151 @@ public class ArrowResponseTests extends ESTestCase {
         }
     }
 
+    public void testHistogramMultivalued() throws IOException {
+        TestColumn column = TestColumn.create("histogram", DataType.HISTOGRAM, true);
+        Block block;
+        try (Block.Builder builder = column.valueType.createBlockBuilder(blockFactory)) {
+            builder.beginPositionEntry();
+            column.valueType.addValue(builder, Density.Dense);
+            column.valueType.addValue(builder, Density.Dense);
+            builder.endPositionEntry();
+            builder.appendNull();
+            column.valueType.addValue(builder, Density.Dense);
+            block = builder.build();
+        }
+        try (
+            TestCase testCase = new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block)))));
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            assertListLayout((ListVector) root.getVector("histogram"), 0, 2, 2, 3);
+        }
+    }
+
+    public void testEmptyHistogramIsNotNull() throws IOException {
+        BytesRefBlock classic;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2)) {
+            builder.appendNull();
+            builder.appendBytesRef(EncodedTDigest.encodeCentroids(List.of(), List.of()));
+            classic = builder.build();
+        }
+        TestColumn classicColumn = TestColumn.create("classic", DataType.HISTOGRAM, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(classicColumn),
+                List.of(new TestPage(List.of(TestBlock.create(classicColumn, classic))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector classicVector = (StructVector) root.getVector("classic");
+            assertEquals(List.of("values", "counts"), classicVector.getField().getChildren().stream().map(Field::getName).toList());
+            assertTrue(classicVector.isNull(0));
+            assertFalse(classicVector.isNull(1));
+            assertEquals(List.of(), ((ListVector) classicVector.getChild("values")).getObject(1));
+            assertEquals(List.of(), ((ListVector) classicVector.getChild("counts")).getObject(1));
+        }
+    }
+
+    public void testExponentialHistogramMultivalued() throws IOException {
+        TestColumn column = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, true);
+        Block block;
+        try (Block.Builder builder = column.valueType.createBlockBuilder(blockFactory)) {
+            builder.beginPositionEntry();
+            column.valueType.addValue(builder, Density.Dense);
+            column.valueType.addValue(builder, Density.Dense);
+            builder.endPositionEntry();
+            builder.appendNull();
+            column.valueType.addValue(builder, Density.Dense);
+            block = builder.build();
+        }
+        try (
+            TestCase testCase = new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block)))));
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            assertListLayout((ListVector) root.getVector("exponential"), 0, 2, 2, 3);
+        }
+    }
+
+    public void testEmptyExponentialHistogramIsNotNull() throws IOException {
+        ExponentialHistogramBlock exponential;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(2)) {
+            builder.appendNull();
+            builder.append(ExponentialHistogram.empty());
+            exponential = builder.build();
+        }
+        TestColumn exponentialColumn = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(exponentialColumn),
+                List.of(new TestPage(List.of(TestBlock.create(exponentialColumn, exponential))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector exponentialVector = (StructVector) root.getVector("exponential");
+            assertEquals(
+                List.of("scale", "sum", "min", "max", "zero", "positive", "negative"),
+                exponentialVector.getField().getChildren().stream().map(Field::getName).toList()
+            );
+            assertTrue(exponentialVector.isNull(0));
+            assertFalse(exponentialVector.isNull(1));
+            assertTrue(((Float8Vector) exponentialVector.getChild("sum")).isNull(1));
+            assertTrue(((Float8Vector) exponentialVector.getChild("min")).isNull(1));
+            assertTrue(((Float8Vector) exponentialVector.getChild("max")).isNull(1));
+            assertEquals(
+                List.of(),
+                ((ListVector) ((StructVector) exponentialVector.getChild("positive")).getChild("indices")).getObject(1)
+            );
+        }
+    }
+
+    public void testExponentialHistogramBucketOffsets() throws IOException {
+        ExponentialHistogramBlock block;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(3)) {
+            builder.appendNull();
+            try (
+                var histogram = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.5, 3))
+                    .setNegativeBucket(1, 2)
+                    .setPositiveBucket(1, 5)
+                    .setPositiveBucket(3, 7)
+                    .build()
+            ) {
+                builder.append(histogram);
+            }
+            try (
+                var histogram = ExponentialHistogram.builder(1, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(1.25, 1))
+                    .setNegativeBucket(1, 4)
+                    .setNegativeBucket(2, 6)
+                    .setNegativeBucket(4, 8)
+                    .build()
+            ) {
+                builder.append(histogram);
+            }
+            block = builder.build();
+        }
+        TestColumn column = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, false);
+        try (
+            TestCase testCase = new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block)))));
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector vector = (StructVector) root.getVector("exponential");
+            StructVector positive = (StructVector) vector.getChild("positive");
+            StructVector negative = (StructVector) vector.getChild("negative");
+            assertListLayout((ListVector) positive.getChild("indices"), 0, 0, 2, 2);
+            assertListLayout((ListVector) positive.getChild("counts"), 0, 0, 2, 2);
+            assertListLayout((ListVector) negative.getChild("indices"), 0, 0, 1, 4);
+            assertListLayout((ListVector) negative.getChild("counts"), 0, 0, 1, 4);
+            StructVector zero = (StructVector) vector.getChild("zero");
+            assertEquals(0.5, ((Float8Vector) zero.getChild("threshold")).get(1), 0.0);
+            assertEquals(1.25, ((Float8Vector) zero.getChild("threshold")).get(2), 0.0);
+        }
+    }
+
     public void testTsidBinaryOutput() throws IOException {
         BytesRef tsid = (BytesRef) EsqlTestUtils.randomLiteral(DataType.TSID_DATA_TYPE).value();
         int padding = randomIntBetween(1, 8);
@@ -535,6 +1002,271 @@ public class ArrowResponseTests extends ESTestCase {
         }
     }
 
+    public void testDenseVectorOutput() throws IOException {
+        FloatBlock block;
+        try (FloatBlock.Builder builder = blockFactory.newFloatBlockBuilder(4)) {
+            builder.appendFloat(1.25f);
+            builder.appendNull();
+            builder.beginPositionEntry();
+            builder.appendFloat(Float.MAX_VALUE);
+            builder.appendFloat(-Float.MAX_VALUE);
+            builder.appendFloat(Float.MIN_VALUE);
+            builder.appendFloat(-0.0f);
+            builder.endPositionEntry();
+            builder.appendFloat(0.0f);
+            block = builder.build();
+        }
+        var column = TestColumn.create("vector", DataType.DENSE_VECTOR, true);
+        try (
+            TestCase testCase = new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block)))));
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector vector = (ListVector) root.getVector("vector");
+            assertDenseVectorSchema(vector);
+            assertListLayout(vector, 0, 1, 1, 5, 6);
+            assertEquals(List.of(1.25f), vector.getObject(0));
+            assertTrue(vector.isNull(1));
+            assertEquals(List.of(Float.MAX_VALUE, -Float.MAX_VALUE, Float.MIN_VALUE, -0.0f), vector.getObject(2));
+            assertEquals(List.of(0.0f), vector.getObject(3));
+        }
+    }
+
+    public void testSingleDimensionDenseVectorOutput() throws IOException {
+        FloatBlock block;
+        try (FloatBlock.Builder builder = blockFactory.newFloatBlockBuilder(3)) {
+            block = builder.appendFloat(1.0f).appendNull().appendFloat(2.0f).build();
+        }
+        assertFalse(block.mayHaveMultivaluedFields());
+        var column = TestColumn.create("vector", DataType.DENSE_VECTOR, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(
+                    new TestPage(List.of(TestBlock.create(column, block))),
+                    new TestPage(List.of(TestBlock.create(column, blockFactory.newConstantNullBlock(2))))
+                )
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector vector = (ListVector) root.getVector("vector");
+            assertDenseVectorSchema(vector);
+            assertListLayout(vector, 0, 1, 1, 2, 2, 2);
+            assertEquals(List.of(1.0f), vector.getObject(0));
+            assertEquals(List.of(2.0f), vector.getObject(2));
+        }
+    }
+
+    public void testDenseVectorListSchemaAcrossPages() throws IOException {
+        FloatBlock singleCoordinate;
+        try (FloatBlock.Builder builder = blockFactory.newFloatBlockBuilder(1)) {
+            singleCoordinate = builder.appendFloat(1.5f).build();
+        }
+        FloatBlock multipleCoordinates;
+        try (FloatBlock.Builder builder = blockFactory.newFloatBlockBuilder(3)) {
+            builder.beginPositionEntry().appendFloat(2.0f).appendFloat(3.0f).appendFloat(4.0f).endPositionEntry();
+            multipleCoordinates = builder.appendNull().appendFloat(-1.0f).build();
+        }
+        assertFalse(singleCoordinate.mayHaveMultivaluedFields());
+        assertTrue(multipleCoordinates.mayHaveMultivaluedFields());
+        var column = TestColumn.create("vector", DataType.DENSE_VECTOR, true);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(
+                    new TestPage(List.of(TestBlock.create(column, blockFactory.newConstantNullBlock(2)))),
+                    new TestPage(List.of(TestBlock.create(column, singleCoordinate))),
+                    new TestPage(List.of(TestBlock.create(column, multipleCoordinates)))
+                )
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector vector = (ListVector) root.getVector("vector");
+            assertDenseVectorSchema(vector);
+            assertListLayout(vector, 0, 0, 0, 1, 4, 4, 5);
+            assertTrue(vector.isNull(0));
+            assertTrue(vector.isNull(1));
+            assertEquals(List.of(1.5f), vector.getObject(2));
+            assertEquals(List.of(2.0f, 3.0f, 4.0f), vector.getObject(3));
+            assertTrue(vector.isNull(4));
+            assertEquals(List.of(-1.0f), vector.getObject(5));
+        }
+    }
+
+    public void testAllNullDenseVectorOutput() throws IOException {
+        var column = TestColumn.create("vector", DataType.DENSE_VECTOR, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(new TestPage(List.of(TestBlock.create(column, blockFactory.newConstantNullBlock(3)))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector vector = (ListVector) root.getVector("vector");
+            assertDenseVectorSchema(vector);
+            assertListLayout(vector, 0, 0, 0, 0);
+            for (int position = 0; position < 3; position++) {
+                assertTrue(vector.isNull(position));
+            }
+        }
+    }
+
+    public void testDenseVectorEmptyResponse() throws IOException {
+        var column = TestColumn.create("vector", DataType.DENSE_VECTOR, false);
+        try (TestCase testCase = new TestCase(List.of(column), List.of()); VectorSchemaRoot root = toArrowVectors(testCase)) {
+            assertEquals(0, root.getRowCount());
+            assertDenseVectorSchema((ListVector) root.getVector("vector"));
+        }
+    }
+
+    private static void assertDenseVectorSchema(ListVector vector) {
+        Field field = vector.getField();
+        assertEquals(Types.MinorType.LIST.getType(), field.getType());
+        assertTrue(field.isNullable());
+        assertEquals("dense_vector", field.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+        assertEquals(1, field.getChildren().size());
+        Field coordinates = field.getChildren().getFirst();
+        assertEquals(Types.MinorType.FLOAT4.getType(), coordinates.getType());
+        assertFalse(coordinates.isNullable());
+    }
+
+    public void testAggregateMetricDoubleOutput() throws IOException {
+        List<AggregateMetricDoubleLiteral> expected = List.of(
+            new AggregateMetricDoubleLiteral(10.0, 30.0, 60.0, 3),
+            new AggregateMetricDoubleLiteral(null, null, 45.0, 5),
+            new AggregateMetricDoubleLiteral(null, null, null, null),
+            new AggregateMetricDoubleLiteral(null, null, 0.0, 0),
+            new AggregateMetricDoubleLiteral(-Double.MAX_VALUE, null, null, null),
+            new AggregateMetricDoubleLiteral(null, Double.MAX_VALUE, null, null),
+            new AggregateMetricDoubleLiteral(null, null, null, Integer.MAX_VALUE)
+        );
+        AggregateMetricDoubleBlock block;
+        try (AggregateMetricDoubleBlockBuilder builder = blockFactory.newAggregateMetricDoubleBlockBuilder(expected.size())) {
+            expected.forEach(builder::appendLiteral);
+            block = builder.build();
+        }
+        var column = TestColumn.create("metric", DataType.AGGREGATE_METRIC_DOUBLE, false);
+        try (
+            TestCase testCase = new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block)))));
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            StructVector vector = (StructVector) root.getVector("metric");
+            assertAggregateMetricDoubleSchema(vector);
+            assertEquals(expected.size(), vector.getValueCount());
+            for (int position = 0; position < expected.size(); position++) {
+                if (position == 2) {
+                    assertTrue(vector.isNull(position));
+                    for (FieldVector child : vector.getChildrenFromFields()) {
+                        assertTrue(child.isNull(position));
+                    }
+                } else {
+                    assertFalse(vector.isNull(position));
+                    assertEquals(expected.get(position), AGGREGATE_METRIC_DOUBLE_VALUES.valueAt(vector, position));
+                }
+            }
+        }
+    }
+
+    public void testAggregateMetricDoubleMissingMetrics() throws IOException {
+        AggregateMetricDoubleBlock block;
+        try (AggregateMetricDoubleBlockBuilder builder = blockFactory.newAggregateMetricDoubleBlockBuilder(3)) {
+            builder.appendLiteral(new AggregateMetricDoubleLiteral(null, null, 45.0, 5));
+            builder.appendNull();
+            builder.appendLiteral(new AggregateMetricDoubleLiteral(null, null, 0.0, 0));
+            block = builder.build();
+        }
+        assertTrue(block.minBlock().areAllValuesNull());
+        assertTrue(block.maxBlock().areAllValuesNull());
+        var column = TestColumn.create("metric", DataType.AGGREGATE_METRIC_DOUBLE, false);
+        compareEsqlAndArrow(new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block))))));
+    }
+
+    public void testAggregateMetricDoubleEmptyResponse() throws IOException {
+        var column = TestColumn.create("metric", DataType.AGGREGATE_METRIC_DOUBLE, false);
+        try (TestCase testCase = new TestCase(List.of(column), List.of()); VectorSchemaRoot root = toArrowVectors(testCase)) {
+            assertEquals(0, root.getRowCount());
+            assertAggregateMetricDoubleSchema((StructVector) root.getVector("metric"));
+        }
+    }
+
+    /**
+     * No production path builds an aggregate summary with a multivalued metric, so a hand-built block must be rejected
+     * before the schema is sent rather than producing a list schema with struct pages.
+     */
+    public void testAggregateMetricDoubleRejectsMultivaluedMetric() {
+        DoubleBlock min;
+        try (DoubleBlock.Builder builder = blockFactory.newDoubleBlockBuilder(1)) {
+            builder.beginPositionEntry().appendDouble(1.0).appendDouble(2.0).endPositionEntry();
+            min = builder.build();
+        }
+        AggregateMetricDoubleBlock block = blockFactory.newAggregateMetricDoubleBlock(
+            min,
+            blockFactory.newConstantDoubleBlockWith(2.0, 1),
+            blockFactory.newConstantDoubleBlockWith(3.0, 1),
+            blockFactory.newConstantIntBlockWith(2, 1)
+        );
+        try (Page page = new Page(block)) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> new ArrowResponse(List.of(new ArrowResponse.Column(DataType.AGGREGATE_METRIC_DOUBLE, "metric")), List.of(page))
+            );
+            assertEquals(
+                "Column [metric] of ES|QL type [aggregate_metric_double] has multivalued fields, "
+                    + "which the Arrow format does not support for this type",
+                e.getMessage()
+            );
+            assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
+        }
+    }
+
+    /**
+     * A metric block with value indexes but one value per position reports {@code mayHaveMultivaluedFields()} without
+     * actually being multivalued. Such a summary must be written as a plain struct rather than rejected.
+     */
+    public void testAggregateMetricDoubleAcceptsSingleValuedMetricWithValueIndexes() throws IOException {
+        DoubleBlock min = blockFactory.newDoubleArrayBlock(
+            new double[] { 1.0, 2.0 },
+            2,
+            new int[] { 0, 1, 2 },
+            null,
+            randomFrom(Block.MvOrdering.values())
+        );
+        assertTrue(min.mayHaveMultivaluedFields());
+        assertFalse(min.doesHaveMultivaluedFields());
+        AggregateMetricDoubleBlock block = blockFactory.newAggregateMetricDoubleBlock(
+            min,
+            blockFactory.newConstantDoubleBlockWith(3.0, 2),
+            blockFactory.newConstantDoubleBlockWith(4.0, 2),
+            blockFactory.newConstantIntBlockWith(2, 2)
+        );
+        var column = TestColumn.create("metric", DataType.AGGREGATE_METRIC_DOUBLE, false);
+        try (
+            TestCase testCase = new TestCase(List.of(column), List.of(new TestPage(List.of(TestBlock.create(column, block)))));
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            assertAggregateMetricDoubleSchema((StructVector) root.getVector("metric"));
+            compareEsqlAndArrow(testCase, root);
+        }
+    }
+
+    private static void assertAggregateMetricDoubleSchema(StructVector vector) {
+        Field field = vector.getField();
+        assertEquals(Types.MinorType.STRUCT.getType(), field.getType());
+        assertTrue(field.isNullable());
+        assertEquals("aggregate_metric_double", field.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+        assertEquals(List.of("min", "max", "sum", "value_count"), field.getChildren().stream().map(Field::getName).toList());
+        for (Field child : field.getChildren()) {
+            assertTrue(child.isNullable());
+            assertEquals(
+                child.getName().equals("value_count") ? Types.MinorType.INT.getType() : Types.MinorType.FLOAT8.getType(),
+                child.getType()
+            );
+        }
+    }
+
     public void testSingleBlock() throws IOException {
         // Simple test to easily focus on a specific type & density
         DataType type = DataType.TEXT;
@@ -571,9 +1303,9 @@ public class ArrowResponseTests extends ESTestCase {
     }
 
     public void testDroppedUnsupportedColumnIsNotValidated() throws IOException {
-        assertFalse(ArrowResponse.ESQL_FORMATTERS.containsKey(DataType.DENSE_VECTOR));
+        assertFalse(ArrowResponse.ESQL_FORMATTERS.containsKey(DataType.OBJECT));
         List<TestColumn> columns = List.of(
-            new TestColumn("unsupported", DataType.DENSE_VECTOR, NULL_VALUES, false),
+            new TestColumn("unsupported", DataType.OBJECT, NULL_VALUES, false),
             TestColumn.create("retained", DataType.INTEGER, false)
         );
         TestCase testCase = new TestCase(
@@ -877,10 +1609,11 @@ public class ArrowResponseTests extends ESTestCase {
 
     public void testTransformedValuesAreConvertedOnce() throws IOException {
         AtomicInteger conversionCount = new AtomicInteger();
-        var formatter = new BlockArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
             conversionCount.incrementAndGet();
             return value;
         });
+        var nodes = new ArrayList<ArrowFieldNode>();
         var bufs = new ArrayList<ArrowBuf>();
         var bufWriters = new ArrayList<BlockArrowFormatter.BufWriter>();
         var releasables = new ArrayList<Releasable>();
@@ -889,13 +1622,375 @@ public class ArrowResponseTests extends ESTestCase {
             BytesRefBlock block = builder.appendBytesRef(new BytesRef("one")).appendNull().appendBytesRef(new BytesRef("two")).build();
             RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())
         ) {
-            formatter.convert(block, false, bufs, bufWriters, releasables);
+            formatter.convert(block, false, nodes, bufs, bufWriters, releasables);
             assertEquals(2, conversionCount.get());
+            assertEquals(1, nodes.size());
+            assertEquals(3, nodes.getFirst().getLength());
+            assertEquals(1, nodes.getFirst().getNullCount());
 
             for (BlockArrowFormatter.BufWriter writer : bufWriters) {
                 writer.write(out);
             }
             assertEquals(2, conversionCount.get());
+        } finally {
+            Releasables.close(releasables);
+        }
+    }
+
+    public void testTransformedBytesRefAllNullShortCircuit() throws IOException {
+        AtomicInteger conversionCount = new AtomicInteger();
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
+            conversionCount.incrementAndGet();
+            return value;
+        });
+        for (boolean asList : new boolean[] { false, true }) {
+            var nodes = new ArrayList<ArrowFieldNode>();
+            var bufs = new ArrayList<ArrowBuf>();
+            var bufWriters = new ArrayList<BlockArrowFormatter.BufWriter>();
+            var releasables = new ArrayList<Releasable>();
+            try (
+                Block nullBlock = blockFactory.newConstantNullBlock(4);
+                RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())
+            ) {
+                formatter.convert(nullBlock, asList, nodes, bufs, bufWriters, releasables);
+                assertEquals(0, conversionCount.get());
+                assertTrue("All-null block should not allocate a transformed block", releasables.isEmpty());
+                if (asList) {
+                    assertEquals(2, nodes.size());
+                    assertEquals(4, nodes.get(0).getLength());
+                    assertEquals(4, nodes.get(0).getNullCount());
+                    assertEquals(0, nodes.get(1).getLength());
+                    assertEquals(0, nodes.get(1).getNullCount());
+                } else {
+                    assertEquals(1, nodes.size());
+                    assertEquals(4, nodes.getFirst().getLength());
+                    assertEquals(4, nodes.getFirst().getNullCount());
+                }
+                for (int i = 0; i < bufWriters.size(); i++) {
+                    assertEquals(bufs.get(i).writerIndex(), bufWriters.get(i).write(out));
+                }
+            } finally {
+                Releasables.close(releasables);
+            }
+        }
+    }
+
+    public void testAsJsonSingleValuedEmptyBytesRefBecomesNull() throws IOException {
+        for (DataType type : List.of(DataType.SOURCE, DataType.FLATTENED)) {
+            BytesRefBlock mixedBlock;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(5)) {
+                mixedBlock = builder.appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"a\":1}"))
+                    .appendNull()
+                    .appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"b\":2}"))
+                    .build();
+            }
+            BytesRefBlock allEmptyBlock;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2)) {
+                allEmptyBlock = builder.appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).build();
+            }
+
+            ArrowResponse response = new ArrowResponse(
+                List.of(new ArrowResponse.Column(type, "json")),
+                List.of(new Page(mixedBlock), new Page(allEmptyBlock))
+            );
+            try (
+                mixedBlock;
+                allEmptyBlock;
+                ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+                ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+                VectorSchemaRoot root = reader.getVectorSchemaRoot()
+            ) {
+                BlockArrowFormatter formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+                assertFieldNodes(formatter, mixedBlock, false, new ArrowFieldNode(5, 3));
+                assertFieldNodes(formatter, allEmptyBlock, false, new ArrowFieldNode(2, 2));
+
+                assertTrue(reader.loadNextBatch());
+                VarCharVector vector = (VarCharVector) root.getVector("json");
+                assertEquals(5, vector.getValueCount());
+                assertEquals(3, vector.getNullCount());
+                assertTrue(vector.isNull(0));
+                assertFalse(vector.isNull(1));
+                assertEquals("{\"a\":1}", new String(vector.get(1), StandardCharsets.UTF_8));
+                assertTrue(vector.isNull(2));
+                assertTrue(vector.isNull(3));
+                assertFalse(vector.isNull(4));
+                assertEquals("{\"b\":2}", new String(vector.get(4), StandardCharsets.UTF_8));
+
+                assertTrue(reader.loadNextBatch());
+                assertEquals(2, vector.getValueCount());
+                assertEquals(2, vector.getNullCount());
+                assertTrue(vector.isNull(0));
+                assertTrue(vector.isNull(1));
+
+                assertFalse(reader.loadNextBatch());
+            }
+        }
+    }
+
+    public void testAsJsonMultivaluedEmptyBytesRefHandledCleanly() throws IOException {
+        for (DataType type : List.of(DataType.SOURCE, DataType.FLATTENED)) {
+            BytesRefBlock mixedBlock;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(6)) {
+                // Row 0: multivalued with leading/trailing empties -> shrinks to 1 element
+                builder.beginPositionEntry()
+                    .appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"a\":1}"))
+                    .appendBytesRef(new BytesRef())
+                    .endPositionEntry();
+                // Row 1: multivalued with all empties -> becomes null position
+                builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+                // Row 2: explicit null
+                builder.appendNull();
+                // Row 3: multivalued with middle empty -> shrinks to 2 elements
+                builder.beginPositionEntry()
+                    .appendBytesRef(new BytesRef("{\"b\":2}"))
+                    .appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"c\":3}"))
+                    .endPositionEntry();
+                // Row 4: single empty value -> becomes null position
+                builder.appendBytesRef(new BytesRef());
+                // Row 5: single valid value -> 1 element list
+                builder.appendBytesRef(new BytesRef("{\"d\":4}"));
+                mixedBlock = builder.build();
+            }
+            BytesRefBlock allEmptyMultivalued;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2)) {
+                builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+                builder.appendBytesRef(new BytesRef());
+                allEmptyMultivalued = builder.build();
+            }
+
+            ArrowResponse response = new ArrowResponse(
+                List.of(new ArrowResponse.Column(type, "json")),
+                List.of(new Page(mixedBlock), new Page(allEmptyMultivalued))
+            );
+            try (
+                mixedBlock;
+                allEmptyMultivalued;
+                ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+                ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+                VectorSchemaRoot root = reader.getVectorSchemaRoot()
+            ) {
+                BlockArrowFormatter formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+                assertFieldNodes(formatter, mixedBlock, true, new ArrowFieldNode(6, 3), new ArrowFieldNode(4, 0));
+                assertFieldNodes(formatter, allEmptyMultivalued, true, new ArrowFieldNode(2, 2), new ArrowFieldNode(0, 0));
+
+                assertTrue(reader.loadNextBatch());
+                ListVector listVector = (ListVector) root.getVector("json");
+                assertEquals(6, listVector.getValueCount());
+                assertEquals(3, listVector.getNullCount());
+                assertListLayout(listVector, 0, 1, 1, 1, 3, 3, 4);
+                assertFalse(listVector.isNull(0));
+                assertTrue(listVector.isNull(1));
+                assertTrue(listVector.isNull(2));
+                assertFalse(listVector.isNull(3));
+                assertTrue(listVector.isNull(4));
+                assertFalse(listVector.isNull(5));
+
+                VarCharVector dataVector = (VarCharVector) listVector.getDataVector();
+                assertEquals(4, dataVector.getValueCount());
+                assertEquals(0, dataVector.getNullCount());
+                assertEquals("{\"a\":1}", new String(dataVector.get(0), StandardCharsets.UTF_8));
+                assertEquals("{\"b\":2}", new String(dataVector.get(1), StandardCharsets.UTF_8));
+                assertEquals("{\"c\":3}", new String(dataVector.get(2), StandardCharsets.UTF_8));
+                assertEquals("{\"d\":4}", new String(dataVector.get(3), StandardCharsets.UTF_8));
+
+                assertTrue(reader.loadNextBatch());
+                assertEquals(2, listVector.getValueCount());
+                assertEquals(2, listVector.getNullCount());
+                assertListLayout(listVector, 0, 0, 0);
+                assertTrue(listVector.isNull(0));
+                assertTrue(listVector.isNull(1));
+
+                assertFalse(reader.loadNextBatch());
+            }
+        }
+    }
+
+    public void testTransformedBytesRefSkipsConverterOnEmptyValues() {
+        AtomicInteger conversionCount = new AtomicInteger();
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
+            assertTrue("Converter should not be called for zero-length values", value.length > 0);
+            conversionCount.incrementAndGet();
+            return value;
+        });
+
+        BytesRefBlock singleValued;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            singleValued = builder.appendBytesRef(new BytesRef())
+                .appendBytesRef(new BytesRef("a"))
+                .appendNull()
+                .appendBytesRef(new BytesRef())
+                .build();
+        }
+        BytesRefBlock multivalued;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry()
+                .appendBytesRef(new BytesRef())
+                .appendBytesRef(new BytesRef("a"))
+                .appendBytesRef(new BytesRef())
+                .endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            multivalued = builder.build();
+        }
+
+        try (singleValued; multivalued) {
+            assertFieldNodes(formatter, singleValued, false, new ArrowFieldNode(4, 1));
+            assertEquals(1, conversionCount.get());
+
+            assertFieldNodes(formatter, multivalued, true, new ArrowFieldNode(4, 1), new ArrowFieldNode(6, 0));
+            assertEquals(2, conversionCount.get());
+        }
+    }
+
+    public void testIpAndVersionEmptyBytesRefPassedThroughUnconverted() throws IOException {
+        BytesRef ipv4 = StringUtils.parseIP("192.0.2.1");
+        byte[] expectedIpv4 = new byte[] { (byte) 192, 0, 2, 1 };
+        BytesRef version = new Version("1.2.3").toBytesRef();
+
+        // Single-valued
+        BytesRefBlock singleIp;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            singleIp = builder.appendBytesRef(new BytesRef()).appendBytesRef(ipv4).appendNull().build();
+        }
+        BytesRefBlock singleVersion;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            singleVersion = builder.appendBytesRef(new BytesRef()).appendBytesRef(version).appendNull().build();
+        }
+        ArrowResponse singleResponse = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.IP, "ip"), new ArrowResponse.Column(DataType.VERSION, "version")),
+            List.of(new Page(singleIp, singleVersion))
+        );
+        try (
+            singleIp;
+            singleVersion;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(singleResponse);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(ArrowResponse.ESQL_FORMATTERS.get(DataType.IP), singleIp, false, new ArrowFieldNode(3, 1));
+            assertFieldNodes(ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION), singleVersion, false, new ArrowFieldNode(3, 1));
+
+            assertTrue(reader.loadNextBatch());
+            VarBinaryVector ipVector = (VarBinaryVector) root.getVector("ip");
+            assertEquals(3, ipVector.getValueCount());
+            assertEquals(1, ipVector.getNullCount());
+            assertFalse(ipVector.isNull(0));
+            assertArrayEquals(new byte[0], ipVector.get(0));
+            assertFalse(ipVector.isNull(1));
+            assertArrayEquals(expectedIpv4, ipVector.get(1));
+            assertTrue(ipVector.isNull(2));
+
+            VarCharVector versionVector = (VarCharVector) root.getVector("version");
+            assertEquals(3, versionVector.getValueCount());
+            assertEquals(1, versionVector.getNullCount());
+            assertFalse(versionVector.isNull(0));
+            assertEquals("", new String(versionVector.get(0), StandardCharsets.UTF_8));
+            assertFalse(versionVector.isNull(1));
+            assertEquals("1.2.3", new String(versionVector.get(1), StandardCharsets.UTF_8));
+            assertTrue(versionVector.isNull(2));
+
+            assertFalse(reader.loadNextBatch());
+        }
+
+        // Multivalued
+        BytesRefBlock mvIp;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(ipv4).endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            mvIp = builder.build();
+        }
+        BytesRefBlock mvVersion;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(version).endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            mvVersion = builder.build();
+        }
+        ArrowResponse mvResponse = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.IP, "ip"), new ArrowResponse.Column(DataType.VERSION, "version")),
+            List.of(new Page(mvIp, mvVersion))
+        );
+        try (
+            mvIp;
+            mvVersion;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(mvResponse);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(
+                ArrowResponse.ESQL_FORMATTERS.get(DataType.IP),
+                mvIp,
+                true,
+                new ArrowFieldNode(4, 1),
+                new ArrowFieldNode(5, 0)
+            );
+            assertFieldNodes(
+                ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION),
+                mvVersion,
+                true,
+                new ArrowFieldNode(4, 1),
+                new ArrowFieldNode(5, 0)
+            );
+
+            assertTrue(reader.loadNextBatch());
+            ListVector ipList = (ListVector) root.getVector("ip");
+            assertEquals(4, ipList.getValueCount());
+            assertEquals(1, ipList.getNullCount());
+            assertListLayout(ipList, 0, 2, 4, 4, 5);
+            assertFalse(ipList.isNull(0));
+            assertFalse(ipList.isNull(1));
+            assertTrue(ipList.isNull(2));
+            assertFalse(ipList.isNull(3));
+
+            VarBinaryVector ipData = (VarBinaryVector) ipList.getDataVector();
+            assertEquals(5, ipData.getValueCount());
+            assertEquals(0, ipData.getNullCount());
+            assertArrayEquals(new byte[0], ipData.get(0));
+            assertArrayEquals(expectedIpv4, ipData.get(1));
+            assertArrayEquals(new byte[0], ipData.get(2));
+            assertArrayEquals(new byte[0], ipData.get(3));
+            assertArrayEquals(new byte[0], ipData.get(4));
+
+            ListVector versionList = (ListVector) root.getVector("version");
+            assertEquals(4, versionList.getValueCount());
+            assertEquals(1, versionList.getNullCount());
+            assertListLayout(versionList, 0, 2, 4, 4, 5);
+            assertFalse(versionList.isNull(0));
+            assertFalse(versionList.isNull(1));
+            assertTrue(versionList.isNull(2));
+            assertFalse(versionList.isNull(3));
+
+            VarCharVector versionData = (VarCharVector) versionList.getDataVector();
+            assertEquals(5, versionData.getValueCount());
+            assertEquals(0, versionData.getNullCount());
+            assertEquals("", new String(versionData.get(0), StandardCharsets.UTF_8));
+            assertEquals("1.2.3", new String(versionData.get(1), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(2), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(3), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(4), StandardCharsets.UTF_8));
+
+            assertFalse(reader.loadNextBatch());
+        }
+    }
+
+    private static void assertFieldNodes(BlockArrowFormatter formatter, Block block, boolean asList, ArrowFieldNode... expected) {
+        var nodes = new ArrayList<ArrowFieldNode>();
+        var releasables = new ArrayList<Releasable>();
+        try {
+            formatter.convert(block, asList, nodes, new ArrayList<>(), new ArrayList<>(), releasables);
+            assertEquals(expected.length, nodes.size());
+            for (int i = 0; i < expected.length; i++) {
+                assertEquals("node[" + i + "].length", expected[i].getLength(), nodes.get(i).getLength());
+                assertEquals("node[" + i + "].nullCount", expected[i].getNullCount(), nodes.get(i).getNullCount());
+            }
         } finally {
             Releasables.close(releasables);
         }
@@ -914,11 +2009,15 @@ public class ArrowResponseTests extends ESTestCase {
         assertThat(ordinalBlock, instanceOf(OrdinalBytesRefBlock.class));
         assertEquals(0, ((OrdinalBytesRefBlock) ordinalBlock).getOrdinalsBlock().getInt(1));
 
+        var nodes = new ArrayList<ArrowFieldNode>();
         var bufs = new ArrayList<ArrowBuf>();
         var releasables = new ArrayList<Releasable>();
         try {
-            ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION).convert(ordinalBlock, false, bufs, new ArrayList<>(), releasables);
+            ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION).convert(ordinalBlock, false, nodes, bufs, new ArrayList<>(), releasables);
             assertEquals(version.length(), bufs.getLast().writerIndex());
+            assertEquals(1, nodes.size());
+            assertEquals(2, nodes.getFirst().getLength());
+            assertEquals(1, nodes.getFirst().getNullCount());
         } finally {
             Releasables.close(releasables);
         }
@@ -974,6 +2073,49 @@ public class ArrowResponseTests extends ESTestCase {
         try (testCase; VectorSchemaRoot root = toArrowVectors(testCase)) {
             compareEsqlAndArrow(testCase, root);
             assertListLayout((ListVector) root.getVector("some-field"), 0, 2, 2, 3);
+        }
+    }
+
+    public void testAsNullIgnoresListWrapping() throws IOException {
+        for (DataType type : List.of(DataType.NULL, DataType.UNSUPPORTED)) {
+            BlockArrowFormatter formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+            BitSet nulls = new BitSet(2);
+            nulls.set(0, 2);
+            DoubleBlock block = blockFactory.newDoubleArrayBlock(
+                new double[] { 0.0, 0.0 },
+                2,
+                new int[] { 0, 1, 2 },
+                nulls,
+                randomFrom(Block.MvOrdering.values())
+            );
+            assertTrue(block.mayHaveMultivaluedFields());
+            assertTrue(block.areAllValuesNull());
+            assertFalse(formatter.isMultivalued("null_col", block));
+
+            expectThrows(
+                AssertionError.class,
+                () -> formatter.convert(block, true, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>())
+            );
+
+            try (
+                block;
+                ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(type, "null_col")), List.of(new Page(block)));
+                ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+                ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+                VectorSchemaRoot root = reader.getVectorSchemaRoot()
+            ) {
+                assertTrue(reader.loadNextBatch());
+                FieldVector vector = root.getVector("null_col");
+                assertThat(vector, instanceOf(NullVector.class));
+                Field schemaField = root.getSchema().findField("null_col");
+                assertEquals(Types.MinorType.NULL.getType(), schemaField.getType());
+                assertEquals(type.outputType(), schemaField.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+                assertEquals(2, vector.getValueCount());
+                assertEquals(2, vector.getNullCount());
+                assertTrue(vector.isNull(0));
+                assertTrue(vector.isNull(1));
+                assertFalse(reader.loadNextBatch());
+            }
         }
     }
 
@@ -1165,10 +2307,13 @@ public class ArrowResponseTests extends ESTestCase {
 
     record TestColumn(String name, DataType type, ValueType valueType, boolean multivalue) {
         static TestColumn create(String name, DataType type) {
-            return create(name, type, randomBoolean());
+            return create(name, type, SINGLE_VALUED_TYPES.contains(type) == false && randomBoolean());
         }
 
         static TestColumn create(String name, DataType type, boolean multivalue) {
+            if (multivalue && SINGLE_VALUED_TYPES.contains(type)) {
+                throw new IllegalArgumentException("[" + type.outputType() + "] columns are always single-valued");
+            }
             return new TestColumn(name, type, VALUE_TYPES.get(type), multivalue);
         }
     }

@@ -62,7 +62,7 @@ public class TransportDeleteDatasetAction extends AcknowledgedTransportMasterNod
 
     @Override
     protected void doExecute(Task task, DeleteDatasetAction.Request request, ActionListener<AcknowledgedResponse> listener) {
-        destructiveOperations.failDestructive(request.names());
+        destructiveOperations.failDestructive(request.requestedNames());
         super.doExecute(task, request, listener);
     }
 

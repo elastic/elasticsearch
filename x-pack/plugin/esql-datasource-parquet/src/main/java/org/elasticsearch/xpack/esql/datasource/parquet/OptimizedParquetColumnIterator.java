@@ -398,9 +398,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
      * every pushed leaf predicate, so the predicate is evaluated against the dictionary
-     * once per row group rather than once per batch. The underlying {@code BytesRefArray}
-     * is fixed for the lifetime of a row group (see {@code PageColumnReader#ensureCachedDictArray}),
-     * which is what makes the entries valid across batches.
+     * once per row group rather than once per batch. Parquet dictionary ids are fixed for a
+     * row group; this map does not hold the ordinal-path dict vector. Validity is the stamp
+     * wipe in {@link #dictionaryBitmapsForCurrentRowGroup}.
      *
      * <p>Lifecycle by stamp, not by callback: {@link #dictionaryBitmapsForCurrentRowGroup}
      * compares the cached row-group ordinal with the current one and wipes the map on a
@@ -879,7 +879,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return;
         }
         grantedIo = null;
-        if (closed.get() || ticketAbandoned.get()) {
+        if (closed.get() || ticketAbandoned.get() || exhausted) {
             discardUnusedGrant(granted);
             signalReady();
             return;
@@ -933,6 +933,30 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             failReady(e);
         }
+    }
+
+    /**
+     * Ends the scan once LIMIT is filled or a TopN threshold rules out every remaining group. No further row group can
+     * add rows, so a granted ticket must not start its GET, and a still-pending ticket must be cancelled so its
+     * reservation is released rather than held until {@link #close()}. Marking the ticket abandoned is what the ticket
+     * and prefetch cancellation predicates observe.
+     */
+    // Visible for testing: a pending or granted ticket cannot be staged deterministically through tryAdvance().
+    void endScan() {
+        exhausted = true;
+        ticketAbandoned.set(true);
+        boolean hadPendingTicket = pendingTicket != null;
+        pendingTicket = null;
+        dropGrantedIo();
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        if (hadPendingTicket && watermark != null) {
+            // Only a queued ticket needs the node-wide wait queue to notice its cancellation; scanning it for
+            // unrelated waiters would be wasted work.
+            watermark.nodeByteBudget().wakeWaiters();
+        }
+        setPhase(ReadinessPhase.DONE);
+        releaseHeldIo();
+        signalReady();
     }
 
     private void publishGrantedIo(GrantedIo granted) {
@@ -1122,7 +1146,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private boolean isReadyNow() {
-        if (pendingFailure != null || closed.get() || exhausted) {
+        // An exhausted LIMIT is ready: no further row group can add rows, so a caller must not park
+        // on an in-flight prefetch; tryAdvance() then returns EOF and releases it.
+        if (pendingFailure != null || closed.get() || exhausted || budgetExhausted()) {
             return true;
         }
         if (hasBufferedRows()) {
@@ -1172,7 +1198,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private void failReady(Exception e) {
         dropGrantedIo();
         closePhase2Pending();
-        if (closed.get()) {
+        if (closed.get() || ticketAbandoned.get()) {
+            // A ticket abandoned by close() or by LIMIT EOF is cancelled on purpose; that is not a read failure.
             signalReady();
             return;
         }
@@ -1249,6 +1276,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             consumeGrantedIo();
             return null;
         }
+        if (budgetExhausted()) {
+            endScan();
+            return null;
+        }
         consumeGrantedIo();
         if (hasBufferedRows() == false) {
             if (isReadyNow() == false) {
@@ -1258,7 +1289,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (advanceRowGroup() == false) {
                     return null;
                 }
-            } catch (IOException e) {
+            } catch (IOException | IllegalArgumentException e) {
                 throw ParquetReadFailures.wrap(
                     e,
                     "Failed to read Parquet row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]"
@@ -1856,9 +1887,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return false;
         }
         if (budgetExhausted()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScan();
             return false;
         }
         // Serve rows already materialized for the current row group before consulting the
@@ -1874,9 +1903,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return true;
         }
         if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScan();
             return false;
         }
         try {
@@ -1906,7 +1933,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 return false;
             }
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to read Parquet row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]"
@@ -2474,7 +2501,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
         // Predicate readers are exhausted; their per-column dictionary caches are still useful
         // only if we kept reading predicates, which we don't. Releasing them now frees the
-        // BytesRefArray refcounts before we hand the projection store to the same field.
+        // cached dict-vector refs before we hand the projection store to the same field.
         closePageColumnReaders();
         dropCurrentDecodeBudget();
         rowGroup.close();
@@ -3240,9 +3267,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     private void initColumnReaders(RowRanges currentRowRanges) {
         // Close any readers from the previous row group before discarding the array — each reader
-        // holds a ref-counted BytesRefArray (the cached dictionary) that must be released here.
-        // Pages already emitted are unaffected: they own their own BytesRefArrayVector wrappers,
-        // which hold independent refs to the underlying array.
+        // holds a ref-counted BytesRefVector (the cached dictionary) that must be released here.
+        // Pages already emitted are unaffected: they keep the vector alive via their own refs.
         closePageColumnReaders();
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
@@ -4612,7 +4638,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Closes any non-null entries in {@link #pageColumnReaders}, releasing each reader's cached
-     * dictionary {@link org.elasticsearch.common.util.BytesRefArray}. Idempotent — null entries
+     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}. Idempotent — null entries
      * and a null array are both fine. The array is then discarded by the caller.
      */
     private void closePageColumnReaders() {

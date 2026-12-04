@@ -32,8 +32,6 @@ public class KibanaPluginTests extends ESTestCase {
                 KibanaPlugin.KIBANA_SYSTEM_INDEX_PATTERN,
                 ".reporting-*",
                 ".chat-*",
-                ".context-engine-*",
-                ".contextengine-*",
                 KibanaPlugin.WORKFLOWS_SYSTEM_INDEX_PATTERN,
                 ".apm-agent-configuration*",
                 ".apm-custom-link*"
@@ -125,9 +123,13 @@ public class KibanaPluginTests extends ESTestCase {
     }
 
     private static Map<String, Object> notificationCenterMappedProperties() {
+        return mappedProperties(KibanaPlugin.NOTIFICATION_CENTER_DATA_STREAM_NAME);
+    }
+
+    private static Map<String, Object> mappedProperties(String dataStreamName) {
         SystemDataStreamDescriptor descriptor = new KibanaPlugin().getSystemDataStreamDescriptors()
             .stream()
-            .filter(d -> KibanaPlugin.NOTIFICATION_CENTER_DATA_STREAM_NAME.equals(d.getDataStreamName()))
+            .filter(d -> dataStreamName.equals(d.getDataStreamName()))
             .findFirst()
             .orElseThrow();
         Map<String, Object> mappings = XContentHelper.convertToMap(

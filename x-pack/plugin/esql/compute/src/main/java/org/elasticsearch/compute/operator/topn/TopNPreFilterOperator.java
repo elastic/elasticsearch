@@ -115,11 +115,14 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
             this.nullsFirst = nullsFirst;
             this.limit = limit;
             this.topValues = new LongTopNSet(bigArrays, asc ? SortOrder.ASC : SortOrder.DESC, limit);
+            boolean success = false;
             try {
                 this.minCompetitive = minCompetitive == null ? null : minCompetitive.get();
-            } catch (Exception e) {
-                topValues.close();
-                throw e;
+                success = true;
+            } finally {
+                if (success == false) {
+                    topValues.close();
+                }
             }
         }
 

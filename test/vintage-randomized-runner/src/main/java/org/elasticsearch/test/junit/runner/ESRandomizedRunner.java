@@ -49,7 +49,8 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     private static final String VINTAGE_ENGINE_PACKAGE = "org.junit.vintage.engine.";
 
-    private final RandomizedRunner delegate;
+    private final Class<?> suiteClass;
+    private RandomizedRunner delegate;
     private final String vintageFilterClassNamePrefix;
     private volatile Description flatDescription;
 
@@ -60,15 +61,27 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     // visible for testing
     ESRandomizedRunner(Class<?> suiteClass, String vintageFilterClassNamePrefix) throws InitializationError {
-        this.delegate = new RandomizedRunner(suiteClass);
+        this.suiteClass = suiteClass;
         this.vintageFilterClassNamePrefix = vintageFilterClassNamePrefix;
+        this.flatDescription = flatten(new RandomizedRunner(suiteClass).getDescription());
+    }
+
+    private RandomizedRunner delegate() {
+        if (delegate == null) {
+            try {
+                delegate = new RandomizedRunner(suiteClass);
+            } catch (InitializationError e) {
+                throw new IllegalStateException("could not create the runner of [" + suiteClass.getName() + "] again", e);
+            }
+        }
+        return delegate;
     }
 
     @Override
     public Description getDescription() {
         Description flat = flatDescription;
         if (flat == null) {
-            flat = flatten(delegate.getDescription());
+            flat = flatten(delegate().getDescription());
             flatDescription = flat;
         }
         return flat;
@@ -97,7 +110,11 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         ExposingNotifier notifier = new ExposingNotifier(actualNotifier);
         // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
         notifier.addListener(new ReproduceInfoPrinter());
-        delegate.run(notifier);
+        try {
+            delegate().run(notifier);
+        } finally {
+            delegate = null;
+        }
     }
 
     /**
@@ -206,12 +223,12 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
     public void filter(Filter filter) throws NoTestsRemainException {
         try {
             if (filter.getClass().getName().startsWith(vintageFilterClassNamePrefix) == false) {
-                delegate.filter(filter);
+                delegate().filter(filter);
                 return;
             }
             Set<Description> accepted = new HashSet<>();
-            collectAccepted(delegate.getDescription(), filter, accepted);
-            delegate.filter(new Filter() {
+            collectAccepted(delegate().getDescription(), filter, accepted);
+            delegate().filter(new Filter() {
                 @Override
                 public boolean shouldRun(Description description) {
                     // The simplified (method name only) descriptions RandomizedRunner also asks about are not leaves of the

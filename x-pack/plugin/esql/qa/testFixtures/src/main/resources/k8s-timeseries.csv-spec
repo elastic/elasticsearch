@@ -715,6 +715,66 @@ series:long | bytes:long
 9           | 972
 ;
 
+statsByEvaluatedTsid
+required_capability: ts_command_v0
+required_capability: metadata_tsid_field
+required_capability: fn_values_tsid
+
+TS k8s METADATA _tsid
+| EVAL series = _tsid
+| STATS bytes = max(last_over_time(network.bytes_in)) BY series
+| STATS series = COUNT(series), bytes = max(bytes)
+;
+
+series:long | bytes:long
+9           | 972
+;
+
+statsByRenamedTsid
+required_capability: ts_command_v0
+required_capability: metadata_tsid_field
+required_capability: fn_values_tsid
+
+TS k8s METADATA _tsid
+| RENAME _tsid AS series
+| STATS bytes = max(last_over_time(network.bytes_in)) BY series
+| STATS series = COUNT(series), bytes = max(bytes)
+;
+
+series:long | bytes:long
+9           | 972
+;
+
+valuesTsid
+required_capability: ts_command_v0
+required_capability: metadata_tsid_field
+required_capability: fn_values_tsid
+
+TS k8s METADATA _tsid
+| STATS series = VALUES(_tsid)
+| EVAL series = MV_COUNT(series)
+;
+
+series:integer
+9
+;
+
+valuesTsidByCluster
+required_capability: metadata_tsid_field
+required_capability: fn_values_tsid
+
+FROM k8s METADATA _tsid
+| STATS series = VALUES(_tsid) BY cluster
+| EVAL series = MV_COUNT(series)
+| SORT cluster
+;
+
+cluster:keyword | series:integer
+prod            | 3
+qa              | 3
+staging         | 3
+;
+
 inlineStatsAfterStatsCommand
 required_capability: ts_command_v0
 required_capability: tbucket

@@ -1337,7 +1337,40 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // so expression rewriting leaves the page alone. Mirrors pushedFilter.
         return NodeInfo.create(
             this,
-            ExternalSourceExec::new,
+            (
+                src,
+                path,
+                type,
+                attrs,
+                cfg,
+                meta,
+                filter,
+                exprs,
+                limit,
+                size,
+                files,
+                schemas,
+                splitList,
+                ds,
+                spec,
+                page) -> new ExternalSourceExec(
+                    src,
+                    path,
+                    type,
+                    attrs,
+                    cfg,
+                    meta,
+                    filter,
+                    exprs,
+                    limit,
+                    size,
+                    files,
+                    schemas,
+                    splitList,
+                    ds,
+                    spec,
+                    page
+                ).withListingContinuation(listingContinuation),
             sourcePath,
             sourceType,
             attributes,
@@ -1376,8 +1409,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage,
-            listingContinuation
+            matchInitialPage
         );
     }
 
@@ -1409,8 +1441,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && Objects.equals(datasetName, other.datasetName)
             && deferredExtraction == other.deferredExtraction
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
-            && Objects.equals(matchInitialPage, other.matchInitialPage)
-            && Objects.equals(listingContinuation, other.listingContinuation);
+            && Objects.equals(matchInitialPage, other.matchInitialPage);
     }
 
     @Override

@@ -9,8 +9,6 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
-import org.elasticsearch.xpack.esql.plan.logical.Limit;
-import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
@@ -88,18 +86,12 @@ public final class AdaptiveStrategy implements ExternalDistributionStrategy {
     }
 
     /**
-     * True when a coordinator {@code LimitExec} (or a logical {@code Limit} still inside a fragment) is
-     * the only breaker: no aggregation, TopN, TopNBy, or LimitBy on the physical tree or inside a
-     * fragment. A UNION STATS leaf that still carries a limit is not limit-only, so the reduction
-     * check can still hop it. Public so {@code ComputeService} can request paged listing before
-     * splits exist; {@code FileSplitProvider} does not call this.
+     * True when a coordinator {@code LimitExec} is the only breaker: no aggregation, TopN, TopNBy, or
+     * LimitBy on the physical tree or inside a fragment. A UNION STATS leaf that still carries a limit
+     * is not limit-only, so the reduction check can still hop it. Public so {@code ComputeService} can
+     * request paged listing; {@code FileSplitProvider} does not call this.
      */
     public static boolean isLimitOnly(PhysicalPlan plan) {
-        if (ExternalDistributionStrategy.hasReducingOperator(plan)) {
-            return false;
-        }
-        return plan.anyMatch(
-            n -> n instanceof LimitExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Limit.class::isInstance))
-        );
+        return plan.anyMatch(n -> n instanceof LimitExec) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
     }
 }

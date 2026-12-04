@@ -993,6 +993,9 @@ public class FileSplitProvider implements SplitProvider {
         }
         try {
             return listAndPlanOnePage(handedContext);
+        } catch (PagedListingUnsupported e) {
+            LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
+            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
         } catch (RuntimeException e) {
             if (refill || shouldRelistStaleObject(handedContext, e) == false) {
                 throw e;
@@ -1020,15 +1023,19 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: file order is not list/asc");
             return false;
         }
-        boolean declared = context.declaredReadSpec() != null && context.declaredReadSpec().provenance() == SchemaProvenance.DECLARED;
-        boolean ffw = ExternalSourceResolver.effectiveSchemaResolution(config) == FormatReader.SchemaResolution.FIRST_FILE_WINS;
-        if (declared == false && ffw == false) {
-            LOGGER.debug("paged listing declined: not first_file_wins and not a declared schema");
+        // Overlay of extra columns on CSV/TSV upgrades provenance to DECLARED. That is not
+        // dynamic:false. Page only first_file_wins; union_by_name stays eager even after overlay.
+        if (ExternalSourceResolver.effectiveSchemaResolution(config) != FormatReader.SchemaResolution.FIRST_FILE_WINS) {
+            LOGGER.debug("paged listing declined: not first_file_wins");
             return false;
         }
         String pattern = context.metadata() == null ? null : context.metadata().location();
         if (pattern == null) {
             LOGGER.debug("paged listing declined: no location");
+            return false;
+        }
+        if (GlobExpander.isCommaSeparatedList(pattern)) {
+            LOGGER.debug("paged listing declined: comma-separated list");
             return false;
         }
         StoragePath storagePath = StoragePath.of(pattern);
@@ -1037,6 +1044,10 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         String glob = storagePath.globPart();
+        if (GlobExpander.needsHivePartitionListing(glob)) {
+            LOGGER.debug("paged listing declined: hive-style glob");
+            return false;
+        }
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
             context.filterHints(),
@@ -1044,7 +1055,11 @@ public class FileSplitProvider implements SplitProvider {
             context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
             PartitionSpec.fromConfig(config)
         );
-        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints.isEmpty() ? null : hints, partitionConfig)) {
+        if (hints.isEmpty() == false) {
+            LOGGER.debug("paged listing declined: listing hints");
+            return false;
+        }
+        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, null, partitionConfig)) {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
@@ -1060,6 +1075,17 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Provider has no {@code listObjectsPage} (GCS/Azure, tests). Async discovery must not join
+     * {@link #discoverSplitsOnce} on {@code esql_external_io}; it falls through to
+     * {@link #discoverSplitsAsyncOnce} instead.
+     */
+    private static final class PagedListingUnsupported extends RuntimeException {
+        PagedListingUnsupported(String reason) {
+            super(reason);
+        }
     }
 
     private static boolean isRangeAwareFormat(String name) {
@@ -1101,8 +1127,7 @@ public class FileSplitProvider implements SplitProvider {
             if (handedContext.resume() != null) {
                 throw new IllegalStateException("cannot page-list [" + pattern + "]: no storage provider");
             }
-            LOGGER.debug("paged listing declined: no storage provider, using eager listing");
-            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+            throw new PagedListingUnsupported("no storage provider");
         }
         StoragePath storagePath = StoragePath.of(pattern);
         StoragePath prefix = storagePath.patternPrefix();
@@ -1119,8 +1144,7 @@ public class FileSplitProvider implements SplitProvider {
                 if (resume != null) {
                     throw new IllegalStateException("paged refill of [" + pattern + "] got a null listObjectsPage");
                 }
-                LOGGER.debug("paged listing declined: listObjectsPage returned null, using eager listing");
-                return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+                throw new PagedListingUnsupported("listObjectsPage returned null");
             }
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
             List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
@@ -1148,6 +1172,16 @@ public class FileSplitProvider implements SplitProvider {
                 ? GlobExpander.fileListOf(filtered.kept(), pattern)
                 : GlobExpander.truncatedFileListOf(filtered.kept(), pattern);
             SplitDiscoveryContext pageContext = handedContext.withScanFileSet(pageFiles).withPagedListing(true);
+            rejectConflictingFormatsPastTheSchemasListing(handedContext, pageFiles);
+            scanMemory(handedContext).reserve(
+                Phase2Reservation.bytesForDiscovered(
+                    handedContext.querySchema(),
+                    handedContext.metadataColumnNames(),
+                    pageFiles,
+                    pageFiles.fileCount()
+                )
+            );
+            discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
             Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
             SplitDiscoveryResult result = attempt.result();
             if (filtered.nextToken() != null) {
@@ -1270,6 +1304,8 @@ public class FileSplitProvider implements SplitProvider {
             RowBudget budget = RowBudget.of(context, reader);
             int planWave = filteredLimitPlanWave(context, survivorCount, reader);
             try {
+                // Paged discovery already occupies esql_external_io. BoundedParallelGather.gather
+                // on that same pool deadlocks: workers cannot run while this task joins. Stay serial.
                 if (executor != null && survivorCount > 1 && context.pagedListing() == false) {
                     planResults = BoundedParallelGather.gather(slotList(survivorCount), slot -> {
                         long cpuStart = ThreadCpuTimer.currentNanos();
@@ -1320,7 +1356,8 @@ public class FileSplitProvider implements SplitProvider {
                 planned,
                 probeWindowBytes,
                 isCancelled,
-                remainingCuts
+                remainingCuts,
+                context.pagedListing()
             );
 
             // Phase 4: turn the plan results into splits, now that every boundary either was known at planning time
@@ -1366,7 +1403,13 @@ public class FileSplitProvider implements SplitProvider {
             return;
         }
         if (handedContext.resume() != null || (handedContext.pagedListing() && listingShapeAllowsPaging(handedContext))) {
-            requestedExecutor.execute(ActionRunnable.wrap(listener, l -> l.onResponse(discoverPagedSplits(handedContext))));
+            requestedExecutor.execute(ActionRunnable.wrap(listener, l -> {
+                try {
+                    l.onResponse(listAndPlanOnePage(handedContext));
+                } catch (PagedListingUnsupported e) {
+                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
+                }
+            }));
             return;
         }
         SplitDiscoveryContext eager = handedContext.withPagedListing(false);
@@ -2612,7 +2655,8 @@ public class FileSplitProvider implements SplitProvider {
         List<PlanResult> planResults,
         long probeWindowBytes,
         BooleanSupplier isCancelled,
-        int remainingCuts
+        int remainingCuts,
+        boolean serial
     ) {
         Map<DeferredNewlineSplits, List<Long>> remainingPositions = new IdentityHashMap<>();
         List<ProbeTask> wave = selectLeadingProbeTasks(planResults, remainingCuts, remainingPositions);
@@ -2623,11 +2667,11 @@ public class FileSplitProvider implements SplitProvider {
             throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
         }
         try {
-            List<RecordBoundaryProbe.Outcome> waveOutcomes = runProbeTasks(wave, probeWindowBytes, isCancelled);
+            List<RecordBoundaryProbe.Outcome> waveOutcomes = runProbeTasks(wave, probeWindowBytes, isCancelled, serial);
             List<ProbeTask> fallback = fallbackProbeTasks(wave, waveOutcomes, remainingPositions);
             List<RecordBoundaryProbe.Outcome> fallbackOutcomes = fallback.isEmpty()
                 ? List.of()
-                : runProbeTasks(fallback, probeWindowBytes, isCancelled);
+                : runProbeTasks(fallback, probeWindowBytes, isCancelled, serial);
             if (isCancelled.getAsBoolean()) {
                 throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
             }
@@ -2875,9 +2919,14 @@ public class FileSplitProvider implements SplitProvider {
         return outcomesByFile;
     }
 
-    private List<RecordBoundaryProbe.Outcome> runProbeTasks(List<ProbeTask> tasks, long probeWindowBytes, BooleanSupplier isCancelled)
-        throws Exception {
-        if (executor == null) {
+    private List<RecordBoundaryProbe.Outcome> runProbeTasks(
+        List<ProbeTask> tasks,
+        long probeWindowBytes,
+        BooleanSupplier isCancelled,
+        boolean serial
+    ) throws Exception {
+        // Paged discovery already occupies esql_external_io. Gather on that pool deadlocks.
+        if (executor == null || serial) {
             List<RecordBoundaryProbe.Outcome> outcomes = new ArrayList<>(tasks.size());
             for (ProbeTask task : tasks) {
                 outcomes.add(runProbe(task, probeWindowBytes, isCancelled));

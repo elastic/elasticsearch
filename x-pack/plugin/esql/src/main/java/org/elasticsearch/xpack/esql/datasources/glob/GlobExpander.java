@@ -194,6 +194,7 @@ public final class GlobExpander {
         final BitSet valueExcludedAt = new BitSet();
         int postFilterDropped;
         int listed;
+        int keptPrior;
         int reserved;
         int excludedCount;
         int globKeptCount;
@@ -231,11 +232,11 @@ public final class GlobExpander {
             this.maxDiscoveredFiles = maxDiscoveredFiles;
             this.walkDiagnostics = walkDiagnostics;
             this.listed = listedSoFar;
-            this.postFilterDropped = -keptSoFar;
+            this.keptPrior = keptSoFar;
         }
 
         int keptFiles() {
-            return matched.size() - postFilterDropped;
+            return keptPrior + matched.size() - postFilterDropped;
         }
 
         void accept(StorageEntry entry) {
@@ -276,7 +277,7 @@ public final class GlobExpander {
                 if (postFilter.dropsAlone(entry)) {
                     postFilterDropped++;
                 } else {
-                    checkDiscoveredFilesLimit(matched.size() - postFilterDropped, maxDiscoveredFiles, walkDiagnostics);
+                    checkDiscoveredFilesLimit(keptFiles(), maxDiscoveredFiles, walkDiagnostics);
                 }
             } else if (fileHintAnchor == null) {
                 fileHintAnchor = entry;
@@ -330,6 +331,7 @@ public final class GlobExpander {
         for (StorageEntry entry : page.entries()) {
             drain.accept(entry);
         }
+        reserveRetained(memory, drain.matched.size() + drain.valueExcluded.size(), drain.reserved, true);
         List<StorageEntry> kept = new ArrayList<>();
         for (StorageEntry entry : drain.matched) {
             if (postFilter.dropsAlone(entry) == false) {
@@ -3647,16 +3649,6 @@ public final class GlobExpander {
     }
 
     /**
-     * Whether this pattern would try the partition walk. A file-set bound is applied after a successful
-     * walk rather than skipping it: a prefix drain of the dataset is the case the walk exists to avoid.
-     * A walk that withdraws still falls through to the bounded flat drain, which applies the value filter
-     * and keeps a subset.
-     * <p>
-     * It is the gate at the walk in {@link #doExpandGlob} and {@link #doExpandGlobAsync}, lifted out so the
-     * condition reads as one named question rather than a conjunction written inline. Async walk is
-     * independent of prefix fan-out eligibility.
-     */
-    /**
      * True when listing this glob would walk or fan out instead of one prefix LIST.
      * Paged discovery declines those shapes.
      */
@@ -3675,6 +3667,14 @@ public final class GlobExpander {
     /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
     public static boolean needsRecursiveListing(String glob) {
         return new GlobMatcher(glob).needsRecursion();
+    }
+
+    /**
+     * True when {@code glob} names a Hive {@code key=} folder. Finish-listing (detectPartitions,
+     * folder post-filter, value filter) still needs the whole prefix, so paged discovery declines.
+     */
+    public static boolean needsHivePartitionListing(String glob) {
+        return hiveKeyedGlob(glob);
     }
 
     static boolean wouldWalk(String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig partitionConfig) {
@@ -4765,6 +4765,14 @@ public final class GlobExpander {
      * support glob expansion or multi-resource lists. For all other schemes, delegates to
      * {@link #hasTopLevelComma}.
      */
+    /**
+     * Whether {@code path} is a comma-separated list of resources rather than one glob.
+     * Paged discovery lists one prefix; a list would need several.
+     */
+    public static boolean isCommaSeparatedList(String path) {
+        return isTopLevelCommaList(path);
+    }
+
     private static boolean isTopLevelCommaList(String path) {
         try {
             StoragePath sp = StoragePath.of(path);

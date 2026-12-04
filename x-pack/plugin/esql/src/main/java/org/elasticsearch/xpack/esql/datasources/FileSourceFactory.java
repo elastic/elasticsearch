@@ -778,7 +778,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
     /**
      * Wires single-flight paged refill onto a coordinator slice queue that still has a listing
      * continuation. Live cancel and listing-memory are rebound on each page; failures go through
-     * {@link SplitDiscoveryPhase#wrapDiscoveryFailure(Exception)}.
+     * {@link SplitDiscoveryPhase#wrapDiscoveryFailure(ListingContinuation, Exception)}.
+     * Page warnings ride {@link SplitDiscoveryResult#warnings()} to the producer thread.
      */
     private void wirePagedRefill(SourceOperatorContext context) {
         ExternalSliceQueue queue = context.sliceQueue();
@@ -806,7 +807,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
 
                 @Override
                 public void onFailure(Exception e) {
-                    listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(e));
+                    listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
                 }
             });
         });

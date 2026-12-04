@@ -40,6 +40,7 @@ public record ListingContinuation(SplitDiscoveryContext seed, ListingResume resu
      * Context for the next page: seed plus this resume, with live cancel and listing-memory rebound.
      */
     public SplitDiscoveryContext refillContext(BooleanSupplier isCancelled, PlanningMemory listingMemory) {
-        return seed.withResume(resume).withLive(isCancelled, listingMemory);
+        BooleanSupplier seedCancelled = seed.isCancelled();
+        return seed.withResume(resume).withLive(() -> seedCancelled.getAsBoolean() || isCancelled.getAsBoolean(), listingMemory);
     }
 }

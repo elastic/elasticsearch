@@ -108,7 +108,7 @@ public class AdaptiveStrategyTests extends ESTestCase {
         assertTrue(AdaptiveStrategy.isLimitOnly(planWithLimit));
         assertFalse(AdaptiveStrategy.isLimitOnly(source));
         LogicalPlan limitInFragment = new Limit(Source.EMPTY, limitExpr, EsqlTestUtils.emptySource());
-        assertTrue(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
+        assertFalse(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
         assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
     }
 

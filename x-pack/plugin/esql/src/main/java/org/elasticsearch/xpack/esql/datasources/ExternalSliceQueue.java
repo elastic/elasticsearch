@@ -48,6 +48,7 @@ public final class ExternalSliceQueue {
     @Nullable
     private SubscribableListener<Void> inFlight;
     private int discovered;
+    private List<String> pageWarnings = List.of();
 
     public ExternalSliceQueue(List<ExternalSplit> splits) {
         this(splits, null);
@@ -174,10 +175,28 @@ public final class ExternalSliceQueue {
             pending.add(split);
             discovered++;
         }
+        if (result.warnings().isEmpty() == false) {
+            pageWarnings = result.warnings();
+        }
         if (result.resume() == null) {
             continuation = null;
         } else {
             continuation = new ListingContinuation(continuation.seed(), result.resume(), continuation.planningIo());
+        }
+    }
+
+    /**
+     * Warnings from the last appended page. Producer thread (SEARCH/handler) emits them so REST
+     * captures HeaderWarning. Empty after the take.
+     */
+    public List<String> takePageWarnings() {
+        if (lock == null) {
+            return List.of();
+        }
+        synchronized (lock) {
+            List<String> warnings = pageWarnings;
+            pageWarnings = List.of();
+            return warnings;
         }
     }
 

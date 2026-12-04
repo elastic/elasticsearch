@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
@@ -992,6 +993,13 @@ public final class SplitDiscoveryPhase {
      */
     static RuntimeException wrapDiscoveryFailure(Exception e) {
         return wrapDiscoveryFailure("external source", "file", e);
+    }
+
+    static RuntimeException wrapDiscoveryFailure(ListingContinuation continuation, Exception e) {
+        SourceMetadata metadata = continuation == null ? null : continuation.seed().metadata();
+        String label = metadata == null || metadata.location() == null ? "external source" : StoragePath.objectName(metadata.location());
+        String type = metadata == null || metadata.sourceType() == null ? "file" : metadata.sourceType();
+        return wrapDiscoveryFailure(label, type, e);
     }
 
     private static RuntimeException wrapDiscoveryFailure(ExternalSourceExec exec, Exception e) {

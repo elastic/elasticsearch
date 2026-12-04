@@ -83,6 +83,38 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             List.of()
         ).withPagedListing(true);
         assertFalse(provider.listingShapeAllowsPaging(ubn));
+        SplitDiscoveryContext sortByName = new SplitDiscoveryContext(
+            metadata(),
+            FileList.EMPTY,
+            Map.of("schema_resolution", "first_file_wins", "file_sort_by", "name"),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(sortByName));
+        SplitDiscoveryContext orderDesc = new SplitDiscoveryContext(
+            metadata(),
+            FileList.EMPTY,
+            Map.of("schema_resolution", "first_file_wins", "file_order", "desc"),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(orderDesc));
+    }
+
+    public void testHiveGlobStaysEager() {
+        FileSplitProvider provider = new FileSplitProvider();
+        SourceMetadata hive = new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/logs/date=2024-01-0*/*.csv");
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(hive, FileList.EMPTY, FFW, PartitionMetadata.EMPTY, List.of())
+            .withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(ctx));
+    }
+
+    public void testCommaListStaysEager() {
+        FileSplitProvider provider = new FileSplitProvider();
+        SourceMetadata list = new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/a/*.csv,s3://bucket/b/*.csv");
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(list, FileList.EMPTY, FFW, PartitionMetadata.EMPTY, List.of())
+            .withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(ctx));
     }
 
     public void testParquetGlobStaysEager() {

@@ -11,6 +11,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
@@ -2164,6 +2165,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                             return;
                         }
                         state.buffer.setSplitsTotal(state.queue.totalSlices());
+                        emitPageWarnings(state);
                     }
                     if (state.producerFinished.get()) {
                         // Duplicate signal already failed the query; this thread owns the iterator.
@@ -2464,6 +2466,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         releaseProducerRun(state);
         state.buffer.waitForReadyOrFinished(signal).addListener(ActionListener.wrap(v -> {
             try {
+                emitPageWarnings(state);
                 executeProducer(state, completionListener, () -> runProducerLoop(state, completionListener));
             } catch (Exception e) {
                 clearCurrentIterator(state);
@@ -2572,6 +2575,19 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             }
         };
         producerExecutor.execute(task);
+    }
+
+    /**
+     * Later LIST pages run on the blob-store pool. REST captures HeaderWarning from the SEARCH
+     * / handler thread, so emit here after refill completes, not from the loader.
+     */
+    private static void emitPageWarnings(ProducerState state) {
+        if (state.queue == null) {
+            return;
+        }
+        for (String warning : state.queue.takePageWarnings()) {
+            HeaderWarning.addWarning(warning);
+        }
     }
 
     private static void completeProducer(ProducerState state, ActionListener<Void> listener) {

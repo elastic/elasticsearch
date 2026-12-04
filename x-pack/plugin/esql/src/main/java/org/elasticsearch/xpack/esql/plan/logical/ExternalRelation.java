@@ -253,7 +253,17 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     protected NodeInfo<ExternalRelation> info() {
         return NodeInfo.create(
             this,
-            ExternalRelation::new,
+            (src, path, meta, out, files, schemas, ds, mfields, spec) -> new ExternalRelation(
+                src,
+                path,
+                meta,
+                out,
+                files,
+                schemas,
+                ds,
+                mfields,
+                spec
+            ).withListingContinuation(listingContinuation),
             sourcePath,
             metadata,
             output,
@@ -387,17 +397,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
 
     @Override
     public int hashCode() {
-        return Objects.hash(
-            sourcePath,
-            metadata,
-            output,
-            fileList,
-            schemaMap,
-            datasetName,
-            metadataFields,
-            declaredReadSpec,
-            listingContinuation
-        );
+        return Objects.hash(sourcePath, metadata, output, fileList, schemaMap, datasetName, metadataFields, declaredReadSpec);
     }
 
     @Override
@@ -418,8 +418,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             && Objects.equals(schemaMap, other.schemaMap)
             && Objects.equals(datasetName, other.datasetName)
             && Objects.equals(metadataFields, other.metadataFields)
-            && Objects.equals(declaredReadSpec, other.declaredReadSpec)
-            && Objects.equals(listingContinuation, other.listingContinuation);
+            && Objects.equals(declaredReadSpec, other.declaredReadSpec);
     }
 
     @Override

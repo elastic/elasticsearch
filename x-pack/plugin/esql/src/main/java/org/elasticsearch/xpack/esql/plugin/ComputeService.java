@@ -126,6 +126,8 @@ import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
@@ -134,7 +136,9 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
@@ -665,19 +669,31 @@ public class ComputeService {
     }
 
     /**
-     * Whether Phase-2 should list one page and return a resume. Adaptive LIMIT-only and
-     * {@code coordinator_only} stay on the coordinator, so paging is safe. {@code round_robin} /
-     * {@code weighted_round_robin} stay eager: they may distribute.
+     * Whether Phase-2 should list one page and return a resume. LIMIT-only queries that stay on the
+     * coordinator (adaptive or {@code coordinator_only}) can page. A reducing operator, a Filter, or
+     * a distributing pragma stays eager: STATS must not stream, and WHERE wait for PR 2.
      */
     static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
-        if (pinnedToCoordinator(pragmas)) {
-            return true;
-        }
         String value = pragmas.externalDistribution();
         if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
             return false;
         }
-        return AdaptiveStrategy.isLimitOnly(plan);
+        if (hasFilter(plan) || ExternalDistributionStrategy.hasReducingOperator(plan)) {
+            return false;
+        }
+        return hasLimit(plan);
+    }
+
+    private static boolean hasLimit(PhysicalPlan plan) {
+        return plan.anyMatch(
+            n -> n instanceof LimitExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Limit.class::isInstance))
+        );
+    }
+
+    private static boolean hasFilter(PhysicalPlan plan) {
+        return plan.anyMatch(
+            n -> n instanceof FilterExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Filter.class::isInstance))
+        );
     }
 
     /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */
@@ -936,6 +952,9 @@ public class ComputeService {
      * format reader.
      */
     private static boolean canSkipForAggregateOverExternal(Aggregate agg, ExternalRelation ext, FormatReaderRegistry registry) {
+        if (ext.listingContinuation() != null) {
+            return false;
+        }
         Map<String, Object> meta = ext.metadata().sourceMetadata();
         if (meta == null
             || meta.containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT) == false

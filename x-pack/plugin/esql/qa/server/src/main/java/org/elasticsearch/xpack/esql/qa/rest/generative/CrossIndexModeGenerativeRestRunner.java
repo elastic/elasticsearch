@@ -528,11 +528,13 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // elements in field order — all produce different output when the input ordering differs.
         // See also: ints.csv-spec:795+, string.csv-spec:696+, mv_expand.csv-spec:104+
         // (skip_columnar markers that document the same ordering divergence for each function).
+        // MV_ZIP pairs values by position, so the pairing itself differs between the modes.
         if (cmdText.contains("MV_SLICE(")
             || cmdText.contains("MV_FIRST(")
             || cmdText.contains("MV_LAST(")
             || cmdText.contains("MV_CONCAT(")
-            || cmdText.contains("MV_DIFFERENCE(")) {
+            || cmdText.contains("MV_DIFFERENCE(")
+            || cmdText.contains("MV_ZIP(")) {
             return false;
         }
         // LEAST / GREATEST applied to multi-value fields are element-wise: they pair up values by

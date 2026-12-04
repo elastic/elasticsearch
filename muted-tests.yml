@@ -589,11 +589,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSplitCopyOutlivingSourceRelocationAwayAndBack
   issue: https://github.com/elastic/elasticsearch/issues/167505
-- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/167507
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest
@@ -743,3 +738,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
   issue: https://github.com/elastic/elasticsearch/issues/168737
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleDisruptionIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
+  issue: https://github.com/elastic/elasticsearch/issues/168818

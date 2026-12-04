@@ -322,9 +322,9 @@ public record MergeBlobHeader(
         return CodecUtil.headerLength(CODEC) + 2 * Integer.BYTES;
     }
 
-    // codec header + XContent length + checksum + XContent + checksum
+    // the prefix + XContent + checksum
     private static long headerSize(int xContentLength) {
-        return CodecUtil.headerLength(CODEC) + 3L * Integer.BYTES + xContentLength;
+        return (long) prefixLength() + xContentLength + Integer.BYTES;
     }
 
     /// Gives the size of a header from its prefix, so that the size does not have to be known before reading a header. The prefix has the

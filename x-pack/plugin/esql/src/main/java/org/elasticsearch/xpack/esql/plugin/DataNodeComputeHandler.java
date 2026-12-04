@@ -66,6 +66,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -331,7 +332,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 requestSent,
                                 new ActionListenerResponseHandler<>(
                                     classifyingDataRequestFailure(
-                                        dataNodeListener,
+                                        reportingFailedPeakMemory(threadContext, nodeListener, dataNodeListener),
                                         computeNodeFailure,
                                         configuration.allowPartialResults()
                                     ),
@@ -765,6 +766,24 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         return listener.delegateResponse((l, e) -> {
             computeNodeFailure.set(DataNodeRequestSender.classifyDataRequestFailure(e, allowPartialResults));
             l.onFailure(e);
+        });
+    }
+
+    /**
+     * Takes the usage of a failed data node request off the thread context, where its response header put it, so that it never
+     * reaches the client, and reports its peak memory to {@code nodeListener} before {@code listener} fails.
+     */
+    static <T> ActionListener<T> reportingFailedPeakMemory(
+        ThreadContext threadContext,
+        DataNodeRequestSender.NodeListener nodeListener,
+        ActionListener<T> listener
+    ) {
+        return listener.delegateResponse((l, e) -> {
+            try {
+                nodeListener.onFailedPeakMemory(FailedComputeUsageHeader.take(threadContext).peakMemoryBytes());
+            } finally {
+                l.onFailure(e);
+            }
         });
     }
 
@@ -1409,11 +1428,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             List<DataNodeRequest.Shard> batch = shards.subList(startBatchIndex, endBatchIndex);
             // acquiring the search contexts of the batch is work of its compute
             QueryLoad batchLoad = new QueryLoad();
+            // keeps the query tracked while the batch opens its search contexts, so a batch that fails before any driver ran
+            // still reports what they charged
+            QueryScheduler.QueryPart batchPart = searchService.queryPart(request.queryId(), parentTask);
             ComputeCompletionListener batchListener = new ComputeCompletionListener() {
                 final ComputeCompletionListener ref = computeListener.acquireCompute();
 
                 @Override
                 public void onResponse(DriverCompletionInfo info) {
+                    batchPart.close();
                     try {
                         onBatchCompleted(endBatchIndex);
                     } finally {
@@ -1423,8 +1446,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
                 @Override
                 public void onFailure(Exception e) {
-                    // no driver ran, so the batch only did what it charged to its load
-                    onFailure(e, batchUsage(batchLoad));
+                    // no driver ran, so the batch only did what it charged to its load and to the query
+                    onFailure(e, batchUsage(batchLoad, batchPart));
                 }
 
                 @Override
@@ -1440,6 +1463,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         // none of its pages are returned, so it did not approximate them
                         onResponse(usage.withoutApproximationApplied());
                     } else {
+                        batchPart.close();
                         // TODO: add these to fatal failures so we can continue processing other shards.
                         try {
                             if (internalExchange != null) {
@@ -1463,7 +1487,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 ActionListener.wrap(acquiredSearchContexts -> {
                     assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
                     if (acquiredSearchContexts.isEmpty()) {
-                        batchListener.onResponse(batchUsage(batchLoad));
+                        batchListener.onResponse(batchUsage(batchLoad, batchPart));
                         return;
                     }
                     var computeContext = new ComputeContext(
@@ -1498,14 +1522,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
 
         /**
-         * What a batch that ran no driver did: the load it charged, including the task running it so far.
+         * What a batch that ran no driver did: the load it charged, including the task running it so far, and the peak memory of
+         * the query, which covers its search contexts.
          */
-        private static DriverCompletionInfo batchUsage(QueryLoad batchLoad) {
+        private static DriverCompletionInfo batchUsage(QueryLoad batchLoad, QueryScheduler.QueryPart batchPart) {
             QueryLoad.Charging running = QueryLoad.Charging.running();
             if (running != null && running.load() == batchLoad) {
                 TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
             }
-            return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, false);
+            return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, batchPart.peakMemoryBytes(), false);
         }
 
         private void acquireSearchContexts(
@@ -1654,7 +1679,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 ActionListener.runAfter(
                     listener.map(profiles -> new DataNodeComputeResponse(profiles, shardLevelFailures)),
                     () -> Releasables.close(sortBound)
-                )
+                ),
+                // Called just before the failure is delivered, on the thread that delivers it: the header is sent with that response.
+                usage -> FailedComputeUsageHeader.write(transportService.getThreadPool().getThreadContext(), usage)
             )
         ) {
             var parentListener = computeListener.acquireAvoid();
@@ -1722,17 +1749,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     // plan and pass it in reducePlan. We don't need any additional optimizations.
                     LocalPhysicalOptimization.DISABLED,
                     planTimeProfile,
-                    ActionListener.wrap(resp -> {
-                        // don't return until all pages are fetched
-                        externalSink.addCompletionListener(ActionListener.running(() -> {
-                            exchangeService.finishSinkHandler(externalId, null);
-                            reductionListener.onResponse(resp);
-                        }));
-                    }, e -> {
-                        LOGGER.debug("Error in node-level reduction", e);
-                        exchangeService.finishSinkHandler(externalId, e);
-                        reductionListener.onFailure(e);
-                    })
+                    nodeReduceListener(
+                        reductionListener,
+                        externalSink::addCompletionListener,
+                        e -> exchangeService.finishSinkHandler(externalId, e)
+                    )
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
@@ -1743,6 +1764,40 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 parentListener.onFailure(e);
             }
         }
+    }
+
+    /**
+     * Completes {@code reduction} with the outcome of the node-level reduction, with what it did also when it fails.
+     *
+     * @param onPagesFetched adds a listener that completes once all the pages of the node are fetched
+     * @param finishSink     finishes the sink of the node, with the failure if there is one
+     */
+    static ComputeCompletionListener nodeReduceListener(
+        ComputeCompletionListener reduction,
+        Consumer<ActionListener<Void>> onPagesFetched,
+        Consumer<Exception> finishSink
+    ) {
+        return new ComputeCompletionListener() {
+            @Override
+            public void onResponse(DriverCompletionInfo info) {
+                try {
+                    // don't return until all pages are fetched
+                    onPagesFetched.accept(ActionListener.running(() -> {
+                        finishSink.accept(null);
+                        reduction.onResponse(info);
+                    }));
+                } catch (Exception e) {
+                    onFailure(e, info);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e, DriverCompletionInfo usage) {
+                LOGGER.debug("Error in node-level reduction", e);
+                finishSink.accept(e);
+                reduction.onFailure(e, usage);
+            }
+        };
     }
 
     /**

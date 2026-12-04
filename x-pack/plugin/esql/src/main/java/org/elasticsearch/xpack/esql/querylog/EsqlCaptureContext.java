@@ -189,9 +189,18 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 response.readCpuNanos(),
                 response.cpuNanos(),
                 response.driverNanos(),
-                response.searchLoad()
+                response.searchLoad(),
+                response.peakMemoryBytes()
             )
         );
+    }
+
+    /**
+     * The peak memory of a query that failed, as far as it is known, or 0. It covers the coordinator, which the work of the
+     * failed query in {@link #getRollupCounters()} doesn't.
+     */
+    long getFailedPeakMemoryBytes() {
+        return request.failedPeakMemoryBytes();
     }
 
     /** Snapshot of the query-level rollup counters surfaced into the slow log. */
@@ -204,7 +213,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         long readCpuNanos,
         long cpuNanos,
         long driverNanos,
-        SearchLoadMetrics searchLoad
+        SearchLoadMetrics searchLoad,
+        long peakMemoryBytes
     ) {
         static RollupCounters of(DriverCompletionInfo ci) {
             return new RollupCounters(
@@ -216,7 +226,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 ci.readCpuNanos(),
                 ci.cpuNanos(),
                 ci.driverNanos(),
-                ci.searchLoad()
+                ci.searchLoad(),
+                ci.peakMemoryBytes()
             );
         }
     }

@@ -57,6 +57,10 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
         if (searchLoad != null) {
             QueryLogging.addSearchLoad(msg, searchLoad);
         }
+        var searchMemory = context.getSearchMemory();
+        if (searchMemory != null) {
+            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, searchMemory.peakBytes());
+        }
 
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);

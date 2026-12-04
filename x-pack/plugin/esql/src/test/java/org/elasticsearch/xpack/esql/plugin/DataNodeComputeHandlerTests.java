@@ -11,6 +11,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -23,6 +24,7 @@ import org.elasticsearch.compute.operator.exchange.RemoteSink;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
@@ -393,6 +395,26 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         }
         assertNotNull("the listener of the node was not failed", reported.get());
         return reported.get();
+    }
+
+    /**
+     * A node-level reduction that fails finishes the sink of the node, and what it did is part of what its node did, so the peak
+     * memory it reached goes to the response of the failed request.
+     */
+    public void testFailedNodeReduceKeepsItsPeakMemory() {
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        AtomicReference<Exception> sinkFailure = new AtomicReference<>();
+        PlainActionFuture<DriverCompletionInfo> future = new PlainActionFuture<>();
+        Exception failure = new IllegalStateException("the reduction failed");
+        try (var computeListener = new ComputeListener(() -> {}, future, usage::set)) {
+            var reduction = DataNodeComputeHandler.nodeReduceListener(computeListener.acquireCompute(), listener -> {
+                throw new AssertionError("no response is expected here");
+            }, sinkFailure::set);
+            ComputeService.failWithUsage(reduction, failure, List.of(), 0L, new QueryLoad(), 100L, false);
+        }
+        assertThat(expectThrows(IllegalStateException.class, future::actionGet), sameInstance(failure));
+        assertThat(sinkFailure.get(), sameInstance(failure));
+        assertThat(usage.get().peakMemoryBytes(), equalTo(100L));
     }
 
     public void testIsIndependentFetchFailure() {

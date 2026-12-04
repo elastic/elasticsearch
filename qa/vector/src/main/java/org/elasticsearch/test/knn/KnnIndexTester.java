@@ -960,6 +960,9 @@ public class KnnIndexTester {
      * its query once per distinct matrix.
      */
     private static void logProjectionMatrices(IndexReader reader) throws IOException {
+        if (logger.isInfoEnabled() == false) {
+            return;
+        }
         // in the order the segments first use each matrix, which the logged counts follow
         Map<UUID, Integer> segmentsById = new LinkedHashMap<>();
         for (LeafReaderContext ctx : reader.leaves()) {

@@ -39,8 +39,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
-import org.elasticsearch.logging.LogManager;
-import org.elasticsearch.logging.Logger;
 import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.QueryTransformCache;
@@ -54,9 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * ASH-specific implementation of {@link IVFVectorsReader}. Scores posting lists using
  * {@link AshPostingsVisitor} with a precomputed projection matrix ({@link AshProjectionMatrix}).
  */
-public final class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVectorsReader.ASHFieldEntry> {
-
-    private static final Logger logger = LogManager.getLogger(ESNextDiskASHVectorsReader.class);
+public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVectorsReader.ASHFieldEntry> {
 
     /*
      * The int8 W^T that queries use, by field; merges read the float W^T from the segment when they need it.
@@ -68,9 +64,6 @@ public final class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDis
      * cache holds it weakly, so the readers that use it are what keep it in memory.
      */
     private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
-
-    // the projection matrices the shard's segments share, to which this reader offers its segment's as seeds
-    private final AshProjectionRegistry projectionRegistry;
 
     private final int queryBitsPerDim;
 
@@ -99,50 +92,12 @@ public final class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDis
         );
         this.queryProjections = new ConcurrentHashMap<>();
         this.queryBitsPerDim = queryBitsPerDim;
-        this.projectionRegistry = AshProjectionRegistry.of(state.segmentInfo.dir);
-        // last, once this reader can read its matrices: a writer may read a seed's W as soon as it is offered
-        for (FieldInfo fieldInfo : fieldInfos) {
-            offerSeed(fieldInfo);
-        }
-    }
-
-    /**
-     * Offers the field's W as a seed of the shard's shared W, see {@link AshProjectionRegistry}. A seed is a hint, so failing
-     * to read its header doesn't fail opening the segment: whatever is wrong surfaces when the W is used.
-     */
-    private void offerSeed(FieldInfo fieldInfo) {
-        try {
-            AshProjectionMatrix.Header header = getProjectionMatrixHeader(fieldInfo);
-            if (header != null) {
-                long size = getFloatVectorValues(fieldInfo.name).size();
-                projectionRegistry.offerSeed(new ESNextDiskASHVectorsWriter.InheritanceCandidate(header, size, this, fieldInfo));
-            }
-        } catch (IOException e) {
-            logger.debug(() -> "could not read the ASH projection matrix header of field [" + fieldInfo.name + "]", e);
-        } catch (RuntimeException e) {
-            logger.warn(() -> "could not read the ASH projection matrix header of field [" + fieldInfo.name + "]", e);
-        }
     }
 
     private ESNextDiskASHVectorsReader(ESNextDiskASHVectorsReader other, GenericFlatVectorReaders genericReaders) {
         super(other, genericReaders);
         this.queryProjections = other.queryProjections;
-        // a merge instance offers no seeds of its own, so it has none to withdraw
-        this.projectionRegistry = other.projectionRegistry;
         this.queryBitsPerDim = other.queryBitsPerDim;
-    }
-
-    @Override
-    public void close() throws IOException {
-        try {
-            // null if the superclass's constructor failed, and closes this reader before this class's constructor ran; a
-            // writer that already took this reader's seeds may still read them, see AshProjectionRegistry#shared
-            if (projectionRegistry != null) {
-                projectionRegistry.withdrawSeeds(this);
-            }
-        } finally {
-            super.close();
-        }
     }
 
     @Override

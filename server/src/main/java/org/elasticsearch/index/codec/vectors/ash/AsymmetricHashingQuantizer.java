@@ -270,8 +270,8 @@ public final class AsymmetricHashingQuantizer {
                 int base = rows * originalDim;
                 System.arraycopy(vectors.apply(sample[i]), 0, block, base, originalDim);
                 ESVectorUtil.linearCombination(-1f, centroids.apply(sample[i]), 0, block, base, originalDim); // vector - centroid
-                if (ESVectorUtil.dotProduct(block, base, block, base, originalDim) > 0) {
-                    ESVectorUtil.l2Normalize(block, base, originalDim);
+                // a vector equal to its centroid has no direction: l2Normalize leaves it, and returns 0
+                if (ESVectorUtil.l2Normalize(block, base, originalDim) > 0) {
                     rows++;
                 }
             }

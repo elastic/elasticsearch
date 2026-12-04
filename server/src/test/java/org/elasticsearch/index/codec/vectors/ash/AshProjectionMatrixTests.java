@@ -227,43 +227,20 @@ public class AshProjectionMatrixTests extends ESTestCase {
         assertThat(seeded(originalDim, nDims - 1, seed).id(), not(equalTo(id)));
     }
 
-    /**
-     * Segments that store the same W, seeded or learned, share its query projection while one holds it: another segment
-     * doesn't read W^T again. Another W, even with the same W^T, has a projection of its own.
-     */
-    public void testQueryProjectionIsSharedWhileInUse() throws IOException {
-        for (boolean seeded : new boolean[] { true, false }) {
-            int originalDim = randomIntBetween(4, 100);
-            int nDims = randomIntBetween(2, originalDim);
-            long seed = randomLong();
-            AshProjectionMatrix pm = seeded
-                ? seeded(originalDim, nDims, seed)
-                : matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims);
-            if (seeded) {
-                assertThat(seeded(originalDim, nDims, seed).wT(), sameInstance(pm.wT()));
-            }
-            AshQueryProjection first = AshProjectionMatrix.readQueryProjection(serialize(pm));
-            assertThat(first.id(), equalTo(pm.id()));
-            float[] query = VectorTestUtils.randomFloatVector(originalDim);
-            assertThat(
-                first.projectQuery(query),
-                equalTo(AshQueryProjection.quantize(pm.id(), pm.wT(), originalDim, nDims).projectQuery(query))
-            );
-
-            AtomicLong floatsRead = new AtomicLong();
-            IndexInput counting = new FilterIndexInput("counting", serialize(pm)) {
-                @Override
-                public void readFloats(float[] dst, int offset, int len) throws IOException {
-                    floatsRead.addAndGet(len);
-                    in.readFloats(dst, offset, len);
-                }
-            };
-            assertThat(AshProjectionMatrix.readQueryProjection(counting), sameInstance(first));
-            assertThat("W^T is not read again", floatsRead.get(), equalTo(0L));
-
-            AshProjectionMatrix other = seeded ? seeded(originalDim, nDims, seed + 1) : matrix(pm.wT(), originalDim, nDims);
-            assertThat(AshProjectionMatrix.readQueryProjection(serialize(other)), not(sameInstance(first)));
-        }
+    public void testSeededProjectionIsSharedWhileInUse() throws IOException {
+        int originalDim = randomIntBetween(4, 100);
+        int nDims = randomIntBetween(2, originalDim);
+        long seed = randomLong();
+        AshProjectionMatrix seeded = seeded(originalDim, nDims, seed);
+        assertThat(seeded(originalDim, nDims, seed).wT(), sameInstance(seeded.wT()));
+        AshQueryProjection first = AshProjectionMatrix.readQueryProjection(serialize(seeded));
+        assertThat(AshProjectionMatrix.readQueryProjection(serialize(seeded)), sameInstance(first));
+        assertThat(first.id(), equalTo(seeded.id()));
+        float[] query = VectorTestUtils.randomFloatVector(originalDim);
+        assertThat(
+            first.projectQuery(query),
+            equalTo(AshQueryProjection.quantize(seeded.id(), seeded.wT(), originalDim, nDims).projectQuery(query))
+        );
     }
 
     /**

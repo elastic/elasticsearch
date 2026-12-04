@@ -48,12 +48,8 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.TopKnnCollector;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
-import org.apache.lucene.store.FilterIndexInput;
-import org.apache.lucene.store.IOContext;
-import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
@@ -99,7 +95,6 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
-import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests for {@link ESNextDiskASHVectorsFormat}.
@@ -838,8 +833,11 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
-    /** A reopened shard, with a new registry, seeds it from its segments' readers, so the first flush uses their shared W. */
-    public void testReopenedShardSeedsSharedProjectionFromItsSegments() throws IOException {
+    /**
+     * The shard's shared W starts empty when the shard opens again, as after a restart; a merge then reuses the W its inputs
+     * share, which becomes the shared W, and the flushes that follow use it.
+     */
+    public void testReopenedShardSharesTheProjectionItsMergeReuses() throws IOException {
         float[] planted = plantedSubspace(MERGE_DIMS);
         try (Directory raw = newDirectory()) {
             AshProjectionMatrix shared;
@@ -854,134 +852,12 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 shared = segments.get(0);
                 assertThat(segments.get(1).id(), equalTo(shared.id()));
             }
-            // opening a reader, as a shard does before indexing, offers the seeds
-            try (IndexWriter w = shardWriter(raw); IndexReader opened = DirectoryReader.open(w)) {
-                assertThat(opened.leaves(), hasSize(2));
-                writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
-                assertThat(projectionMatrices(w).get(2).id(), equalTo(shared.id()));
-            }
-        }
-    }
-
-    /**
-     * Readers withdraw their seeds when they close, so that the shard's registry doesn't keep closed readers: the seeds'
-     * entries are what the registry's memory accounting sees of them.
-     */
-    public void testClosedReadersWithdrawTheirSeeds() throws IOException {
-        try (Directory raw = newDirectory()) {
             try (IndexWriter w = shardWriter(raw)) {
-                writeSegments(
-                    w,
-                    MERGE_DIMS,
-                    plantedSubspace(MERGE_DIMS),
-                    new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE), randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) }
-                );
+                w.forceMerge(1);
+                assertThat(projectionMatrices(w).get(0).id(), equalTo(shared.id()));
+                writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
+                assertThat(projectionMatrices(w).get(1).id(), equalTo(shared.id()));
             }
-            Directory shard = shardDirectory(raw);
-            AshProjectionRegistry registry = AshProjectionRegistry.of(shard);
-            long withSeeds;
-            try (IndexReader reader = DirectoryReader.open(shard)) {
-                assertThat(reader.leaves(), hasSize(2));
-                withSeeds = registry.ramBytesUsed();
-            }
-            assertThat(withSeeds - registry.ramBytesUsed(), equalTo(2 * AshProjectionRegistry.SEED_RAM_BYTES_USED));
-        }
-    }
-
-    /**
-     * Seeding is a hint: if the selected seed's W can't be read, as its reader closed after a writer took the seeds, the
-     * shard starts without a shared W rather than fail the writer.
-     */
-    public void testSeedThatCannotBeReadLeavesNoSharedProjection() throws IOException {
-        // a directory whose closed inputs throw AlreadyClosedException, as MMapDirectory's do; MockDirectoryWrapper's throw a
-        // plain RuntimeException, which is logged as a warning
-        try (Directory raw = new ByteBuffersDirectory()) {
-            try (IndexWriter w = new IndexWriter(raw, segmentPerCommitConfig(ashTestFormat()))) {
-                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) });
-            }
-            Directory shard = shardDirectory(raw);
-            AshProjectionRegistry registry = AshProjectionRegistry.of(shard);
-            ESNextDiskASHVectorsWriter.InheritanceCandidate seed;
-            try (IndexReader reader = DirectoryReader.open(shard)) {
-                LeafReader leaf = getOnlyLeafReader(reader);
-                FieldInfo fieldInfo = leaf.getFieldInfos().fieldInfo("f");
-                ESNextDiskASHVectorsReader ashReader = ashReader(leaf, "f");
-                seed = new ESNextDiskASHVectorsWriter.InheritanceCandidate(
-                    ashReader.getProjectionMatrixHeader(fieldInfo),
-                    leaf.maxDoc(),
-                    ashReader,
-                    fieldInfo
-                );
-                assertLearned(seed.read(), true);
-            }
-            // as if a writer had taken the seed before its reader closed
-            registry.offerSeed(seed);
-            int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
-            assertThat(registry.shared("f", MERGE_DIMS, nDims, FULL_SAMPLE), nullValue());
-        }
-    }
-
-    /** A seed is a hint: failing to read its W's header doesn't fail opening the segment, which offers no seed then. */
-    public void testUnreadableSeedDoesNotFailOpeningSegment() throws IOException {
-        try (Directory raw = newDirectory()) {
-            // not a compound file, so that the reader opens the centroid file from the directory below
-            IndexWriterConfig iwc = segmentPerCommitConfig(ashTestFormat()).setUseCompoundFile(false);
-            try (IndexWriter w = new IndexWriter(raw, iwc)) {
-                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
-            }
-            Directory failing = new FilterDirectory(raw) {
-                @Override
-                public IndexInput openInput(String name, IOContext context) throws IOException {
-                    IndexInput in = super.openInput(name, context);
-                    if (name.endsWith("." + ESNextDiskASHVectorsFormat.CENTROID_EXTENSION) == false) {
-                        return in;
-                    }
-                    return new FilterIndexInput(name, in) {
-                        @Override
-                        public IndexInput slice(String sliceDescription, long offset, long length) throws IOException {
-                            if (sliceDescription.equals("ash-preconditioner")) {
-                                throw new IOException("cannot read the projection matrix");
-                            }
-                            return in.slice(sliceDescription, offset, length);
-                        }
-                    };
-                }
-
-                @Override
-                public void close() {}
-            };
-            Directory shard = ShardCodecStateDirectory.wrap(failing);
-            long empty = AshProjectionRegistry.of(new ByteBuffersDirectory()).ramBytesUsed();
-            try (IndexReader reader = DirectoryReader.open(shard)) {
-                assertThat(reader.leaves(), hasSize(1));
-                assertThat("no seed offered", AshProjectionRegistry.of(shard).ramBytesUsed(), equalTo(empty));
-            }
-        }
-    }
-
-    /**
-     * A reader whose constructor fails closes what it opened before the failure: here the cluster file can't be opened, after
-     * the flat vectors and the centroid file were. The test directory fails on close if any input is left open.
-     */
-    public void testFailedOpenClosesWhatItOpened() throws IOException {
-        try (Directory raw = newDirectory()) {
-            IndexWriterConfig iwc = segmentPerCommitConfig(ashTestFormat()).setUseCompoundFile(false);
-            try (IndexWriter w = new IndexWriter(raw, iwc)) {
-                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
-            }
-            Directory failing = new FilterDirectory(raw) {
-                @Override
-                public IndexInput openInput(String name, IOContext context) throws IOException {
-                    if (name.endsWith("." + ESNextDiskASHVectorsFormat.CLUSTER_EXTENSION)) {
-                        throw new IOException("cannot open the cluster file");
-                    }
-                    return super.openInput(name, context);
-                }
-
-                @Override
-                public void close() {}
-            };
-            expectThrows(IOException.class, () -> DirectoryReader.open(ShardCodecStateDirectory.wrap(failing)));
         }
     }
 

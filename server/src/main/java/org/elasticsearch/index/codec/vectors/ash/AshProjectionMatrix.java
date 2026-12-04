@@ -77,9 +77,8 @@ import java.util.UUID;
  *
  * <h2>Sharing across a shard's segments</h2>
  * The segments of a shard share one W per field, so that a search projects its query once (see
- * {@code QueryTransformCache}), readers hold one query projection ({@link LearnedQueryProjections}), and flushes skip
- * learning W. The shard's shared W is per-shard state that writers keep in {@code AshProjectionRegistry}; only a W learned
- * from a full sample, with dimensionality reduction, is shared.
+ * {@code QueryTransformCache}) and flushes skip learning W. The shard's shared W is per-shard state that writers keep in
+ * {@code AshProjectionRegistry}; only a W learned from a full sample, with dimensionality reduction, is shared.
  * <ul>
  *     <li>A flush uses the shared W if, on a sample of its vectors, W retains at least {@code 1 - retainedEnergyTolerance}
  *     (5%, experimental) of its recorded retained energy: 0.986-0.996 on Cohere, GIST and dbpedia, 0.51 after a shift between
@@ -88,10 +87,9 @@ import java.util.UUID;
  *     <li>A merge tries the shared W first, with the checks above.</li>
  *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
  *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
- *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation, so the readers of a shard's
- *     segments offer their W as seeds, by its header, which they read when they open, and the first writer reads the W the
- *     most vectors use, as a merge picks among its inputs. As each W carries its retained energy, a seed is checked like
- *     any shared W. Seeding is a hint: a seed whose W can't be read, as its reader closed meanwhile, leaves none.</li>
+ *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
+ *     flush or merge writes becomes shared: a merge reuses the W most of its inputs' vectors use, if it fits, and a flush
+ *     learns one, onto which later merges move the older segments.</li>
  * </ul>
  */
 public final class AshProjectionMatrix implements Accountable {
@@ -312,8 +310,7 @@ public final class AshProjectionMatrix implements Accountable {
 
     /**
      * Reads the int8 projection of queries through a projection matrix from the given input, as searches need, without
-     * holding the float W^T in memory. The segments that use the same projection matrix share its query projection, see
-     * {@link LearnedQueryProjections} and {@link SeededProjections}, so the input is only read if no other segment holds it.
+     * holding the float W^T in memory.
      *
      * @param in the index input to read from
      * @return the query projection
@@ -323,9 +320,11 @@ public final class AshProjectionMatrix implements Accountable {
         Header header = readHeader(in);
         int originalDim = header.originalDim();
         return switch (header.kind()) {
-            case LEARNED -> LearnedQueryProjections.get(
+            case LEARNED -> AshQueryProjection.quantize(
                 header.id(),
-                () -> AshQueryProjection.quantize(header.id(), originalDim, header.nDims(), (j, row) -> in.readFloats(row, 0, originalDim))
+                originalDim,
+                header.nDims(),
+                (j, row) -> in.readFloats(row, 0, originalDim)
             );
             case SEEDED -> SeededProjections.queryProjection(originalDim, header.nDims(), readSeed(in, header));
         };

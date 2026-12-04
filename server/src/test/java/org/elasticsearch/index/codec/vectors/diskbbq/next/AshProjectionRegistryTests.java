@@ -40,7 +40,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
     }
 
     private static AshProjectionMatrix shared(AshProjectionRegistry registry) throws IOException {
-        return registry.shared("f", DIMS, N_DIMS, FULL_SAMPLE);
+        return registry.shared("f", DIMS, N_DIMS);
     }
 
     public void testNoSharedProjectionUntilOneIsOffered() throws IOException {
@@ -56,7 +56,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
         AshProjectionMatrix full = learned(N_DIMS, randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE));
         registry.offer("f", full, FULL_SAMPLE);
         assertThat(shared(registry), sameInstance(full));
-        assertThat("per field", registry.shared("g", DIMS, N_DIMS, FULL_SAMPLE), nullValue());
+        assertThat("per field", registry.shared("g", DIMS, N_DIMS), nullValue());
     }
 
     public void testKeepsTheFirstSharedProjection() throws IOException {
@@ -72,7 +72,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
         AshProjectionMatrix otherShape = learned(N_DIMS + 1, FULL_SAMPLE);
         registry.offer("f", otherShape, FULL_SAMPLE);
         assertThat("not of the shape asked for", shared(registry), nullValue());
-        assertThat(registry.shared("f", DIMS, N_DIMS + 1, FULL_SAMPLE), sameInstance(otherShape));
+        assertThat(registry.shared("f", DIMS, N_DIMS + 1), sameInstance(otherShape));
 
         AshProjectionMatrix configured = learned(N_DIMS, FULL_SAMPLE);
         registry.offer("f", configured, FULL_SAMPLE);

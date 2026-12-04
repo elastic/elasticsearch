@@ -154,7 +154,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         if (nDims == originalDim) {
             return null;
         }
-        return projectionRegistry.shared(fieldInfo.name, originalDim, nDims, sharedSampleSize(config, originalDim));
+        return projectionRegistry.shared(fieldInfo.name, originalDim, nDims);
     }
 
     @Override
@@ -313,9 +313,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * A segment whose W may be selected, with W's header, the segment's vectors, and its reader and own {@link FieldInfo} to
-     * read W. A merge input's vectors are its live ones, and its reader is open for the whole merge; a seed's
-     * ({@link AshProjectionRegistry}) include deleted ones, and its reader may close.
+     * An input segment whose W a merge may reuse or inherit: W's header, the segment's live vectors, and its reader and own
+     * {@link FieldInfo}, to read W only if it is selected. The reader is the {@link MergeState}'s, open for the whole merge.
      */
     record InheritanceCandidate(AshProjectionMatrix.Header header, long size, ESNextDiskASHVectorsReader reader, FieldInfo fieldInfo) {
         /** Reads the segment's matrix, with the segment's own field number. */

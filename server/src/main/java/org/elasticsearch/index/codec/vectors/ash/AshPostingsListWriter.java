@@ -86,9 +86,14 @@ public class AshPostingsListWriter {
     }
 
     /**
-     * Where the projection matrix of the segment being written comes from: trained from its vectors; the matrix the shard's
-     * segments share; or, at merge, the matrix of an input segment, reused as-is or warm-started from. A matrix passed in
-     * must project the field's dimensions to the configured projected dimensions.
+     * Where the projection matrix of the segment being written comes from:
+     * <ul>
+     *     <li>trained from the segment's vectors;</li>
+     *     <li>the matrix the shard's segments share;</li>
+     *     <li>at merge, the matrix of an input segment, reused as-is;</li>
+     *     <li>at merge, the matrix of an input segment, warm-started from.</li>
+     * </ul>
+     * A matrix passed in must project the field's dimensions to the configured projected dimensions.
      */
     public sealed interface ProjectionSource {
         /** Train W from the segment's vectors. */

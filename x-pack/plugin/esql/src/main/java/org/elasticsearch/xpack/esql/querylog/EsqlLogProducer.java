@@ -15,6 +15,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
@@ -66,6 +67,14 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                     String namePrefix = PROFILE_PREFIX + timeSpanMarker.name();
                     msg.field(namePrefix + ".took", timeTook.nanos());
                 }
+            }
+            // Written as the profile writes them: planning CPU always, each split discovery field only when it is not zero.
+            msg.field(PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU, profile.planningCpuNanos());
+            if (profile.splitDiscoveryNanos() > 0) {
+                msg.field(PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY, profile.splitDiscoveryNanos());
+            }
+            if (profile.splitDiscoveryCpuNanos() > 0) {
+                msg.field(PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU, profile.splitDiscoveryCpuNanos());
             }
         });
         context.getResolvedSettings().ifPresent(settings -> addSettingsFields(msg, settings, Build.current().isSnapshot()));

@@ -67,6 +67,7 @@ public class DriverCompletionInfoPeakMemoryTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             7,
             new SearchLoadMetrics(300, 200, 50),
             peakMemoryBytes,

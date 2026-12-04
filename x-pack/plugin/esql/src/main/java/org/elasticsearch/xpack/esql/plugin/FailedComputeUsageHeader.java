@@ -43,7 +43,8 @@ public final class FailedComputeUsageHeader {
     private static final String FORMAT = "1:";
     /**
      * The counters of {@link DriverCompletionInfo} that add up, other than the search load and the peak memory: see {@link #write}
-     * and {@link #take}.
+     * and {@link #take}. {@code externalBytesRead} is not one of them: it is a part of {@code bytesRead} and only feeds the
+     * profile, which a query that failed does not render.
      */
     static final int FIELDS = 8;
     /** The search load counters of {@link DriverCompletionInfo}: see {@link #write} and {@link #take}. */
@@ -106,6 +107,7 @@ public final class FailedComputeUsageHeader {
             sum[1],
             sum[2],
             sum[3],
+            0, // externalBytesRead, see FIELDS
             sum[4],
             sum[5],
             sum[6],

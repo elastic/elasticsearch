@@ -350,6 +350,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             peakMemoryBytes,
             List.of(),
@@ -391,6 +392,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var targetShards = List.of(targetShard(shard1, node1), targetShard(shard2, node2));
         long cpuNanos = between(1, 1_000_000);
         DriverCompletionInfo succeeded = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,

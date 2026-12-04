@@ -32,13 +32,16 @@ import org.elasticsearch.rest.RestController;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -49,10 +52,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
@@ -69,6 +74,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
@@ -199,6 +205,92 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)), equalTo(Map.of()));
     }
 
+    /**
+     * The task of a stream query holds the id of its stream and the security headers of the user who started it, as the task of
+     * an async query holds its execution id and its origin headers. The id the task holds is the one the response returns and the
+     * one the stream is stored under.
+     * <p>
+     * The task is looked at when the stream starts, while the query still runs.
+     */
+    public void testTaskHoldsTheStreamIdAndTheOwner() throws Exception {
+        int docCount = indexDocs();
+        Authentication owner = Authentication.newRealmAuthentication(
+            new User("owner", "role"),
+            new Authentication.RealmRef("realm", "file", "node")
+        );
+        // The security plugin is not loaded in this cluster, so the authentication is put into the request as it would do it.
+        Client asOwner = client().filterWithHeader(Map.of(AuthenticationField.AUTHENTICATION_KEY, owner.encode()));
+
+        for (String query : List.of(
+            "FROM " + SOURCE_INDEX + " | LIMIT " + docCount,
+            "FROM " + SOURCE_INDEX + " | WHERE value < 0",
+            "ROW a = 1"
+        )) {
+            AtomicReference<StreamId> idOfStartedStream = new AtomicReference<>();
+            AtomicReference<Task> taskAtStart = new AtomicReference<>();
+            // The owner is read when the stream starts, before the client can have the stream id: the task must hold it by then.
+            AtomicReference<Map<String, String>> ownerAtStart = new AtomicReference<>();
+            List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
+                asOwner,
+                client(),
+                internalCluster().getInstance(EscfBulkService.class),
+                internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+                EsqlQueryRequest.syncEsqlQueryRequest(query),
+                unlimited(StreamOptions.Store.ALL),
+                started -> {
+                    idOfStartedStream.set(started.streamId());
+                    Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                    taskAtStart.set(task);
+                    ownerAtStart.set(StreamQueryTestUtils.ownerOfTask(task));
+                }
+            );
+
+            EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+            assertThat(query, task.getAction(), equalTo(EsqlStreamQueryAction.NAME));
+            assertThat("the stream is started with the id of the task", task.streamId(), equalTo(idOfStartedStream.get()));
+            assertThat("the id names the task that holds it", task.streamId().taskId().getId(), equalTo(task.getId()));
+
+            String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+            assertThat("the response returns the id of the task", streamId, equalTo(task.streamId().encoded()));
+            assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+
+            assertNotNull("the task must hold its owner when the stream starts", ownerAtStart.get());
+            assertThat(query, ownerAtStart.get().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
+            assertThat(
+                query,
+                AuthenticationContextSerializer.decode(ownerAtStart.get().get(AuthenticationField.AUTHENTICATION_KEY)),
+                equalTo(owner)
+            );
+            assertThat(
+                "the task holds the owner that is stored",
+                ownerAtStart.get(),
+                equalTo(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)))
+            );
+        }
+    }
+
+    /** The task of a request without an authentication, as with security off, has an owner that is empty, not missing. */
+    public void testTaskWithoutAnOwner() throws Exception {
+        AtomicReference<Task> taskAtStart = new AtomicReference<>();
+        AtomicReference<Map<String, String>> ownerAtStart = new AtomicReference<>();
+        StreamQueryTestUtils.executeStreamRequestOverRest(
+            client(),
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"),
+            unlimited(StreamOptions.Store.NONE),
+            started -> {
+                Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                taskAtStart.set(task);
+                ownerAtStart.set(StreamQueryTestUtils.ownerOfTask(task));
+            }
+        );
+
+        as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        assertThat("the owner is empty when the stream starts, not missing", ownerAtStart.get(), equalTo(Map.of()));
+    }
+
     public void testStoreOverflow() throws Exception {
         int docCount = indexDocs();
         int maxRows = randomIntBetween(1, docCount - 1);
@@ -236,6 +328,39 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             offset += ((Number) page.get(PAGE_SIZE_FIELD)).intValue();
         }
         assertThat("every row after the sent ones must be stored", offset, equalTo((long) docCount));
+    }
+
+    /**
+     * The pages sent to the client are not stored, so when the limit falls after the first page the stored pages do not start at the
+     * sequence number 0, while the number of pages in the metadata counts the sent ones too. A stream delete has to know this: it should
+     * not delete the sequence numbers that were never stored.
+     */
+    public void testStoreOverflowStartsAfterTheSentPages() throws Exception {
+        int docCount = indexDocs();
+        int pageSize = 10;
+        // more rows than the first page holds are sent, so the first page is sent and not stored
+        int maxRows = randomIntBetween(2 * pageSize, docCount - 1);
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build()));
+
+        List<String> lines = executeStream(
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            request,
+            new StreamOptions(StreamOptions.Store.OVERFLOW, maxRows, StreamOptions.NO_LIMIT)
+        );
+
+        String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+        assertNotNull("the first line must carry the stream id", streamId);
+        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        int pages = ((Number) getMetadataDocument(streamId).get(STREAM_TOTAL_PAGES)).intValue();
+
+        List<Map<String, Object>> stored = getPageDocuments(streamId);
+        assertThat(stored, not(empty()));
+        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
+        assertThat("the first page was sent and is not stored", firstSeq, greaterThan(0));
+        assertThat("the pages in the metadata count the sent pages too", stored.size(), lessThan(pages));
+        assertThat(firstSeq + stored.size(), equalTo(pages));
     }
 
     public void testStoreOverflowWhenResultFitsTheLimit() throws Exception {

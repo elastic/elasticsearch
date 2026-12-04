@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.unsignedlong;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
-import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -16,7 +16,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class UnsignedLongColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class UnsignedLongColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";
     private static final String NULL_ONLY_MATCHES_EXISTS = "https://github.com/elastic/elasticsearch/issues/165909";
@@ -28,7 +28,7 @@ public class UnsignedLongColumnarNullContractTests extends AbstractColumnarNullC
 
     // NOTE: unsigned_long does not implement batch indexing today, so the scenario lists no batched shape and the BATCH tests are not
     // required to execute as a batch. They exercise batch indexing as soon as the mapper accepts a column.
-    private static Scenario unsignedLong() {
+    static Scenario unsignedLong() {
         return scenario("unsigned_long", () -> randomLongBetween(0, Long.MAX_VALUE));
     }
 

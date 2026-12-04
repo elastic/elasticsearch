@@ -67,6 +67,8 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
     private static final String COMPOSITE_AGGREGATION_NAME = "_transform_change_collector";
     private final Map<String, FieldCollector> fieldCollectors;
     private final CompositeAggregationBuilder compositeAggregation;
+    // a field collector exceeded its limit: the rest of the checkpoint runs without composite filters
+    private boolean overflowed;
 
     /**
      * Collector for collecting changes from 1 group_by field.
@@ -150,16 +152,26 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
          * overflow is re-evaluated with fresh data.
          */
         default void resetOverflow() {}
+
+        /**
+         * Whether the collector saw more changes in this checkpoint than its configured limit.
+         *
+         * @return true if the collector overflowed
+         */
+        default boolean hasOverflowed() {
+            return false;
+        }
     }
 
     /**
      * Collects changed terms across composite aggregation pages and builds a {@code terms} filter query.
      * <p>
-     * Tracks the total number of distinct changed terms seen across all pages within a single checkpoint.
-     * If the total exceeds the configured {@code maxTermsForChangeDetection} threshold, the collector
-     * enters an "overflowed" state: it stops collecting terms and returns {@code null} from
-     * {@link #filterByChanges}, causing the transform to fall back to a full (unfiltered) scan for
-     * the remainder of the checkpoint. The overflow state is reset at the start of each new checkpoint.
+     * Tracks the distinct changed terms seen across all pages within a single checkpoint. A term can appear on
+     * many pages when other group_by fields vary, so the count must deduplicate across pages. If the count exceeds
+     * the configured {@code maxTermsForChangeDetection} threshold, the collector enters an "overflowed" state and
+     * {@link CompositeBucketsChangeCollector} runs the rest of the checkpoint without composite filters.
+     * The overflow state is reset at the start of each new checkpoint. Seen terms are only tracked for a finite
+     * threshold, which is capped by {@link TermsGroupSource#MAX_TERMS_FOR_CHANGE_DETECTION_LIMIT}, so memory stays bounded.
      * <p>
      * When {@code maxTermsForChangeDetection} is {@code 0}, the collector is permanently disabled:
      * it does not contribute a composite source, does not query for changes, and always reports as
@@ -174,8 +186,9 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
         private final Set<String> changedTerms;
         // although we could add null to the hash set, its easier to handle null separately
         private boolean foundNullBucket;
+        private final Set<String> seenTerms;
+        private boolean seenNullBucket;
         private boolean overflowed;
-        private int totalTermsSeen;
 
         TermsFieldCollector(
             final String sourceFieldName,
@@ -190,8 +203,9 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
             this.maxTermsForChangeDetection = maxTermsForChangeDetection;
             this.changedTerms = new HashSet<>();
             this.foundNullBucket = false;
-            this.overflowed = maxTermsForChangeDetection == 0;
-            this.totalTermsSeen = 0;
+            this.seenTerms = new HashSet<>();
+            this.seenNullBucket = false;
+            this.overflowed = false;
         }
 
         @Override
@@ -211,7 +225,8 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
 
         @Override
         public boolean collectChangesFromCompositeBuckets(Collection<? extends Bucket> buckets) {
-            if (overflowed) {
+            if (maxTermsForChangeDetection == 0) {
+                // no composite source, so the buckets carry no key for this field
                 return true;
             }
 
@@ -229,22 +244,23 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
                 }
             }
 
-            totalTermsSeen += changedTerms.size() + (foundNullBucket ? 1 : 0);
-            if (totalTermsSeen > maxTermsForChangeDetection) {
-                logger.debug(
-                    "Change detection overflow for field [{}]: [{}] changed terms exceeds limit of [{}], "
-                        + "disabling terms-based change detection optimization for this checkpoint",
-                    targetFieldName,
-                    totalTermsSeen,
-                    maxTermsForChangeDetection
-                );
-                overflowed = true;
-                changedTerms.clear();
-                foundNullBucket = false;
-                // return false (not done) so processSearchResponse returns a non-null afterKey;
-                // on the next IDENTIFY_CHANGES iteration, the overflowed collector immediately
-                // returns true (done) and filterByChanges returns null (full scan)
-                return false;
+            if (maxTermsForChangeDetection != Integer.MAX_VALUE && overflowed == false) {
+                seenTerms.addAll(changedTerms);
+                seenNullBucket |= foundNullBucket;
+                int distinctTermsSeen = seenTerms.size() + (seenNullBucket ? 1 : 0);
+                if (distinctTermsSeen > maxTermsForChangeDetection) {
+                    logger.debug(
+                        "Change detection overflow for field [{}]: [{}] changed terms exceeds limit of [{}], "
+                            + "disabling terms-based change detection optimization for this checkpoint",
+                        targetFieldName,
+                        distinctTermsSeen,
+                        maxTermsForChangeDetection
+                    );
+                    overflowed = true;
+                    seenTerms.clear();
+                    changedTerms.clear();
+                    foundNullBucket = false;
+                }
             }
 
             // if buckets have been found, we need another run
@@ -318,7 +334,7 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
 
         @Override
         public boolean isOptimized() {
-            return overflowed == false;
+            return maxTermsForChangeDetection != 0 && overflowed == false;
         }
 
         @Override
@@ -328,11 +344,14 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
 
         @Override
         public void resetOverflow() {
-            if (maxTermsForChangeDetection == 0) {
-                return;
-            }
             overflowed = false;
-            totalTermsSeen = 0;
+            seenTerms.clear();
+            seenNullBucket = false;
+        }
+
+        @Override
+        public boolean hasOverflowed() {
+            return overflowed;
         }
     }
 
@@ -770,6 +789,7 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
 
             // reset overflow state at the start of a new checkpoint's change collection
             if (position == null || position.isEmpty()) {
+                overflowed = false;
                 fieldCollector.resetOverflow();
 
                 for (AggregationBuilder fieldCollectorAgg : fieldCollector.aggregateChanges()) {
@@ -823,6 +843,11 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
             return null;
         }
 
+        // the overflow page was applied without composite filters, which already covered every remaining change
+        if (overflowed) {
+            return null;
+        }
+
         // every collector reports if the collection of changes is done after processing, if all are done, the indexer
         // will not run a query for change collection again
         boolean isDone = true;
@@ -844,6 +869,14 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
                 isDone &= fieldCollector.collectChangesFromCompositeBuckets(buckets);
             }
 
+            if (fieldCollectors.values().stream().anyMatch(FieldCollector::hasOverflowed)) {
+                // The other composite collectors only hold the changes of this page. Paging on would re-run a broad
+                // query per page, so drop all page changes, apply once without composite filters and stop.
+                overflowed = true;
+                clear();
+                return compositeAggResults.afterKey();
+            }
+
             if (isDone == false) {
                 return compositeAggResults.afterKey();
             }
@@ -862,7 +895,7 @@ public class CompositeBucketsChangeCollector implements ChangeCollector {
 
     @Override
     public boolean isOptimized() {
-        return fieldCollectors.values().stream().anyMatch(FieldCollector::isOptimized);
+        return overflowed == false && fieldCollectors.values().stream().anyMatch(FieldCollector::isOptimized);
     }
 
     @Override

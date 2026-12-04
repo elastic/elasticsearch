@@ -34,6 +34,12 @@ public class TermsGroupSource extends SingleGroupSource {
         "transform_max_terms_for_change_detection"
     );
 
+    /**
+     * Upper bound for {@code max_terms_for_change_detection}: change detection holds up to this many distinct terms in memory
+     * per checkpoint. Matches the default {@code index.max_terms_count}.
+     */
+    public static final int MAX_TERMS_FOR_CHANGE_DETECTION_LIMIT = 65536;
+
     private static final ConstructingObjectParser<TermsGroupSource, Void> STRICT_PARSER = createParser(false);
     private static final ConstructingObjectParser<TermsGroupSource, Void> LENIENT_PARSER = createParser(true);
 
@@ -94,10 +100,13 @@ public class TermsGroupSource extends SingleGroupSource {
      * <ul>
      *   <li>{@code null} -- unlimited (default); never disable terms-based filtering</li>
      *   <li>{@code 0}    -- always disable terms-based filtering for this group</li>
-     *   <li>positive integer -- the maximum number of changed terms before disabling filtering</li>
+     *   <li>positive integer, up to {@link #MAX_TERMS_FOR_CHANGE_DETECTION_LIMIT} -- the maximum number of distinct changed
+     *       terms per checkpoint before disabling filtering</li>
      * </ul>
      * <p>
      * This setting is part of the group-by configuration and cannot be updated after transform creation.
+     * Exceeding the limit drops the change filters of every {@code terms} and {@code geotile_grid} group for the rest of
+     * the checkpoint, because those groups page through the same composite aggregation.
      * Overflow is re-evaluated at each checkpoint; if data characteristics change, the optimization
      * may re-engage on subsequent checkpoints.
      *
@@ -119,11 +128,14 @@ public class TermsGroupSource extends SingleGroupSource {
     @Override
     ActionRequestValidationException validate(ActionRequestValidationException validationException) {
         validationException = super.validate(validationException);
-        if (maxTermsForChangeDetection != null && maxTermsForChangeDetection < 0) {
+        if (maxTermsForChangeDetection != null
+            && (maxTermsForChangeDetection < 0 || maxTermsForChangeDetection > MAX_TERMS_FOR_CHANGE_DETECTION_LIMIT)) {
             validationException = addValidationError(
                 "max_terms_for_change_detection ["
                     + maxTermsForChangeDetection
-                    + "] is out of range. Use 0 to disable change filtering, or a positive integer to set the limit",
+                    + "] is out of range. Use 0 to disable change filtering, or a positive integer to set the limit, up to ["
+                    + MAX_TERMS_FOR_CHANGE_DETECTION_LIMIT
+                    + "]",
                 validationException
             );
         }

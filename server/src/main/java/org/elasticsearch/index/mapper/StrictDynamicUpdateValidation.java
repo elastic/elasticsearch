@@ -29,8 +29,8 @@ final class StrictDynamicUpdateValidation {
 
     private final LongSupplier relativeTimeInNanos;
     private final long windowInNanos;
-    private volatile boolean enabled;
-    private volatile long deadlineInNanos;
+    // End of the full validation window, or null if full validation is disabled
+    private volatile Long deadlineInNanos;
 
     StrictDynamicUpdateValidation() {
         this(System::nanoTime, DEFAULT_WINDOW);
@@ -45,14 +45,8 @@ final class StrictDynamicUpdateValidation {
      * Whether updates are to be validated in full.
      */
     boolean isEnabled() {
-        if (enabled == false) {
-            return false;
-        }
-        if (relativeTimeInNanos.getAsLong() - deadlineInNanos >= 0) {
-            enabled = false;
-            return false;
-        }
-        return true;
+        final Long deadline = deadlineInNanos;
+        return deadline != null && relativeTimeInNanos.getAsLong() - deadline < 0;
     }
 
     /**
@@ -60,13 +54,12 @@ final class StrictDynamicUpdateValidation {
      */
     void onRejected() {
         deadlineInNanos = relativeTimeInNanos.getAsLong() + windowInNanos;
-        enabled = true;
     }
 
     /**
      * The master accepted an update, so the updates are fine again and the full validation is off.
      */
     void onAccepted() {
-        enabled = false;
+        deadlineInNanos = null;
     }
 }

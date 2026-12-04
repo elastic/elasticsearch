@@ -42,6 +42,16 @@ public class StrictDynamicUpdateValidationTests extends ESTestCase {
         assertFalse(validation.isEnabled());
     }
 
+    public void testRejectionAfterTheWindowHasPassedSwitchesItOnAgain() {
+        validation.onRejected();
+        nanos.addAndGet(window.nanos());
+        assertFalse(validation.isEnabled());
+
+        validation.onRejected();
+
+        assertTrue(validation.isEnabled());
+    }
+
     public void testOffAfterAnAcceptance() {
         validation.onRejected();
         validation.onAccepted();

@@ -2150,6 +2150,29 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         assertFalse(response.isFailed());
     }
 
+    /**
+     * Strict validation merges into the latest mappings, which can be newer than the ones that the item was retried against. If it
+     * finds that the update changes nothing, the retry is for the mappings that it saw, so it must not look like a repeat of the last one.
+     */
+    public void testStrictValidationAgainstNewerMappingsThanTheLastRetryIsNotARepeatedRetry() throws Exception {
+        MappingLookup retriedAgainst = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MappingLookup newer = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        // each attempt reads the mappings, validates, and reads the mappings again for the retry guard
+        when(mapperService.mappingLookup()).thenReturn(retriedAgainst, retriedAgainst, retriedAgainst, newer);
+        when(mapperService.validateDynamicMappingUpdate(NEEDED_UPDATE)).thenReturn(true);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> fail("the master should not be contacted for an update that changes nothing"),
+            neededUpdateAgainst(retriedAgainst),
+            neededUpdateAgainst(retriedAgainst),
+            successfulIndexResult()
+        );
+
+        assertFalse(response.isFailed());
+    }
+
     public void testMasterRejectingAnUpdateSwitchesOnStrictValidation() throws Exception {
         MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
         MapperService mapperService = mock(MapperService.class);

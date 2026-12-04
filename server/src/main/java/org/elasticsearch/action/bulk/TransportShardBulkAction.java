@@ -600,8 +600,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                 return true;
             }
             if (mapperService.validateDynamicMappingUpdate(result.getRequiredMappingUpdate())) {
-                // only found while the master is rejecting updates, when updates are validated in full
-                context.resetForNoopMappingUpdateRetry(mappings);
+                // make sure we use the latest mappings
+                context.resetForNoopMappingUpdateRetry(mapperService.mappingLookup());
                 return true;
             }
         } catch (Exception e) {

@@ -1664,6 +1664,56 @@ NaN           | 2024-05-10T00:20:00.000Z | qa
 NaN           | 2024-05-10T00:20:00.000Z | staging
 ;
 
+// Two scalars that share no aggregate keep every step, NaN where either has no element, whichever side has none.
+binary_scalars_keep_every_step
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  scalar(max(network.eth0.tx)) + scalar(no_such_metric)
+)
+| SORT step;
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:00:00.000Z
+NaN           | 2024-05-10T00:10:00.000Z
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
+binary_scalar_of_unmapped_metric_beside_scalar_keeps_every_step
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  scalar(no_such_metric) + scalar(max(network.eth0.tx))
+)
+| SORT step;
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:00:00.000Z
+NaN           | 2024-05-10T00:10:00.000Z
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
+// The right scalar reads 15m back: it has no element before 00:20, where the ratio is 1709 / 439.
+binary_scalar_over_offset_scalar_keeps_every_step
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_scalar
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  scalar(max(network.eth0.tx)) / scalar(max(network.eth0.tx offset 15m))
+)
+| SORT step;
+
+result:double      | step:datetime
+NaN                | 2024-05-10T00:00:00.000Z
+NaN                | 2024-05-10T00:10:00.000Z
+3.8929384965831435 | 2024-05-10T00:20:00.000Z
+;
+
 // The scalar reads 15m back: at 00:10 its vector has no element and it is NaN for every cluster, at 00:20 it is 439,
 // the maximum at 00:05.
 binary_scalar_without_an_element_at_one_step

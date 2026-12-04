@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSe
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
+import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -516,6 +517,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         IntermediateResult right = operands.translateIntermediate(right(), new NameId(), new NameId());
         boolean leftScalar = returnsScalar(left());
         boolean rightScalar = returnsScalar(right());
+        if (leftScalar && rightScalar && cmd.start().value() != null) {
+            // A command without a time range lists no steps: there the right scalar probes, as a vector would.
+            return joinOnSteps(context, left, right);
+        }
         // Orientation: the many side probes and keeps its identities; the one side builds and is re-identified, so a
         // self-join of structurally identical operands has distinct attributes on each side. A scalar always builds.
         boolean probeRight = leftScalar || match.grouping() == Joining.RIGHT;
@@ -548,30 +553,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         );
         LogicalPlan probePinned = new Project(cmd.source(), probeSampled, pinnedColumns);
         probe = new IntermediateResult(probePinned, probe.schema(), probeValueColumn, probe.step(), null, probe.kind());
-        // The build side's value is a double column under a name of its own too, which the join adds to the probe's rows.
-        Alias buildValue = new Alias(
-            cmd.source(),
-            TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName()),
-            new ToDouble(cmd.source(), build.valueColumn())
-        );
-        Attribute buildValueColumn = TranslationContext.pinned(buildValue);
-        build = new IntermediateResult(
-            new Filter(
-                cmd.source(),
-                new Eval(cmd.source(), build.plan(), List.of(buildValue)),
-                new IsNotNull(cmd.source(), buildValueColumn)
-            ),
-            build.schema(),
-            buildValueColumn,
-            build.step(),
-            null,
-            build.kind()
-        );
+        build = sampled(cmd, build);
         Expression buildRead = build.value();
         if (leftScalar || rightScalar) {
-            // A scalar() is NaN where its vector has no single element. Where it has none at all the scalar has no row, and
-            // the join leaves its value null on the rows of the other operand.
-            buildRead = new Coalesce(cmd.source(), buildRead, List.of(new Literal(cmd.source(), Double.NaN, DataType.DOUBLE)));
+            buildRead = scalarRead(cmd, buildRead);
         }
         Expression leftValue = probeRight ? buildRead : probe.value();
         Expression rightValue = probeRight ? probe.value() : buildRead;
@@ -580,16 +565,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression labels;
         if (leftScalar || rightScalar) {
             // A scalar has one row per step, which every series of the vector shares.
-            LogicalPlan buildPlan = new Project(cmd.source(), build.plan(), List.of(build.step(), build.valueColumn()));
-            join = new HashJoin(
-                cmd.source(),
-                probe.plan(),
-                buildPlan,
-                List.of(probe.step()),
-                List.of(build.step()),
-                List.of(build.valueColumn()),
-                HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER
-            );
+            join = joinScalar(cmd, probe.plan(), probe.step(), build);
             labels = probeLabels == null ? null : resultLabels(context, probeLabels, null);
         } else {
             Alias probeSignature = new Alias(cmd.source(), TranslationContext.SIGNATURE, signature(context, probeLabels));
@@ -621,7 +597,83 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             );
             labels = resultLabels(context, probeLabels, oneLabels);
         }
+        return emitResult(context, join, leftValue, rightValue, probe.step(), labels);
+    }
 
+    /**
+     * Two scalars joined on the steps of the command. A scalar has a value at every step, {@code NaN} where its vector has
+     * no single element, so neither operand's rows are the steps of the result: probing one operand would drop a step where
+     * it has no row, or keep it, depending on the side the operand stands on. The command's steps probe instead, and each
+     * operand joins them as a build side.
+     */
+    private LabeledTable joinOnSteps(TranslationContext context, IntermediateResult left, IntermediateResult right) {
+        PromqlCommand cmd = context.cmd();
+        LogicalPlan plan = PromqlLogicalPlanBuilder.buildLocalRelation(cmd);
+        Attribute step = plan.output().getFirst();
+        IntermediateResult leftBuild = sampled(cmd, reidentify(context, left));
+        plan = joinScalar(cmd, plan, step, leftBuild);
+        IntermediateResult rightBuild = sampled(cmd, reidentify(context, right));
+        plan = joinScalar(cmd, plan, step, rightBuild);
+        return emitResult(context, plan, scalarRead(cmd, leftBuild.value()), scalarRead(cmd, rightBuild.value()), step, null);
+    }
+
+    /** The build side's value as a double column under a name of its own, which the join adds to the probe's rows. */
+    private static IntermediateResult sampled(PromqlCommand cmd, IntermediateResult build) {
+        Alias buildValue = new Alias(
+            cmd.source(),
+            TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName()),
+            new ToDouble(cmd.source(), build.valueColumn())
+        );
+        Attribute buildValueColumn = TranslationContext.pinned(buildValue);
+        return new IntermediateResult(
+            new Filter(
+                cmd.source(),
+                new Eval(cmd.source(), build.plan(), List.of(buildValue)),
+                new IsNotNull(cmd.source(), buildValueColumn)
+            ),
+            build.schema(),
+            buildValueColumn,
+            build.step(),
+            null,
+            build.kind()
+        );
+    }
+
+    /**
+     * A scalar's value where it joins: {@code scalar()} is {@code NaN} where its vector has no single element. Where it has
+     * none at all the scalar has no row, and the join leaves its value null on the rows of the probe side.
+     */
+    private static Expression scalarRead(PromqlCommand cmd, Expression value) {
+        return new Coalesce(cmd.source(), value, List.of(new Literal(cmd.source(), Double.NaN, DataType.DOUBLE)));
+    }
+
+    /** The outer join of {@code probe} with the scalar {@code build} on the step alone: every probe row stays. */
+    private static LogicalPlan joinScalar(PromqlCommand cmd, LogicalPlan probe, Attribute probeStep, IntermediateResult build) {
+        LogicalPlan buildPlan = new Project(cmd.source(), build.plan(), List.of(build.step(), build.valueColumn()));
+        return new HashJoin(
+            cmd.source(),
+            probe,
+            buildPlan,
+            List.of(probeStep),
+            List.of(build.step()),
+            List.of(build.valueColumn()),
+            HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER
+        );
+    }
+
+    /**
+     * The operator's value computed on the joined rows, with its step and result labels, and nothing else: {@code labels} is
+     * {@code null} for a scalar.
+     */
+    private LabeledTable emitResult(
+        TranslationContext context,
+        LogicalPlan join,
+        Expression leftValue,
+        Expression rightValue,
+        Attribute step,
+        Expression labels
+    ) {
+        PromqlCommand cmd = context.cmd();
         Expression lhsExpr = new ToDouble(leftValue.source(), leftValue);
         Expression rhsExpr = new ToDouble(rightValue.source(), rightValue);
         Expression value = binaryOp().asFunction().create(source(), lhsExpr, rhsExpr, context.configuration());
@@ -632,7 +684,6 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         // Expose the step under the enclosing frame's step identity so enclosing translations (union branches, parent
         // aggregates) resolve it by id, not just by name.
-        Attribute step = probe.step();
         Alias stepAlias = new Alias(step.source(), step.name(), step, context.stepAttr().id());
         Alias valueAlias = new Alias(source(), cmd.valueColumnName(), value, new NameId());
         Alias labelsAlias = labels == null ? null : new Alias(source(), RESULT_LABELS, labels, new NameId());

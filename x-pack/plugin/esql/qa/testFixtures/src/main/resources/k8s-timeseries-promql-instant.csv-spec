@@ -422,6 +422,31 @@ result:double | step:datetime
 NaN           | 2024-05-10T00:20:00.000Z
 ;
 
+// Neither scalar has an element 10s after midnight, and the sum is NaN there all the same.
+instant_binary_scalars_without_an_element_keep_the_step
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+PROMQL index=k8s time="2024-05-10T00:00:10.000Z" result=(
+  scalar(max(network.eth0.tx)) + scalar(no_such_metric)
+);
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:00:10.000Z
+;
+
+instant_binary_scalar_over_offset_scalar_without_an_element
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(
+  scalar(max(network.eth0.tx)) / scalar(max(network.eth0.tx offset 15m))
+);
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:10:00.000Z
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

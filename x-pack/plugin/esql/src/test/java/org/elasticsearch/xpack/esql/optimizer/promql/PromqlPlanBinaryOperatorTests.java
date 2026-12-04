@@ -567,6 +567,44 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
+     * Two scalars that share no aggregate, as a {@code scalar()} of an aggregate or two at different offsets, join on the
+     * steps of the command. A scalar has a value at every step, NaN where its vector has no single element, so the result
+     * keeps every step whichever operand has no row there, as Prometheus' does: the steps probe, and each operand builds.
+     * Probing the right operand, the result lost the steps where it had no row and kept those where the left one had none.
+     */
+    public void testJoinedScalarsKeepEveryStep() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        for (String query : List.of(
+            "scalar(max(network.eth0.tx)) + scalar(nonexistent_metric)",
+            "scalar(nonexistent_metric) + scalar(max(network.eth0.tx))",
+            "scalar(max(network.eth0.tx)) / scalar(max(network.eth0.tx offset 15m))"
+        )) {
+            for (String time : List.of(
+                "start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" step=5m",
+                "time=\"2024-05-10T00:20:00Z\""
+            )) {
+                var plan = planPromql("PROMQL index=k8s " + time + " result=(" + query + ")", false);
+                List<HashJoin> joins = plan.collect(HashJoin.class);
+                assertThat(query, joins, hasSize(2));
+                HashJoin onSteps = as(joins.getFirst().left(), HashJoin.class);
+                assertThat(query, as(onSteps.left(), MvExpand.class).child(), instanceOf(Row.class));
+                List<Attribute> scalars = new ArrayList<>();
+                for (HashJoin join : joins) {
+                    assertThat(query, join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+                    assertThat(query, join.leftFields(), equalTo(List.of(onSteps.left().output().getFirst())));
+                    scalars.addAll(join.addedFields());
+                }
+                List<Coalesce> reads = new ArrayList<>();
+                plan.forEachExpressionDown(Coalesce.class, reads::add);
+                assertThat(query, reads, hasSize(2));
+                for (Coalesce read : reads) {
+                    assertThat(query, scalars.stream().anyMatch(read.children().getFirst()::semanticEquals), equalTo(true));
+                }
+            }
+        }
+    }
+
+    /**
      * An operator composed over an aggregate its operands share learns only from the translated operands that they share
      * none, and the join it falls back to translates them again as pipelines of their own. The translation remembers that
      * outcome per operator, so the operators below are not asked twice in each of the two translations, and a chain of such

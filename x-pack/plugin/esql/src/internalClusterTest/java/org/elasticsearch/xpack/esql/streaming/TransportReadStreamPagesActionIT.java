@@ -199,14 +199,20 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writeMetadata(running(streamId));
         writePages(streamId, 3, randomBlobs(2));
         refreshPages();
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> read(new Request(streamId, -1, 5)));
-        assertThat(e.getMessage(), equalTo("row [5] is not stored, the stored rows start at [30]"));
+        expectThrows(
+            IllegalArgumentException.class,
+            equalTo("row [5] is not stored, the stored rows start at [30]"),
+            () -> read(new Request(streamId, -1, 5))
+        );
 
         // the later pages in another segment
         writePages(streamId, 5, randomBlobs(2));
         refreshPages();
-        e = expectThrows(IllegalArgumentException.class, () -> read(new Request(streamId, -1, 29)));
-        assertThat(e.getMessage(), equalTo("row [29] is not stored, the stored rows start at [30]"));
+        expectThrows(
+            IllegalArgumentException.class,
+            equalTo("row [29] is not stored, the stored rows start at [30]"),
+            () -> read(new Request(streamId, -1, 29))
+        );
         assertThat(firstSeqFromRow(streamId, 30), equalTo(3));
     }
 

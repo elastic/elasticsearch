@@ -234,7 +234,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     }
 
     private StreamMetadata readMetadata(String streamId) {
-        var reader = new SystemIndexMetadataReader(createSystemIndexClient(client(), ProjectId.DEFAULT));
+        var reader = new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT));
         PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
         reader.getStreamMetadata(streamId, future);
         return future.actionGet();
@@ -267,7 +267,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
         systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
-        new SystemIndexMetadataReader(systemIndexClient).readPages(
+        new SystemIndexStreamReader(systemIndexClient).getStreamPages(
             new TransportReadStreamPagesAction.Request(streamId, specs[0].seq(), -1),
             future.delegateFailure((l, response) -> {
                 response.incRef();

@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168051
+summary: Compare normalized sort fields in `BottomSortValuesCollector`
+type: bug

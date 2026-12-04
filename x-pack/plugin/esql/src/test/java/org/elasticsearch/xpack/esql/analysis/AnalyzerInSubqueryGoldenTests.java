@@ -14,7 +14,6 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -31,6 +30,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
@@ -53,14 +53,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
 
     private static final String SALARIES_INT_RESOURCE = "s3://bucket/salaries_int.parquet";
     private static final String SALARIES_LONG_RESOURCE = "s3://bucket/salaries_long.parquet";
-
-    private static void requireExternalDatasetSupport() {
-        assumeTrue("Requires external dataset in FROM command support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-    }
-
-    private static void requireMultiColumnInSubquerySupport() {
-        assumeTrue("Requires multi-column IN subquery support", EsqlCapabilities.Cap.WHERE_IN_MULTI_COLUMN_SUBQUERY.isEnabled());
-    }
 
     // -- basic IN subqueries --
 
@@ -902,7 +894,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- IN / NOT IN (subquery) crossed with external datasets --
 
     public void testInSubqueryMainExternalDatasetSubqueryIndex() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no IN (FROM employees | KEEP emp_no)
@@ -910,7 +901,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNotInSubqueryMainExternalDatasetSubqueryIndex() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no NOT IN (FROM employees | KEEP emp_no)
@@ -918,7 +908,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryMainIndexSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM employees
             | WHERE emp_no IN (FROM salaries_int | KEEP emp_no)
@@ -926,7 +915,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNotInSubqueryMainIndexSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM employees
             | WHERE emp_no NOT IN (FROM salaries_int | KEEP emp_no)
@@ -934,7 +922,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryMainAndSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no IN (FROM salaries_long | KEEP emp_no)
@@ -942,7 +929,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNotInSubqueryMainAndSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no NOT IN (FROM salaries_long | KEEP emp_no)
@@ -975,7 +961,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: mixed with single-column IN subquery connected by AND/OR/NOT --
 
     public void testMultiColumnInSubqueryAndSingleColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (FROM employees | KEEP emp_no, salary)
@@ -984,7 +969,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultiColumnInSubqueryOrSingleColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (FROM employees | KEEP emp_no, salary)
@@ -993,7 +977,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultiColumnNotInSubqueryAndSingleColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) NOT IN (FROM employees | KEEP emp_no, salary)
@@ -1002,7 +985,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultiColumnInSubqueryAndSingleColumnNotInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (FROM employees | KEEP emp_no, salary)
@@ -1013,7 +995,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: constant left-hand side --
 
     public void testConstantsInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (10001, 60000) IN (FROM employees | KEEP emp_no, salary)
@@ -1021,7 +1002,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMixedConstantAndFieldInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, 60000) IN (FROM employees | KEEP emp_no, salary)
@@ -1036,7 +1016,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
      * {@code InSubqueryResolverTests#testRepeatedConstantsInMultiColumnInSubqueryGetDistinctNames}.
      */
     public void testRepeatedConstantsInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (1, 1) IN (FROM employees | KEEP emp_no, languages)
@@ -1046,7 +1025,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: implicit date cast --
 
     public void testMultiColumnInSubqueryWithImplicitDateCast() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, hire_date) IN (
@@ -1061,7 +1039,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: FROM subquery combinations --
 
     public void testFromSubqueryInsideMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (
@@ -1072,7 +1049,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testFromSubqueryBeforeMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees,
                  (FROM employees | WHERE salary > 50000 | KEEP emp_no, salary)
@@ -1081,7 +1057,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testMultiColumnInSubqueryInsideFromSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees,
                  (FROM employees
@@ -1093,7 +1068,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- nested multi-column IN subquery --
 
     public void testNestedMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (
@@ -1105,7 +1079,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNestedNotInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) NOT IN (
@@ -1117,7 +1090,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNestedSingleColumnInSubqueryInsideMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (
@@ -1131,7 +1103,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: union-typed field resolved by an explicit cast --
 
     public void testFromSubqueryUnionTypeLeftFieldWithCastInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees, (FROM employees_incompatible | KEEP emp_no, first_name, salary)
             | EVAL id = emp_no::long, sal = salary::long
@@ -1141,7 +1112,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionTypeFieldWithCastInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees, employees_incompatible
             | EVAL id_kw = emp_no::keyword, sal_kw = salary::keyword
@@ -1151,7 +1121,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testUnionTypeRightFieldWithCastInMultiColumnInSubquery() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (first_name, last_name) IN (
@@ -1166,7 +1135,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: ROW as main source or subquery source --
 
     public void testMultiColumnInSubqueryWithRowSource() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             FROM employees
             | WHERE (emp_no, salary) IN (ROW emp_no = 10001, salary = 60000)
@@ -1174,7 +1142,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testRowMainMultiColumnInSubqueryWithIndexSource() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             ROW emp_no = 10001, salary = 60000
             | WHERE (emp_no, salary) IN (FROM employees | KEEP emp_no, salary)
@@ -1182,7 +1149,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testRowMainMultiColumnInSubqueryWithRowSource() {
-        requireMultiColumnInSubquerySupport();
         runGoldenTest("""
             ROW emp_no = 10001, salary = 60000
             | WHERE (emp_no, salary) IN (ROW emp_no = 10001, salary = 60000)
@@ -1192,7 +1158,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- multi-column IN subquery: TS as main source or subquery source --
 
     public void testMultiColumnInSubqueryWithTsSource() {
-        requireMultiColumnInSubquerySupport();
         builder("""
             FROM employees
             | WHERE (first_name, last_name) IN (
@@ -1205,7 +1170,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTsMainMultiColumnInSubqueryWithIndexSource() {
-        requireMultiColumnInSubquerySupport();
         builder("""
             TS k8s
             | WHERE (cluster, pod) IN (FROM employees | KEEP first_name, last_name)
@@ -1214,7 +1178,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTsMainMultiColumnInSubqueryWithRowSource() {
-        requireMultiColumnInSubquerySupport();
         builder("""
             TS k8s
             | WHERE (cluster, pod) IN (ROW cluster = "my-cluster", pod = "my-pod")
@@ -1223,7 +1186,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTsMainMultiColumnInSubqueryWithTsSource() {
-        requireMultiColumnInSubquerySupport();
         builder("""
             TS k8s
             | WHERE (cluster, pod) IN (
@@ -1236,7 +1198,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testRowMainMultiColumnInSubqueryWithTsSource() {
-        requireMultiColumnInSubquerySupport();
         builder("""
             ROW cluster = "my-cluster", pod = "my-pod"
             | WHERE (cluster, pod) IN (
@@ -1309,7 +1270,8 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
             .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("external_ds", dataSource)))
             .datasets(Map.of("salaries_int", intDataset, "salaries_long", longDataset))
             .build();
-        ExternalSourceResolution resolution = new ExternalSourceResolution(
+        ExternalSourceResolution resolution = externalResolutionFor(
+            projectMetadata,
             Map.of(
                 SALARIES_INT_RESOURCE,
                 externalSource(SALARIES_INT_RESOURCE, DataType.INTEGER),

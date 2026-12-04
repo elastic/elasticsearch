@@ -12,8 +12,10 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
+import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -282,10 +284,11 @@ public final class SourceStatisticsSerializer {
 
     /**
      * Poisons a column's {@code min}/{@code max} in-place: drops the extremum values and writes the unservable
-     * markers so the column safe-misses to a scan. Count stats (row/null/value counts) are left intact. Used when
-     * the extremum cannot be trusted — e.g. the FIRST_FILE_WINS fold detects a column whose physical type diverges
-     * across files, so both the unit-blind fold AND the anchor-schema misread of the divergent file make a warm
-     * extremum unable to match a scan.
+     * markers so MIN/MAX safe-miss to a scan. Count stats (row/null/value counts) are left intact. Used when
+     * the extremum cannot be trusted: a declared retype, a text pin, or an {@code UNSIGNED_LONG} planner
+     * type folding a signed integer harvest. Callers that also cannot trust counts (text FIRST_FILE_WINS
+     * unrepresentable, a failed unsigned encode, a declared narrowing the scan would still coerce) drop
+     * the count keys after this method.
      */
     public static void poisonColumnExtrema(Map<String, Object> statsMap, String columnName) {
         statsMap.remove(columnMinKey(columnName));
@@ -294,8 +297,219 @@ public final class SourceStatisticsSerializer {
         statsMap.put(columnMaxUnservableKey(columnName), Boolean.TRUE);
     }
 
+    /**
+     * Copies fold-level unservability onto a per-file or per-range harvest so split merge cannot
+     * serve a column the coordinator fold already dropped or poisoned. Only columns the fold
+     * mentions are touched. When {@code folded} marks the minimum or the maximum unservable, the harvest's
+     * same extremum is poisoned and the other one is kept. When {@code folded} has neither a value count nor a null count for that column,
+     * harvest counts are dropped. Returns {@code harvest} when nothing changes. {@code harvest}
+     * is not mutated.
+     */
+    @Nullable
+    public static Map<String, Object> alignHarvestWithFold(@Nullable Map<String, Object> harvest, @Nullable Map<String, Object> folded) {
+        if (harvest == null || harvest.isEmpty() || folded == null || folded.isEmpty()) {
+            return harvest;
+        }
+        Map<String, Object> out = null;
+        for (String column : columnNamesIn(harvest)) {
+            boolean foldMinPoisoned = Boolean.TRUE.equals(folded.get(columnMinUnservableKey(column)));
+            boolean foldMaxPoisoned = Boolean.TRUE.equals(folded.get(columnMaxUnservableKey(column)));
+            boolean foldPoisoned = foldMinPoisoned || foldMaxPoisoned;
+            boolean foldHasCounts = folded.containsKey(columnValueCountKey(column)) || folded.containsKey(columnNullCountKey(column));
+            boolean foldHasExtrema = folded.containsKey(columnMinKey(column)) || folded.containsKey(columnMaxKey(column)) || foldPoisoned;
+            if (foldHasCounts == false && foldHasExtrema == false) {
+                continue;
+            }
+            boolean foldDroppedCounts = foldHasCounts == false
+                && (harvest.containsKey(columnValueCountKey(column)) || harvest.containsKey(columnNullCountKey(column)));
+            if (foldPoisoned == false && foldDroppedCounts == false) {
+                continue;
+            }
+            if (out == null) {
+                out = new HashMap<>(harvest);
+            }
+            if (foldMinPoisoned) {
+                out.remove(columnMinKey(column));
+                out.put(columnMinUnservableKey(column), Boolean.TRUE);
+            }
+            if (foldMaxPoisoned) {
+                out.remove(columnMaxKey(column));
+                out.put(columnMaxUnservableKey(column), Boolean.TRUE);
+            }
+            if (foldDroppedCounts) {
+                out.remove(columnValueCountKey(column));
+                out.remove(columnNullCountKey(column));
+            }
+        }
+        return out != null ? out : harvest;
+    }
+
+    /**
+     * Puts a column's independently verified statistics back after {@link #alignHarvestWithFold}. Dataset-level
+     * poison must not discard per-split bounds used for prune, nor the counts that let a covering filter MATCH.
+     * {@code columns} are the ones this file rescaled exactly ({@link #rescaleDeclaredEpochColumns}: every value
+     * in range, so no cell fails coercion), which makes both its extrema and its {@code value_count} /
+     * {@code null_count} the scan's. Whether a whole row survives (another column failing under {@code skip_row})
+     * is outside this column: the split's {@code row_count} carries that same assumption, and these counts never
+     * exceed it. Other columns stay as the fold left them.
+     */
+    @Nullable
+    public static Map<String, Object> restoreVerifiedColumnStats(
+        @Nullable Map<String, Object> afterFold,
+        @Nullable Map<String, Object> beforeFold,
+        Set<String> columns
+    ) {
+        if (afterFold == null || beforeFold == null || columns == null || columns.isEmpty()) {
+            return afterFold;
+        }
+        Map<String, Object> out = null;
+        for (String column : columns) {
+            Object min = beforeFold.get(columnMinKey(column));
+            Object max = beforeFold.get(columnMaxKey(column));
+            if (min == null && max == null) {
+                continue;
+            }
+            Object valueCount = beforeFold.get(columnValueCountKey(column));
+            Object nullCount = beforeFold.get(columnNullCountKey(column));
+            boolean foldPoisoned = Boolean.TRUE.equals(afterFold.get(columnMinUnservableKey(column)))
+                || Boolean.TRUE.equals(afterFold.get(columnMaxUnservableKey(column)));
+            if (foldPoisoned == false
+                && Objects.equals(afterFold.get(columnMinKey(column)), min)
+                && Objects.equals(afterFold.get(columnMaxKey(column)), max)
+                && Objects.equals(afterFold.get(columnValueCountKey(column)), valueCount)
+                && Objects.equals(afterFold.get(columnNullCountKey(column)), nullCount)) {
+                continue;
+            }
+            if (out == null) {
+                out = new HashMap<>(afterFold);
+            }
+            if (min != null) {
+                out.put(columnMinKey(column), min);
+                out.remove(columnMinUnservableKey(column));
+            }
+            if (max != null) {
+                out.put(columnMaxKey(column), max);
+                out.remove(columnMaxUnservableKey(column));
+            }
+            if (valueCount != null) {
+                out.put(columnValueCountKey(column), valueCount);
+            }
+            if (nullCount != null) {
+                out.put(columnNullCountKey(column), nullCount);
+            }
+        }
+        return out == null ? afterFold : out;
+    }
+
+    /**
+     * The column name a flat {@code _stats.columns.<name>.<suffix>} key belongs to, or {@code null}
+     * when {@code key} is not a per-column stat key. Splits on the last dot so a dotted column name
+     * ({@code _stats.columns.a.b.min} -> {@code a.b}) survives.
+     */
+    @Nullable
+    private static String columnNameOfStatKey(String key) {
+        if (key.startsWith(STATS_COL_PREFIX) == false) {
+            return null;
+        }
+        String rest = key.substring(STATS_COL_PREFIX.length());
+        int dotIdx = rest.lastIndexOf('.');
+        return dotIdx <= 0 ? null : rest.substring(0, dotIdx);
+    }
+
+    /** Every column name mentioned by a per-column stat key in {@code statsMap}. */
+    private static Set<String> columnNamesIn(Map<String, Object> statsMap) {
+        Set<String> names = new HashSet<>();
+        for (String key : statsMap.keySet()) {
+            String name = columnNameOfStatKey(key);
+            if (name != null) {
+                names.add(name);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Rewrites each named column to the all-null contract {@link SplitStats} already skips without
+     * poisoning siblings: {@code value_count = 0}, {@code null_count = row_count}, no min/max, no
+     * unservable markers. Used when a footer read discards the column (the planner type cannot
+     * represent the file type). Returns a new map; {@code statsMap} is not mutated. {@code row_count}
+     * is unchanged.
+     */
+    public static Map<String, Object> rewriteColumnsAsAllNull(Map<String, Object> statsMap, Collection<String> columnNames) {
+        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnNames.isEmpty()) {
+            return statsMap;
+        }
+        Map<String, Object> out = new HashMap<>(statsMap);
+        Object rowCount = out.get(STATS_ROW_COUNT);
+        long nulls = rowCount instanceof Number n ? n.longValue() : 0L;
+        for (String columnName : columnNames) {
+            out.put(columnValueCountKey(columnName), 0L);
+            out.put(columnNullCountKey(columnName), nulls);
+            out.remove(columnMinKey(columnName));
+            out.remove(columnMaxKey(columnName));
+            out.remove(columnMinUnservableKey(columnName));
+            out.remove(columnMaxUnservableKey(columnName));
+        }
+        return out;
+    }
+
+    /**
+     * Drops each named column's count family ({@code value_count} / {@code null_count}), leaving extrema,
+     * the unservable markers and {@code row_count} untouched. Used when a harvest counted cells the scan
+     * will not produce, so the counts describe a read that never happens: summing them would under- or
+     * over-count. The column family itself survives via whatever extrema keys remain, which is what keeps
+     * {@code SplitStats} reporting {@code -1} (unknown, safe-miss) rather than treating the column as absent
+     * and serving {@code rowCount - rowCount = 0}. Returns a new map; {@code statsMap} is not mutated.
+     */
+    public static Map<String, Object> removeColumnCounts(Map<String, Object> statsMap, Collection<String> columnNames) {
+        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnNames.isEmpty()) {
+            return statsMap;
+        }
+        Map<String, Object> out = new HashMap<>(statsMap);
+        for (String columnName : columnNames) {
+            out.remove(columnValueCountKey(columnName));
+            out.remove(columnNullCountKey(columnName));
+        }
+        return out;
+    }
+
+    /**
+     * Rewrites each named column's min/max from a raw signed harvest into the {@code UNSIGNED_LONG}
+     * in-memory domain ({@link DeclaredTypeCoercions#coerceToUnsignedLong}). A value that cannot be
+     * coerced poisons that column's extrema so MIN/MAX scan and is added to {@code failedColumns}.
+     * One map copy. {@code statsMap} is not mutated. Counts stay on the per-file map so a footer
+     * merge does not treat the file as all-null; the caller drops merged counts for any column
+     * named in {@code failedColumns}.
+     */
+    static Map<String, Object> encodeColumnExtremaAsUnsignedLong(
+        Map<String, Object> statsMap,
+        Collection<String> columnNames,
+        Set<String> failedColumns
+    ) {
+        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnNames.isEmpty()) {
+            return statsMap;
+        }
+        Map<String, Object> out = new HashMap<>(statsMap);
+        for (String columnName : columnNames) {
+            try {
+                Object min = out.get(columnMinKey(columnName));
+                if (min instanceof Number n) {
+                    out.put(columnMinKey(columnName), DeclaredTypeCoercions.coerceToUnsignedLong(n));
+                }
+                Object max = out.get(columnMaxKey(columnName));
+                if (max instanceof Number n) {
+                    out.put(columnMaxKey(columnName), DeclaredTypeCoercions.coerceToUnsignedLong(n));
+                }
+            } catch (IllegalArgumentException e) {
+                poisonColumnExtrema(out, columnName);
+                failedColumns.add(columnName);
+            }
+        }
+        return out;
+    }
+
     // All seven per-column stat suffixes, for the declared-overlay rekey: a column's whole stat family moves together,
-    // including the unservable markers (an upstream FFW-divergence poison must survive a `path` rename).
+    // including the unservable markers (an upstream extrema poison must survive a path rename).
     private static final String[] COLUMN_STAT_SUFFIXES = {
         NULL_COUNT_SUFFIX,
         VALUE_COUNT_SUFFIX,
@@ -306,8 +520,8 @@ public final class SourceStatisticsSerializer {
         MAX_UNSERVABLE_SUFFIX };
 
     /**
-     * The declared-schema overlay's stats boundary — the fourth, after reconciliation-normalize, FFW-divergence poison,
-     * and commit-time coercion. Stats are produced keyed by <b>physical</b> (file) column names holding <b>inferred</b>-type
+     * The declared-schema overlay's stats boundary, after reconciliation-normalize and commit-time coercion.
+     * Stats are produced keyed by <b>physical</b> (file) column names holding <b>inferred</b>-type
      * values; the declared overlay renames/retypes the plan afterwards, so without this the warm path serves physical-keyed
      * stats under logical names (a renamed {@code COUNT(col)} serves 0) and inferred-type extrema/counts a coerced scan
      * never produces. This (1) REKEYS every per-column stat family physical&rarr;logical for each {@code path} rename — a
@@ -354,6 +568,132 @@ public final class SourceStatisticsSerializer {
     }
 
     /**
+     * Exact linear scale of a declared epoch-format column: the declared type plus the units-per-tick from
+     * {@link DeclaredTypeCoercions#declaredEpochFormatScale}. Keyed by <b>logical</b> name, matching
+     * {@code DeclaredReadSpec#dateFormats}.
+     */
+    public record EpochScale(DataType declaredType, long scale) {}
+
+    /**
+     * Result of {@link #rescaleDeclaredEpochColumns}: a possibly-copied stats map with <b>physical</b> extrema
+     * rewritten in the declared unit, and the <b>logical</b> names whose extrema are now trustworthy (callers
+     * {@code poison.removeAll(unpoisoned)} before {@link #overlayDeclaredSchemaOnStats}, which is the only rekey).
+     */
+    public record EpochRescale(Map<String, Object> stats, Set<String> unpoisoned) {
+        public static EpochRescale none(Map<String, Object> stats) {
+            return new EpochRescale(stats, Set.of());
+        }
+    }
+
+    /**
+     * Exact-epoch declared columns whose footer extrema can be rescaled instead of poisoned. Calendar and
+     * compound formats ({@code yyyyMMdd}, {@code a||b}) admit no scale and are omitted — they stay poisoned.
+     *
+     * @param dateFormats   logical name &rarr; declared pattern ({@code DeclaredReadSpec#dateFormats})
+     * @param declaredTypes logical name &rarr; declared type (the overlaid schema)
+     */
+    public static Map<String, EpochScale> epochScales(Map<String, String> dateFormats, Map<String, DataType> declaredTypes) {
+        if (dateFormats == null || dateFormats.isEmpty() || declaredTypes == null || declaredTypes.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, EpochScale> out = new HashMap<>();
+        for (Map.Entry<String, String> entry : dateFormats.entrySet()) {
+            DataType declaredType = declaredTypes.get(entry.getKey());
+            if (declaredType == null) {
+                continue;
+            }
+            Long scale = DeclaredTypeCoercions.declaredEpochFormatScale(entry.getValue(), declaredType);
+            if (scale != null) {
+                out.put(entry.getKey(), new EpochScale(declaredType, scale));
+            }
+        }
+        return out.isEmpty() ? Map.of() : Map.copyOf(out);
+    }
+
+    /**
+     * Rescales footer min/max of declared {@code epoch_second}/{@code epoch_millis} columns from the file's
+     * physical INTEGER/LONG ticks into the declared type's storage unit, in place on <b>physical</b> keys.
+     * Overlay is the only rekey: writing logical {@code @timestamp} here would be overwritten when overlay
+     * moves {@code start}'s still-raw family onto that name.
+     * <p>
+     * A column is unpoisoned only when every predicate holds: the declared format has an exact scale, the
+     * inferred physical type is LONG or INTEGER (UNSIGNED_LONG and DOUBLE stay poisoned), both extrema are
+     * present as {@link Number} (INTEGER harvests arrive as {@link Integer}), both sit in
+     * {@code [epochMinRaw, epochMaxRaw]}, and neither already carries an unservable marker. Out-of-range
+     * extrema stay poisoned — a valid superset of the scan, but one rule is cheaper than two. Counts are
+     * kept (in-range &rarr; no cell fails). Copy-on-write: inputs are routinely {@code Map.copyOf}.
+     *
+     * @param physicalToLogical      physical &rarr; logical (the inverse of {@code DeclaredReadSpec#renames})
+     * @param epochScales            logical &rarr; scale, from {@link #epochScales}
+     * @param inferredPhysicalTypes  physical &rarr; inferred type
+     */
+    public static EpochRescale rescaleDeclaredEpochColumns(
+        Map<String, Object> statsMap,
+        Map<String, String> physicalToLogical,
+        Map<String, EpochScale> epochScales,
+        Map<String, DataType> inferredPhysicalTypes
+    ) {
+        if (statsMap == null
+            || statsMap.isEmpty()
+            || epochScales == null
+            || epochScales.isEmpty()
+            || inferredPhysicalTypes == null
+            || inferredPhysicalTypes.isEmpty()) {
+            return EpochRescale.none(statsMap);
+        }
+        Map<String, String> moves = physicalToLogical == null ? Map.of() : physicalToLogical;
+        Map<String, Object> out = null;
+        Set<String> unpoisoned = null;
+        for (Map.Entry<String, DataType> inferred : inferredPhysicalTypes.entrySet()) {
+            DataType physicalType = inferred.getValue();
+            if (physicalType != DataType.LONG && physicalType != DataType.INTEGER) {
+                continue;
+            }
+            String physical = inferred.getKey();
+            String logical = moves.getOrDefault(physical, physical);
+            EpochScale epochScale = epochScales.get(logical);
+            if (epochScale == null) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(statsMap.get(columnMinUnservableKey(physical)))
+                || Boolean.TRUE.equals(statsMap.get(columnMaxUnservableKey(physical)))) {
+                continue;
+            }
+            Object min = statsMap.get(columnMinKey(physical));
+            Object max = statsMap.get(columnMaxKey(physical));
+            if (min instanceof Number == false || max instanceof Number == false) {
+                continue;
+            }
+            Long scaledMin = DeclaredTypeCoercions.scaleEpochExtremum(
+                ((Number) min).longValue(),
+                epochScale.declaredType(),
+                epochScale.scale()
+            );
+            Long scaledMax = DeclaredTypeCoercions.scaleEpochExtremum(
+                ((Number) max).longValue(),
+                epochScale.declaredType(),
+                epochScale.scale()
+            );
+            if (scaledMin == null || scaledMax == null) {
+                continue;
+            }
+            if (out == null) {
+                out = new HashMap<>(statsMap);
+            }
+            out.put(columnMinKey(physical), scaledMin);
+            out.put(columnMaxKey(physical), scaledMax);
+            if (unpoisoned == null) {
+                unpoisoned = new HashSet<>();
+            }
+            unpoisoned.add(logical);
+        }
+        if (unpoisoned == null) {
+            return EpochRescale.none(statsMap);
+        }
+        return new EpochRescale(out, Set.copyOf(unpoisoned));
+    }
+
+    /**
      * Restricts cached statistics to what a read of shape {@code expectedReadConfig} may legitimately be served — the
      * serve-side dual of the publish gate.
      * <p>
@@ -374,7 +714,7 @@ public final class SourceStatisticsSerializer {
         if (entryReadConfig == null || Objects.equals(entryReadConfig, expectedReadConfig)) {
             return stats;
         }
-        boolean countSurvives = Boolean.TRUE.equals(stats.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+        boolean countSurvives = ExternalStats.rowCountCrossesReadConfigs(stats);
         Map<String, Object> restricted = new HashMap<>(stats.size());
         for (Map.Entry<String, Object> entry : stats.entrySet()) {
             String key = entry.getKey();
@@ -524,16 +864,21 @@ public final class SourceStatisticsSerializer {
      * consumer — the split-filter classifier, the filtered/whole-file merge, the source-level fold, and the
      * MIN/MAX serve — reads the value AS the reconciled type ({@code af.dataType()}) with no further rescale.
      * Normalizing here, once, is what makes those consumers correct instead of comparing file-local units
-     * unit-blind. Two cases need it (the numeric Long/Double flap within one representation is handled
-     * separately by the cache-path {@code coerceColumnStatsToResolvedTypes} and the poison fold):
+     * unit-blind. {@code fileTypes} are the file's footer or inferred types, not a pinned or unified type.
+     * Three cases need it:
      * <ul>
-     *   <li><b>Temporal widening</b> — a {@code DATETIME} (epoch-millis) file column reconciled to
+     *   <li><b>Temporal widening</b>: a {@code DATETIME} (epoch-millis) file column reconciled to
      *   {@code DATE_NANOS} (epoch-nanos) has its min/max rescaled ×1e6 ({@link Math#multiplyExact}); on
      *   overflow the value is dropped and the unservable marker written (safe-miss), never a wrong nanos value.</li>
-     *   <li><b>Representation change</b> — a numeric/temporal file column reconciled to {@code KEYWORD}/{@code TEXT}
+     *   <li><b>Representation change</b>: a numeric/temporal file column reconciled to {@code KEYWORD}/{@code TEXT}
      *   ({@link org.elasticsearch.xpack.esql.datasources.SchemaReconciliation}'s non-widenable fallback) would be
      *   served under lexicographic/stringified order, not numeric, so its numeric min/max is dropped and the
      *   marker written (safe-miss).</li>
+     *   <li><b>Numeric widen to {@code DOUBLE}</b>: a file column that {@link TypeWidening#join}s to
+     *   {@code DOUBLE} ({@code INTEGER} or {@code LONG}) has its extrema widened with
+     *   {@link Number#doubleValue()}, matching {@link ColumnStatTypeSupport.StatCoercion#WIDEN_DOUBLE}.
+     *   A raw {@code Long} plus {@code Double} fold still poisons; this convert happens first so the
+     *   fold sees two doubles.</li>
      * </ul>
      * Count stats (value_count/null_count/row_count) are unit- and representation-independent and pass through.
      * The unservable marker (not a bare removal) is written so marker-wins normalization in {@code SplitStats.of}
@@ -600,8 +945,12 @@ public final class SourceStatisticsSerializer {
         if (fileType == DataType.DATE_NANOS && reconciledType == DataType.DATETIME) {
             return null; // widening never narrows nanos→millis; if it somehow reaches here, safe-miss
         }
-        // Same numeric/temporal family with only a Long/Double representation flap: left to the cache-path
-        // coerce + the poison fold. Pass the value through unchanged here.
+        ColumnStatTypeSupport support = ColumnStatTypeSupport.of(reconciledType);
+        if (support != null
+            && support.coercion() == ColumnStatTypeSupport.StatCoercion.WIDEN_DOUBLE
+            && TypeWidening.join(fileType, reconciledType) == DataType.DOUBLE) {
+            return value.doubleValue();
+        }
         return value;
     }
 
@@ -704,24 +1053,40 @@ public final class SourceStatisticsSerializer {
         boolean allLicensed = true;
         boolean first = true;
         for (Map<String, Object> stats : splitStats) {
-            String fingerprint = stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) instanceof String s && s.isEmpty() == false
-                ? s
-                : null;
+            String fingerprint = readConfigFingerprint(stats);
             if (first) {
                 agreed = fingerprint;
                 first = false;
             } else if (Objects.equals(agreed, fingerprint) == false) {
                 mixed = true;
             }
-            allLicensed &= Boolean.TRUE.equals(stats.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+            allLicensed &= ExternalStats.rowCountCrossesReadConfigs(stats);
         }
+        attachFoldedReadConfigIdentity(mixed, agreed, allLicensed, merged);
+    }
+
+    /** One file's stamped read configuration, or null when this harvest did not record one. */
+    @Nullable
+    static String readConfigFingerprint(@Nullable Map<String, Object> stats) {
+        if (stats == null) {
+            return null;
+        }
+        return stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) instanceof String s && s.isEmpty() == false ? s : null;
+    }
+
+    /**
+     * Writes the folded serve-identity onto {@code merged}. {@code mixed} means the inputs did not share one
+     * fingerprint; {@code agreed} is that fingerprint when they did (null when none of them stamped one).
+     * {@code allLicensed} is the AND of the per-file count licence.
+     */
+    static void attachFoldedReadConfigIdentity(boolean mixed, @Nullable String agreed, boolean allLicensed, Map<String, Object> merged) {
         if (mixed) {
             merged.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, ReadConfigFingerprint.MIXED);
         } else if (agreed != null) {
             merged.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, agreed);
         }
         if (allLicensed) {
-            merged.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+            merged.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
         }
     }
 

@@ -22,7 +22,7 @@ dependencies {
   compileOnly project(xpackModule('ml'))
   annotationProcessor project('gen')
   implementation 'com.carrotsearch:hppc:0.8.1'
-  implementation 'org.ow2.asm:asm:9.10.1'  // ConstantMethodResultSpecializer: runtime bytecode generation for @Fixed(jitConstant=true) evaluators
+  implementation 'org.ow2.asm:asm:9.11.1'  // ConstantMethodResultSpecializer: runtime bytecode generation for @Fixed(jitConstant=true) evaluators
   api project(':libs:arrow')
   api project(':libs:exponential-histogram')
   implementation project(':libs:swisshash')
@@ -30,6 +30,9 @@ dependencies {
   testImplementation(project(':modules:analysis-common'))
   testImplementation(project(':test:framework'))
   testImplementation(project(xpackModule('esql-core')))
+  // TopN version-field tests use org.elasticsearch.xpack.versionfield; esql-core no longer re-exports
+  // mapper-version (it extends it), so depend on it directly for the test classpath.
+  testImplementation(project(path: xpackModule('mapper-version')))
   testImplementation(project(xpackModule('esql:compute:test'))) {
     /*
      * compute:test depends on this project's main code which is fine
@@ -104,6 +107,8 @@ def prop(Name, Type, type, Wrapper, TYPE, BYTES, Array, Hash) {
     "DoubleRange": Name == "DoubleRange" ? "true" : "",
     "Range": (Name == "LongRange" || Name == "DoubleRange") ? "true" : "",
     "hasVector": (Name == "LongRange" || Name == "DoubleRange") ? "" : "true",
+    // Block hashes of these types look for runs of equal adjacent keys, see X-BlockHash.java.st
+    "runs": (Name == "Int" || Name == "Long") ? "true" : "",
   ]
 }
 
@@ -183,6 +188,13 @@ tasks.named('stringTemplates').configure {
   longProperties["valueRead"] = 'valueBuffer.getLong((long) valueIndex * Long.BYTES)'
   longProperties["arrowDesc"] = '64 bits signed integers'
 
+  intProperties["partitioned"] = "true"
+  intProperties["swissHash"] = "LongSwissHash"
+  longProperties["partitioned"] = "true"
+  longProperties["swissHash"] = "LongSwissHash"
+  bytesRefProperties["partitioned"] = "true"
+  bytesRefProperties["swissHash"] = "BytesRefSwissHash"
+
   floatProperties["byteSize"] = "Float.BYTES"
   floatProperties["valueRead"] = 'valueBuffer.getFloat((long) valueIndex * Float.BYTES)'
   floatProperties["arrowDesc"] = '32 bits floats'
@@ -198,6 +210,34 @@ tasks.named('stringTemplates').configure {
     it["extraArrowBufBlockPermits"] = ""
     it["extraArrowBufVectorPermits"] = ""
   }
+
+  // Heap vectors whose element type is wider than the backing array, see X-NarrowArrayVector.java.st
+  intProperties["extraNarrowArrayVectorPermits"] = ", IntByteArrayVector, IntShortArrayVector"
+  longProperties["extraNarrowArrayVectorPermits"] = ", LongByteArrayVector, LongShortArrayVector, LongIntArrayVector"
+  [floatProperties, doubleProperties, booleanProperties, bytesRefProperties, ipProperties].each {
+    it["extraNarrowArrayVectorPermits"] = ""
+  }
+
+  var intByteProperties = prop("IntByte", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
+  intByteProperties["int"] = "true"
+  intByteProperties["backing"] = "byte"
+  intByteProperties["backingName"] = "Byte"
+  var intShortProperties = prop("IntShort", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
+  intShortProperties["int"] = "true"
+  intShortProperties["backing"] = "short"
+  intShortProperties["backingName"] = "Short"
+  var longByteProperties = prop("LongByte", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
+  longByteProperties["long"] = "true"
+  longByteProperties["backing"] = "byte"
+  longByteProperties["backingName"] = "Byte"
+  var longShortProperties = prop("LongShort", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
+  longShortProperties["long"] = "true"
+  longShortProperties["backing"] = "short"
+  longShortProperties["backingName"] = "Short"
+  var longIntProperties = prop("LongInt", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
+  longIntProperties["long"] = "true"
+  longIntProperties["backing"] = "int"
+  longIntProperties["backingName"] = "Int"
 
   // Arrow buffer types with narrower/transformed values
   var uint8Properties = prop("UInt8", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
@@ -302,6 +342,33 @@ tasks.named('stringTemplates').configure {
     it.properties = booleanProperties
     it.inputFile = arrayVectorInputFile
     it.outputFile = "org/elasticsearch/compute/data/BooleanArrayVector.java"
+  }
+  // narrow array vector implementations: element type wider than the backing array
+  File narrowArrayVectorInputFile = new File("${projectDir}/src/main/java/org/elasticsearch/compute/data/X-NarrowArrayVector.java.st")
+  template {
+    it.properties = intByteProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/IntByteArrayVector.java"
+  }
+  template {
+    it.properties = intShortProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/IntShortArrayVector.java"
+  }
+  template {
+    it.properties = longByteProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/LongByteArrayVector.java"
+  }
+  template {
+    it.properties = longShortProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/LongShortArrayVector.java"
+  }
+  template {
+    it.properties = longIntProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/LongIntArrayVector.java"
   }
   // BigArray vector implementations
   File bigArrayVectorInputFile = new File("${projectDir}/src/main/java/org/elasticsearch/compute/data/X-BigArrayVector.java.st")
@@ -634,7 +701,7 @@ tasks.named('stringTemplates').configure {
     }
   }
 
-  generateTwoStateFiles(file("src/main/java/org/elasticsearch/compute/aggregation/X-2State.java.st"))
+  generateTwoStateFiles(file("src/main/java/org/elasticsearch/compute/aggregation/X-2State.java.st"), true)
   generateTwoStateFiles(file("src/main/java/org/elasticsearch/compute/aggregation/X-All2State.java.st"), true, true, "All")
 
   File legacyIrateAggregatorInputFile = file("src/main/java/org/elasticsearch/compute/aggregation/X-LegacyIrateAggregator.java.st")
@@ -686,6 +753,23 @@ tasks.named('stringTemplates').configure {
     it.properties = doubleProperties
     it.inputFile = ideltaAggregatorInputFile
     it.outputFile = "org/elasticsearch/compute/aggregation/IdeltaDoubleAggregator.java"
+  }
+
+  File changesAggregatorInputFile = file("src/main/java/org/elasticsearch/compute/aggregation/X-ChangesAggregatorFunctionSupplier.java.st")
+  template {
+    it.properties = intProperties
+    it.inputFile = changesAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/ChangesIntAggregatorFunctionSupplier.java"
+  }
+  template {
+    it.properties = longProperties
+    it.inputFile = changesAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/ChangesLongAggregatorFunctionSupplier.java"
+  }
+  template {
+    it.properties = doubleProperties
+    it.inputFile = changesAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/ChangesDoubleAggregatorFunctionSupplier.java"
   }
 
   File deltaAggregatorInputFile = file("src/main/java/org/elasticsearch/compute/aggregation/X-DeltaAggregator.java.st")
@@ -1254,7 +1338,6 @@ tasks.named('stringTemplates').configure {
     it.outputFile = "org/elasticsearch/xpack/compute/operator/lookup/EnrichResultBuilderForDoubleRange.java"
   }
 
-  // TODO: add {value}_over_time for other types: boolean, bytes_refs
   def generateTimestampAggregatorClasses = { inputFilename, includeBooleanV1 = false, includeIntegerV2 = false, prefix = "" ->
     def inputFile = file(inputFilename)
 
@@ -1301,7 +1384,7 @@ tasks.named('stringTemplates').configure {
     }
   }
 
-  generateTimestampAggregatorClasses("src/main/java/org/elasticsearch/compute/aggregation/X-ValueByTimestampAggregator.java.st")
+  generateTimestampAggregatorClasses("src/main/java/org/elasticsearch/compute/aggregation/X-ValueByTimestampAggregator.java.st", true)
   generateTimestampAggregatorClasses("src/main/java/org/elasticsearch/compute/aggregation/X-AllValueByTimestampAggregator.java.st", true, true, "All")
 
   def generateAggregatorClassesOnConstantType = { inputFilename ->

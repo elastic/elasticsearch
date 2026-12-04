@@ -10,6 +10,7 @@
 package org.elasticsearch.index.store;
 
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexSettings;
@@ -19,7 +20,6 @@ import org.elasticsearch.plugins.EnginePlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESIntegTestCase;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.Collection;
@@ -33,13 +33,16 @@ import static org.hamcrest.Matchers.notNullValue;
 public class CustomPluggableMetricsIT extends ESIntegTestCase {
 
     @Override
-    protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return CollectionUtils.appendToCopy(super.nodePlugins(), CounterMetricsPlugin.class);
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true)
+            .build();
     }
 
-    @Before
-    public void checkFeatureFlag() {
-        assumeTrue("directory metrics feature flag must be enabled for test", Store.DIRECTORY_METRICS_FEATURE_FLAG.isEnabled());
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), CounterMetricsPlugin.class);
     }
 
     public void testCustomMetricsRegisteredAndCaptured() throws IOException {

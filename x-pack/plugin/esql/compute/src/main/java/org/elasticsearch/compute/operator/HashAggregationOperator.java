@@ -15,15 +15,18 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.Describable;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.FilteredGroupingAggregatorFunction;
+import org.elasticsearch.compute.aggregation.GroupRuns;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorEvaluationContext;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
@@ -36,7 +39,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -165,9 +169,23 @@ public class HashAggregationOperator implements Operator {
 
     public static final int DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD = 100_000;
     public static final double DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD = 0.1;
+    public static final long DEFAULT_PARTITIONING_MEMORY_THRESHOLD = 16 * 1024 * 1024L;
+    public static final int DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD = 100_000;
 
     // TODO: Push down LIMIT only
     public record TopAggregation(int aggregatorIndex, boolean asc, int limit) {}
+
+    public record ParallelConfig(
+        Executor executor,
+        int numWorkers,
+        int pagesPerWorker,
+        int partitionKeysThreshold,
+        long partitioningMemoryThreshold
+    ) {
+        public ParallelConfig(Executor executor, int numWorkers, int pagesPerWorker, int partitionKeysThreshold) {
+            this(executor, numWorkers, pagesPerWorker, partitionKeysThreshold, Long.MAX_VALUE);
+        }
+    }
 
     /**
      * Builder for {@link HashAggregationOperator}. {@link #groups(List)}, {@link #mode(AggregatorMode)},
@@ -184,6 +202,8 @@ public class HashAggregationOperator implements Operator {
         private int aggregationBatchSize = Operator.TARGET_PAGE_SIZE / Long.SIZE;
         private AnalysisRegistry analysisRegistry;
         private TopAggregation topAggregation;
+        private boolean allowPartitionedOutput;
+        private ParallelConfig parallelConfig;
 
         public Builder groups(List<BlockHash.GroupSpec> groups) {
             this.groups = groups;
@@ -226,6 +246,16 @@ public class HashAggregationOperator implements Operator {
             return this;
         }
 
+        public Builder parallelConfig(ParallelConfig parallelConfig) {
+            this.parallelConfig = parallelConfig;
+            return this;
+        }
+
+        public Builder allowPartitionedOutput(boolean allowPartitionedOutput) {
+            this.allowPartitionedOutput = allowPartitionedOutput;
+            return this;
+        }
+
         public Factory build() {
             return new Factory(this);
         }
@@ -241,6 +271,8 @@ public class HashAggregationOperator implements Operator {
         private final int aggregationBatchSize;
         private final AnalysisRegistry analysisRegistry;
         private final TopAggregation topAggregation;
+        private final ParallelConfig parallelConfig;
+        private final boolean allowPartitionedOutput;
 
         protected Factory(Builder builder) {
             this.groups = requireNonNull(builder.groups, "groups");
@@ -252,6 +284,8 @@ public class HashAggregationOperator implements Operator {
             this.aggregationBatchSize = builder.aggregationBatchSize;
             this.analysisRegistry = builder.analysisRegistry;
             this.topAggregation = builder.topAggregation;
+            this.parallelConfig = builder.parallelConfig;
+            this.allowPartitionedOutput = builder.allowPartitionedOutput;
         }
 
         @Override
@@ -260,32 +294,30 @@ public class HashAggregationOperator implements Operator {
                 return new HashAggregationOperator(
                     aggregatorMode,
                     aggregators,
-                    () -> wrapBlockHash(
-                        driverContext,
-                        BlockHash.buildCategorizeBlockHash(
-                            groups,
-                            aggregatorMode,
-                            driverContext.blockFactory(),
-                            analysisRegistry,
-                            maxPageSize
-                        )
+                    dc -> wrapBlockHash(
+                        dc,
+                        BlockHash.buildCategorizeBlockHash(groups, aggregatorMode, dc.blockFactory(), analysisRegistry, maxPageSize)
                     ),
                     Integer.MAX_VALUE, // disable partial emit for CATEGORIZE. it doesn't support it.
                     1.0,
                     Integer.MAX_VALUE, // disable splitting aggs pages for CATEGORIZE. it doesn't support it.
                     topAggregation,
-                    driverContext
+                    driverContext,
+                    parallelConfig,
+                    allowPartitionedOutput
                 );
             }
             return new HashAggregationOperator(
                 aggregatorMode,
                 aggregators,
-                () -> wrapBlockHash(driverContext, BlockHash.build(groups, driverContext.blockFactory(), aggregationBatchSize, false)),
+                dc -> wrapBlockHash(dc, BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, false)),
                 partialEmitKeysThreshold,
                 partialEmitUniquenessThreshold,
                 maxPageSize,
                 topAggregation,
-                driverContext
+                driverContext,
+                parallelConfig,
+                allowPartitionedOutput
             );
         }
 
@@ -303,7 +335,7 @@ public class HashAggregationOperator implements Operator {
         }
     }
 
-    protected final Supplier<BlockHash> blockHashSupplier;
+    protected final Function<DriverContext, BlockHash> blockHashSupplier;
     protected final AggregatorMode aggregatorMode;
     protected final List<GroupingAggregator.Factory> aggregatorFactories;
     protected final List<GroupingAggregator> aggregators;
@@ -311,11 +343,16 @@ public class HashAggregationOperator implements Operator {
     protected final double partialEmitUniquenessThreshold;
 
     protected final DriverContext driverContext;
+    private final boolean supportPartitioning;
+    private final int partitioningRowThreshold;
+    private final long partitioningMemoryThreshold;
+    private final ParallelConfig parallelConfig;
 
     // The blockHash and aggregators can be re-initialized when partial results are emitted periodically
     protected BlockHash blockHash;
     private boolean finished;
     protected ReleasableIterator<Page> output;
+    private Page pendingInputPage;
 
     /**
      * Maximum number of rows per output page.
@@ -351,6 +388,9 @@ public class HashAggregationOperator implements Operator {
     protected long emitCount;
 
     private final TopAggregation topAggregation;
+    private final boolean partitionedPartialOutput;
+    private boolean emittedPartitionedOutput;
+    final List<PartitionedAggregationBlock> partitionedAggregationBlocks = new ArrayList<>();
 
     protected long rowsAddedInCurrentBatch;
 
@@ -362,12 +402,14 @@ public class HashAggregationOperator implements Operator {
     public HashAggregationOperator(
         AggregatorMode aggregatorMode,
         List<GroupingAggregator.Factory> aggregatorFactories,
-        Supplier<BlockHash> blockHashSupplier,
+        Function<DriverContext, BlockHash> blockHashSupplier,
         int partialEmitKeysThreshold,
         double partialEmitUniquenessThreshold,
         int maxPageSize,
         TopAggregation topAggregation,
-        DriverContext driverContext
+        DriverContext driverContext,
+        ParallelConfig parallelConfig,
+        boolean allowPartitionedOutput
     ) {
         if (partialEmitKeysThreshold <= 0) {
             throw new IllegalArgumentException("partialEmitKeysThreshold must be greater than 0; got " + partialEmitKeysThreshold);
@@ -381,14 +423,22 @@ public class HashAggregationOperator implements Operator {
         this.blockHashSupplier = blockHashSupplier;
         this.aggregators = new ArrayList<>();
         this.topAggregation = topAggregation;
+        this.parallelConfig = parallelConfig;
+        this.partitioningRowThreshold = parallelConfig != null ? parallelConfig.partitionKeysThreshold : Integer.MAX_VALUE;
+        this.partitioningMemoryThreshold = parallelConfig != null ? parallelConfig.partitioningMemoryThreshold : Long.MAX_VALUE;
         boolean success = false;
         try {
-            this.blockHash = blockHashSupplier.get();
+            this.blockHash = blockHashSupplier.apply(driverContext);
             for (GroupingAggregator.Factory a : aggregatorFactories) {
                 var groupingAggregator = a.apply(driverContext);
                 assert groupingAggregator.mode() == aggregatorMode : groupingAggregator.mode() + " != " + aggregatorMode;
                 this.aggregators.add(groupingAggregator);
             }
+            this.supportPartitioning = parallelConfig != null
+                && blockHash instanceof PartitionedBlockHash
+                && PartitionedBlockHash.supportPartitioning()
+                && aggregators.stream().allMatch(a -> a.aggregatorFunction().supportPartitioning(a.mode()));
+            this.partitionedPartialOutput = this.supportPartitioning && allowPartitionedOutput && aggregatorMode.isOutputPartial();
             success = true;
         } finally {
             if (success == false) {
@@ -397,18 +447,99 @@ public class HashAggregationOperator implements Operator {
         }
     }
 
+    HashAggregationOperator spawnWorker() {
+        assert parallelConfig != null : "parallel config is not set for workers";
+        DriverContext mainDriverContext = this.driverContext;
+        var workerBlockFactory = mainDriverContext.createChildBlockFactory();
+        boolean success = false;
+        try {
+            var workerDriverContext = new DriverContext(
+                mainDriverContext.bigArrays(),
+                workerBlockFactory,
+                mainDriverContext.localBreakerSettings()
+            );
+            HashAggregationOperator operator = new HashAggregationOperator(
+                aggregatorMode,
+                aggregatorFactories,
+                blockHashSupplier,
+                partialEmitKeysThreshold,
+                partialEmitUniquenessThreshold,
+                maxPageSize,
+                topAggregation,
+                workerDriverContext,
+                parallelConfig,
+                false
+            ) {
+                @Override
+                public void close() {
+                    Releasables.close(
+                        super::close,
+                        () -> mainDriverContext.releaseChildBlockFactory(workerBlockFactory),
+                        mainDriverContext::removeAsyncAction
+                    );
+                }
+            };
+            mainDriverContext.addAsyncAction();
+            success = true;
+            return operator;
+        } finally {
+            if (success == false) {
+                mainDriverContext.releaseChildBlockFactory(workerBlockFactory);
+            }
+        }
+    }
+
+    @Override
+    public Operator tryPromote(DriverContext driverContext) {
+        if (partitionedAggregationBlocks.isEmpty() == false
+            || (supportPartitioning && aggregatorMode.isOutputPartial() == false && partitioningThresholdReached())) {
+            var parallelOp = new ParallelHashAggregationOperator(parallelConfig, this);
+            Releasables.close(this);
+            return parallelOp;
+        }
+        return this;
+    }
+
     @Override
     public boolean needsInput() {
-        return output == null && finished == false;
+        return output == null && pendingInputPage == null && finished == false;
     }
 
     @Override
     public void addInput(Page page) {
+        // will be promoted to the parallel operator
+        if (page.getBlockCount() == 1 && page.getBlock(0) instanceof PartitionedAggregationBlock pb) {
+            pb.mustIncRef();
+            partitionedAggregationBlocks.add(pb);
+            page.close();
+            return;
+        }
+        checkState(needsInput(), "Operator is already finishing");
+        requireNonNull(page, "page is null");
+        final boolean toEmit;
+        boolean success = false;
+        try {
+            toEmit = canEmitCurrentBatchPeriodically() && periodicEmitThresholdReached() && prepareForPeriodicEmit(page);
+            success = true;
+        } finally {
+            if (success == false) {
+                page.releaseBlocks();
+            }
+        }
+        if (toEmit) {
+            pendingInputPage = page;
+            emit();
+        } else {
+            processInputPage(page);
+        }
+    }
+
+    private void processInputPage(Page page) {
         try {
             maybeReinitializeAfterPeriodicallyEmitted();
             List<GroupingAggregatorFunction.AddInput> prepared = new ArrayList<>(aggregators.size());
             class AddInput implements GroupingAggregatorFunction.AddInput {
-                long hashStart = System.nanoTime();
+                long hashStart;
                 long aggStart;
 
                 @Override
@@ -439,6 +570,20 @@ public class HashAggregationOperator implements Operator {
                     end();
                 }
 
+                /**
+                 * The sort-aware hash calls this instead of {@link #add(int, IntVector)} when it split its group ids into
+                 * runs. Every aggregator gets the same ids either way: the ones that can combine a run at a time do, and
+                 * the rest expand the runs.
+                 */
+                @Override
+                public void addRuns(int positionOffset, GroupRuns runs) {
+                    startAggEndHash();
+                    for (GroupingAggregatorFunction.AddInput p : prepared) {
+                        p.addRuns(positionOffset, runs);
+                    }
+                    end();
+                }
+
                 private void startAggEndHash() {
                     aggStart = System.nanoTime();
                     hashNanos += aggStart - hashStart;
@@ -455,33 +600,48 @@ public class HashAggregationOperator implements Operator {
                 }
             }
             try (AddInput add = new AddInput()) {
-                checkState(needsInput(), "Operator is already finishing");
-                requireNonNull(page, "page is null");
-
+                final long aggsPrepareStart = System.nanoTime();
                 for (GroupingAggregator aggregator : aggregators) {
                     GroupingAggregatorFunction.AddInput p = aggregator.prepareProcessPage(blockHash, page);
                     if (p != null) {
                         prepared.add(p);
                     }
                 }
-
                 // TODO we can skip the page *entirely* if we know we don't need "empty" results.
+                add.hashStart = System.nanoTime();
+                // Count aggregation preparation time toward aggregation time
+                aggregationNanos += add.hashStart - aggsPrepareStart;
                 blockHash.add(page, add);
                 hashNanos += System.nanoTime() - add.hashStart;
             }
             rowsAddedInCurrentBatch += page.getPositionCount();
-            if (shouldEmitPartialResultsPeriodically()) {
-                emit();
-            }
         } finally {
-            page.releaseBlocks();
             pagesProcessed++;
             rowsReceived += page.getPositionCount();
+            page.releaseBlocks();
         }
     }
 
     @Override
     public Page getOutput() {
+        Page out = nextOutputPage();
+        if (out == null) {
+            if (pendingInputPage != null) {
+                try {
+                    processInputPage(pendingInputPage);
+                } finally {
+                    this.pendingInputPage = null;
+                }
+                if (finished) {
+                    emit();
+                    out = nextOutputPage();
+                }
+            }
+        }
+        return out;
+    }
+
+    private Page nextOutputPage() {
         if (output == null) {
             return null;
         }
@@ -501,17 +661,28 @@ public class HashAggregationOperator implements Operator {
             return;
         }
         finished = true;
-        emit();
+        if (pendingInputPage == null) {
+            emit();
+        }
     }
 
     private void maybeReinitializeAfterPeriodicallyEmitted() {
         if (rowsReceived > 0 && rowsAddedInCurrentBatch == 0) {
+            clearCurrentBatch();
+        }
+    }
+
+    void clearCurrentBatch() {
+        rowsAddedInCurrentBatch = 0;
+        if (blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
+            partitionedBlockHash.clear();
+        } else {
             blockHash.close();
             blockHash = null;
-            blockHash = blockHashSupplier.get();
-            for (int i = 0; i < aggregators.size(); i++) {
-                Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
-            }
+            blockHash = blockHashSupplier.apply(driverContext);
+        }
+        for (int i = 0; i < aggregators.size(); i++) {
+            Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
         }
     }
 
@@ -519,15 +690,22 @@ public class HashAggregationOperator implements Operator {
         if (rowsAddedInCurrentBatch == 0) {
             return;
         }
-        int[] aggBlockCounts = aggregators.stream().mapToInt(GroupingAggregator::evaluateBlockCount).toArray();
         long startInNanos = System.nanoTime();
-        PreparedForEvaluation prepared = new PreparedForEvaluation();
+        PreparedForEvaluation prepared = null;
         try {
-            if (prepared.selected.keys.getPositionCount() <= maxPageSize) {
-                output = ReleasableIterator.single(prepared.buildPage(prepared.selected, aggBlockCounts));
+            if (shouldEmitPartitionedPartialOutput()) {
+                var partitionedBlock = PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this);
+                output = ReleasableIterator.single(new Page(partitionedBlock));
+                emittedPartitionedOutput = true;
             } else {
-                output = new MultiPageResult(prepared, aggBlockCounts);
-                prepared = null; // Prepared has moved into the output
+                int[] aggBlockCounts = aggregators.stream().mapToInt(GroupingAggregator::evaluateBlockCount).toArray();
+                prepared = new PreparedForEvaluation();
+                if (prepared.selected.keys.getPositionCount() <= maxPageSize) {
+                    output = ReleasableIterator.single(prepared.buildPage(prepared.selected, aggBlockCounts));
+                } else {
+                    output = new MultiPageResult(prepared, aggBlockCounts);
+                    prepared = null; // Prepared has moved into the output
+                }
             }
         } finally {
             rowsAddedInCurrentBatch = 0;
@@ -535,6 +713,24 @@ public class HashAggregationOperator implements Operator {
             emitNanos += System.nanoTime() - startInNanos;
             emitCount++;
         }
+    }
+
+    private boolean shouldEmitPartitionedPartialOutput() {
+        if (partitionedPartialOutput == false) {
+            return false;
+        }
+        // Once partitioned, keep subsequent output partitioned.
+        if (emittedPartitionedOutput) {
+            return true;
+        }
+        // Partition when the current batch reaches the threshold.
+        if (partitioningThresholdReached()) {
+            return true;
+        }
+        // For the final batch, partition at 75% of the threshold.
+        return finished
+            && (blockHash.numKeys() >= Math.toIntExact((partitioningRowThreshold * 3L + 3L) / 4L)
+                || estimatedBytesForPartitioning() >= partitioningMemoryThreshold - partitioningMemoryThreshold / 4);
     }
 
     /**
@@ -566,42 +762,79 @@ public class HashAggregationOperator implements Operator {
         return allKeys;
     }
 
-    protected boolean shouldEmitPartialResultsPeriodically() {
-        if (aggregatorMode.isOutputPartial() == false) {
-            return false;
+    /**
+     * Whether the current batch may be emitted before the incoming page is added to it. Partial output can always be
+     * emitted early because the final aggregation re-merges groups that span batches.
+     */
+    protected boolean canEmitCurrentBatchPeriodically() {
+        return aggregatorMode.isOutputPartial();
+    }
+
+    private boolean prepareForPeriodicEmit(Page incomingPage) {
+        for (GroupingAggregator aggregator : aggregators) {
+            if (aggregator.aggregatorFunction().prepareForPeriodicEmit(incomingPage) == false) {
+                return false;
+            }
         }
+        return true;
+    }
+
+    private boolean periodicEmitThresholdReached() {
         if (rowsAddedInCurrentBatch == 0) {
             return false;
         }
         final int numKeys = blockHash.numKeys();
-        if (numKeys < partialEmitKeysThreshold) {
-            return false;
+        if (partitionedPartialOutput) {
+            return partitioningThresholdReached();
+        } else {
+            if (numKeys < partialEmitKeysThreshold) {
+                return false;
+            }
+            return rowsAddedInCurrentBatch * partialEmitUniquenessThreshold <= numKeys;
         }
-        return rowsAddedInCurrentBatch * partialEmitUniquenessThreshold <= numKeys;
     }
 
     protected GroupingAggregatorEvaluationContext evaluationContext(BlockHash blockHash) {
         return new GroupingAggregatorEvaluationContext(driverContext);
     }
 
+    boolean partitioningThresholdReached() {
+        return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
+    }
+
+    private long estimatedBytesForPartitioning() {
+        if (blockHash instanceof PartitionedBlockHash partitioned) {
+            return partitioned.estimatedBytesForPartitioning();
+        } else {
+            assert false : "expected a partitioned block hash; got " + blockHash;
+            return -1;
+        }
+    }
+
     @Override
     public boolean isFinished() {
-        return finished && output == null;
+        return finished && output == null && pendingInputPage == null;
     }
 
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
-        return output != null;
+        return output != null || pendingInputPage != null;
     }
 
     @Override
     public void close() {
-        Releasables.close(blockHash, () -> Releasables.close(aggregators), output);
+        Releasables.close(
+            blockHash,
+            () -> Releasables.close(aggregators),
+            output,
+            pendingInputPage,
+            Releasables.wrap(partitionedAggregationBlocks)
+        );
     }
 
     @Override
     public Operator.Status status() {
-        return new Status(hashNanos, aggregationNanos, pagesProcessed, rowsReceived, rowsEmitted, emitNanos, emitCount);
+        return new Status(hashNanos, aggregationNanos, pagesProcessed, rowsReceived, rowsEmitted, emitNanos, emitCount, List.of());
     }
 
     protected static void checkState(boolean condition, String msg) {
@@ -626,6 +859,22 @@ public class HashAggregationOperator implements Operator {
             "hashagg",
             Status::new
         );
+        public static final ProfileSchema<Status> PROFILE_SCHEMA = ProfileSchema.of(
+            Status.class,
+            (builder, status, params) -> status.writeProfile(builder, params)
+        )
+            .required("hash_nanos", ProfileSchema.integer())
+            .optional("hash_time", ProfileSchema.string())
+            .required("aggregation_nanos", ProfileSchema.integer())
+            .optional("aggregation_time", ProfileSchema.string())
+            .required("pages_processed", ProfileSchema.integer())
+            .required("rows_received", ProfileSchema.integer())
+            .required("rows_emitted", ProfileSchema.integer())
+            .optional("emit_count", ProfileSchema.integer())
+            .required("emit_nanos", ProfileSchema.integer())
+            .optional("emit_time", ProfileSchema.string())
+            .optional("partitioning", ParallelHashAggregationOperator.PartitioningStatus.partitioningSchema())
+            .build();
 
         private static final TransportVersion ESQL_HASH_OPERATOR_STATUS_OUTPUT_TIME = TransportVersion.fromName(
             "esql_hash_operator_status_output_time"
@@ -633,6 +882,10 @@ public class HashAggregationOperator implements Operator {
 
         private static final TransportVersion ESQL_HASH_OPERATOR_STATUS_EMIT_COUNT = TransportVersion.fromName(
             "esql_hash_operator_status_emit_count"
+        );
+
+        private static final TransportVersion ESQL_HASH_OPERATOR_STATUS_EXTRA_FIELDS = TransportVersion.fromName(
+            "esql_hash_operator_status_extra_fields"
         );
 
         /**
@@ -660,6 +913,8 @@ public class HashAggregationOperator implements Operator {
 
         protected final long emitCount;
 
+        protected final List<ExtraStatus> extraFields;
+
         /**
          * Build.
          *
@@ -670,6 +925,7 @@ public class HashAggregationOperator implements Operator {
          * @param rowsEmitted      Count of rows this operator has emitted.
          * @param emitNanos        Nanoseconds this operator has spent emitting the output.
          * @param emitCount        Count of times this operator has emitted output.
+         * @param extraFields      the extra status such as time-series or partitioning can be attached
          */
         public Status(
             long hashNanos,
@@ -678,7 +934,8 @@ public class HashAggregationOperator implements Operator {
             long rowsReceived,
             long rowsEmitted,
             long emitNanos,
-            long emitCount
+            long emitCount,
+            List<ExtraStatus> extraFields
         ) {
             this.hashNanos = hashNanos;
             this.aggregationNanos = aggregationNanos;
@@ -687,6 +944,7 @@ public class HashAggregationOperator implements Operator {
             this.rowsEmitted = rowsEmitted;
             this.emitNanos = emitNanos;
             this.emitCount = emitCount;
+            this.extraFields = extraFields;
         }
 
         protected Status(StreamInput in) throws IOException {
@@ -705,6 +963,11 @@ public class HashAggregationOperator implements Operator {
             } else {
                 emitCount = 0;
             }
+            if (in.getTransportVersion().supports(ESQL_HASH_OPERATOR_STATUS_EXTRA_FIELDS)) {
+                extraFields = in.readNamedWriteableCollectionAsList(Status.ExtraStatus.class);
+            } else {
+                extraFields = List.of();
+            }
         }
 
         @Override
@@ -719,6 +982,9 @@ public class HashAggregationOperator implements Operator {
             }
             if (out.getTransportVersion().supports(ESQL_HASH_OPERATOR_STATUS_EMIT_COUNT)) {
                 out.writeVLong(emitCount);
+            }
+            if (out.getTransportVersion().supports(ESQL_HASH_OPERATOR_STATUS_EXTRA_FIELDS)) {
+                out.writeNamedWriteableCollection(extraFields);
             }
         }
 
@@ -776,8 +1042,11 @@ public class HashAggregationOperator implements Operator {
             return emitCount;
         }
 
-        @Override
-        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        public List<ExtraStatus> extraFields() {
+            return extraFields;
+        }
+
+        private XContentBuilder writeProfile(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
             builder.field("hash_nanos", hashNanos);
             if (builder.humanReadable()) {
@@ -797,8 +1066,15 @@ public class HashAggregationOperator implements Operator {
             if (builder.humanReadable()) {
                 builder.field("emit_time", TimeValue.timeValueNanos(emitNanos));
             }
+            for (ExtraStatus ef : extraFields) {
+                ef.toXContent(builder, params);
+            }
             return builder.endObject();
+        }
 
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return PROFILE_SCHEMA.write(builder, this, params);
         }
 
         @Override
@@ -812,12 +1088,13 @@ public class HashAggregationOperator implements Operator {
                 && rowsReceived == status.rowsReceived
                 && rowsEmitted == status.rowsEmitted
                 && emitNanos == status.emitNanos
-                && emitCount == status.emitCount;
+                && emitCount == status.emitCount
+                && Objects.equals(extraFields, status.extraFields);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(hashNanos, aggregationNanos, pagesProcessed, rowsReceived, rowsEmitted, emitNanos, emitCount);
+            return Objects.hash(hashNanos, aggregationNanos, pagesProcessed, rowsReceived, rowsEmitted, emitNanos, emitCount, extraFields);
         }
 
         @Override

@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -597,6 +598,10 @@ public abstract class DocsV3Support {
 
             // Grouping
             case "bucket", "tbucket", "categorize", "without" -> "grouping-functions";
+
+            // Unprefixed date-time functions. year/month/day/hour are DATE_EXTRACT sugars.
+            // month_name, day_name, and now have no date_ prefix, so docs generation needs a group for them too.
+            case "year", "month", "day", "hour", "month_name", "day_name", "now" -> "date-time-functions";
 
             // Time series
             case "avg_over_time", "rate", "last_over_time", "count_distinct_over_time" -> "time-series-aggregation-functions";
@@ -1393,6 +1398,15 @@ public abstract class DocsV3Support {
 
     public static class SettingsDocsSupport extends DocsV3Support {
 
+        /** The version that introduced the {@code settings} object of the request body. */
+        private static final String BODY_STACK_SINCE = "9.5";
+
+        /**
+         * Settings that joined the {@code settings} object of the request body after it was introduced, which is the
+         * version they are tagged with instead. {@code unmapped_fields} was {@code SET}-only until 9.7.
+         */
+        private static final Map<String, String> BODY_STACK_SINCE_OVERRIDES = Map.of("unmapped_fields", "9.7");
+
         private final QuerySettingDef<?> setting;
 
         public SettingsDocsSupport(QuerySettingDef<?> setting, Class<?> testClass, Callbacks callbacks) {
@@ -1425,22 +1439,31 @@ public abstract class DocsV3Support {
             builder.append(Strings.format("### `%s` [esql-%s]\n", settingName, settingName));
 
             builder.append("```{applies_to}\n");
-            builder.append("serverless: ");
-            builder.append(setting.preview() ? "preview" : "ga");
-            builder.append("\n");
-
-            if (setting.serverlessOnly()) {
-                builder.append("stack: unavailable");
+            // A setting whose availability is not derivable from preview/serverlessOnly states it on the annotation,
+            // the same attribute the function docs already read. A setting belonging to a feature with its own
+            // documented availability says what that feature's pages say instead of reporting its own lifecycle.
+            String declaredAppliesTo = param != null ? param.applies_to() : mapParam.applies_to();
+            String declaredSince = param != null ? param.since() : mapParam.since();
+            checkAppliesToIsSelfSufficient(setting.name(), declaredAppliesTo, setting.serverlessOnly(), declaredSince);
+            if (declaredAppliesTo.isEmpty() == false) {
+                builder.append(declaredAppliesTo).append("\n");
             } else {
-                builder.append("stack: ");
+                builder.append("serverless: ");
                 builder.append(setting.preview() ? "preview" : "ga");
-                String since = param != null ? param.since() : mapParam.since();
-                if (since.length() > 0) {
-                    builder.append(" ");
-                    builder.append(since);
+                builder.append("\n");
+
+                if (setting.serverlessOnly()) {
+                    builder.append("stack: unavailable");
+                } else {
+                    builder.append("stack: ");
+                    builder.append(setting.preview() ? "preview" : "ga");
+                    if (declaredSince.isEmpty() == false) {
+                        builder.append(" ");
+                        builder.append(declaredSince);
+                    }
                 }
+                builder.append("\n");
             }
-            builder.append("\n");
             builder.append("```\n");
 
             builder.append(param != null ? param.description() : mapParam.description());
@@ -1451,6 +1474,7 @@ public abstract class DocsV3Support {
                 builder.append(" `").append(type).append("`");
             }
             builder.append("\n\n");
+            builder.append(alsoSetIn(setting));
 
             if (mapParam != null) {
                 EsqlFunctionRegistry.ArgSignature arg = EsqlFunctionRegistry.mapParam(mapParam);
@@ -1476,6 +1500,44 @@ public abstract class DocsV3Support {
             logger.info("Writing settings definition for [{}]", name);
             logger.debug("{}", rendered);
             writeToTempSettingsDir(rendered);
+        }
+
+        /**
+         * The places a setting can be supplied besides {@code SET}: the request body, a cluster setting, or a view
+         * definition. It is derived from the declarations in {@link QuerySettings} and {@link ViewQuerySettings#SETTINGS},
+         * so the docs cannot claim a place that the code does not offer. The request body is documented under its
+         * canonical {@code settings.<name>} key only, not under the top-level aliases that a few settings keep for
+         * compatibility.
+         * <p>
+         * The code does not declare since which version a place is offered, so each place is tagged with the version it
+         * was released in, which is the same for every setting that offers it. The one exception is listed in
+         * {@link #BODY_STACK_SINCE_OVERRIDES}. A setting that is newer than its place is tagged by its own badge as well,
+         * and a reader needs both.
+         */
+        static String alsoSetIn(QuerySettingDef<?> setting) {
+            List<String> places = new ArrayList<>();
+            if (setting.requestBody()) {
+                String availability = setting.serverlessOnly()
+                    ? "{applies_to}`serverless: ga`"
+                    : "{applies_to}`stack: ga "
+                        + BODY_STACK_SINCE_OVERRIDES.getOrDefault(setting.name(), BODY_STACK_SINCE)
+                        + "+` {applies_to}`serverless: ga`";
+                places.add("- the request body, as `settings." + setting.name() + "` " + availability);
+            }
+            if (setting.clusterSetting() != null) {
+                places.add(
+                    "- a cluster setting, `"
+                        + setting.clusterSetting().getKey()
+                        + "` {applies_to}`stack: ga 9.6+` {applies_to}`serverless: unavailable`"
+                );
+            }
+            if (ViewQuerySettings.SETTINGS.contains(setting)) {
+                places.add("- a view definition {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`");
+            }
+            if (places.isEmpty()) {
+                return "";
+            }
+            return "**Can also be set in**:\n" + String.join("\n", places) + "\n\n";
         }
 
         private void renderExample(Example example, StringBuilder builder) throws IOException {
@@ -1537,6 +1599,42 @@ public abstract class DocsV3Support {
                 }
             }
             return null;
+        }
+
+        /**
+         * A declared {@code applies_to} replaces the whole badge, so every value the badge would otherwise derive is
+         * discarded. Refuse the combinations where that loses a statement, rather than publishing a badge that drops
+         * it: the docs-assert gate compares the emitter against the committed file, so a wrong badge passes green.
+         * <p>
+         * Stated as one function so the rule is executable and testable in one place; the renderer and
+         * {@code QuerySettingsTests} both call it rather than each carrying a copy.
+         */
+        public static void checkAppliesToIsSelfSufficient(String name, String appliesTo, boolean serverlessOnly, String since) {
+            if (appliesTo.isEmpty()) {
+                return;
+            }
+            // renderSettingDefinition derives stack: unavailable for a serverlessOnly setting, and a declared
+            // applies_to replaces that badge wholesale -- so declaring one must not quietly drop the statement.
+            // Requiring the axis to be present is not enough: stack: ga names it and still contradicts it.
+            // (serverlessOnly itself is only a deployment marker; QuerySettings reads it in applicableIn, which
+            // feeds telemetry. What makes such a setting unavailable on stack is its own validator, as
+            // project_routing's cross-project check does. This rule keeps the badge honest about that.)
+            if (serverlessOnly && appliesTo.contains("stack: unavailable") == false) {
+                throw new IllegalStateException(
+                    "Setting ["
+                        + name
+                        + "] is serverlessOnly but its applies_to does not state stack: unavailable, which is what"
+                        + " the derived badge would have stated. State stack: unavailable in applies_to."
+                );
+            }
+            if (since.isEmpty() == false) {
+                throw new IllegalStateException(
+                    "Setting ["
+                        + name
+                        + "] declares both applies_to and since; applies_to carries the version, so since"
+                        + " would never be read and the two could drift. Drop since."
+                );
+            }
         }
 
         private static org.elasticsearch.xpack.esql.expression.function.Param param(QuerySettingDef<?> def) {

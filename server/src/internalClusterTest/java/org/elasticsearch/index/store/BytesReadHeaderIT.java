@@ -30,6 +30,8 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.cache.request.RequestCacheStats;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SearchPlugin;
@@ -41,7 +43,6 @@ import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.query.ThrowingQueryBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESIntegTestCase;
-import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -59,9 +60,18 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class BytesReadHeaderIT extends ESIntegTestCase {
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true)
+            .build();
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -84,11 +94,6 @@ public class BytesReadHeaderIT extends ESIntegTestCase {
                 throw new IllegalStateException("not implemented");
             }));
         }
-    }
-
-    @Before
-    public void ensureDirectoryMetricsEnabled() {
-        assumeTrue("directory metrics must be enabled", Store.DIRECTORY_METRICS_FEATURE_FLAG.isEnabled());
     }
 
     public void testEmptySearchSetsBytesReadHeader() throws InterruptedException {
@@ -122,7 +127,10 @@ public class BytesReadHeaderIT extends ESIntegTestCase {
         String biggerIndex = randomIndexName();
 
         createIndex(smallerIndex, 1, 0);
-        createIndex(biggerIndex, 1, 0);
+        createIndex(
+            biggerIndex,
+            indexSettings(1, 0).put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), indexColumnarIdMode(smallerIndex)).build()
+        );
 
         List<IndexRequestBuilder> builders = new ArrayList<>();
         for (int i = 0; i < numDocs; i++) {
@@ -136,10 +144,20 @@ public class BytesReadHeaderIT extends ESIntegTestCase {
         flushAndRefresh(smallerIndex, biggerIndex);
         forceMerge(true);
 
-        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value"));
-        long smallerBytesRead = assertBytesReadHeader(new SearchRequest(smallerIndex).source(source));
-        long biggerBytesRead = assertBytesReadHeader(new SearchRequest(biggerIndex).source(source));
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value")).size(2 * numDocs);
+        SetOnce<Integer> smallerHits = new SetOnce<>();
+        SetOnce<Integer> biggerHits = new SetOnce<>();
+        long smallerBytesRead = assertBytesReadHeader(
+            new SearchRequest(smallerIndex).source(source),
+            response -> smallerHits.set(response.getHits().getHits().length)
+        );
+        long biggerBytesRead = assertBytesReadHeader(
+            new SearchRequest(biggerIndex).source(source),
+            response -> biggerHits.set(response.getHits().getHits().length)
+        );
 
+        assertThat(smallerHits.get(), equalTo(numDocs));
+        assertThat(biggerHits.get(), equalTo(2 * numDocs));
         assertThat(smallerBytesRead, greaterThan(0L));
         assertThat(biggerBytesRead, greaterThan(smallerBytesRead));
     }
@@ -154,17 +172,26 @@ public class BytesReadHeaderIT extends ESIntegTestCase {
         }
         indexRandom(true, false, true, false, builders);
         flushAndRefresh(indexName);
+        // pin to a single segment so a background merge can't swap the reader between the two searches
+        assertNoFailures(indicesAdmin().prepareForceMerge(indexName).setMaxNumSegments(1).get());
 
         SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value"))
             .size(0)
             .aggregation(AggregationBuilders.terms("agg").field("field.keyword"));
 
         // initial request fills the cache
-        long initialBytesRead = assertBytesReadHeader(new SearchRequest(indexName).source(source).requestCache(true));
-        assertThat(initialBytesRead, greaterThan(0L));
+        long storeBytesReadOnMiss = assertBytesReadHeader(new SearchRequest(indexName).source(source).requestCache(true));
+        assertThat(storeBytesReadOnMiss, greaterThan(0L));
 
-        long cachedBytesRead = assertBytesReadHeader(new SearchRequest(indexName).source(source).requestCache(true));
-        assertThat(cachedBytesRead, equalTo(0L));
+        long storeBytesReadOnHit = assertBytesReadHeader(new SearchRequest(indexName).source(source).requestCache(true));
+        RequestCacheStats requestCacheStats = indicesAdmin().prepareStats(indexName)
+            .setRequestCache(true)
+            .get()
+            .getTotal()
+            .getRequestCache();
+        assertEquals(1L, requestCacheStats.getHitCount());
+        assertEquals(1L, requestCacheStats.getMissCount());
+        assertThat(storeBytesReadOnHit, equalTo(0L));
     }
 
     public void testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch() throws InterruptedException {
@@ -433,17 +460,65 @@ public class BytesReadHeaderIT extends ESIntegTestCase {
         SearchRequest fullRequest = new SearchRequest(indexName).source(
             new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value")).size(numDocs)
         );
-        long fullBytesRead = assertBytesReadHeader(fullRequest);
+        SetOnce<Integer> fullHits = new SetOnce<>();
+        long fullBytesRead = assertBytesReadHeader(fullRequest, response -> fullHits.set(response.getHits().getHits().length));
 
         SearchRequest terminatedRequest = new SearchRequest(indexName).source(
             new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value")).size(numDocs).terminateAfter(1)
         );
         SetOnce<Boolean> terminatedEarly = new SetOnce<>();
-        long terminatedBytesRead = assertBytesReadHeader(terminatedRequest, response -> terminatedEarly.set(response.isTerminatedEarly()));
+        SetOnce<Integer> terminatedHits = new SetOnce<>();
+        long terminatedBytesRead = assertBytesReadHeader(terminatedRequest, response -> {
+            terminatedEarly.set(response.isTerminatedEarly());
+            terminatedHits.set(response.getHits().getHits().length);
+        });
 
         assertThat(terminatedEarly.get(), equalTo(true));
+        assertThat(fullHits.get(), equalTo(numDocs));
+        assertThat(terminatedHits.get(), equalTo(1));
         assertThat(terminatedBytesRead, greaterThan(0L));
-        // terminating after a single document collects and fetches far less data, so fewer bytes are read
+        // Terminating early must never read more than the full search, but it cannot be asserted to read strictly less. Stored
+        // fields are compressed in blocks, and with a randomly chosen codec such as best_compression all the docs of this small
+        // index sit in one block, so fetching one doc reads the same bytes as fetching all of them. The query phase then differs
+        // by only a few bytes, or not at all, depending on the doc count.
+        assertThat(terminatedBytesRead, lessThanOrEqualTo(fullBytesRead));
+    }
+
+    /**
+     * Unlike {@link #testTerminateAfterReadsFewerBytes}, the stored payloads here are large enough to span several stored-fields
+     * blocks whatever codec is picked, so fetching one document must read strictly fewer bytes than fetching all of them.
+     */
+    public void testTerminateAfterReadsStrictlyFewerBytesAcrossStoredFieldsBlocks() throws InterruptedException {
+        int numDocs = between(30, 50);
+        final String indexName = randomIndexName();
+        assertAcked(
+            prepareCreate(indexName).setSettings(indexSettings(1, 0)).setMapping("payload", "type=keyword,index=false,doc_values=false")
+        );
+        // random payloads barely compress, so 64kb each puts every few documents in a different stored-fields block
+        IntStream.range(0, numDocs)
+            .forEach(i -> indexDoc(indexName, "id " + i, "field", "value value" + i, "payload", randomAlphaOfLength(64 * 1024)));
+        flushAndRefresh(indexName);
+
+        SearchRequest fullRequest = new SearchRequest(indexName).source(
+            new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value")).size(numDocs)
+        );
+        SetOnce<Integer> fullHits = new SetOnce<>();
+        long fullBytesRead = assertBytesReadHeader(fullRequest, response -> fullHits.set(response.getHits().getHits().length));
+
+        SearchRequest terminatedRequest = new SearchRequest(indexName).source(
+            new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value")).size(numDocs).terminateAfter(1)
+        );
+        SetOnce<Boolean> terminatedEarly = new SetOnce<>();
+        SetOnce<Integer> terminatedHits = new SetOnce<>();
+        long terminatedBytesRead = assertBytesReadHeader(terminatedRequest, response -> {
+            terminatedEarly.set(response.isTerminatedEarly());
+            terminatedHits.set(response.getHits().getHits().length);
+        });
+
+        assertThat(terminatedEarly.get(), equalTo(true));
+        assertThat(fullHits.get(), equalTo(numDocs));
+        assertThat(terminatedHits.get(), equalTo(1));
+        assertThat(terminatedBytesRead, greaterThan(0L));
         assertThat(terminatedBytesRead, lessThan(fullBytesRead));
     }
 

@@ -40,6 +40,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Version;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -52,7 +53,6 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.unit.ByteSizeUnit;
-import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
@@ -147,7 +147,12 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         Property.IndexScope
     );
 
-    public static final FeatureFlag DIRECTORY_METRICS_FEATURE_FLAG = new FeatureFlag("directory_metrics");
+    /** Whether to track the bytes read from the store. Defaults to {@code true} on stateless nodes only. */
+    public static final Setting<Boolean> STORE_METRICS_ENABLED_SETTING = Setting.boolSetting(
+        "indices.store.metrics.enabled",
+        settings -> Boolean.toString(DiscoveryNode.isStateless(settings)),
+        Property.NodeScope
+    );
 
     /**
      * A {@link org.apache.lucene.store.IOContext.FileOpenHint} that we will only read the Lucene file footer
@@ -209,13 +214,14 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     ) {
         super(shardId, indexSettings);
         ByteSizeDirectory byteSizeDirectory = byteSizeDirectory(directory, indexSettings, logger);
-        if (DIRECTORY_METRICS_FEATURE_FLAG.isEnabled()) {
+        if (STORE_METRICS_ENABLED_SETTING.get(indexSettings.getNodeSettings())) {
             byteSizeDirectory = new StoreMetricsDirectory(byteSizeDirectory, metricHolder);
         }
-        // Insert FieldInfoCachingDirectory (when enabled) between byteSizeDirectory and StoreDirectory so that
-        // store.directory() continues to return the same StoreDirectory external callers expect (its getDelegate()
-        // simply has one more layer underneath).
+        // Insert the layers holding per-shard state between byteSizeDirectory and StoreDirectory so that
+        // store.directory() continues to return the same StoreDirectory external callers expect (its getDelegate() simply has
+        // more layers underneath): the FieldInfo cache (when enabled), and the state a codec shares across segments.
         byteSizeDirectory = (ByteSizeDirectory) FieldInfoCachingDirectory.wrapIfEnabled(byteSizeDirectory);
+        byteSizeDirectory = (ByteSizeDirectory) ShardCodecStateDirectory.wrap(byteSizeDirectory);
         this.directory = new StoreDirectory(byteSizeDirectory, Loggers.getLogger("index.store.deletes", shardId));
         this.shardLock = shardLock;
         this.onClose = onClose;

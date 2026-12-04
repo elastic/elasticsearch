@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
@@ -40,7 +41,9 @@ import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
@@ -48,8 +51,10 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -174,7 +179,7 @@ public class ExternalDistributionTests extends ESTestCase {
         ExternalRelation external = createExternalRelation();
         FragmentExec fragment = new FragmentExec(external);
 
-        PhysicalPlan result = PlannerUtils.integrateEsFilterIntoFragment(fragment, null);
+        PhysicalPlan result = PlannerUtils.integrateEsFilterIntoFragment(fragment, null, TransportVersion.current());
 
         // no request filter at all -- nothing to warn about; unchecked warnings would fail teardown
         assertSame(fragment, result);
@@ -184,7 +189,7 @@ public class ExternalDistributionTests extends ESTestCase {
         EsRelation relation = createEsRelation();
         FragmentExec fragment = new FragmentExec(relation);
 
-        PlannerUtils.integrateEsFilterIntoFragment(fragment, QueryBuilders.termQuery("name", "foo"));
+        PlannerUtils.integrateEsFilterIntoFragment(fragment, QueryBuilders.termQuery("name", "foo"), TransportVersion.current());
 
         // no ExternalRelation anywhere in the plan -- the warning must not fire; an unexpected warning
         // would otherwise fail this test at teardown (ESTestCase#ensureNoWarnings)
@@ -201,6 +206,19 @@ public class ExternalDistributionTests extends ESTestCase {
 
     public void testContextRejectsNullPlan() {
         expectThrows(IllegalArgumentException.class, () -> new ExternalDistributionContext(null, List.of(), null, QueryPragmas.EMPTY));
+    }
+
+    public void testContextRejectsNullPlacement() {
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new ExternalDistributionContext(
+                createExternalSourceExec(),
+                List.of(),
+                DiscoveryNodes.builder().build(),
+                QueryPragmas.EMPTY,
+                null
+            )
+        );
     }
 
     // --- Strategy resolution tests ---
@@ -339,6 +357,35 @@ public class ExternalDistributionTests extends ESTestCase {
             new Versioned<>(new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external), TransportVersion.current())
         );
         assertFalse("a limit-only plan must not be rerouted through a gather", ExternalDistributionStrategy.needsGatherBoundary(limitPlan));
+    }
+
+    public void testNeedsGatherBoundaryLooksInsideFragment() {
+        ExternalRelation external = createExternalRelation();
+        FragmentExec fragmentAgg = new FragmentExec(new Aggregate(SRC, external, List.of(), List.of()));
+        assertTrue(
+            "a UNION leaf still holds STATS as a logical Aggregate inside the fragment",
+            ExternalDistributionStrategy.needsGatherBoundary(fragmentAgg)
+        );
+        assertTrue(ExternalDistributionStrategy.hasReducingOperator(fragmentAgg));
+
+        FragmentExec fragmentLimit = new FragmentExec(new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external));
+        assertFalse(
+            "a limit inside a fragment is still a shared Limiter after mapping, so collapse stays correct",
+            ExternalDistributionStrategy.needsGatherBoundary(fragmentLimit)
+        );
+    }
+
+    public void testNeedsGatherBoundaryIncludesTopNByAndLimitBy() {
+        ExternalSourceExec source = createExternalSourceExec();
+        Literal limitExpr = new Literal(SRC, 10, DataType.INTEGER);
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new TopNByExec(SRC, source, List.of(), limitExpr, List.of(), null)));
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new LimitByExec(SRC, source, limitExpr, List.of(), null)));
+
+        ExternalRelation external = createExternalRelation();
+        assertTrue(
+            ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new TopNBy(SRC, external, List.of(), limitExpr, List.of())))
+        );
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new LimitBy(SRC, limitExpr, external, List.of()))));
     }
 
     public void testHasCollapsibleExternalExchangeFalseWithoutExchange() {
@@ -607,6 +654,22 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(result.coordinatorSplits().isEmpty());
     }
 
+    public void testLocalExternalScanResultSelfAssignsWhenFragmentHoldsAggregate() {
+        ExternalRelation external = createExternalRelation();
+        FragmentExec fragment = new FragmentExec(new Aggregate(SRC, external, List.of(), List.of()));
+        ExchangeExec exchange = new ExchangeExec(SRC, fragment);
+        List<ExternalSplit> splits = List.of(
+            new FileSplit("parquet", StoragePath.of("s3://bucket/file1.parquet"), 0, 1024, ".parquet", Map.of(), Map.of()),
+            new FileSplit("parquet", StoragePath.of("s3://bucket/file2.parquet"), 0, 1024, ".parquet", Map.of(), Map.of())
+        );
+
+        var result = ComputeService.localExternalScanResult(exchange, splits, "index-1");
+
+        assertTrue(result.isDistributed());
+        assertEquals(Set.of("index-1"), result.distributionPlan().nodeAssignments().keySet());
+        assertTrue(ComputeService.hasCollapsibleExternalExchange(result.plan()));
+    }
+
     public void testHasNonEmptyExternalSplits() {
         ExternalSourceExec source = createExternalSourceExec();
         assertFalse(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, null, List.of())));
@@ -617,6 +680,28 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, null, splits)));
         ExternalDistributionPlan distributed = new ExternalDistributionPlan(Map.of("search-1", splits), true);
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, distributed, List.of())));
+    }
+
+    public void testDatasetLoadKeysPhysicalSourceName() {
+        ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, source);
+        assertEquals(ProjectId.DEFAULT, load.projectId());
+        assertEquals(Set.of("csv_load"), load.datasets());
+        load.charge(10, 3, 1);
+        assertEquals("charge is a no-op until datasets have stats", Set.of("csv_load"), load.datasets());
+    }
+
+    public void testDatasetLoadKeysFragmentRelationName() {
+        ExternalRelation relation = createExternalRelationWithDatasetName("logs");
+        FragmentExec fragment = new FragmentExec(relation);
+        ExchangeSinkExec sink = new ExchangeSinkExec(SRC, relation.output(), false, fragment);
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, sink);
+        assertEquals(Set.of("logs"), load.datasets());
+    }
+
+    public void testDatasetLoadSkipsUnnamedSources() {
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, createExternalSourceExec());
+        assertEquals(Set.of(), load.datasets());
     }
 
     public void testRunsExternalScanLocally() {

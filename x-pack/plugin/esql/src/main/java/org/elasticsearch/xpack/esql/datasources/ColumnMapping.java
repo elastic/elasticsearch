@@ -26,6 +26,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
@@ -52,8 +53,10 @@ public final class ColumnMapping implements Writeable {
     /**
      * Guards the {@link CastType#KEYWORD} entry added in this version's UBN keyword-fallback
      * work. A coordinator that produced a KEYWORD cast slot but is talking to an older data
-     * node that doesn't know the ordinal would otherwise corrupt the page; we fail fast with
-     * "rolling upgrade in progress" instead. See {@link #writeTo}.
+     * node that doesn't know the ordinal would otherwise corrupt the page. {@link #writeTo}
+     * refuses with {@link IllegalArgumentException} so the query fails as a 4xx (same as a
+     * declared-schema split toward an older node) rather than a 500 from an
+     * {@link IllegalStateException}.
      */
     private static final TransportVersion ESQL_COLUMN_MAPPING_KEYWORD_CAST = TransportVersion.fromName("esql_column_mapping_keyword_cast");
 
@@ -133,13 +136,15 @@ public final class ColumnMapping implements Writeable {
     public void writeTo(StreamOutput out) throws IOException {
         // Pre-flight the KEYWORD cast against the peer's transport version *before* touching the
         // output stream: a coordinator that produced this mapping under UBN is on a newer version
-        // than a data node that would not recognize the ordinal. Throwing here surfaces the
-        // rolling-upgrade window cleanly; the stream stays untouched so callers can recover
-        // (write another message, fail the request, etc.) without a half-written ColumnMapping.
+        // than a data node that would not recognize the ordinal. IllegalArgumentException maps to
+        // HTTP 400 (same as a declared-schema split toward an older node) so the rolling-upgrade
+        // window is a client error, not a server fault. The stream stays untouched so callers can
+        // recover (write another message, fail the request, etc.) without a half-written ColumnMapping.
         // hasKeywordCast() short-circuits the typical no-KEYWORD path with a single null check.
         if (hasKeywordCast() && out.getTransportVersion().supports(ESQL_COLUMN_MAPPING_KEYWORD_CAST) == false) {
-            throw new IllegalStateException(
-                "KEYWORD cast not supported on transport version " + out.getTransportVersion() + "; rolling upgrade in progress"
+            throw new IllegalArgumentException(
+                "KEYWORD column mapping cast is not supported on all nodes in the cluster; "
+                    + "rolling upgrade in progress, retry after the upgrade"
             );
         }
         out.writeIntArray(index);
@@ -156,6 +161,11 @@ public final class ColumnMapping implements Writeable {
     /** Width of this mapping — i.e. the number of output columns it produces per page. */
     int width() {
         return index.length;
+    }
+
+    /** Length of the cast array, or {@code 0} when this mapping stores no cast array. */
+    int castArrayLength() {
+        return cast == null ? 0 : cast.length;
     }
 
     int localIndex(int globalIndex) {
@@ -345,21 +355,6 @@ public final class ColumnMapping implements Writeable {
      * cell and hands a warning naming the column to the sink, which ends in the driver's warning
      * channel and reaches the client from there — identical to the declared-type coercion the
      * readers run; with a {@code null} sink the failure propagates and fails the page.
-     * <p>
-     * <b>Known gap — this cast always nulls, never drops.</b> The reconciliation cast is the one coercion site that
-     * does <em>not</em> honour {@code error_mode: skip_row}: a value that fails here nulls its cell and the row
-     * survives, which is {@code null_field} behaviour, and the row is not counted against {@code max_errors}. Two
-     * reasons it is not simply wired to a {@code ColumnarRowDropHelper} like the columnar readers are:
-     * <ul>
-     *   <li>No {@code ErrorPolicy} reaches this layer at all — {@code SchemaAdaptingIterator}'s warning sink is
-     *       unconditionally live, so even {@code fail_fast} warn+nulls here.</li>
-     *   <li>The reader already owns the read's one budget. A second helper in the adapter would give a single read
-     *       two independent {@code max_errors} budgets; making it correct means hoisting the budget to an object
-     *       both layers share, which is a wider change than the drop itself.</li>
-     * </ul>
-     * Reachable only when cross-file unification actually widens a column (a multi-file glob whose files drift), so
-     * it does not affect the single-declared-type reads {@code skip_row} is normally used with. Tracked as
-     * elastic/esql-planning#1824; until then this is the documented behaviour rather than an oversight.
      */
     Page mapPage(
         Page filePage,
@@ -367,6 +362,25 @@ public final class ColumnMapping implements Writeable {
         @Nullable DataType[] fileColumnTypes,
         @Nullable String[] outputColumnNames,
         @Nullable SkipWarnings warnings
+    ) {
+        return mapPage(filePage, blockFactory, fileColumnTypes, outputColumnNames, warnings, null);
+    }
+
+    /**
+     * Like {@link #mapPage(Page, BlockFactory, DataType[], String[], SkipWarnings)} but additionally
+     * accepts a {@link ColumnarRowDropHelper}. When non-null, each cast-failed position is marked in
+     * the helper (via {@link org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions#castBlock}'s
+     * {@code failedPositionSink}) so the caller ({@link SchemaAdaptingIterator}) can filter whole rows
+     * before returning the page to the driver. The helper's {@link ColumnarRowDropHelper#beginBatch}
+     * must already have been called by the time this method is invoked.
+     */
+    Page mapPage(
+        Page filePage,
+        BlockFactory blockFactory,
+        @Nullable DataType[] fileColumnTypes,
+        @Nullable String[] outputColumnNames,
+        @Nullable SkipWarnings warnings,
+        @Nullable ColumnarRowDropHelper dropHelper
     ) {
         int positions = filePage.getPositionCount();
         Block[] blocks = new Block[index.length];
@@ -381,7 +395,7 @@ public final class ColumnMapping implements Writeable {
                     if (castTo != null) {
                         DataType sourceType = fileColumnTypes != null ? fileColumnTypes[localIndex] : null;
                         String columnName = outputColumnNames != null ? outputColumnNames[i] : null;
-                        blocks[i] = castBlock(source, sourceType, castTo, blockFactory, columnName, warnings);
+                        blocks[i] = castBlock(source, sourceType, castTo, blockFactory, columnName, warnings, dropHelper);
                     } else {
                         source.incRef();
                         blocks[i] = source;
@@ -460,9 +474,10 @@ public final class ColumnMapping implements Writeable {
     }
 
     /**
-     * Adapts pushed-down filter expressions to this file: drops conjuncts that reference columns
-     * missing from this file, downcasts literals for columns the coordinator widened. Returns the
-     * input list unchanged when no adaptation is needed (no missing columns and no cast).
+     * Adapts pushed-down filter expressions to this file: simplifies predicates on columns missing
+     * from this file, withholds predicates on present columns whose widening cast cannot be safely
+     * inverted, and downcasts literals for invertible widenings. Returns the input list unchanged
+     * when no adaptation is needed (no missing columns and no cast).
      *
      * @param filters     pushed conjuncts, in the query's per-file-query-schema shape
      * @param querySchema the per-file query schema (one attribute per position in this mapping)
@@ -472,24 +487,20 @@ public final class ColumnMapping implements Writeable {
             return filters;
         }
         Set<String> fileColumnNames = new LinkedHashSet<>();
+        Set<String> unpushableColumnNames = new LinkedHashSet<>();
         Map<String, DataType> fileColumnTypes = new HashMap<>();
         for (int i = 0; i < index.length; i++) {
             if (index[i] == -1) continue;
             String name = querySchema.get(i).name();
+            fileColumnNames.add(name);
             DataType castTo = cast != null ? cast[i] : null;
             if (castTo != null && inferFileType(castTo) == null) {
-                // We have a one-way widening cast for this column. The UBN KEYWORD fallback is
-                // the main case (no safe inverse for stringification: "1" < "10" is
-                // lexicographic, not numeric); INT→DOUBLE (lossy truncation if inverted) and
-                // DATETIME→DATE_NANOS (semantic-only widening, no integer-literal inversion)
-                // hit the same `inferFileType == null` branch and are also withheld here. Today
-                // only LONG→INTEGER inversion is safe, so the only cast that *adds* the column
-                // is LONG with a downcast literal. RECHECK runs the original predicate against
-                // the unified-shape page, preserving correctness; we forgo the row-group/file
-                // skip when the cast is one-way.
+                // The column exists, but adapting a filter through this one-way widening is unsafe.
+                // Keep it distinct from a missing column so FilterAdaptation leaves any conjunct
+                // containing it unpushed instead of applying absent-column null semantics.
+                unpushableColumnNames.add(name);
                 continue;
             }
-            fileColumnNames.add(name);
             if (castTo != null) {
                 DataType fileType = inferFileType(castTo);
                 if (fileType != null) {
@@ -497,7 +508,7 @@ public final class ColumnMapping implements Writeable {
                 }
             }
         }
-        return FilterAdaptation.adaptFilterForFile(filters, fileColumnNames, fileColumnTypes);
+        return FilterAdaptation.adaptFilterForFile(filters, fileColumnNames, fileColumnTypes, unpushableColumnNames);
     }
 
     /**
@@ -535,7 +546,8 @@ public final class ColumnMapping implements Writeable {
         DataType targetType,
         BlockFactory bf,
         @Nullable String columnName,
-        @Nullable SkipWarnings warnings
+        @Nullable SkipWarnings warnings,
+        @Nullable ColumnarRowDropHelper dropHelper
     ) {
         if (sourceType == null && source.areAllValuesNull()) {
             if (source instanceof ConstantNullBlock) {
@@ -550,7 +562,16 @@ public final class ColumnMapping implements Writeable {
                 "Unsupported block cast: " + source.getClass().getSimpleName() + " → " + targetType.typeName()
             );
         }
-        return DeclaredTypeCoercions.castBlock(source, from, targetType, null, bf, columnName, warnings);
+        return DeclaredTypeCoercions.castBlock(
+            source,
+            from,
+            targetType,
+            null,
+            bf,
+            columnName,
+            warnings,
+            dropHelper != null ? dropHelper::markFailed : null
+        );
     }
 
     /**

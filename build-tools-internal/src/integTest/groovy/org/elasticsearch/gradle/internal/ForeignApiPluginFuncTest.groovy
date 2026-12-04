@@ -71,7 +71,14 @@ class ForeignApiPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
     }
 
     def "extractForeignApiJar is not registered when minimumRuntimeVersion is not 21"() {
-        // The task must be absent from the task graph entirely, not merely skipped.
+        // The task must be absent from the task graph entirely, not merely skipped. We assert this
+        // by requesting the task by name and expecting task selection to fail, rather than running
+        // `assemble`. Running `assemble` would drive the compileJava toolchain to the (non-21)
+        // minimumRuntimeVersion set below; with the configuration cache enabled Gradle then
+        // resolves that toolchain while serializing the task graph, triggering a network
+        // auto-provisioning download of a JDK that is not installed locally (only JDK 21 is
+        // available via JAVA21_HOME). Selecting the task directly fails before any toolchain is
+        // resolved, so this stays hermetic and does not depend on JDK downloads.
         given:
         buildFile.text = buildFile.text.replace(
             "plugins.apply(ForeignApiPlugin)",
@@ -81,10 +88,10 @@ class ForeignApiPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
         )
 
         when:
-        def result = gradleRunner('assemble').build()
+        def result = gradleRunner('extractForeignApiJar').buildAndFail()
 
         then:
-        result.task(":extractForeignApiJar") == null
+        result.output.contains("Task 'extractForeignApiJar' not found")
     }
 
     // --- ForeignAccessArgumentProvider / --patch-module tests ---
@@ -196,6 +203,78 @@ class ForeignApiPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
         then:
         result.task(":forbiddenApisMain").outcome == TaskOutcome.FAILED
         assertOutputContains(result.output, "Use MemorySegmentAdapter.getString() instead")
+    }
+
+    def "forbiddenApisMain rejects direct use of the binding framework's helpers"() {
+        // Every real call to these helpers in the codebase is suppressed, so this is the only check that
+        // es-foreign-signatures is still applied, including after replaceSignatureFiles. The file also uses
+        // @ignoreMissingClasses, so a typo in a signature would silently forbid nothing: every signature is
+        // asserted here.
+        given:
+        setupForbiddenApiBuild()
+        // Stand-ins for the real helpers, with the same signatures, so that forbidden-apis can resolve them.
+        file("src/main/java/org/elasticsearch/foreign/LoaderHelper.java") << """
+            package org.elasticsearch.foreign;
+            public class LoaderHelper {
+                public static void loadLibrary(String name) {}
+            }
+        """.stripIndent()
+        file("src/main/java/org/elasticsearch/foreign/LinkerHelper.java") << """
+            package org.elasticsearch.foreign;
+            import java.lang.foreign.FunctionDescriptor;
+            import java.lang.foreign.Linker;
+            import java.lang.foreign.MemorySegment;
+            import java.lang.invoke.MethodHandle;
+            public class LinkerHelper {
+                public static MemorySegment functionAddress(String function) { return null; }
+                public static MemorySegment functionAddressOrNull(String function) { return null; }
+                public static MethodHandle downcallHandle(String function, FunctionDescriptor descriptor, Linker.Option... options) {
+                    return null;
+                }
+                public static MethodHandle downcallHandle(MemorySegment address, FunctionDescriptor descriptor, Linker.Option... options) {
+                    return null;
+                }
+                public static MethodHandle downcallHandleWithSystemError(
+                    String function,
+                    FunctionDescriptor descriptor,
+                    Linker.Option... options
+                ) {
+                    return null;
+                }
+            }
+        """.stripIndent()
+        file("src/main/java/org/acme/BadLoader.java") << """
+            package org.acme;
+            import java.lang.foreign.FunctionDescriptor;
+            import org.elasticsearch.foreign.LinkerHelper;
+            import org.elasticsearch.foreign.LoaderHelper;
+            public class BadLoader {
+                public void bad() {
+                    LoaderHelper.loadLibrary("foo");
+                    var address = LinkerHelper.functionAddress("foo");
+                    LinkerHelper.functionAddressOrNull("foo");
+                    LinkerHelper.downcallHandle("foo", FunctionDescriptor.ofVoid());
+                    LinkerHelper.downcallHandle(address, FunctionDescriptor.ofVoid());
+                    LinkerHelper.downcallHandleWithSystemError("foo", FunctionDescriptor.ofVoid());
+                }
+            }
+        """.stripIndent()
+
+        when:
+        def result = gradleRunner('forbiddenApisMain').buildAndFail()
+
+        then:
+        result.task(":forbiddenApisMain").outcome == TaskOutcome.FAILED
+        [
+            "org.elasticsearch.foreign.LoaderHelper#loadLibrary(java.lang.String)",
+            "org.elasticsearch.foreign.LinkerHelper#functionAddress(java.lang.String)",
+            "org.elasticsearch.foreign.LinkerHelper#functionAddressOrNull(java.lang.String)",
+            "org.elasticsearch.foreign.LinkerHelper#downcallHandle(java.lang.String, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker\$Option[])",
+            "org.elasticsearch.foreign.LinkerHelper#downcallHandle(java.lang.foreign.MemorySegment, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker\$Option[])",
+            "org.elasticsearch.foreign.LinkerHelper#downcallHandleWithSystemError(java.lang.String, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker\$Option[])"
+        ].each { signature ->
+            assertOutputContains(result.output, "Forbidden method invocation: " + signature + " [Declare the library with @LibrarySpecification instead")
+        }
     }
 
      // --- CheckForbiddenApisTask tests ---

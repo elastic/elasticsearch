@@ -47,6 +47,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.Text;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -272,15 +273,18 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
     /**
      * Estimates coordinator heap for a single sub-search {@link SearchResponse} while it is buffered in the msearch
      * {@link AtomicArray}. Used with {@link CircuitBreaker#REQUEST} in post-receipt reservation: the estimate is taken
-     * when the response arrives, not from request metadata alone.
+     * when the response arrives, not from request metadata alone. {@link SearchResponseMerger} also uses it for the cluster
+     * responses of a cross-cluster search while they wait to be merged.
      * <p>
      * Included:
      * <ul>
      *   <li>Response shell ({@link #BASE_RESPONSE_OVERHEAD}).</li>
-     *   <li>Top-level and nested hits ({@link #estimateHitBytes}).</li>
+     *   <li>Top-level and nested hits ({@link #estimateHitBytes}), unless the response holds the coordinating node's
+     *       fetch charge for them ({@link SearchResponse#hasCoordinatorFetchCharge()}), which stays on the request
+     *       breaker while the response is buffered.</li>
      *   <li>Merged aggregations when {@link SearchResponse#getQueryPhaseAggregationBreakerBytes()} is zero
-     *       (no handoff from {@link QueryPhaseResultConsumer}), via
-     *       {@link DelayableWriteable#getUncompressedSerializedSize}. When handoff bytes are non-zero, aggregations
+     *       (no handoff from {@link QueryPhaseResultConsumer}), by the size they were read with off the wire if known, otherwise
+     *       via {@link DelayableWriteable#getUncompressedSerializedSize}. When handoff bytes are non-zero, aggregations
      *       are already on the request breaker from query-phase reduce and are not counted again here.
      *       A {@code top_hits} aggregation embeds hits in the agg tree, so the same document bytes may be
      *       counted both there and in top-level hits — a known over-estimate.</li>
@@ -298,7 +302,11 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      *       — each serialised via {@link CountingStreamOutput} then multiplied by
      *       {@link #SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR} to account for Java object overhead
      *       beyond wire bytes (collection nodes in suggest/profile structures, Text shells in
-     *       highlights). CCS clusters are only counted when per-cluster tracking is active
+     *       highlights). Completion option hits are left out of the suggest results when the fetch phase charged them. A
+     *       cross-cluster search that minimizes roundtrips doesn't run that phase for its remote clusters, so their option hits
+     *       are counted here. If it also searched the local cluster, the local option hits are counted twice, since the merged
+     *       response doesn't record which option hits its charge covers.
+     *       CCS clusters are only counted when per-cluster tracking is active
      *       ({@link SearchResponse.Clusters#hasClusterObjects()} is true); for non-CCS searches the
      *       Clusters object holds only three integers already absorbed by {@link #BASE_RESPONSE_OVERHEAD}.
      *       For CCS, per-cluster {@link ShardSearchFailure} entries may overlap with top-level shard
@@ -316,7 +324,8 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * {@link AtomicArray}), but it cannot prevent a single large response from consuming
      * significant heap before the check fires.
      * <p>
-     * Cost scales with hit count; highlight and explanation serialisation dominate for rich responses.
+     * Cost scales with hit count, and with the aggregations when they weren't read off the wire; highlight, explanation and
+     * aggregation serialisation dominate for rich responses.
      * This method runs on the response-handling thread.
      */
     public static long estimateActualBytes(SearchResponse response) {
@@ -326,15 +335,26 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         CountingStreamOutput counter = new CountingStreamOutput();
         counter.setTransportVersion(TransportVersion.current());
 
-        for (SearchHit hit : response.getHits().getHits()) {
-            bytes += estimateHitBytes(hit, counter);
+        if (response.hasCoordinatorFetchCharge() == false) {
+            for (SearchHit hit : response.getHits().getHits()) {
+                bytes += estimateHitBytes(hit, counter);
+            }
         }
 
-        if (response.hasAggregations() && response.getQueryPhaseAggregationBreakerBytes() == 0) {
-            try {
-                bytes += DelayableWriteable.getUncompressedSerializedSize(response.getAggregations());
-            } catch (Exception e) {
-                logger.warn("msearch circuit breaker: failed to estimate aggregation bytes", e);
+        // Aggregations the response already holds a charge for are not counted again.
+        if (response.hasAggregations()
+            && response.getQueryPhaseAggregationBreakerBytes() == 0
+            && response.hasAggregationCharge() == false) {
+            long serializedAggregations = response.serializedAggregationsBytes();
+            if (serializedAggregations >= 0) {
+                // The size the sender wrote, in its own version's format. At the current version it is what counting would give.
+                bytes += serializedAggregations;
+            } else {
+                try {
+                    bytes += DelayableWriteable.getUncompressedSerializedSize(response.getAggregations());
+                } catch (Exception e) {
+                    logger.warn("msearch circuit breaker: failed to estimate aggregation bytes", e);
+                }
             }
         }
 
@@ -342,11 +362,12 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
 
         Suggest suggest = response.getSuggest();
         if (suggest != null) {
-            bytes += SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * tryCountSerializedBytes(
-                counter,
-                suggest,
-                "msearch circuit breaker: failed to estimate suggest bytes"
-            );
+            // The fetch phase charges the completion options with the other hits. A cross-cluster search that minimizes roundtrips doesn't
+            // fetch its remote clusters' hits here, so their option hits are counted. The local ones are counted too, even though they
+            // are already charged.
+            boolean optionHitsCharged = response.hasCoordinatorFetchCharge()
+                && Boolean.TRUE.equals(response.getClusters().isCcsMinimizeRoundtrips()) == false;
+            bytes += estimateSuggestBytes(counter, suggest, optionHitsCharged);
         }
 
         SearchProfileResults profileResults = response.getSearchProfileResults();
@@ -370,6 +391,33 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         }
 
         return bytes;
+    }
+
+    /**
+     * Estimates the suggest results like {@link #tryCountSerializedBytes}, leaving out the completion option hits if
+     * {@code optionHitsCharged}, since the coordinating node's fetch charge already covers them.
+     */
+    private static long estimateSuggestBytes(CountingStreamOutput counter, Suggest suggest, boolean optionHitsCharged) {
+        // Counts the suggestion and its option hits in one try, so a hit that fails to count never subtracts the fallback.
+        try {
+            counter.reset();
+            suggest.writeTo(counter);
+            long bytes = counter.position();
+            if (optionHitsCharged) {
+                // Null when there are no completion option hits.
+                List<SearchHit> optionHits = suggest.collectCompletionOptionHits(false);
+                for (SearchHit hit : optionHits == null ? List.<SearchHit>of() : optionHits) {
+                    counter.reset();
+                    hit.writeTo(counter);
+                    bytes -= counter.position();
+                }
+            }
+            return SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * Math.max(0L, bytes);
+        } catch (Exception e) {
+            counter.reset();
+            logger.warn("msearch circuit breaker: failed to estimate suggest bytes", e);
+            return SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * SERIALISED_BYTES_FAILURE_FALLBACK;
+        }
     }
 
     /**
@@ -438,7 +486,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * Estimates coordinator heap for a {@link ShardSearchFailure} array, including
      * {@link ShardSearchFailure#reason()} — a distinct heap object duplicating the cause chain.
      */
-    private static long estimateShardFailureBytes(ShardSearchFailure[] failures) {
+    private static long estimateShardFailureBytes(List<ShardSearchFailure> failures) {
         long bytes = 0;
         for (ShardSearchFailure failure : failures) {
             bytes += PER_SHARD_FAILURE_OVERHEAD + estimateExceptionBytes(failure.getCause());
@@ -471,7 +519,7 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      * Uses {@link SearchHit#getDocumentFields()} and {@link SearchHit#getMetadataFields()} rather than
      * {@link SearchHit#getFields()}, which allocates a new {@code HashMap} on every call.
      */
-    private static long estimateHitBytes(SearchHit hit, CountingStreamOutput counter) {
+    static long estimateHitBytes(SearchHit hit, CountingStreamOutput counter) {
         long bytes = PER_HIT_OBJECT_OVERHEAD;
         bytes += hit.rawSourceLength();
         bytes += (long) (hit.getDocumentFields().size() + hit.getMetadataFields().size()) * PER_FIELD_OVERHEAD;

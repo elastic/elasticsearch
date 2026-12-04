@@ -162,7 +162,7 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
                         + "Defaults to true."
                 ),
                 @MapParam.MapParamEntry(
-                    name = "allow_wildcard",
+                    name = "analyze_wildcard",
                     type = "boolean",
                     valueHint = { "false", "true" },
                     description = "If true, the query attempts to analyze wildcard terms in the query string. Defaults to false."
@@ -203,12 +203,6 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
                     type = "boolean",
                     valueHint = { "true", "false" },
                     description = "If true, enable position increments in queries constructed from a query_string search. Defaults to true."
-                ),
-                @MapParam.MapParamEntry(
-                    name = "fields",
-                    type = "keyword",
-                    valueHint = { "standard" },
-                    description = "Array of fields to search. Supports wildcards (*)."
                 ),
                 @MapParam.MapParamEntry(
                     name = "fuzzy_max_expansions",
@@ -360,6 +354,12 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
             QuerySettings.TIME_ZONE.get(configuration.resolvedSettings()).getId()
         );
         return queryStringOptions;
+    }
+
+    /** QSTR resolves the fields to search from the query string against the index, so it has no expression to search. */
+    @Override
+    public boolean supportsRuntimeSearch() {
+        return false;
     }
 
     @Override

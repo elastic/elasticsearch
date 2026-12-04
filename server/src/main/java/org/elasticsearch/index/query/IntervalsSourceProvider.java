@@ -666,9 +666,8 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                     fixedPieces = false;
                     for (int i = 0; i < sized.size(); i++) {
                         SizedSource sub = sized.get(i);
-                        IntervalsSource ungroupedSub = ungroupedSubSources.get(i);
-                        if (sub.grouped() && ungroupedSub != null) {
-                            sized.set(i, new SizedSource(ungroupedSub, sub.width(), sub.fixedPieces(), null));
+                        if (sub.grouped()) {
+                            sized.set(i, new SizedSource(ungroupedSubSources.get(i), sub.width(), sub.fixedPieces(), null));
                         }
                     }
                 }
@@ -705,10 +704,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * Next to equal sub-sources, it can also hide an interval that {@code max_gaps} needs, as for a sub-source
          * with a variable width. A block does not replace equal sub-sources.
          * <p>
-         * Returns the sub-sources built without grouping if any of them are equal, or {@code null} otherwise. A
-         * sub-source with too many disjunctions to expand without grouping can only be built with grouping, so it is
-         * {@code null} in the list and stays grouped, while its siblings are still compared, so that whether equal
-         * siblings need separate occurrences does not depend on the clause limit.
+         * Returns the sub-sources built without grouping if any of them are equal, or {@code null} otherwise.
+         * <p>
+         * A sub-source with too many disjunctions to expand without grouping can only be built with grouping, as
+         * before grouping it could not be built at all. Grouping it is only exact if its siblings are not equal and it
+         * is the only such sub-source, since two of them could be equal without grouping. Otherwise this fails with the
+         * expansion error, as without grouping, rather than return matches that depend on the clause limit.
          */
         private static List<IntervalsSource> equalUngroupedSubSources(List<SizedSource> sized) {
             if (sized.stream().noneMatch(SizedSource::grouped)) {
@@ -717,16 +718,22 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             List<IntervalsSource> ungrouped = new ArrayList<>(sized.size());
             Set<IntervalsSource> seen = new HashSet<>();
             boolean equal = false;
+            IllegalArgumentException expansionFailure = null;
+            int expansionFailures = 0;
             for (SizedSource sub : sized) {
-                IntervalsSource ungroupedSub;
                 try {
-                    ungroupedSub = sub.ungrouped();
+                    IntervalsSource ungroupedSub = sub.ungrouped();
+                    ungrouped.add(ungroupedSub);
+                    equal |= seen.add(ungroupedSub) == false;
                 } catch (IllegalArgumentException e) {
                     // too many disjunctions to expand
-                    ungroupedSub = null;
+                    expansionFailure = e;
+                    expansionFailures++;
+                    ungrouped.add(null);
                 }
-                ungrouped.add(ungroupedSub);
-                equal |= ungroupedSub != null && seen.add(ungroupedSub) == false;
+            }
+            if (expansionFailure != null && (equal || expansionFailures > 1)) {
+                throw expansionFailure;
             }
             return equal ? ungrouped : null;
         }

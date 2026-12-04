@@ -706,36 +706,16 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * <p>
          * Returns the sub-sources built without grouping if any of them are equal, or {@code null} otherwise.
          * <p>
-         * A sub-source with too many disjunctions to expand without grouping can only be built with grouping, as
-         * before grouping it could not be built at all. Grouping it is only exact if its siblings are not equal and it
-         * is the only such sub-source, since two of them could be equal without grouping. Otherwise this fails with the
-         * expansion error, as without grouping, rather than return matches that depend on the clause limit.
+         * This needs every sub-source built without grouping, so a sub-source with too many disjunctions to expand fails
+         * here with the expansion error, as before grouping. Grouping it could be exact, but whether it equals a sibling
+         * can only be told by expanding it, and otherwise the matches would depend on the clause limit.
          */
         private static List<IntervalsSource> equalUngroupedSubSources(List<SizedSource> sized) {
             if (sized.stream().noneMatch(SizedSource::grouped)) {
                 return null;
             }
-            List<IntervalsSource> ungrouped = new ArrayList<>(sized.size());
-            Set<IntervalsSource> seen = new HashSet<>();
-            boolean equal = false;
-            IllegalArgumentException expansionFailure = null;
-            int expansionFailures = 0;
-            for (SizedSource sub : sized) {
-                try {
-                    IntervalsSource ungroupedSub = sub.ungrouped();
-                    ungrouped.add(ungroupedSub);
-                    equal |= seen.add(ungroupedSub) == false;
-                } catch (IllegalArgumentException e) {
-                    // too many disjunctions to expand
-                    expansionFailure = e;
-                    expansionFailures++;
-                    ungrouped.add(null);
-                }
-            }
-            if (expansionFailure != null && (equal || expansionFailures > 1)) {
-                throw expansionFailure;
-            }
-            return equal ? ungrouped : null;
+            List<IntervalsSource> ungrouped = SizedSource.ungrouped(sized);
+            return new HashSet<>(ungrouped).size() < ungrouped.size() ? ungrouped : null;
         }
 
         @Override

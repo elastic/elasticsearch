@@ -1559,26 +1559,23 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
-     * A sub-source with too many combinations to expand without grouping, which could not be built at all before
-     * grouping, is only kept grouped where that is exact: next to siblings that are not equal, and if it is the only
-     * such sub-source. Otherwise building fails with the expansion error, wherever it is among its siblings, rather
-     * than return matches that depend on the clause limit.
+     * A sub-source with too many combinations to expand without grouping could not be built at all before grouping.
+     * Next to siblings in an ordered or unordered source, whether it equals one of them can only be told by expanding
+     * it, so building fails with the expansion error, wherever it is among its siblings, rather than return matches
+     * that depend on the clause limit. In a phrase, where equal sub-sources do not matter, it stays grouped.
      */
-    public void testUnexpandableSubSourceIsOnlyGroupedWhereExact() throws IOException {
+    public void testUnexpandableSubSourceNextToSiblingsFails() throws IOException {
         IntervalsSourceProvider abOrCd = new IntervalsSourceProvider.Disjunction(List.of(phrase("a b"), phrase("c d")), null);
         IntervalsSourceProvider efOrGh = new IntervalsSourceProvider.Disjunction(List.of(phrase("e f"), phrase("g h")), null);
         IntervalsSourceProvider unexpandable = new IntervalsSourceProvider.Combine(List.of(abOrCd, efOrGh), true, 0, null);
-        IntervalsSourceProvider otherUnexpandable = new IntervalsSourceProvider.Combine(List.of(efOrGh, abOrCd), true, 0, null);
-        // equal without grouping, as in testEqualSubSourcesAreNotGrouped
-        IntervalsSourceProvider phrases = new IntervalsSourceProvider.Disjunction(
-            List.of(phrase("red pear red"), phrase("green apple red")),
+        // the same phrases in two batches that can each be expanded
+        IntervalsSourceProvider inBatches = new IntervalsSourceProvider.Disjunction(
+            List.of(
+                new IntervalsSourceProvider.Combine(List.of(phrase("a b"), efOrGh), true, 0, null),
+                new IntervalsSourceProvider.Combine(List.of(phrase("c d"), efOrGh), true, 0, null)
+            ),
             null
         );
-        IntervalsSourceProvider prefixes = new IntervalsSourceProvider.Disjunction(
-            List.of(phrase("red pear"), phrase("green apple")),
-            null
-        );
-        IntervalsSourceProvider prefixesThenRed = new IntervalsSourceProvider.Combine(List.of(prefixes, phrase("red")), true, 0, null);
         IntervalsSourceProvider x = phrase("x");
         IntervalsSourceProvider y = phrase("y");
         int maxClauseCount = IndexSearcher.getMaxClauseCount();
@@ -1587,14 +1584,12 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             SearchExecutionContext context = createSearchExecutionContext();
             TextFamilyFieldType fieldType = textFieldType(context);
             expectThrows(IllegalArgumentException.class, () -> unexpandable.getUngroupedSource(context, fieldType));
-            // grouping is exact next to siblings that are not equal
-            IntervalsSourceProvider exact = combineShuffled(List.of(x, y, unexpandable));
-            assertNotNull(exact.getSource(context, fieldType));
-            // next to equal siblings, or next to another sub-source that may be equal to it without grouping
+            assertNotNull(inBatches.getUngroupedSource(context, fieldType));
+            assertNotNull(new IntervalsSourceProvider.Combine(List.of(x, unexpandable, x), true, 0, null).getSource(context, fieldType));
             for (List<IntervalsSourceProvider> clauses : List.of(
+                List.of(x, y, unexpandable),
                 List.of(x, x, unexpandable),
-                List.of(phrases, prefixesThenRed, unexpandable),
-                List.of(unexpandable, otherUnexpandable),
+                List.of(unexpandable, inBatches),
                 List.of(unexpandable, unexpandable)
             )) {
                 IntervalsSourceProvider combined = combineShuffled(clauses);

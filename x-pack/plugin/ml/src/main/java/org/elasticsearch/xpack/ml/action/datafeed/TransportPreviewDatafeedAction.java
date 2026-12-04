@@ -250,7 +250,6 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
             (l, e) -> l.onFailure(
                 DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
                     datafeed.getId(),
-                    datafeed.getProjectRouting(),
                     e,
                     DatafeedProjectRoutingDiagnostics.Action.PREVIEW
                 )

@@ -532,7 +532,7 @@ public final class CredentialTransitions {
     }
 
     private static Exception enrichProbeFailure(DatafeedConfig config, DatafeedProjectRoutingDiagnostics.Action action, Exception e) {
-        return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(config.getId(), config.getProjectRouting(), e, action);
+        return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(config.getId(), e, action);
     }
 
     private void mintCpsKeyForDatafeed(

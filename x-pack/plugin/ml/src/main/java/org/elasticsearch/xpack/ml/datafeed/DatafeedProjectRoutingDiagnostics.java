@@ -31,61 +31,39 @@ public final class DatafeedProjectRoutingDiagnostics {
         }
     }
 
+    private static final String NAMED_PROJECT_REASON_PREFIX = "No such project:";
+
     private DatafeedProjectRoutingDiagnostics() {}
 
     /**
-     * Wraps a {@link NoMatchingProjectException} in an actionable message. The cause message is included verbatim because it names the
-     * missing project, which is the only way the message names the missing project when no project_routing is set.
+     * Wraps a {@link NoMatchingProjectException} in an actionable message that keeps the core reason. The remediation comes from the core
+     * reason only, because the datafeed's stored project_routing does not say which routing the search applied.
      */
-    public static Exception enrichIfNoMatchingProject(
-        String datafeedId,
-        @Nullable String projectRouting,
-        Exception failure,
-        Action action
-    ) {
+    public static Exception enrichIfNoMatchingProject(String datafeedId, Exception failure, Action action) {
         Throwable unwrapped = ExceptionsHelper.unwrap(failure, NoMatchingProjectException.class);
         if (unwrapped instanceof NoMatchingProjectException noMatchingProject) {
-            NoMatchingProjectException enriched = new NoMatchingProjectException(
-                formatMessage(datafeedId, projectRouting, noMatchingProject, action)
-            );
+            NoMatchingProjectException enriched = new NoMatchingProjectException(formatMessage(datafeedId, noMatchingProject, action));
             enriched.initCause(noMatchingProject);
             return enriched;
         }
         return failure;
     }
 
-    private static String formatMessage(
-        String datafeedId,
-        @Nullable String projectRouting,
-        NoMatchingProjectException cause,
-        Action action
-    ) {
-        boolean run = action == Action.RUN;
+    private static String formatMessage(String datafeedId, NoMatchingProjectException cause, Action action) {
         StringBuilder message = new StringBuilder();
-        if (run) {
-            message.append("Datafeed [").append(datafeedId).append("] cannot search any project. ");
+        if (action == Action.RUN) {
+            message.append("Datafeed [").append(datafeedId).append("] cannot search any project at run time.");
         } else {
-            message.append("Cannot ").append(action.verb).append(" datafeed [").append(datafeedId).append("]. ");
+            message.append("Cannot ").append(action.verb).append(" datafeed [").append(datafeedId).append("].");
         }
-        if (projectRouting == null) {
-            message.append("A project named in the query or the indices does not match the search scope (")
-                .append(cause.getMessage())
-                .append(
-                    "). Link the missing project in Elastic Cloud project settings, "
-                        + "correct the project name in the query or the indices, "
-                        + "or for an ES|QL datafeed correct the project routing in the query."
-                );
-        } else {
-            message.append("project_routing [").append(projectRouting).append("] matched no linked project");
-            if (run) {
-                message.append(" at run time");
-            }
-            message.append(" (").append(cause.getMessage()).append("). Link the missing project in Elastic Cloud project settings or ");
+        message.append(" No project matches the search scope (").append(cause.getMessage()).append(").");
+        // The core resolver words a missing qualifier as "No such project: [alias]". Any other reason is an empty search scope.
+        if (cause.getMessage() != null && cause.getMessage().startsWith(NAMED_PROJECT_REASON_PREFIX)) {
             message.append(
-                run
-                    ? "change project_routing to an expression that matches a linked project, for example _origin for local-only scope."
-                    : "change project_routing to a linked alias, for example _origin for local-only scope."
+                " Link the missing project in Elastic Cloud project settings, or correct the project name in the query or the indices."
             );
+        } else {
+            message.append(" Correct the project routing that the search uses.");
         }
         return message.toString();
     }

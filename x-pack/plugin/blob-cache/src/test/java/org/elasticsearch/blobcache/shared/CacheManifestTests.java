@@ -100,7 +100,7 @@ public class CacheManifestTests extends ESTestCase {
 
         assertThat(manifest.get(key, 3), equalTo(new CacheManifest.RegionPopulationMetadata(42L, List.of(ByteRange.of(0, 20)))));
         assertNull("regions without ranges are not recorded", manifest.get(key, 2));
-        assertNull(manifest.get(randomKey(), 3));
+        assertNull(manifest.get(randomValueOtherThan(key, CacheManifestTests::randomKey), 3));
         assertThat(manifest.regionCount(), equalTo(2));
         assertThat(manifest.totalBytes(), equalTo(25L));
         assertThat(List.copyOf(manifest.regions().get(key).keySet()), equalTo(List.of(1, 3)));

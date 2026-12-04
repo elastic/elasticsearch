@@ -15,6 +15,7 @@ import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.blobcache.common.ByteRange;
 import org.elasticsearch.blobcache.shared.CacheManifest;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.shard.IndexShard;
@@ -34,7 +35,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -44,29 +44,35 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.blobcache.shared.SharedBytes.MAX_BYTES_PER_WRITE;
 
 /**
- * Records the state of this node's shared blob cache and later restores the cache to a recorded state.
- * Intended for use on search nodes only.
+ * Captures a manifest of the state of this node's shared blob cache, and later reinstates the cache
+ * to the state that the manifest describes. Intended for use on search nodes only.
  * <p>
  * This lets a benchmark start every iteration from the same cached data, whatever the previous
- * iteration read or evicted: the driver prepares the cache once, calls {@link #snapshot}, and then
- * calls {@link #restore} before each iteration. A restore removes cache entries not mentioned in
- * the manifest and re-downloads entries that may have been evicted since the snapshot was taken.
- * Note that the snapshot does not record or restore usage counts, so it is most usefully taken
- * before any queries are run.
+ * iteration read or evicted: the driver prepares the cache once, calls {@link #capture}, and then
+ * calls {@link #reinstate} before each iteration. Reinstating removes cache entries not mentioned
+ * in the manifest and re-downloads entries that may have been evicted since it was captured.
+ * Note that the manifest does not record usage counts, so it is most usefully captured before any
+ * queries are run.
  * <p>
- * Snapshot manifests are kept in memory on the node, and are lost on restart.
+ * Manifests are kept in memory on the node, and are lost on restart.
  * <p>
- * If the snapshot refers to a blob that is no longer available (for example due to merges on
- * the indexing node), the restore will fail. To ensure a static state, callers should
- * flush all indices and wait for all merges to finish before taking the snapshot.
+ * If the manifest refers to a blob that is no longer available (for example due to merges on the
+ * indexing node), reinstating it fails. To ensure a static state, callers should flush all indices
+ * and wait for all merges to finish before capturing the manifest.
  * <p>
- * A snapshot only describes the node and its shards as they were when it was taken, so a restore
- * may not work if the cluster has changed shape in the meantime.
+ * A manifest only describes the node and its shards as they were when it was captured, so
+ * reinstating it may not work if the cluster has changed shape in the meantime.
  * <p>
- * Both snapshot and restore expect that the cache is static while they execute - no indexing,
+ * Both capture and reinstate expect that the cache is static while they execute - no indexing,
  * merging or querying should be running.
  */
-public class BlobCacheSnapshotService {
+public class BlobCacheManifestService {
+
+    /**
+     * The blob cache manifest APIs are only meant for benchmarking, so they are off in release
+     * builds unless this is enabled with {@code -Des.blob_cache_manifest_feature_flag_enabled=true}.
+     */
+    public static final FeatureFlag BLOB_CACHE_MANIFEST_FEATURE_FLAG = new FeatureFlag("blob_cache_manifest");
 
     private static final ThreadLocal<ByteBuffer> writeBuffer = ThreadLocal.withInitial(() -> {
         assert ThreadPool.assertCurrentThreadPool(
@@ -81,40 +87,41 @@ public class BlobCacheSnapshotService {
      * @param regions the number of regions recorded
      * @param bytes   the number of cached bytes recorded
      */
-    public record SnapshotSummary(int shards, int regions, long bytes) {}
+    public record CaptureManifestSummary(int shards, int regions, long bytes) {}
 
     /**
-     * @param regionsEvicted    the number of regions evicted because the snapshot does not describe them
-     * @param rangesDownloaded  the number of snapshot ranges for which data was downloaded
+     * @param regionsEvicted    the number of regions evicted because the manifest does not describe them
+     * @param rangesDownloaded  the number of manifest ranges for which data was downloaded
      * @param bytesCopied       the number of bytes copied from the object store into the cache
      */
-    public record RestoreSummary(int regionsEvicted, int rangesDownloaded, long bytesCopied) {}
+    public record ReinstateManifestSummary(int regionsEvicted, int rangesDownloaded, long bytesCopied) {}
 
     /**
-     * How many failures a failed restore keeps as suppressed exceptions, as one missing blob fails every range that is read from it.
+     * How many failures a failed reinstate keeps as suppressed exceptions, as one missing blob fails
+     * every range that is read from it.
      */
     private static final int MAX_REPORTED_FAILURES = 5;
 
     /**
-     * How many snapshots a node keeps. Each one holds a manifest in memory for as long as the node runs, so the oldest is dropped when
-     * another is taken.
+     * How many manifests a node keeps. Each one is held in memory for as long as the node runs, so
+     * the oldest is dropped when another is captured.
      */
-    static final int MAX_SNAPSHOTS = 5;
+    static final int MAX_MANIFESTS = 5;
 
     private final StatelessSharedBlobCacheService cacheService;
     private final Function<ShardId, BlobStoreCacheDirectory> localShardDirectory;
     private final ThreadPool threadPool;
-    // ordered from the oldest snapshot to the newest, guarded by itself
-    private final Map<String, CacheManifest<FileCacheKey>> snapshots = new LinkedHashMap<>();
+    // ordered from the oldest manifest to the newest, guarded by itself
+    private final Map<String, CacheManifest<FileCacheKey>> manifests = new LinkedHashMap<>();
 
-    public BlobCacheSnapshotService(StatelessSharedBlobCacheService cacheService, IndicesService indicesService, ThreadPool threadPool) {
+    public BlobCacheManifestService(StatelessSharedBlobCacheService cacheService, IndicesService indicesService, ThreadPool threadPool) {
         this(cacheService, shardId -> localShardDirectory(indicesService, shardId), threadPool);
     }
 
     /**
      * @param localShardDirectory gives the directory of a shard that is on this node, or {@code null} for any other shard
      */
-    BlobCacheSnapshotService(
+    BlobCacheManifestService(
         StatelessSharedBlobCacheService cacheService,
         Function<ShardId, BlobStoreCacheDirectory> localShardDirectory,
         ThreadPool threadPool
@@ -126,8 +133,8 @@ public class BlobCacheSnapshotService {
 
     /**
      * Records the populated ranges of every cached region of the shards that are on this node, and
-     * keeps the record under {@code name}. An earlier snapshot with the same name is replaced. Only
-     * the {@value #MAX_SNAPSHOTS} most recent snapshots are kept, so taking another one drops the
+     * keeps the record under {@code name}. An earlier manifest with the same name is replaced. Only
+     * the {@value #MAX_MANIFESTS} most recent manifests are kept, so capturing another one drops the
      * oldest.
      * <p>
      * This scans the whole cache, so it runs on a generic thread, not on the calling thread.
@@ -135,73 +142,58 @@ public class BlobCacheSnapshotService {
      * The listener fails with an {@link IllegalStateException} if a region is still waiting for its
      * data timestamp, as the node is recovering a shard and the cache is not stable yet.
      */
-    public void snapshot(String name, ActionListener<SnapshotSummary> listener) {
-        threadPool.generic().execute(ActionRunnable.supply(listener, () -> takeSnapshot(name)));
+    public void capture(String name, ActionListener<CaptureManifestSummary> listener) {
+        threadPool.generic().execute(ActionRunnable.supply(listener, () -> captureManifest(name)));
     }
 
-    private SnapshotSummary takeSnapshot(String name) {
+    private CaptureManifestSummary captureManifest(String name) {
         final Map<ShardId, Boolean> shardIsLocal = new HashMap<>();
         final CacheManifest<FileCacheKey> manifest = cacheService.captureManifest(
             key -> shardIsLocal.computeIfAbsent(key.shardId(), shardId -> localShardDirectory.apply(shardId) != null)
         );
         keep(name, manifest);
         final Set<ShardId> recordedShards = manifest.regions().keySet().stream().map(FileCacheKey::shardId).collect(Collectors.toSet());
-        return new SnapshotSummary(recordedShards.size(), manifest.regionCount(), manifest.totalBytes());
+        return new CaptureManifestSummary(recordedShards.size(), manifest.regionCount(), manifest.totalBytes());
     }
 
     /**
-     * Puts the cache back into the state recorded under {@code name}: evicts every
-     * region that holds data not described by the snapshot, then downloads any snapshot
-     * ranges that are missing. The listener is completed once all of the data is in the cache.
+     * Puts the cache back into the state recorded under {@code name}: evicts every region that holds
+     * data not described by the manifest, then downloads any manifest ranges that are missing. The
+     * listener is completed once all of the downloads have finished.
      * <p>
-     * The listener fails if a shard of the snapshot is no longer on this node. It also fails if
-     * a blob cannot be downloaded, for example because it was deleted after the snapshot was taken,
-     * or if some of the data is still missing at the end.
+     * The listener fails if a shard of the manifest is no longer on this node, or if a blob cannot
+     * be downloaded, for example because it was deleted after the manifest was captured.
      */
-    public void restore(String name, ActionListener<RestoreSummary> listener) {
+    public void reinstate(String name, ActionListener<ReinstateManifestSummary> listener) {
         final CacheManifest<FileCacheKey> manifest;
-        synchronized (snapshots) {
-            manifest = snapshots.get(name);
+        synchronized (manifests) {
+            manifest = manifests.get(name);
         }
         if (manifest == null) {
             listener.onFailure(
                 new ResourceNotFoundException(
-                    "no blob cache snapshot named [" + name + "]. Only the " + MAX_SNAPSHOTS + " most recent snapshots are kept"
+                    "no blob cache manifest named [" + name + "]. Only the " + MAX_MANIFESTS + " most recent manifests are kept"
                 )
             );
             return;
         }
         // the directories only create blob readers for warming on a generic thread
-        threadPool.generic().execute(ActionRunnable.wrap(listener, restoreListener -> {
-            final Set<ShardId> missingShards = new TreeSet<>();
-            for (FileCacheKey key : manifest.regions().keySet()) {
-                if (localShardDirectory.apply(key.shardId()) == null) {
-                    missingShards.add(key.shardId());
-                }
-            }
-            if (missingShards.isEmpty() == false) {
-                restoreListener.onFailure(
-                    new IllegalStateException(
-                        "cannot restore blob cache snapshot ["
-                            + name
-                            + "] because shards "
-                            + missingShards
-                            + " are no longer on this node. Take a new snapshot after the cluster has changed shape"
-                    )
-                );
-                return;
-            }
-            new Restore(name, manifest, cacheService.evictNotCoveredBy(manifest), restoreListener).run();
-        }));
+        threadPool.generic()
+            .execute(
+                ActionRunnable.wrap(
+                    listener,
+                    reinstateListener -> new Reinstate(name, manifest, cacheService.evictNotCoveredBy(manifest), reinstateListener).run()
+                )
+            );
     }
 
     private void keep(String name, CacheManifest<FileCacheKey> manifest) {
-        synchronized (snapshots) {
-            // taking a snapshot again under the same name makes it the newest
-            snapshots.remove(name);
-            snapshots.put(name, manifest);
-            while (snapshots.size() > MAX_SNAPSHOTS) {
-                final var oldest = snapshots.keySet().iterator();
+        synchronized (manifests) {
+            // capturing a manifest again under the same name makes it the newest
+            manifests.remove(name);
+            manifests.put(name, manifest);
+            while (manifests.size() > MAX_MANIFESTS) {
+                final var oldest = manifests.keySet().iterator();
                 oldest.next();
                 oldest.remove();
             }
@@ -223,17 +215,22 @@ public class BlobCacheSnapshotService {
         }
     }
 
-    private class Restore {
+    private class Reinstate {
         private final String name;
         private final CacheManifest<FileCacheKey> manifest;
         private final int regionsEvicted;
-        private final ActionListener<RestoreSummary> listener;
+        private final ActionListener<ReinstateManifestSummary> listener;
         private final AtomicInteger failedRanges = new AtomicInteger();
         private Exception firstFailure; // guarded by this
         private final AtomicInteger rangesDownloaded = new AtomicInteger();
         private final LongAdder bytesCopied = new LongAdder();
 
-        Restore(String name, CacheManifest<FileCacheKey> manifest, int regionsEvicted, ActionListener<RestoreSummary> listener) {
+        Reinstate(
+            String name,
+            CacheManifest<FileCacheKey> manifest,
+            int regionsEvicted,
+            ActionListener<ReinstateManifestSummary> listener
+        ) {
             this.name = name;
             this.manifest = manifest;
             this.regionsEvicted = regionsEvicted;
@@ -279,9 +276,9 @@ public class BlobCacheSnapshotService {
                                         )
                                     ),
                                     fetchExecutor,
-                                    // The snapshot came from this cache and everything it does not describe was evicted, so there is
+                                    // The manifest came from this cache and everything it does not describe was evicted, so there is
                                     // room for every region it needs. Without force, fetching more ranges into a region that took the
-                                    // last free slot would be skipped, or would evict a region that the snapshot needs.
+                                    // last free slot would be skipped, or would evict a region that the manifest needs.
                                     true,
                                     regionEntry.getValue().timestampMillis(),
                                     true,
@@ -318,47 +315,16 @@ public class BlobCacheSnapshotService {
         }
 
         private void finish() {
-            final int missingRegions;
-            try {
-                missingRegions = countMissingRegions();
-            } catch (Exception e) {
-                // finish runs as the last reference is released, where an exception would be logged and the listener never completed
-                listener.onFailure(e);
-                return;
-            }
-            if (failedRanges.get() > 0 || missingRegions > 0) {
+            if (failedRanges.get() > 0) {
                 listener.onFailure(
                     new ElasticsearchException(
-                        "blob cache restore ["
-                            + name
-                            + "] is incomplete: ["
-                            + failedRanges.get()
-                            + "] ranges failed to download and ["
-                            + missingRegions
-                            + "] regions are still missing data. The cache is only partly restored",
+                        "failed to reinstate blob cache manifest [" + name + "], the cache is only partly reinstated",
                         firstFailure()
                     )
                 );
             } else {
-                listener.onResponse(new RestoreSummary(regionsEvicted, rangesDownloaded.get(), bytesCopied.sum()));
+                listener.onResponse(new ReinstateManifestSummary(regionsEvicted, rangesDownloaded.get(), bytesCopied.sum()));
             }
-        }
-
-        private int countMissingRegions() {
-            final CacheManifest<FileCacheKey> current = cacheService.captureManifest(manifest.regions()::containsKey);
-            int missing = 0;
-            for (var keyRegions : manifest.regions().entrySet()) {
-                for (var regionEntry : keyRegions.getValue().entrySet()) {
-                    final var present = current.get(keyRegions.getKey(), regionEntry.getKey());
-                    final var wanted = regionEntry.getValue();
-                    if (present == null
-                        || present.covers(wanted.populatedByteRanges()) == false
-                        || present.timestampMillis() != wanted.timestampMillis()) {
-                        missing++;
-                    }
-                }
-            }
-            return missing;
         }
     }
 }

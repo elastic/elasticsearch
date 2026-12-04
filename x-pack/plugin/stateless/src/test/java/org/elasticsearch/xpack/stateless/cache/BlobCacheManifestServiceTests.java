@@ -23,8 +23,8 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.node.NodeRoleSettings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
-import org.elasticsearch.xpack.stateless.cache.BlobCacheSnapshotService.RestoreSummary;
-import org.elasticsearch.xpack.stateless.cache.BlobCacheSnapshotService.SnapshotSummary;
+import org.elasticsearch.xpack.stateless.cache.BlobCacheManifestService.CaptureManifestSummary;
+import org.elasticsearch.xpack.stateless.cache.BlobCacheManifestService.ReinstateManifestSummary;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -44,9 +44,8 @@ import static org.elasticsearch.blobcache.shared.SharedBytes.MAX_BYTES_PER_WRITE
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
-public class BlobCacheSnapshotServiceTests extends ESTestCase {
+public class BlobCacheManifestServiceTests extends ESTestCase {
 
     private static final long PRIMARY_TERM = 1L;
     private static final long PAGE = SharedBytes.PAGE_SIZE;
@@ -68,13 +67,6 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         return createNode(cacheRegions, DiscoveryNodeRole.SEARCH_ROLE);
     }
 
-    /**
-     * Creates a node with the index role, whose commit service uploads the commits that are created on it.
-     */
-    private FakeStatelessNode createIndexNode() throws IOException {
-        return createNode(50, DiscoveryNodeRole.INDEX_ROLE);
-    }
-
     private FakeStatelessNode createNode(int cacheRegions, DiscoveryNodeRole role) throws IOException {
         return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), PRIMARY_TERM) {
             @Override
@@ -89,16 +81,16 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         };
     }
 
-    private static SnapshotSummary snapshot(BlobCacheSnapshotService service, String name) {
-        return safeAwait(listener -> service.snapshot(name, listener));
+    private static CaptureManifestSummary capture(BlobCacheManifestService service, String name) {
+        return safeAwait(listener -> service.capture(name, listener));
     }
 
-    private static RestoreSummary restoreSnapshot(BlobCacheSnapshotService service, String name) {
-        return safeAwait(listener -> service.restore(name, listener));
+    private static ReinstateManifestSummary reinstate(BlobCacheManifestService service, String name) {
+        return safeAwait(listener -> service.reinstate(name, listener));
     }
 
-    private static BlobCacheSnapshotService serviceFor(FakeStatelessNode node) {
-        return new BlobCacheSnapshotService(
+    private static BlobCacheManifestService serviceFor(FakeStatelessNode node) {
+        return new BlobCacheManifestService(
             node.sharedCacheService,
             shardId -> shardId.equals(node.shardId) ? node.searchDirectory : null,
             node.threadPool
@@ -210,28 +202,28 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
         safeGet(future);
     }
 
-    public void testRestoreOfASnapshotThatFillsTheWholeCache() throws Exception {
+    public void testReinstateOfAManifestThatFillsTheWholeCache() throws Exception {
         try (var node = createNode(3)) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 3);
-            // two separate ranges per region, so that a restore fetches into each region more than once
+            // two separate ranges per region, so that reinstating fetches into each region more than once
             for (int region = 0; region < 3; region++) {
                 fill(node, key, region, ByteRange.of(0, PAGE));
                 fill(node, key, region, ByteRange.of(2 * PAGE, 3 * PAGE));
             }
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            snapshot(service, "bench");
+            capture(service, "bench");
             node.sharedCacheService.forceEvict(k -> true);
-            // an evicted region only gives its slot back when the thread that filled it lets go of it, and the restore needs every slot
+            // an evicted region only gives its slot back when the thread that filled it lets go of it, and reinstating needs every slot
             assertBusy(() -> assertThat(SharedBlobCacheServiceTestUtils.freeRegionCount(node.sharedCacheService), equalTo(3)));
 
-            restoreSnapshot(service, "bench");
+            reinstate(service, "bench");
 
             assertThat(node.sharedCacheService.captureManifest(k -> true), equalTo(recorded));
         }
     }
 
-    public void testRestoreBringsBackTheSnapshotState() throws Exception {
+    public void testReinstateBringsBackTheManifestState() throws Exception {
         try (var node = createNode()) {
             final var cache = node.sharedCacheService;
             final var service = serviceFor(node);
@@ -242,27 +234,27 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             fill(node, key, 2, ByteRange.of(PAGE, 3 * PAGE));
             final var recorded = cache.captureManifest(k -> true);
 
-            assertThat(snapshot(service, "bench"), equalTo(new SnapshotSummary(1, 3, recorded.totalBytes())));
+            assertThat(capture(service, "bench"), equalTo(new CaptureManifestSummary(1, 3, recorded.totalBytes())));
 
             // the cache drifts: a region is lost, a region gains data, and another region appears
             cache.forceEvict(node.shardId, (k, region) -> region == 0);
             fill(node, key, 1, ByteRange.of(2 * PAGE, REGION_SIZE));
             fill(node, key, 3, ByteRange.of(0, PAGE));
 
-            final RestoreSummary restore = restoreSnapshot(service, "bench");
+            final ReinstateManifestSummary reinstated = reinstate(service, "bench");
 
-            // region 1 held more than the snapshot and region 3 is not in it, so both are evicted. Region 0 and the part of region 1
-            // that was in the snapshot are downloaded again, and region 2 was already as recorded.
-            assertThat(restore, equalTo(new RestoreSummary(2, 2, REGION_SIZE + 2 * PAGE)));
+            // region 1 held more than the manifest and region 3 is not in it, so both are evicted. Region 0 and the part of region 1
+            // that was in the manifest are downloaded again, and region 2 was already as recorded.
+            assertThat(reinstated, equalTo(new ReinstateManifestSummary(2, 2, REGION_SIZE + 2 * PAGE)));
             assertThat(cache.captureManifest(k -> true), equalTo(recorded));
-            // the restored ranges hold the bytes of the blob, including ranges that do not start at the beginning of the blob
+            // the reinstated ranges hold the bytes of the blob, including ranges that do not start at the beginning of the blob
             assertCachedBytes(node, key, 0, ByteRange.of(0, REGION_SIZE));
             assertCachedBytes(node, key, 1, ByteRange.of(0, 2 * PAGE));
             assertCachedBytes(node, key, 2, ByteRange.of(PAGE, 3 * PAGE));
         }
     }
 
-    public void testSnapshotIgnoresRegionsOfShardsThatAreNotOnTheNode() throws Exception {
+    public void testCaptureIgnoresRegionsOfShardsThatAreNotOnTheNode() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 1);
@@ -270,164 +262,164 @@ public class BlobCacheSnapshotServiceTests extends ESTestCase {
             final var otherShard = new ShardId(node.shardId.getIndex(), node.shardId.id() + 1);
             fillWithoutData(node, new FileCacheKey(otherShard, PRIMARY_TERM, key.fileName()), 0, ByteRange.of(0, PAGE));
 
-            assertThat(snapshot(service, "bench"), equalTo(new SnapshotSummary(1, 1, PAGE)));
+            assertThat(capture(service, "bench"), equalTo(new CaptureManifestSummary(1, 1, PAGE)));
         }
     }
 
-    public void testRestoreReplacesARegionWithADifferentTimestamp() throws Exception {
+    public void testReinstateReplacesARegionWithADifferentTimestamp() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 2);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE), 100L);
             fill(node, key, 1, ByteRange.of(0, REGION_SIZE), 100L);
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            snapshot(service, "bench");
+            capture(service, "bench");
 
             // region 0 is filled again with the same ranges but another timestamp, which fetching into an existing region cannot change
             node.sharedCacheService.forceEvict(node.shardId, (k, region) -> region == 0);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE), 200L);
 
-            final RestoreSummary restore = restoreSnapshot(service, "bench");
+            final ReinstateManifestSummary reinstated = reinstate(service, "bench");
 
-            assertThat(restore.regionsEvicted(), equalTo(1));
-            assertThat(restore.rangesDownloaded(), equalTo(1));
+            assertThat(reinstated.regionsEvicted(), equalTo(1));
+            assertThat(reinstated.rangesDownloaded(), equalTo(1));
             assertThat(node.sharedCacheService.captureManifest(k -> true), equalTo(recorded));
         }
     }
 
-    public void testFailedRestoreReportsABoundedNumberOfFailures() throws Exception {
+    public void testFailedReinstateReportsABoundedNumberOfFailures() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 3);
-            // 6 ranges that all read from the same blob, which is more than a failed restore keeps
+            // 6 ranges that all read from the same blob, which is more than a failed reinstate keeps
             for (int region = 0; region < 3; region++) {
                 fill(node, key, region, ByteRange.of(0, PAGE));
                 fill(node, key, region, ByteRange.of(2 * PAGE, 3 * PAGE));
             }
-            snapshot(service, "bench");
+            capture(service, "bench");
             node.sharedCacheService.forceEvict(k -> true);
             node.searchDirectory.getBlobContainer(PRIMARY_TERM)
                 .deleteBlobsIgnoringIfNotExists(OperationPurpose.INDICES, List.of(key.fileName()).iterator());
 
-            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("bench", listener));
+            final var e = safeAwaitFailure(ReinstateManifestSummary.class, listener -> service.reinstate("bench", listener));
 
-            assertThat(e.getMessage(), containsString("[6] ranges failed to download"));
             assertNotNull(e.getCause());
-            assertThat("one cause and a bounded number of suppressed ones", e.getCause().getSuppressed().length, lessThanOrEqualTo(4));
+            assertThat("one cause and at most 4 other failures, although 6 ranges failed", e.getCause().getSuppressed().length, equalTo(4));
         }
     }
 
-    public void testRestoreWithoutDriftDownloadsNothing() throws Exception {
+    public void testReinstateWithoutDriftDownloadsNothing() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 2);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
             fill(node, key, 1, ByteRange.of(0, PAGE));
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            snapshot(service, "bench");
+            capture(service, "bench");
 
-            final RestoreSummary restore = restoreSnapshot(service, "bench");
+            final ReinstateManifestSummary reinstated = reinstate(service, "bench");
 
-            assertThat(restore, equalTo(new RestoreSummary(0, 0, 0L)));
+            assertThat(reinstated, equalTo(new ReinstateManifestSummary(0, 0, 0L)));
             assertThat(node.sharedCacheService.captureManifest(k -> true), equalTo(recorded));
         }
     }
 
-    public void testASecondSnapshotWithTheSameNameReplacesTheFirst() throws Exception {
+    public void testASecondManifestWithTheSameNameReplacesTheFirst() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 3);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
-            snapshot(service, "bench");
+            capture(service, "bench");
             fill(node, key, 1, ByteRange.of(0, REGION_SIZE));
             final var recorded = node.sharedCacheService.captureManifest(k -> true);
-            snapshot(service, "bench");
+            capture(service, "bench");
 
             node.sharedCacheService.forceEvict(k -> true);
-            restoreSnapshot(service, "bench");
+            reinstate(service, "bench");
 
             assertThat(node.sharedCacheService.captureManifest(k -> true), equalTo(recorded));
         }
     }
 
-    public void testRestoreFailsWhenABlobIsGone() throws Exception {
+    public void testReinstateFailsWhenABlobIsGone() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var key = writeUploadedBlob(node, 1L, 2);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
             fill(node, key, 1, ByteRange.of(0, REGION_SIZE));
-            snapshot(service, "bench");
+            capture(service, "bench");
 
             node.sharedCacheService.forceEvict(k -> true);
             node.searchDirectory.getBlobContainer(PRIMARY_TERM)
                 .deleteBlobsIgnoringIfNotExists(OperationPurpose.INDICES, List.of(key.fileName()).iterator());
 
-            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("bench", listener));
+            final var e = safeAwaitFailure(ReinstateManifestSummary.class, listener -> service.reinstate("bench", listener));
 
             assertThat(e, instanceOf(ElasticsearchException.class));
-            assertThat(e.getMessage(), containsString("blob cache restore [bench] is incomplete"));
+            assertThat(e.getMessage(), containsString("failed to reinstate blob cache manifest [bench]"));
         }
     }
 
-    public void testRestoreFailsWhenAShardIsNoLongerOnTheNode() throws Exception {
+    public void testReinstateFailsWhenAShardIsNoLongerOnTheNode() throws Exception {
         try (var node = createNode()) {
             final var shards = new AtomicReference<>(node.searchDirectory);
-            final var service = new BlobCacheSnapshotService(node.sharedCacheService, shardId -> shards.get(), node.threadPool);
+            final var service = new BlobCacheManifestService(node.sharedCacheService, shardId -> shards.get(), node.threadPool);
             final var key = writeUploadedBlob(node, 1L, 1);
             fill(node, key, 0, ByteRange.of(0, REGION_SIZE));
-            snapshot(service, "bench");
+            capture(service, "bench");
 
             shards.set(null);
             node.sharedCacheService.forceEvict(k -> true);
-            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("bench", listener));
+            final var e = safeAwaitFailure(ReinstateManifestSummary.class, listener -> service.reinstate("bench", listener));
 
-            assertThat(e, instanceOf(IllegalStateException.class));
-            assertThat(e.getMessage(), containsString("are no longer on this node"));
+            assertThat(e, instanceOf(ElasticsearchException.class));
+            assertThat(e.getCause(), instanceOf(IllegalStateException.class));
+            assertThat(e.getCause().getMessage(), containsString("is no longer on this node"));
         }
     }
 
-    public void testRestoreOfAnUnknownSnapshotFails() throws Exception {
+    public void testReinstateOfAnUnknownManifestFails() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
 
-            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("nope", listener));
+            final var e = safeAwaitFailure(ReinstateManifestSummary.class, listener -> service.reinstate("nope", listener));
 
             assertThat(e, instanceOf(ResourceNotFoundException.class));
         }
     }
 
-    public void testOnlyTheMostRecentSnapshotsAreKept() throws Exception {
+    public void testOnlyTheMostRecentManifestsAreKept() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
-            for (int i = 0; i <= BlobCacheSnapshotService.MAX_SNAPSHOTS; i++) {
-                snapshot(service, "snapshot-" + i);
+            for (int i = 0; i <= BlobCacheManifestService.MAX_MANIFESTS; i++) {
+                capture(service, "manifest-" + i);
             }
 
-            // the oldest snapshot is gone, and the message says why
-            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("snapshot-0", listener));
+            // the oldest manifest is gone, and the message says why
+            final var e = safeAwaitFailure(ReinstateManifestSummary.class, listener -> service.reinstate("manifest-0", listener));
             assertThat(e, instanceOf(ResourceNotFoundException.class));
-            assertThat(e.getMessage(), containsString("Only the " + BlobCacheSnapshotService.MAX_SNAPSHOTS + " most recent snapshots"));
-            for (int i = 1; i <= BlobCacheSnapshotService.MAX_SNAPSHOTS; i++) {
-                restoreSnapshot(service, "snapshot-" + i);
+            assertThat(e.getMessage(), containsString("Only the " + BlobCacheManifestService.MAX_MANIFESTS + " most recent manifests"));
+            for (int i = 1; i <= BlobCacheManifestService.MAX_MANIFESTS; i++) {
+                reinstate(service, "manifest-" + i);
             }
         }
     }
 
-    public void testTakingASnapshotAgainMakesItTheNewest() throws Exception {
+    public void testCapturingAManifestAgainMakesItTheNewest() throws Exception {
         try (var node = createNode()) {
             final var service = serviceFor(node);
             final var names = List.of("a", "b", "c", "d", "e");
-            assertThat(names.size(), equalTo(BlobCacheSnapshotService.MAX_SNAPSHOTS));
-            names.forEach(name -> snapshot(service, name));
+            assertThat(names.size(), equalTo(BlobCacheManifestService.MAX_MANIFESTS));
+            names.forEach(name -> capture(service, name));
 
-            // "a" was the oldest, but it is the newest again, so the next snapshot drops "b" instead
-            snapshot(service, "a");
-            snapshot(service, "f");
+            // "a" was the oldest, but it is the newest again, so the next capture drops "b" instead
+            capture(service, "a");
+            capture(service, "f");
 
-            final var e = safeAwaitFailure(RestoreSummary.class, listener -> service.restore("b", listener));
+            final var e = safeAwaitFailure(ReinstateManifestSummary.class, listener -> service.reinstate("b", listener));
             assertThat(e, instanceOf(ResourceNotFoundException.class));
             for (String name : List.of("a", "c", "d", "e", "f")) {
-                restoreSnapshot(service, name);
+                reinstate(service, name);
             }
         }
     }

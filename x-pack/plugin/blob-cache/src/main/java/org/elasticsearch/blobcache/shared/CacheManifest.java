@@ -27,7 +27,7 @@ import java.util.TreeMap;
  * region and per range, so about 10MB for a cache of 100,000 regions that are each populated by a few ranges.
  * <p>
  * A manifest lets a caller put the cache back into a known state: {@link SharedBlobCacheService#evictNotCoveredBy} removes whatever the
- * manifest does not describe, and the caller then fetches the ranges that are missing.
+ * manifest does not describe, and the caller (for example {@code BlobCacheManifestService}) then fetches the ranges that are missing.
  *
  * @param <KeyType> the cache key type
  */
@@ -37,7 +37,7 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
      * What a manifest records for one region.
      *
      * @param timestampMillis the data timestamp of the region. Never {@link SharedBlobCacheService#BACKFILL_IN_PROGRESS_TIMESTAMP},
-     *                        because a restored region has no backfill pass to resolve it.
+     *                        because a manifest is only useful for a stable cache.
      * @param populatedByteRanges the populated ranges, relative to the start of the region. The constructor sorts them and joins any that
      *                           overlap or touch, so the stored ranges are sorted, disjoint and never adjacent.
      */

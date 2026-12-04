@@ -79,12 +79,12 @@ RUN set -eux ; \\
         echo "/tmp/\$beat-${version}.tar.gz is empty - cannot uncompress" 2>&1 ; \\
         exit 1 ; \\
       fi ; \\
-      if ! tar tf /tmp/\$beat-${version}.tar.gz >/dev/null; then \\
+      if ! tar tzf /tmp/\$beat-${version}.tar.gz >/dev/null; then \\
         echo "/tmp/\$beat-${version}.tar.gz is corrupt - cannot uncompress" 2>&1 ; \\
         exit 1 ; \\
       fi ; \\
       mkdir -p /opt/\$beat ; \\
-      tar xf /tmp/\$beat-${version}.tar.gz -C /opt/\$beat --strip-components=1 ; \\
+      tar xzf /tmp/\$beat-${version}.tar.gz -C /opt/\$beat --strip-components=1 ; \\
     done
 
 COPY plugins/*.zip /opt/plugins/archive/

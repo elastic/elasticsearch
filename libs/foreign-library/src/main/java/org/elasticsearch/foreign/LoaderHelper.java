@@ -62,6 +62,7 @@ public class LoaderHelper {
         return Arrays.stream(paths.split(File.pathSeparator)).filter(path -> path.isEmpty() == false).map(Paths::get).toList();
     }
 
+    @SuppressForbidden(reason = "the binding framework's library loader")
     public static void loadLibrary(String libname) {
         String filename = System.mapLibraryName(libname);
         for (Path platformLibDir : platformLibDirs) {

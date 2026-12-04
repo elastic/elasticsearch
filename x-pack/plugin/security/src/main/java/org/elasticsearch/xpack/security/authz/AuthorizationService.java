@@ -30,6 +30,7 @@ import org.elasticsearch.action.datastreams.ModifyDataStreamsAction;
 import org.elasticsearch.action.datastreams.PastTimeSeriesIndexCreationAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.index.TransportIndexAction;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.GroupedActionListener;
 import org.elasticsearch.action.support.IndexComponentSelector;
@@ -592,6 +593,9 @@ public class AuthorizationService {
             if (request instanceof SearchRequest searchRequest && searchRequest.pointInTimeBuilder() != null) {
                 var resolvedIndices = indicesAndAliasesResolver.resolvePITIndices(searchRequest);
                 return SubscribableListener.newSucceeded(resolvedIndices);
+            }
+            if (request instanceof RenewPointInTimeRequest renewRequest) {
+                return SubscribableListener.newSucceeded(indicesAndAliasesResolver.resolvePITIndices(renewRequest));
             }
 
             final ResolvedIndices resolvedIndices = indicesAndAliasesResolver.tryResolveWithoutWildcards(action, request, targetProjects);

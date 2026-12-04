@@ -48,7 +48,7 @@ public final class BoundedPendingStore implements PendingStore {
     private final UsageReportingMetrics metrics;
 
     public BoundedPendingStore(int maxSize) {
-        this(maxSize, UsageReportingMetrics.NOOP);
+        this(maxSize, UsageReportingMetrics.noop());
     }
 
     public BoundedPendingStore(int maxSize, UsageReportingMetrics metrics) {
@@ -151,7 +151,7 @@ public final class BoundedPendingStore implements PendingStore {
                 dropReason.name().toLowerCase(Locale.ROOT),
                 lost.size(),
                 lost.stream().mapToLong(UsageRecord::quantityMillis).sum(),
-                UsageReportingLogs.NO_WINDOW,
+                UsageReportingLogs.windowOf(lost),
                 lost.stream().map(UsageRecord::id).toList(),
                 detail
             )

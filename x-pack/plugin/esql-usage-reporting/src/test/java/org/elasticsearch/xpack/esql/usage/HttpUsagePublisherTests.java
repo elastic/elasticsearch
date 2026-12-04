@@ -14,6 +14,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.network.NetworkAddress;
@@ -990,6 +991,55 @@ public class HttpUsagePublisherTests extends ESTestCase {
             mockLog.addExpectation(new MockLog.SeenEventExpectation("held again", logger, Level.WARN, "usage-reporting batch-held: *"));
             publisher.publish(records(3));
             mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** A 202 for a later part of a split batch is a hold of its own: the acceptance of an earlier part must not close it at once. */
+    public void testAnAcceptanceBeforeAHoldInTheSamePublishDoesNotCloseIt() throws Exception {
+        String logger = HttpUsagePublisher.class.getCanonicalName();
+        List<UsageRecord> batch = records(4);
+        Set<String> firstHalf = Set.copyOf(batch.subList(0, 2).stream().map(UsageRecord::id).toList());
+        statusFor = ids -> ids.size() == 4 ? 413 : firstHalf.containsAll(ids) ? 201 : 202;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(new MockLog.SeenEventExpectation("held", logger, Level.WARN, "usage-reporting batch-held: *"));
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("not cleared", logger, Level.INFO, "usage-reporting batch-held-cleared*")
+            );
+            publisher.publish(batch);
+            mockLog.assertAllExpectationsMatched();
+        }
+        // The whole recovery is one line, not one per state.
+        statusFor = ids -> 201;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, "usage-reporting batch-held-cleared", 1));
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Counts the events of a level that start with a text: {@link MockLog} says that an event was seen, not how often. */
+    private static class LineCounter implements MockLog.LoggingExpectation {
+        private final AtomicInteger count = new AtomicInteger();
+        private final Level level;
+        private final String prefix;
+        private final int expected;
+
+        LineCounter(Level level, String prefix, int expected) {
+            this.level = level;
+            this.prefix = prefix;
+            this.expected = expected;
+        }
+
+        @Override
+        public void match(LogEvent event) {
+            if (event.getLevel() == level && event.getMessage().getFormattedMessage().startsWith(prefix)) {
+                count.incrementAndGet();
+            }
+        }
+
+        @Override
+        public void assertMatched() {
+            assertThat("lines starting with [" + prefix + "]", count.get(), equalTo(expected));
         }
     }
 }

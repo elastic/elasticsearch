@@ -777,7 +777,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     ScheduledUsageReporter.class.getCanonicalName(),
                     Level.ERROR,
                     "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
-                        + "shutdown_pending\" records=\"2\" quantity_ms=\"*\" window=\"n/a\" ids=\"*\" "
+                        + "shutdown_pending\" records=\"2\" quantity_ms=\"*\" window=\"*\" ids=\"*\" "
                         + "detail=\"records are still pending after the final flush\""
                 )
             );
@@ -873,7 +873,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                         ScheduledUsageReporter.class.getCanonicalName(),
                         Level.ERROR,
                         "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
-                            + "flush_timeout\" records=\"*\" quantity_ms=\"*\" window=\"n/a\" ids=\"*\" "
+                            + "flush_timeout\" records=\"*\" quantity_ms=\"*\" window=\"*\" ids=\"*\" "
                             + "detail=\"the cycle that was running did not finish, so the final flush did not run\""
                     )
                 );
@@ -912,7 +912,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     ScheduledUsageReporter.class.getCanonicalName(),
                     Level.ERROR,
                     "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
-                        + "shutdown_pending\" records=\"1\" quantity_ms=\"2\" window=\"n/a\" ids=\"*\" "
+                        + "shutdown_pending\" records=\"1\" quantity_ms=\"2\" window=\"*\" ids=\"*\" "
                         + "detail=\"records are still pending after the final flush\""
                 )
             );
@@ -1076,7 +1076,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     logger,
                     Level.ERROR,
                     "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
-                        + "shutdown_pending\" records=\"2\" quantity_ms=\"4\" window=\"n/a\" ids=\""
+                        + "shutdown_pending\" records=\"2\" quantity_ms=\"4\" window=\"2026-11-23T10:00:00Z/2026-11-23T10:05:00Z\" ids=\""
                         + String.join(",", ids)
                         + "\" detail=\"records are still pending after the final flush\""
                 )
@@ -1181,7 +1181,8 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     Level.INFO,
                     "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3400\" "
                         + "records_sent=\"12\" records_pending=\"0\" "
-                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" last_cycle=\"ok\" usage_recorded_ms=\"0\" usage_sent_ms=\"24\""
+                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" failed_cycles=\"0\" last_cycle=\"ok\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"24\""
                 )
             );
             reporter.tick(at("2026-11-23T11:00:00Z"));
@@ -1198,7 +1199,8 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     Level.INFO,
                     "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3600\" "
                         + "records_sent=\"12\" records_pending=\"0\" "
-                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" last_cycle=\"ok\" usage_recorded_ms=\"0\" usage_sent_ms=\"48\""
+                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" failed_cycles=\"0\" last_cycle=\"ok\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"48\""
                 )
             );
             for (int minute = 5; minute <= 55; minute += 5) {
@@ -1223,7 +1225,8 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     Level.INFO,
                     "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3400\" "
                         + "records_sent=\"0\" records_pending=\"0\" "
-                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" last_cycle=\"ok\" usage_recorded_ms=\"0\" usage_sent_ms=\"0\""
+                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" failed_cycles=\"0\" last_cycle=\"ok\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"0\""
                 )
             );
             for (int minute = 5; minute <= 55; minute += 5) {
@@ -1247,7 +1250,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     Level.INFO,
                     "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3400\" "
                         + "records_sent=\"0\" records_pending=\"12\" "
-                        + "oldest_pending_age_ms=\"*\" records_dropped=\"0\" last_cycle=\"failed\" "
+                        + "oldest_pending_age_ms=\"*\" records_dropped=\"0\" failed_cycles=\"12\" last_cycle=\"failed\" "
                         + "usage_recorded_ms=\"0\" usage_sent_ms=\"0\""
                 )
             );
@@ -1383,5 +1386,30 @@ public class ScheduledUsageReporterTests extends ESTestCase {
         });
         addPending(1);
         reporter.tick(at("2026-11-23T10:05:00Z"));
+    }
+
+    /** A publisher that accepts nothing and says nothing leaves the batch pending: that cycle is a failure, not a success. */
+    public void testACycleThatMakesNoProgressWithoutAFailureIsNotASuccess() {
+        ScheduledUsageReporter reporter = reporter(10);
+        publisher.script.add(records -> new PublishResult(Set.of(), List.of()));
+        publisher.script.add(records -> new PublishResult(Set.of(), List.of()));
+        publisher.script.add(records -> new PublishResult(Set.of(), List.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "failing",
+                    ScheduledUsageReporter.class.getCanonicalName(),
+                    Level.WARN,
+                    "usage-reporting reporting-failing: deployment=\"deployment\" cycles=\"3\" detail=\"the Usage API accepted none of the "
+                        + "records and reported no failure\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:05:00Z"));
+            reporter.tick(at("2026-11-23T10:10:00Z"));
+            reporter.tick(at("2026-11-23T10:15:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+        assertThat(cycles("failed"), equalTo(3L));
+        assertThat(cycles("ok"), equalTo(0L));
     }
 }

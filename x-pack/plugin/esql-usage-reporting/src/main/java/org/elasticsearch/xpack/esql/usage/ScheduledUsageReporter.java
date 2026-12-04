@@ -115,7 +115,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
         ThreadPool threadPool,
         Clock clock
     ) {
-        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, System::nanoTime, UsageReportingMetrics.NOOP);
+        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, System::nanoTime, UsageReportingMetrics.noop());
     }
 
     ScheduledUsageReporter(
@@ -129,7 +129,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
         Clock clock,
         LongSupplier relativeNanos
     ) {
-        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, relativeNanos, UsageReportingMetrics.NOOP);
+        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, relativeNanos, UsageReportingMetrics.noop());
     }
 
     /**
@@ -405,8 +405,13 @@ public final class ScheduledUsageReporter implements UsageReporter {
             List<UsageRecord> batch = store.next(batchSize);
             // Asked last, right before the hand-off to the publisher, so that a close or a deadline that came while the batch was read
             // is not missed.
-            if (batch.isEmpty() || mayContinue.getAsBoolean() == false) {
+            if (batch.isEmpty()) {
                 return ok;
+            }
+            if (mayContinue.getAsBoolean() == false) {
+                // Records are still pending and the cycle was told to stop (the deadline of the final flush, a close): not a success.
+                lastFailure = "the cycle was stopped while records were still pending";
+                return false;
             }
             int before = store.size();
             PublishResult result = publisher.publish(batch);
@@ -451,8 +456,13 @@ public final class ScheduledUsageReporter implements UsageReporter {
             if (refused == false && (accepted.isEmpty() == false || result.failures().isEmpty())) {
                 refusal.cleared(UsageReportingLogs.line(UsageReportingLogs.REFUSAL_CLEARED, "deployment", identity.deploymentId()));
             }
-            if (stop || store.size() >= before) {
+            if (stop) {
                 return ok;
+            }
+            if (store.size() >= before) {
+                // Nothing was removed and no failure said why: the batch stays pending, so this is not a success.
+                lastFailure = "the Usage API accepted none of the records and reported no failure";
+                return false;
             }
         }
     }
@@ -524,7 +534,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
             reason,
             left.size(),
             left.stream().mapToLong(UsageRecord::quantityMillis).sum(),
-            UsageReportingLogs.NO_WINDOW,
+            UsageReportingLogs.windowOf(left),
             left.stream().map(UsageRecord::id).toList(),
             text
         );
@@ -612,6 +622,8 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 oldestAgeMillis,
                 "records_dropped",
                 totals.droppedRecords() - lastSummaryTotals.droppedRecords(),
+                "failed_cycles",
+                failedCyclesInARow,
                 "last_cycle",
                 totals.lastCycle() == null ? "none" : totals.lastCycle().name().toLowerCase(Locale.ROOT),
                 "usage_recorded_ms",

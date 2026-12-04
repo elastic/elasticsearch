@@ -105,7 +105,7 @@ public class EsqlUsageReportingPlugin extends Plugin {
             settings.region()
         );
         // Created here, not in createComponents, so that a plugin that stays inactive registers no metric at all.
-        UsageReportingMetrics metrics = new UsageReportingMetrics(services.telemetryProvider().getMeterRegistry(), Clock.systemUTC());
+        UsageReportingMetrics metrics = newMetrics(services);
         UsagePublisher newPublisher = null;
         UsageAccumulator newAccumulator;
         UsageReporter newReporter;
@@ -124,6 +124,19 @@ public class EsqlUsageReportingPlugin extends Plugin {
         this.reportExempt = settings.reportExempt();
         this.accumulator = newAccumulator;
         return new UsageReportingLifecycle(newReporter, newPublisher, metrics, settings.deploymentId(), this::deactivate);
+    }
+
+    /**
+     * The metrics are best effort: a registry that refuses an instrument must not keep the usage from being reported, so the
+     * reporting then runs with metrics that publish nothing (the log lines are not affected).
+     */
+    private static UsageReportingMetrics newMetrics(PluginServices services) {
+        try {
+            return new UsageReportingMetrics(services.telemetryProvider().getMeterRegistry(), Clock.systemUTC());
+        } catch (Exception e) {
+            logger.warn("could not register the metrics of the usage reporting, they are not published", e);
+            return UsageReportingMetrics.noop();
+        }
     }
 
     /** The reporter could not start: the listener goes back to a no-op accumulator, and the node keeps running. */

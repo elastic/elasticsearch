@@ -47,7 +47,7 @@ public final class AtomicUsageAccumulator implements UsageAccumulator {
     private final AtomicLongArray cumulative = new AtomicLongArray(OUTCOMES.length);
 
     public AtomicUsageAccumulator() {
-        this(UsageReportingMetrics.NOOP);
+        this(UsageReportingMetrics.noop());
     }
 
     public AtomicUsageAccumulator(UsageReportingMetrics metrics) {

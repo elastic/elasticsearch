@@ -16,6 +16,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,6 +58,16 @@ public class BoundedPendingStoreTests extends ESTestCase {
 
     /** The exact text of the loss line that alerts match; {@code detail} may hold a glob. */
     private static String lossLine(String reason, int records, long quantityMillis, String ids, String detail) {
+        // The ids of the records of this test end in their number, which is how many seconds after BASE their window starts.
+        List<Integer> numbers = Arrays.stream(ids.split(",")).map(id -> Integer.parseInt(id.substring("id-".length()))).toList();
+        String window = UsageReportingLogs.window(
+            BASE.plusSeconds(Collections.min(numbers)),
+            BASE.plusSeconds(Collections.max(numbers) + 300)
+        );
+        return lossLine(reason, records, quantityMillis, window, ids, detail);
+    }
+
+    private static String lossLine(String reason, int records, long quantityMillis, String window, String ids, String detail) {
         return "usage-reporting records-dropped: deployment=\"deployment\" type=\""
             + UsageTypes.EXTERNAL_SOURCES_CPU
             + "\" reason=\""
@@ -64,7 +76,9 @@ public class BoundedPendingStoreTests extends ESTestCase {
             + records
             + "\" quantity_ms=\""
             + quantityMillis
-            + "\" window=\"n/a\" ids=\""
+            + "\" window=\""
+            + window
+            + "\" ids=\""
             + ids
             + "\" detail=\""
             + detail
@@ -167,7 +181,14 @@ public class BoundedPendingStoreTests extends ESTestCase {
                 "conflict",
                 LOGGER_NAME,
                 Level.ERROR,
-                lossLine("conflict", 1, 42, "id-1", "a different record with the same id is pending; ids must identify one record")
+                lossLine(
+                    "conflict",
+                    1,
+                    42,
+                    UsageReportingLogs.window(BASE, BASE.plusSeconds(300)),
+                    "id-1",
+                    "a different record with the same id is pending; ids must identify one record"
+                )
             )
         );
         assertThat(store.next(10), contains(record(1)));
@@ -302,7 +323,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
 
     public void testFactoryBuildsTheBoundedStoreWithPendingMax() {
         Settings settings = Settings.builder().put(UsageReportingSettings.PENDING_MAX.getKey(), 2).build();
-        PendingStore store = UsageComponents.newPendingStore(UsageReportingSettings.of(settings), UsageReportingMetrics.NOOP);
+        PendingStore store = UsageComponents.newPendingStore(UsageReportingSettings.of(settings), UsageReportingMetrics.noop());
         assertThat(store, instanceOf(BoundedPendingStore.class));
         MockLog.assertThatLogger(
             () -> store.add(records(0, 3)),
@@ -356,7 +377,8 @@ public class BoundedPendingStoreTests extends ESTestCase {
                 Level.ERROR,
                 "usage-reporting records-dropped: deployment=\"unknown\" type=\""
                     + UsageTypes.EXTERNAL_SOURCES_CPU
-                    + "\" reason=\"bound\" records=\"1\" quantity_ms=\"1\" window=\"n/a\" ids=\"a\" detail=\"*"
+                    + "\" reason=\"bound\" records=\"1\" quantity_ms=\"1\" "
+                    + "window=\"2026-11-20T10:00:00Z/2026-11-20T10:05:00Z\" ids=\"a\" detail=\"*"
             )
         );
     }

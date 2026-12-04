@@ -19,6 +19,7 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
@@ -38,6 +39,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -53,9 +55,11 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
     private final TelemetryProvider telemetryProvider = new TelemetryProvider.NoopTelemetryProvider() {
         @Override
         public MeterRegistry getMeterRegistry() {
-            return meters;
+            return registryUnderTest;
         }
     };
+    /** The registry the node hands out; a test replaces it with one that refuses instruments. */
+    private MeterRegistry registryUnderTest = meters;
 
     private List<String> registeredMetrics() {
         List<String> names = new ArrayList<>();
@@ -452,5 +456,20 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
             assertThat(plugin.reportExempt(), is(false));
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    /** A registry that refuses an instrument must not turn off the reporting: telemetry is best effort, billing is not. */
+    public void testAMeterRegistryThatRefusesInstrumentsDoesNotKeepTheUsageFromBeingReported() throws Exception {
+        registryUnderTest = new RecordingMeterRegistry() {
+            @Override
+            public LongCounter registerLongCounter(String name, String description, String unit) {
+                throw new IllegalArgumentException("refused [" + name + "]");
+            }
+        };
+        RecordingPlugin plugin = new RecordingPlugin(false, false);
+        Collection<?> components = createComponents(plugin, complete().build());
+        assertThat(components, hasSize(1));
+        assertThat(plugin.accumulator(), not(sameInstance(NoopUsageAccumulator.INSTANCE)));
+        lifecycleOf(components).close();
     }
 }

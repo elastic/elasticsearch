@@ -107,6 +107,18 @@ final class UsageReportingLogs {
 
     static final String NO_WINDOW = "n/a";
 
+    /** The window the records cover: from the earliest start to the latest end, or {@link #NO_WINDOW} for no record. */
+    static String windowOf(List<UsageRecord> records) {
+        Instant start = null;
+        Instant end = null;
+        for (UsageRecord record : records) {
+            Instant recordEnd = record.usageTimestamp().plusSeconds(record.periodSeconds());
+            start = start == null || record.usageTimestamp().isBefore(start) ? record.usageTimestamp() : start;
+            end = end == null || recordEnd.isAfter(end) ? recordEnd : end;
+        }
+        return start == null ? NO_WINDOW : window(start, end);
+    }
+
     /** The first {@link #MAX_IDS} ids, and how many more there were. */
     static String ids(List<String> ids) {
         if (ids.isEmpty()) {

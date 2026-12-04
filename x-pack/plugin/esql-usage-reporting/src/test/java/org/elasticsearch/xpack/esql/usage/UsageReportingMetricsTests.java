@@ -190,13 +190,13 @@ public class UsageReportingMetricsTests extends ESTestCase {
     }
 
     public void testNoopHolderRecordsNothingAndFailsNowhere() {
-        UsageReportingMetrics.NOOP.recordRequest(1);
-        UsageReportingMetrics.NOOP.recordRequestDuration(1);
-        UsageReportingMetrics.NOOP.recordRequestError("500");
-        UsageReportingMetrics.NOOP.recordCycle(UsageReportingMetrics.CycleResult.FAILED);
-        UsageReportingMetrics.NOOP.recordDropped(UsageReportingMetrics.DropReason.CONFLICT, 1);
-        UsageReportingMetrics.NOOP.observePending(new UnboundedPendingStore());
-        UsageReportingMetrics.NOOP.observeCpuNanos(outcome -> 0);
+        UsageReportingMetrics.noop().recordRequest(1);
+        UsageReportingMetrics.noop().recordRequestDuration(1);
+        UsageReportingMetrics.noop().recordRequestError("500");
+        UsageReportingMetrics.noop().recordCycle(UsageReportingMetrics.CycleResult.FAILED);
+        UsageReportingMetrics.noop().recordDropped(UsageReportingMetrics.DropReason.CONFLICT, 1);
+        UsageReportingMetrics.noop().observePending(new UnboundedPendingStore());
+        UsageReportingMetrics.noop().observeCpuNanos(outcome -> 0);
     }
 
     /** A new kind of exemption must not make the delivered quantity silently stop counting. */

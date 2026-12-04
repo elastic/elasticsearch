@@ -36,6 +36,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import javax.net.ssl.SSLContext;
@@ -88,7 +89,8 @@ public final class HttpUsagePublisher implements UsagePublisher {
     /** A held batch or a refusal of the API repeats at every cycle until it is fixed: it is logged once per change. */
     private final ChangeLogger held = new ChangeLogger(logger);
     /** A separate one for answers that are not documented, so that two kinds of problem that alternate do not each look like a change. */
-    private final ChangeLogger unexpected = new ChangeLogger(logger);
+    /** Problems raised so far, so that a publish can tell whether it raised one itself. */
+    private final AtomicInteger problemsRaised = new AtomicInteger();
 
     public HttpUsagePublisher(UsageReportingSettings settings, SslProfile sslProfile, UsageReportingMetrics metrics) {
         this(URI.create(settings.url()), settings.requestTimeout(), sslProfile, UsageRecordJson::toJson, settings.deploymentId(), metrics);
@@ -98,7 +100,7 @@ public final class HttpUsagePublisher implements UsagePublisher {
      * @param serializer turns a batch into the request body; a parameter so that the tests do not depend on the record format
      */
     HttpUsagePublisher(URI uri, TimeValue requestTimeout, SslProfile sslProfile, Function<List<UsageRecord>, BytesReference> serializer) {
-        this(uri, requestTimeout, sslProfile, serializer, UsageReportingMetrics.NOOP);
+        this(uri, requestTimeout, sslProfile, serializer, UsageReportingMetrics.noop());
     }
 
     HttpUsagePublisher(
@@ -143,6 +145,7 @@ public final class HttpUsagePublisher implements UsagePublisher {
         if (records.isEmpty()) {
             return PublishResult.empty();
         }
+        int problemsBefore = problemsRaised.get();
         Set<String> accepted = new HashSet<>();
         List<PublishResult.Failure> failures = new ArrayList<>();
         // Ranges still to send, in order. Splitting pushes the second half first, so the first half is sent first.
@@ -182,10 +185,11 @@ public final class HttpUsagePublisher implements UsagePublisher {
             .findFirst();
         if (accepted.isEmpty() == false) {
             suspect = false;
-            // Something was accepted, so the Usage API is taking records again, whatever happened to the rest of the batch.
-            String cleared = UsageReportingLogs.line(UsageReportingLogs.BATCH_HELD_CLEARED, "deployment", deploymentId);
-            held.cleared(cleared);
-            unexpected.cleared(cleared);
+            // Something was accepted, so the Usage API is taking records again, whatever happened to the rest of the batch: unless
+            // this publish raised a problem itself (a part accepted and a later part answered with something unexpected).
+            if (problemsRaised.get() == problemsBefore) {
+                held.cleared(UsageReportingLogs.line(UsageReportingLogs.BATCH_HELD_CLEARED, "deployment", deploymentId));
+            }
         } else if (rejection.isPresent()) {
             // A rejection is dropped only when a record was accepted: otherwise nothing shows that the problem is the record's.
             boolean hold = records.size() > 1 || suspect;
@@ -221,6 +225,7 @@ public final class HttpUsagePublisher implements UsagePublisher {
             message += " and then stopped: " + stop.get().message();
         }
         // The reporter logs a retryable failure at debug level only, and nothing else tells that records are held.
+        problemsRaised.incrementAndGet();
         held.problem(
             ChangeLogger.keyOf(message),
             UsageReportingLogs.line(UsageReportingLogs.BATCH_HELD, "deployment", deploymentId, "detail", message)
@@ -254,7 +259,8 @@ public final class HttpUsagePublisher implements UsagePublisher {
                     // Neither a success, nor a status the pipeline documents, nor a transient one: a 2xx that does not say that the batch
                     // was written, a redirect, a wrong url or a proxy answer. It lasts, and the records stay pending, which the reporter
                     // logs at debug level only.
-                    unexpected.problem(
+                    problemsRaised.incrementAndGet();
+                    held.problem(
                         ChangeLogger.keyOf(attempt.message()),
                         UsageReportingLogs.line(
                             UsageReportingLogs.BATCH_HELD,

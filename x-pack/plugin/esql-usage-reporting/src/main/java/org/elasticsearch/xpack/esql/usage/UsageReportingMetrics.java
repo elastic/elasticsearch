@@ -40,7 +40,7 @@ import java.util.function.ToLongFunction;
  * counter reads (see {@link #observeCpuNanos}).
  * <p>
  * One holder is built when the plugin activates, so a disabled plugin registers nothing, and is closed with the other components,
- * which unregisters its asynchronous instruments. {@link #NOOP} is for tests and for pieces built without a registry.
+ * which unregisters its asynchronous instruments. {@link #noop()} is for tests and for pieces built without a registry.
  */
 public final class UsageReportingMetrics implements Releasable {
 
@@ -101,7 +101,10 @@ public final class UsageReportingMetrics implements Releasable {
         STORE_FAILURE
     }
 
-    public static final UsageReportingMetrics NOOP = new UsageReportingMetrics(MeterRegistry.NOOP, Clock.systemUTC());
+    /** Metrics that publish nothing, a new holder each time because a holder keeps the totals that the summary line reports. */
+    public static UsageReportingMetrics noop() {
+        return new UsageReportingMetrics(MeterRegistry.NOOP, Clock.systemUTC());
+    }
 
     private static final Map<CycleResult, Map<String, Object>> RESULT_ATTRIBUTES = attributes(CycleResult.values(), RESULT_ATTRIBUTE);
     private static final Map<DropReason, Map<String, Object>> REASON_ATTRIBUTES = attributes(DropReason.values(), REASON_ATTRIBUTE);
@@ -270,6 +273,15 @@ public final class UsageReportingMetrics implements Releasable {
      * own thread, once per export, and only call the store, which has a lock of its own that the reporter holds for a moment.
      */
     public void observePending(PendingStore store) {
+        try {
+            registerPending(store);
+        } catch (Exception e) {
+            // A telemetry failure must never stop the store, and so the reporting, from being built.
+            logger.warn("could not register the gauges of the pending usage records, they are not published", e);
+        }
+    }
+
+    private void registerPending(PendingStore store) {
         register(registry.registerLongAsyncGauge(RECORDS_PENDING, "Usage records built and not yet accepted", "unit", () -> store.size()));
         register(registry.registerLongAsyncGauge(RECORDS_PENDING_OLDEST_AGE, "Age of the oldest pending usage record", "ms", () -> {
             Optional<Instant> oldest = store.oldestUsageTimestamp();
@@ -285,11 +297,18 @@ public final class UsageReportingMetrics implements Releasable {
      */
     public void observeCpuNanos(ToLongFunction<Outcome> cumulative) {
         cpuNanosSource = cumulative;
-        register(registry.registerLongAsyncCounter(CPU_NANOS_TOTAL, "CPU time of the queries recorded by this node", "ns", measurement -> {
-            for (Outcome outcome : Outcome.values()) {
-                measurement.record(cumulative.applyAsLong(outcome), OUTCOME_ATTRIBUTES.get(outcome));
-            }
-        }));
+        try {
+            register(
+                registry.registerLongAsyncCounter(CPU_NANOS_TOTAL, "CPU time of the queries recorded by this node", "ns", measurement -> {
+                    for (Outcome outcome : Outcome.values()) {
+                        measurement.record(cumulative.applyAsLong(outcome), OUTCOME_ATTRIBUTES.get(outcome));
+                    }
+                })
+            );
+        } catch (Exception e) {
+            // A telemetry failure must never stop the accumulator, and so the billing, from being built.
+            logger.warn("could not register the counter of the CPU time of the queries, it is not published", e);
+        }
     }
 
     /** The no-op instruments of {@link MeterRegistry#NOOP} are shared and have nothing to close: keeping them would only grow the list. */

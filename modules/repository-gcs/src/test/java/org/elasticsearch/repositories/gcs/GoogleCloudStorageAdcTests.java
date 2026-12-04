@@ -124,9 +124,9 @@ public class GoogleCloudStorageAdcTests extends ESTestCase {
 
         // Override createStorageOptions to use our mock transport for Application Default
         // Credentials, simulating what happens on a GCP VM when no credentials_file is set.
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY) {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
             @Override
-            StorageOptions createStorageOptions(
+            protected StorageOptions createStorageOptions(
                 GoogleCloudStorageClientSettings gcsClientSettings,
                 HttpTransportOptions httpTransportOptions
             ) {
@@ -140,18 +140,25 @@ public class GoogleCloudStorageAdcTests extends ESTestCase {
                 }
             }
         };
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
 
         final Settings settings = Settings.builder()
             .put(GoogleCloudStorageClientSettings.ENDPOINT_SETTING.getConcreteSettingForNamespace("default").getKey(), "http://unused")
             .build();
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
 
-        final var storage = service.client(projectIdForClusterClient(), "default", "repo", new GcsRepositoryStatsCollector());
-        assertThat(storage.getOptions().getCredentials(), notNullValue());
-        assertTrue(
-            "GCP metadata server should have been contacted to obtain Application Default Credentials",
-            metadataServerContacted.get()
-        );
+        try (var clientRef = service.client(projectIdForClusterClient(), "default", "repo", new GcsRepositoryStatsCollector())) {
+            assertThat(clientRef.storage().getOptions().getCredentials(), notNullValue());
+            assertTrue(
+                "GCP metadata server should have been contacted to obtain Application Default Credentials",
+                metadataServerContacted.get()
+            );
+        }
     }
 
     private ProjectId projectIdForClusterClient() {

@@ -93,7 +93,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         return "http://" + InetAddresses.toUriString(address.getAddress()) + ":" + address.getPort();
     }
 
-    private BlobContainer buildContainer(
+    private GoogleCloudStorageBlobStore buildBlobStore(
         @Nullable String dataStorageClass,
         @Nullable String metadataStorageClass,
         long largeBlobThreshold
@@ -108,7 +108,12 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            new GoogleCloudStorageClientBuilder(),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         final GoogleCloudStorageBlobStore blobStore = new GoogleCloudStorageBlobStore(
@@ -127,105 +132,117 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
             metadataStorageClass
         );
 
-        return blobStore.blobContainer(BlobPath.EMPTY);
+        return blobStore;
     }
 
     public void testDataStorageClassSentOnSingleBlobUpload() throws IOException {
         final String dataStorageClass = randomAllowedStorageClass();
-        final BlobContainer container = buildContainer(dataStorageClass, null, ByteSizeValue.ofMb(5).getBytes());
-        final String blobName = randomIdentifier();
+        try (var blobStore = buildBlobStore(dataStorageClass, null, ByteSizeValue.ofMb(5).getBytes())) {
+            var container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String blobName = randomIdentifier();
 
-        container.writeBlob(OperationPurpose.SNAPSHOT_DATA, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
+            container.writeBlob(OperationPurpose.SNAPSHOT_DATA, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
 
-        assertStorageClass(dataStorageClass, blobName);
+            assertStorageClass(dataStorageClass, blobName);
+        }
     }
 
     public void testMetadataStorageClassSentOnSingleBlobUpload() throws IOException {
         final String metadataStorageClass = randomAllowedStorageClass();
-        final BlobContainer container = buildContainer(null, metadataStorageClass, ByteSizeValue.ofMb(5).getBytes());
-        final String blobName = randomIdentifier();
+        try (var blobStore = buildBlobStore(null, metadataStorageClass, ByteSizeValue.ofMb(5).getBytes())) {
+            var container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String blobName = randomIdentifier();
 
-        container.writeBlob(OperationPurpose.SNAPSHOT_METADATA, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
+            container.writeBlob(OperationPurpose.SNAPSHOT_METADATA, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
 
-        assertStorageClass(metadataStorageClass, blobName);
+            assertStorageClass(metadataStorageClass, blobName);
+        }
     }
 
     public void testDataStorageClassSentOnResumableUpload() throws IOException {
         final String dataStorageClass = randomAllowedStorageClass();
         // use a smaller large blob threshold than the blob size to force the resumable upload path
-        final BlobContainer container = buildContainer(dataStorageClass, null, 128);
-        final String blobName = randomIdentifier();
+        try (var blobStore = buildBlobStore(dataStorageClass, null, ByteSizeValue.ofMb(5).getBytes())) {
+            var container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String blobName = randomIdentifier();
 
-        container.writeBlob(OperationPurpose.SNAPSHOT_DATA, blobName, new BytesArray(randomByteArrayOfLength(512)), false);
+            container.writeBlob(OperationPurpose.SNAPSHOT_DATA, blobName, new BytesArray(randomByteArrayOfLength(512)), false);
 
-        assertStorageClass(dataStorageClass, blobName);
+            assertStorageClass(dataStorageClass, blobName);
+        }
     }
 
     public void testMetaDataStorageClassSentOnResumableUpload() throws IOException {
         final String metadataStorageClass = randomAllowedStorageClass();
         // use a smaller large blob threshold than the blob size to force the resumable upload path
-        final BlobContainer container = buildContainer(null, metadataStorageClass, 128);
-        final String blobName = randomIdentifier();
+        try (var blobStore = buildBlobStore(null, metadataStorageClass, ByteSizeValue.ofMb(5).getBytes())) {
+            var container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String blobName = randomIdentifier();
 
-        container.writeBlob(OperationPurpose.SNAPSHOT_METADATA, blobName, new BytesArray(randomByteArrayOfLength(512)), false);
+            container.writeBlob(OperationPurpose.SNAPSHOT_METADATA, blobName, new BytesArray(randomByteArrayOfLength(512)), false);
 
-        assertStorageClass(metadataStorageClass, blobName);
+            assertStorageClass(metadataStorageClass, blobName);
+        }
     }
 
     public void testNoStorageClassSentForNonSnapshotPurpose() throws IOException {
-        final BlobContainer container = buildContainer(
-            randomAllowedStorageClass(),
-            randomAllowedStorageClass(),
-            ByteSizeValue.ofMb(5).getBytes()
-        );
-        final String blobName = randomIdentifier();
+        try (var blobStore = buildBlobStore(randomAllowedStorageClass(), randomAllowedStorageClass(), ByteSizeValue.ofMb(5).getBytes())) {
+            final BlobContainer container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String blobName = randomIdentifier();
 
-        container.writeBlob(OperationPurpose.CLUSTER_STATE, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
+            container.writeBlob(OperationPurpose.CLUSTER_STATE, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
 
-        assertStorageClass(null, blobName);
+            assertStorageClass(null, blobName);
+        }
     }
 
     public void testNoStorageClassSentWhenNothingConfigured() throws IOException {
-        final BlobContainer container = buildContainer(null, null, ByteSizeValue.ofMb(5).getBytes());
-        final String blobName = randomIdentifier();
+        try (var blobStore = buildBlobStore(null, null, ByteSizeValue.ofMb(5).getBytes())) {
+            final BlobContainer container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String blobName = randomIdentifier();
 
-        container.writeBlob(OperationPurpose.SNAPSHOT_DATA, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
+            container.writeBlob(OperationPurpose.SNAPSHOT_DATA, blobName, new BytesArray(randomByteArrayOfLength(64)), false);
 
-        assertStorageClass(null, blobName);
+            assertStorageClass(null, blobName);
+        }
     }
 
     public void testDataStorageClassSentOnCopyBlob() throws IOException {
         final String dataStorageClass = randomAllowedStorageClass();
-        final BlobContainer container = buildContainer(dataStorageClass, null, ByteSizeValue.ofMb(5).getBytes());
-        final String sourceBlobName = randomIdentifier();
-        final String destBlobName = randomIdentifier();
-        final byte[] data = randomByteArrayOfLength(64);
+        try (var blobStore = buildBlobStore(dataStorageClass, null, ByteSizeValue.ofMb(5).getBytes())) {
+            final BlobContainer container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String sourceBlobName = randomIdentifier();
+            final String destBlobName = randomIdentifier();
+            final byte[] data = randomByteArrayOfLength(64);
 
-        // write the source with a non-snapshot purpose so it carries no storage class
-        container.writeBlob(OperationPurpose.CLUSTER_STATE, sourceBlobName, new BytesArray(data), false);
-        assertStorageClass(null, sourceBlobName);
+            // write the source with a non-snapshot purpose so it carries no storage class
+            container.writeBlob(OperationPurpose.CLUSTER_STATE, sourceBlobName, new BytesArray(data), false);
+            assertStorageClass(null, sourceBlobName);
 
-        // copy with SNAPSHOT_DATA purpose so the destination is assigned the configured data storage class
-        container.copyBlob(OperationPurpose.SNAPSHOT_DATA, container, sourceBlobName, destBlobName, data.length, null);
+            // copy with SNAPSHOT_DATA purpose so the destination is assigned the configured data storage class
+            container.copyBlob(OperationPurpose.SNAPSHOT_DATA, container, sourceBlobName, destBlobName, data.length, null);
 
-        assertStorageClass(dataStorageClass, destBlobName);
+            assertStorageClass(dataStorageClass, destBlobName);
+        }
     }
 
     public void testMetaDataStorageClassSentOnCopyBlob() throws IOException {
         final String metadataStorageClass = randomAllowedStorageClass();
-        final BlobContainer container = buildContainer(null, metadataStorageClass, ByteSizeValue.ofMb(5).getBytes());
-        final String sourceBlobName = randomIdentifier();
-        final String destBlobName = randomIdentifier();
-        final byte[] data = randomByteArrayOfLength(64);
+        try (var blobStore = buildBlobStore(null, metadataStorageClass, ByteSizeValue.ofMb(5).getBytes())) {
+            final BlobContainer container = blobStore.blobContainer(BlobPath.EMPTY);
+            final String sourceBlobName = randomIdentifier();
+            final String destBlobName = randomIdentifier();
+            final byte[] data = randomByteArrayOfLength(64);
 
-        // write the source with a non-snapshot purpose so it carries no storage class
-        container.writeBlob(OperationPurpose.CLUSTER_STATE, sourceBlobName, new BytesArray(data), false);
-        assertStorageClass(null, sourceBlobName);
+            // write the source with a non-snapshot purpose so it carries no storage class
+            container.writeBlob(OperationPurpose.CLUSTER_STATE, sourceBlobName, new BytesArray(data), false);
+            assertStorageClass(null, sourceBlobName);
 
-        // copy with SNAPSHOT_METADATA purpose so the destination is assigned the configured metadata storage class
-        container.copyBlob(OperationPurpose.SNAPSHOT_METADATA, container, sourceBlobName, destBlobName, data.length, null);
+            // copy with SNAPSHOT_METADATA purpose so the destination is assigned the configured metadata storage class
+            container.copyBlob(OperationPurpose.SNAPSHOT_METADATA, container, sourceBlobName, destBlobName, data.length, null);
 
-        assertStorageClass(metadataStorageClass, destBlobName);
+            assertStorageClass(metadataStorageClass, destBlobName);
+        }
     }
 
     public void testInvalidStorageClassIsRejected() {

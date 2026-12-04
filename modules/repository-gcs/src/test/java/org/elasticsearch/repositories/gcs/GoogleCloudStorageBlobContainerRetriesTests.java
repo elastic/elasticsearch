@@ -64,6 +64,8 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.fixture.HttpHeaderParser;
+import org.junit.After;
+import org.junit.Before;
 import org.threeten.bp.Duration;
 
 import java.io.ByteArrayInputStream;
@@ -83,6 +85,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static fixture.gcs.TestUtils.createServiceAccount;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -115,7 +118,73 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
     private final ClusterService clusterService = ClusterServiceUtils.createClusterService(new DeterministicTaskQueue().getThreadPool());
     private final Map<String, AtomicInteger> requestCounters = new ConcurrentHashMap<>();
+
     private String endpointUrlOverride;
+    private GoogleCloudStorageClientsManager clientsManager;
+    private GoogleCloudStorageService service;
+
+    @Before
+    public void createService() {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            protected StorageOptions createStorageOptions(
+                final GoogleCloudStorageClientSettings gcsClientSettings,
+                final HttpTransportOptions httpTransportOptions
+            ) {
+                final HttpTransportOptions requestCountingHttpTransportOptions = new HttpTransportOptions(
+                    HttpTransportOptions.newBuilder()
+                        .setConnectTimeout(httpTransportOptions.getConnectTimeout())
+                        .setHttpTransportFactory(httpTransportOptions.getHttpTransportFactory())
+                        .setReadTimeout(httpTransportOptions.getReadTimeout())
+                ) {
+                    @Override
+                    public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions) {
+                        // Add initializer/interceptor without interfering with any pre-existing ones
+                        HttpRequestInitializer httpRequestInitializer = httpTransportOptions.getHttpRequestInitializer(serviceOptions);
+                        return request -> {
+                            if (httpRequestInitializer != null) {
+                                httpRequestInitializer.initialize(request);
+                            }
+                            HttpExecuteInterceptor interceptor = request.getInterceptor();
+                            request.setInterceptor(req -> {
+                                if (interceptor != null) {
+                                    interceptor.intercept(req);
+                                }
+                                requestCounters.computeIfAbsent(request.getUrl().getRawPath(), (url) -> new AtomicInteger())
+                                    .incrementAndGet();
+                            });
+                        };
+                    }
+                };
+                final StorageOptions options = super.createStorageOptions(gcsClientSettings, requestCountingHttpTransportOptions);
+                final RetrySettings.Builder retrySettingsBuilder = options.getRetrySettings()
+                    .toBuilder()
+                    .setInitialRetryDelay(Duration.ofMillis(10L))
+                    .setRetryDelayMultiplier(1.0d)
+                    .setMaxRetryDelay(Duration.ofSeconds(1L))
+                    .setJittered(false)
+                    .setInitialRpcTimeout(Duration.ofSeconds(1))
+                    .setMaxRpcTimeout(Duration.ofSeconds(1));
+                return options.toBuilder()
+                    .setStorageRetryStrategy(getRetryStrategy())
+                    .setHost(options.getHost())
+                    .setCredentials(options.getCredentials())
+                    .setRetrySettings(retrySettingsBuilder.build())
+                    .build();
+            }
+        };
+        clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
+    }
+
+    @After
+    public void close() {
+        clientsManager.close();
+    }
 
     private String httpServerUrl() {
         assertThat(httpServer, notNullValue());
@@ -168,54 +237,6 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY) {
-            @Override
-            StorageOptions createStorageOptions(
-                final GoogleCloudStorageClientSettings gcsClientSettings,
-                final HttpTransportOptions httpTransportOptions
-            ) {
-                final HttpTransportOptions requestCountingHttpTransportOptions = new HttpTransportOptions(
-                    HttpTransportOptions.newBuilder()
-                        .setConnectTimeout(httpTransportOptions.getConnectTimeout())
-                        .setHttpTransportFactory(httpTransportOptions.getHttpTransportFactory())
-                        .setReadTimeout(httpTransportOptions.getReadTimeout())
-                ) {
-                    @Override
-                    public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions) {
-                        // Add initializer/interceptor without interfering with any pre-existing ones
-                        HttpRequestInitializer httpRequestInitializer = httpTransportOptions.getHttpRequestInitializer(serviceOptions);
-                        return request -> {
-                            if (httpRequestInitializer != null) {
-                                httpRequestInitializer.initialize(request);
-                            }
-                            HttpExecuteInterceptor interceptor = request.getInterceptor();
-                            request.setInterceptor(req -> {
-                                if (interceptor != null) {
-                                    interceptor.intercept(req);
-                                }
-                                requestCounters.computeIfAbsent(request.getUrl().getRawPath(), (url) -> new AtomicInteger())
-                                    .incrementAndGet();
-                            });
-                        };
-                    }
-                };
-                final StorageOptions options = super.createStorageOptions(gcsClientSettings, requestCountingHttpTransportOptions);
-                final RetrySettings.Builder retrySettingsBuilder = options.getRetrySettings()
-                    .toBuilder()
-                    .setInitialRetryDelay(Duration.ofMillis(10L))
-                    .setRetryDelayMultiplier(1.0d)
-                    .setMaxRetryDelay(Duration.ofSeconds(1L))
-                    .setJittered(false)
-                    .setInitialRpcTimeout(Duration.ofSeconds(1))
-                    .setMaxRpcTimeout(Duration.ofSeconds(1));
-                return options.toBuilder()
-                    .setStorageRetryStrategy(getRetryStrategy())
-                    .setHost(options.getHost())
-                    .setCredentials(options.getCredentials())
-                    .setRetrySettings(retrySettingsBuilder.build())
-                    .build();
-            }
-        };
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         httpServer.createContext("/token", new FakeOAuth2HttpHandler());
@@ -272,6 +293,15 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
             Objects.requireNonNullElse(blobContainerPath, randomBoolean() ? BlobPath.EMPTY : BlobPath.EMPTY.add("foo")),
             blobStore
         );
+    }
+
+    @Override
+    protected Predicate<Throwable> suppressedExceptionsFilter() {
+        // In tests that don't send a full response like `testReadBlobWithReadTimeouts`
+        // we'll attempt to close the connection when we close the response input stream (since we didn't receive a full response).
+        // But since the connection is closed already, we get an additional raw "Socket closed" exception
+        // that is added to suppressed exceptions list and tests don't expect that.
+        return t -> t instanceof StorageException;
     }
 
     @Override

@@ -161,9 +161,9 @@ public final class ShardBatchMapper {
             logger.debug("batch indexing disabled: slice-enabled index");
             return null;
         }
-        // Nested values become child documents, which only the strict columnar modes support: they nest one level deep and reject
-        // copy_to, include_in_parent and include_in_root. A nested mapper in any other mode needs the sequential path, and so does one
-        // in an index created before include_in_parent and include_in_root were rejected, which can still have them.
+        // Nested values become child documents, which is the only nested layout that strict columnar modes support: they nest one level
+        // deep and reject copy_to, include_in_parent and include_in_root. A nested mapper in any other mode needs the sequential path,
+        // and so does one in an index created before include_in_parent and include_in_root were rejected, which can still have them.
         final Map<String, NestedObjectMapper> nestedMappers = lookup.nestedLookup().getNestedMappers();
         if (nestedMappers.isEmpty() == false) {
             if (indexSettings.getMode().isStrictColumnar() == false) {

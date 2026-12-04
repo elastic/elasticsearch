@@ -1031,6 +1031,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
             olderVersion,
             Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build(),
             mapping(b -> {
+                b.startObject("host").field("type", "keyword").endObject();
                 b.startObject("comments").field("type", "nested").field("include_in_parent", true).startObject("properties");
                 b.startObject("text").field("type", "keyword").endObject();
                 b.endObject().endObject();

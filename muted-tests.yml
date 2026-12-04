@@ -532,11 +532,6 @@ tests:
   - :server:internalClusterTest
   method: testTopHitsReleasedAfterSuccessfulHighlight
   issue: https://github.com/elastic/elasticsearch/issues/166292
-- class: org.elasticsearch.xpack.esql.action.ExternalAsyncStopAndCancelIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testSyncTaskCancelHardFailsWithNoRows
-  issue: https://github.com/elastic/elasticsearch/issues/166559
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testSignificantTermsBackgroundFilters
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -758,3 +753,18 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
+- class: org.elasticsearch.index.SliceRoutingRequiredIT
+  tasks:
+  - :server:internalClusterTest
+  method: testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting
+  issue: https://github.com/elastic/elasticsearch/issues/168714
+- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testDataVisibility
+  issue: https://github.com/elastic/elasticsearch/issues/168731
+- class: org.elasticsearch.xpack.esql.action.EsqlNodeShutdownIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
+  issue: https://github.com/elastic/elasticsearch/issues/168737

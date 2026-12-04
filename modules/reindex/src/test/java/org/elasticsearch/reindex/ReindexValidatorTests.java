@@ -164,6 +164,73 @@ public class ReindexValidatorTests extends ESTestCase {
         validator.initialValidation(request);
     }
 
+    /**
+     * A search of a slice-enabled index must name its slices; reindex is the exception that reads every slice. The validator marks
+     * the source as read in slice mode with unrestricted routing, which the search path accepts as the internal every-slice read.
+     */
+    public void testSliceEnabledSourceWithoutSliceIsMarkedAsReadingEverySlice() {
+        ReindexValidator validator = validatorWithProject(projectMetadataWithSliceEnabledSourceAndDestination());
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
+        assertNull(request.getSearchRequest().routing());
+        assertNull(request.getSearchRequest().searchSlice());
+    }
+
+    public void testSourceWithoutSlicesIsNotMarkedAsReadingEverySlice() {
+        ReindexValidator validator = validatorWithProject(projectMetadataWithDestinationSliceSetting(false));
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertFalse(request.getSearchRequest().isRoutingFromSlice());
+        assertNull(request.getSearchRequest().routing());
+    }
+
+    /**
+     * The indices of another cluster are not in this cluster state, so the validator cannot tell whether they are slice-enabled.
+     */
+    public void testSourceInAnotherClusterIsMarkedAsReadingEverySlice() {
+        ReindexValidator validator = validatorWithProject(projectMetadataWithDestinationSliceSetting(false));
+        ReindexRequest request = new ReindexRequest().setSourceIndices("other-cluster:source-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
+        assertNull(request.getSearchRequest().routing());
+    }
+
+    /**
+     * Validation runs again for each worker of a parallel reindex, on a request that is already marked. The mark is not a slice,
+     * so a destination that requires routing stays allowed when no index has slices.
+     */
+    public void testValidationIsRepeatableOnAMarkedSource() {
+        ReindexValidator validator = validatorWithProject(projectMetadataWithRoutingRequired(false, true));
+        ReindexRequest request = new ReindexRequest().setSourceIndices("other-cluster:source-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
+        validator.initialValidation(request);
+    }
+
+    public void testSourceSliceIsKeptWhenMarkingTheSource() {
+        ReindexValidator validator = validatorWithProject(projectMetadataWithSliceEnabledSourceAndDestination());
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex("dest-index");
+        request.getSearchRequest().searchSlice("tenant-a");
+
+        validator.initialValidation(request);
+        assertEquals("tenant-a", request.getSearchRequest().searchSlice());
+    }
+
+    public void testMixedSourceIsMarkedAsReadingEverySliceWhenAllowed() {
+        ReindexValidator validator = validatorWithProject(projectMetadataWithMixedSourceIndices(false));
+        // into a destination without slices the mix is allowed, and the slice-enabled source index is read in full
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index", "plain-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
+        assertNull(request.getSearchRequest().routing());
+    }
+
     public void testRequireSliceInSliceEnabledDestinationWhenSourceMixesSliceEnabledAndOtherIndices() {
         ReindexValidator validator = validatorWithProject(projectMetadataWithMixedSourceIndices(true));
         // the documents of the index without slices have no slice to keep, and the pattern is what finds that index

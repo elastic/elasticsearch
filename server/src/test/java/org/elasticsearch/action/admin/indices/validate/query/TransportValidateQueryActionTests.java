@@ -10,6 +10,7 @@
 package org.elasticsearch.action.admin.indices.validate.query;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
@@ -38,13 +39,15 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
         );
     }
 
-    public void testNoSliceDefaultsToAllWhenSliceEnabledIndex() {
+    public void testNoSliceRejectedWhenSliceEnabledIndex() {
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
-        ValidateQueryResponse response = safeAwait(
+        SearchSliceMissingException failure = safeAwaitFailure(
+            SearchSliceMissingException.class,
+            ValidateQueryResponse.class,
             listener -> client().admin().indices().validateQuery(new ValidateQueryRequest("slice-enabled"), listener)
         );
-        assertTrue(response.isValid());
+        assertThat(failure.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 
     public void testRoutingRejectedWhenSliceEnabledIndex() {

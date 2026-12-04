@@ -542,7 +542,7 @@ public class ComputeService {
     private static void recordExternalScanStats(EsqlExecutionInfo execInfo, SplitDiscoveryPhase.Result result) {
         raiseDiscoveryWarnings(result);
         if (execInfo != null && result.splitsScanned() > 0) {
-            execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesScanned());
+            execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesPlanned());
         }
         if (execInfo != null && result.cpuNanos() > 0) {
             execInfo.queryProfile().addSplitDiscoveryCpuNanos(result.cpuNanos());
@@ -1278,6 +1278,8 @@ public class ComputeService {
             for (Map.Entry<String, EsqlExecutionInfo.Cluster> entry : execInfo.clusterInfo.entrySet()) {
                 initialClusterStatuses.put(entry.getKey(), entry.getValue().getStatus());
             }
+            execInfo.clearClustersReturningEvents();
+            execInfo.capturePlanningClusterStatuses(initialClusterStatuses);
         } catch (Exception e) {
             listener.onFailure(e);
             return;
@@ -1944,7 +1946,7 @@ public class ComputeService {
 
     // For queries like: FROM logs* | LIMIT 0 (including cross-cluster LIMIT 0 queries).
     // Merge leaves share one EsqlExecutionInfo; only the root (or a standalone plan) should stop query timers.
-    private static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
+    static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
         if (finalizeQuery) {
             execInfo.markEndQuery();
         }
@@ -1959,9 +1961,26 @@ public class ComputeService {
                     } else if (v.getTook() == null) {
                         builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
                     }
-                    if (v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
-                        boolean failed = zeroIfNull(v.getFailedShards()) > 0 || v.getFailures().isEmpty() == false;
-                        builder.setStatus(failed ? EsqlExecutionInfo.Cluster.Status.PARTIAL : EsqlExecutionInfo.Cluster.Status.SUCCESSFUL);
+                    // Merge branches leave RUNNING clusters to the merge root, which settles them after every branch reported.
+                    if (finalizeQuery && v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        builder.setStatus(EsqlCCSUtils.completedStatus(v));
+                    }
+                    return builder.build();
+                });
+            }
+        }
+    }
+
+    static void settleRunningClustersAfterMerge(EsqlExecutionInfo execInfo) {
+        if ((execInfo.isCrossClusterSearch() || execInfo.includeExecutionMetadata() == ALWAYS) && execInfo.isMainPlan()) {
+            for (String clusterAlias : execInfo.clusterAliases()) {
+                execInfo.swapCluster(clusterAlias, (k, v) -> {
+                    if (v.getStatus() != EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        return v;
+                    }
+                    var builder = new EsqlExecutionInfo.Cluster.Builder(v).setStatus(EsqlCCSUtils.completedStatus(v));
+                    if (v.getTook() == null) {
+                        builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
                     }
                     return builder.build();
                 });
@@ -2063,16 +2082,23 @@ public class ComputeService {
         boolean receivedResults,
         Exception e
     ) {
+        markClusterAfterRuntimeBranchFailure(executionInfo, clusterAlias, receivedResults, List.of(new ShardSearchFailure(e)));
+    }
+
+    public static void markClusterAfterRuntimeBranchFailure(
+        EsqlExecutionInfo executionInfo,
+        String clusterAlias,
+        boolean receivedResults,
+        List<ShardSearchFailure> failures
+    ) {
         executionInfo.swapCluster(clusterAlias, (k, v) -> {
             var builder = new EsqlExecutionInfo.Cluster.Builder(v).setTook(executionInfo.queryProfile().total().timeSinceStarted())
                 .setTotalShards(zeroIfNull(v.getTotalShards()))
                 .setSuccessfulShards(zeroIfNull(v.getSuccessfulShards()))
                 .setSkippedShards(zeroIfNull(v.getSkippedShards()))
-                .setFailedShards(zeroIfNull(v.getFailedShards()));
-            if (e != null) {
-                builder.addFailures(List.of(new ShardSearchFailure(e)));
-            }
-            applyClusterStatusAfterBranch(builder, v, true, receivedResults);
+                .setFailedShards(zeroIfNull(v.getFailedShards()))
+                .addFailures(failures);
+            applyClusterStatusAfterBranch(builder, v, true, receivedResults || executionInfo.clusterReturnedEvents(clusterAlias));
             return builder.build();
         });
     }
@@ -2536,7 +2562,7 @@ public class ComputeService {
      * Supplier for per-thread store directory bytes used by Lucene operators and planner-time accounting.
      */
     static LongSupplier directoryBytesReadSupplier(IndicesService indicesService) {
-        return indicesService::currentStoreBytesRead;
+        return indicesService.storeBytesReadSupplier();
     }
 
     /**
@@ -2637,11 +2663,12 @@ public class ComputeService {
     }
 
     /**
-     * Keeps the query that {@code coordinatorTask} coordinates tracked on this node until {@code listener} completes.
-     * The computes of the coordinator share its memory. The part closes at the latest when the task is removed.
+     * Opens the coordination part of the query that {@code coordinatorTask} coordinates, which keeps the query tracked on
+     * this node. The query's planning and the computes of the coordinator share its memory. The caller closes it once
+     * the query completes; it closes at the latest when the task is removed.
      */
-    <T> ActionListener<T> coordinate(Task coordinatorTask, ActionListener<T> listener) {
-        return ActionListener.releaseAfter(listener, searchService.coordinate(coordinatorTask));
+    QueryScheduler.QueryPart coordinate(Task coordinatorTask) {
+        return searchService.coordinate(coordinatorTask);
     }
 
     /**
@@ -2723,7 +2750,15 @@ public class ComputeService {
         });
     }
 
-    CancellableTask createGroupTask(Task parentTask, Supplier<String> description) throws TaskCancelledException {
+    /**
+     * Registers the group task of a compute whose exchange {@code childSessionId} was just opened over {@code connection}.
+     *
+     * @throws TaskCancelledException if the task cannot be registered because the query was cancelled. No compute request will then
+     *                                claim the sink of that exchange, so the target is asked to remove it, rather than leave it to its
+     *                                inactive-sink reaper.
+     */
+    CancellableTask createGroupTask(Task parentTask, Supplier<String> description, Transport.Connection connection, String childSessionId)
+        throws TaskCancelledException {
         final TaskManager taskManager = transportService.getTaskManager();
         try (var ignored = transportService.getThreadPool().getThreadContext().newTraceContext()) {
             return (CancellableTask) taskManager.register(
@@ -2731,6 +2766,9 @@ public class ComputeService {
                 "esql_compute_group",
                 new ComputeGroupTaskRequest(parentTask.taskInfo(transportService.getLocalNode().getId(), false).taskId(), description)
             );
+        } catch (TaskCancelledException e) {
+            exchangeService.finishUnusedRemoteSink(transportService, connection, childSessionId);
+            throw e;
         }
     }
 

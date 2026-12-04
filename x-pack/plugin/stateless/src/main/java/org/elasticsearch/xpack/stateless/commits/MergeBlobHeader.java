@@ -80,7 +80,7 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 ///       covered by checksum 2
 /// ```
 ///
-/// - The codec header is the Lucene one: a magic number, the name of the codec `stateless_merge_blob`, and the version of the format.
+/// - The codec header is Lucene's: a magic number, the name of the codec `stateless_merge_blob`, and the version of the format.
 /// - The length of the XContent is an int, which is the number of bytes of the XContent.
 /// - The checksum 1 is the CRC32 of the codec header and the length, as an int. It is verified before the length is used, because it is
 ///   what tells how many bytes to allocate and read, and to compute the size of the header from its prefix, see [#sizeFromPrefix].

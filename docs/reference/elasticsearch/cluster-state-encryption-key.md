@@ -56,12 +56,26 @@ You don't need to configure an encryption password to upgrade an existing deploy
 * **{{eck}} deployments:** ECK doesn't provision the password automatically during an upgrade. Before a feature first stores a managed secret, configure `cluster.state.encryption.password.<id>` and `cluster.state.encryption.active_password_id` through [ECK secure settings](docs-content://deploy-manage/security/k8s-secure-settings.md), then call `POST /_nodes/reload_secure_settings`. A restart isn't required.
 * **{{ech}} and {{ece}} deployments:** When an existing deployment is upgraded to 9.5 or later, the control plane provisions the password and reloads the secure settings automatically.
 
-A node can [fault from cluster](docs-content://troubleshoot/elasticsearch/discovery-troubleshooting.md) until encryption is configured. The first log the node can document when encryption is still needed appears like:
+### Encryption password configuration error [cluster-state-encryption-password-error]
 
+Every node in the cluster needs `cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>` in its keystore. If a node is missing either setting, it can't write cluster state to disk:
+
+* A master-eligible node repeatedly [drops out of the cluster](docs-content://troubleshoot/elasticsearch/discovery-troubleshooting.md) and rejoins. The elected master logs a `publication unexpectedly failed for node` warning that names the affected node and includes the cause.
+* A data-only node stays in the cluster and logs an `Exception occurred when storing new meta data` error that includes the cause.
+
+The cause looks like this:
+
+```text
+cannot wrap PEK for disk: [cluster.state.encryption.active_password_id] is not configured
 ```
-cannot wrap PEK for disk:
-[cluster.state.encryption.active_password_id] is not configured
+
+If `cluster.state.encryption.active_password_id` is set but the keystore doesn't have the matching password, the cause looks like this instead:
+
+```text
+cannot wrap PEK for disk: secure setting [cluster.state.encryption.password.<id>] is not configured
 ```
+
+To fix this, add the missing settings to the affected node's keystore and reload secure settings.
 
 ## Rotate the encryption password [cluster-state-encryption-password-rotation]
 

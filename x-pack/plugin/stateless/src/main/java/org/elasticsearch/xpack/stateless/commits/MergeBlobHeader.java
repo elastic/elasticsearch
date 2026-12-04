@@ -96,7 +96,7 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 /// All the fields of the header except `headerSizeInBytes` are stored in the XContent. The size is derived on read from the codec header
 /// and the length of the XContent:
 ///
-/// ```
+/// ```json
 /// {
 ///   "shard_id": { "index": { "index_name": ..., "index_uuid": ... }, "id": ... },
 ///   "blob_name": "stateless_merge_<segment id>",

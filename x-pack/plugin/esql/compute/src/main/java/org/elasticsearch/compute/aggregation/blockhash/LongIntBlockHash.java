@@ -598,6 +598,15 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     @Override
+    public boolean mostlyAppendOnly() {
+        if (hash instanceof LongLongSwissHash swiss) {
+            swiss.mostlyAppendOnly();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         if (hash instanceof LongLongSwissHash swiss) {
             return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);

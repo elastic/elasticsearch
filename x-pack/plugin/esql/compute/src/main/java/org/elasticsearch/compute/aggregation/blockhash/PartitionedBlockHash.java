@@ -39,4 +39,14 @@ public abstract class PartitionedBlockHash extends BlockHash implements Partitio
     }
 
     public abstract void clear();
+
+    /**
+     * Switches this hash, which must be empty, to mostly append-only: keys are no longer looked up among all keys, so a
+     * key can get more than one group id, which whoever combines the partitions of this hash resolves.
+     *
+     * @return false if this hash doesn't support it, in which case nothing changed
+     */
+    public boolean mostlyAppendOnly() {
+        return false;
+    }
 }

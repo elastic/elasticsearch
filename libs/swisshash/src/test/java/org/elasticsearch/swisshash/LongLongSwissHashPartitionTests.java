@@ -52,6 +52,8 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
         SumAgg agg1 = new SumAgg(breaker);
         var hash2 = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
         SumAgg agg2 = new SumAgg(breaker);
+        var combined = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
+        final boolean mostlyAppendOnly = randomBoolean();
         List<PartitionedKeyAndAggs> gens = new ArrayList<>();
         try {
             int numBlocks = between(1, 1000);
@@ -77,6 +79,9 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
                     gens.add(partition(breaker, hash2, hash2.size, agg2));
                     hash2.clear();
                     agg2.clear();
+                    if (mostlyAppendOnly && randomBoolean()) {
+                        hash2.mostlyAppendOnly();
+                    }
                 }
             }
             if (hash2.size > 0) {
@@ -89,10 +94,10 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
             hash1 = null;
             agg1.close();
             agg1 = null;
-            var results2 = combinePartitions(breaker, hash2, agg2, gens);
+            var results2 = combinePartitions(breaker, combined, agg2, gens);
             assertThat(result1, equalTo(results2));
         } finally {
-            Releasables.close(hash1, hash2, agg1, agg2);
+            Releasables.close(hash1, hash2, combined, agg1, agg2);
             gens.forEach(g -> g.release(breaker));
         }
         assertThat(breaker.getUsed(), equalTo(0L));

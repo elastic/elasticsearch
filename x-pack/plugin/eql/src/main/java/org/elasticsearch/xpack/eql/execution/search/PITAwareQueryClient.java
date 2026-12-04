@@ -13,6 +13,7 @@ import org.elasticsearch.action.search.ClosePointInTimeResponse;
 import org.elasticsearch.action.search.MultiSearchRequest;
 import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
@@ -28,12 +29,15 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.session.EqlSession;
 import org.elasticsearch.xpack.eql.util.SearchHitUtils;
 import org.elasticsearch.xpack.ql.index.IndexResolver;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.elasticsearch.action.ActionListener.wrap;
@@ -55,6 +59,8 @@ public class PITAwareQueryClient extends BasicQueryClient {
     private List<ShardSearchFailure> pitFailures = List.of();
     private final TimeValue keepAlive;
     private final QueryBuilder filter;
+    private List<EqlClusterShards> clusterShards = List.of();
+    private Map<String, Set<String>> pitUnavailableShards = Map.of();
 
     public PITAwareQueryClient(EqlSession eqlSession) {
         super(eqlSession);
@@ -163,6 +169,8 @@ public class PITAwareQueryClient extends BasicQueryClient {
             // A remote skipped while opening the point in time is left out of it, so no later search reports it.
             clustersConsumer.accept(r.getClusters());
             try {
+                clusterShards = EqlClusterShards.from(r);
+                pitUnavailableShards = r.getFailedShards() == 0 ? Map.of() : SearchContextId.unavailableShardIds(pitId);
                 pitFailures = cfg.crossProjectEnabled() ? SearchHitUtils.skippedClusterFailures(r.getClusters()) : List.of();
                 if (allowPartialSearchResults == false && pitFailures.isEmpty() == false) {
                     ShardSearchFailure failure = pitFailures.getFirst();
@@ -175,6 +183,16 @@ public class PITAwareQueryClient extends BasicQueryClient {
             }
             runnable.run();
         }));
+    }
+
+    @Override
+    public List<EqlClusterShards> clusterShards() {
+        return clusterShards;
+    }
+
+    @Override
+    public Map<String, Set<String>> pitUnavailableShards() {
+        return pitUnavailableShards;
     }
 
     @Override

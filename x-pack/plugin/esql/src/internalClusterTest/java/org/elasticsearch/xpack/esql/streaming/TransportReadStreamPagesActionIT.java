@@ -115,7 +115,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         );
         refreshPages();
 
-        Response response = client().execute(TransportReadStreamPagesAction.TYPE, new Request(streamId, pages, -1))
+        Response response = client().execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, pages))
             .actionGet(TEST_REQUEST_TIMEOUT);
         try {
             assertTrue(response.resultEnded());
@@ -125,7 +125,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         }
         // the pages before the end are still read
         assertThat(readAll(streamId, 0).size(), equalTo(pages));
-        assertTrue(resultEnded(new Request(streamId, pages - 1, -1)));
+        assertTrue(resultEnded(Request.fromSeq(streamId, pages - 1)));
     }
 
     /**
@@ -142,11 +142,11 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writeMetadata(started.complete(false, 10, pages, pages * 10L));
         refreshPages();
 
-        assertThat(seqsOf(new Request(streamId, 0, -1)), equalTo(seqs(0, pagesWithinLimit)));
-        assertFalse(resultEnded(new Request(streamId, 0, -1)));
+        assertThat(seqsOf(Request.fromSeq(streamId, 0)), equalTo(seqs(0, pagesWithinLimit)));
+        assertFalse(resultEnded(Request.fromSeq(streamId, 0)));
         int from = pages - between(1, pagesWithinLimit);
-        assertThat(seqsOf(new Request(streamId, from, -1)), equalTo(seqs(from, pages)));
-        assertTrue(resultEnded(new Request(streamId, from, -1)));
+        assertThat(seqsOf(Request.fromSeq(streamId, from)), equalTo(seqs(from, pages)));
+        assertTrue(resultEnded(Request.fromSeq(streamId, from)));
     }
 
     public void testReadReturnsPagesUpToByteLimit() {
@@ -157,10 +157,10 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writePages(over, 0, sameSizeBlobs(2, (int) TransportReadStreamPagesAction.MAX_BATCH_BYTES + 1));
         refreshPages();
 
-        assertThat(seqsOf(new Request(within, 0, -1)), equalTo(seqs(0, 2)));
-        assertThat(seqsOf(new Request(within, 2, -1)), equalTo(seqs(2, 3)));
+        assertThat(seqsOf(Request.fromSeq(within, 0)), equalTo(seqs(0, 2)));
+        assertThat(seqsOf(Request.fromSeq(within, 2)), equalTo(seqs(2, 3)));
         // the first page is read whatever its size
-        assertThat(seqsOf(new Request(over, 0, -1)), equalTo(seqs(0, 1)));
+        assertThat(seqsOf(Request.fromSeq(over, 0)), equalTo(seqs(0, 1)));
     }
 
     /**
@@ -172,8 +172,8 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writeMetadata(running(streamId));
         writePages(streamId, 0, randomBlobs(2));
         refreshPages();
-        assertFalse(resultEnded(new Request(streamId, 1, -1)));
-        assertFalse(resultEnded(new Request(streamId, 2, -1)));
+        assertFalse(resultEnded(Request.fromSeq(streamId, 1)));
+        assertFalse(resultEnded(Request.fromSeq(streamId, 2)));
     }
 
     /**
@@ -202,7 +202,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         expectThrows(
             IllegalArgumentException.class,
             equalTo("row [5] is not stored, the stored rows start at [30]"),
-            () -> read(new Request(streamId, -1, 5))
+            () -> read(Request.fromRow(streamId, 5))
         );
 
         // the later pages in another segment
@@ -211,7 +211,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         expectThrows(
             IllegalArgumentException.class,
             equalTo("row [29] is not stored, the stored rows start at [30]"),
-            () -> read(new Request(streamId, -1, 29))
+            () -> read(Request.fromRow(streamId, 29))
         );
         assertThat(firstSeqFromRow(streamId, 30), equalTo(3));
     }
@@ -228,7 +228,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
 
         List<PageDocument> pages = readAll(streamId, 0);
         assertThat(pages.stream().map(PageDocument::seq).toList(), equalTo(IntStream.range(0, before).boxed().toList()));
-        assertThat(read(new Request(streamId, before + 1, -1)).seq(), equalTo(before + 1));
+        assertThat(read(Request.fromSeq(streamId, before + 1)).seq(), equalTo(before + 1));
     }
 
     /**
@@ -239,7 +239,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         int pageBytes = 64 * 1024;
         writePages(streamId, 0, sameSizeBlobs(2, pageBytes));
         refreshPages();
-        Request request = new Request(streamId, 1, -1);
+        Request request = Request.fromSeq(streamId, 1);
         try {
             setRequestBreakerLimit(pageBytes * 3 / 2 + "b");
             assertThat(read(request).seq(), equalTo(1));
@@ -276,7 +276,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         try {
             expectThrows(
                 CircuitBreakingException.class,
-                () -> pageOf(client(coordinator).execute(TransportReadStreamPagesAction.TYPE, new Request(streamId, 0, -1)))
+                () -> pageOf(client(coordinator).execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, 0)))
             );
             assertThat(shardReads.get(), equalTo(1));
         } finally {
@@ -372,11 +372,11 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         assertThat(copies, greaterThan(0));
         for (int i = 0; i < 20; i++) {
             int fromSeq = between(0, pageCount - 1);
-            assertThat(read(new Request(streamId, fromSeq, -1)).seq(), equalTo(fromSeq));
+            assertThat(read(Request.fromSeq(streamId, fromSeq)).seq(), equalTo(fromSeq));
             long row = randomLongBetween(0, pageCount * 10L - 1);
             assertThat(firstSeqFromRow(streamId, row), equalTo((int) (row / 10)));
         }
-        assertThat(read(new Request(streamId, pageCount, -1)), nullValue());
+        assertThat(read(Request.fromSeq(streamId, pageCount)), nullValue());
         assertThat(firstSeqFromRow(streamId, pageCount * 10L), equalTo(-1));
     }
 
@@ -465,7 +465,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     }
 
     private int firstSeqFromRow(String streamId, long row) {
-        PageDocument page = read(new Request(streamId, -1, row));
+        PageDocument page = read(Request.fromRow(streamId, row));
         return page == null ? -1 : page.seq();
     }
 
@@ -519,10 +519,10 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
      */
     private List<PageDocument> readAll(String streamId, int fromSeq) {
         List<PageDocument> pages = new ArrayList<>();
-        List<PageDocument> batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, new Request(streamId, fromSeq, -1)));
+        List<PageDocument> batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, fromSeq)));
         while (batch.isEmpty() == false) {
             pages.addAll(batch);
-            batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, new Request(streamId, fromSeq + pages.size(), -1)));
+            batch = pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, Request.fromSeq(streamId, fromSeq + pages.size())));
         }
         return pages;
     }

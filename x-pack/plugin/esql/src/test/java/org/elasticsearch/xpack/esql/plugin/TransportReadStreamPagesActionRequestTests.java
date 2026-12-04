@@ -33,23 +33,22 @@ import static org.hamcrest.Matchers.nullValue;
 public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
 
     public void testValid() {
-        assertThat(new Request("r", 0, -1).validate(), nullValue());
-        assertThat(new Request("r", -1, 0).validate(), nullValue());
+        assertThat(Request.fromSeq("r", 0).validate(), nullValue());
+        assertThat(Request.fromRow("r", 0).validate(), nullValue());
     }
 
     public void testInvalid() {
         // seq -1 is the metadata document, not a page
-        assertInvalid(new Request("r", -1, -1), "[fromSeq] or [fromRow] must be at least 0");
-        assertInvalid(new Request("r", -1, -5), "got [-1] and [-5]");
-        assertInvalid(new Request("r", randomIntBetween(Integer.MIN_VALUE, -2), -1), "[fromSeq]");
+        assertInvalid(Request.fromSeq("r", -1), "[fromSeq] or [fromRow] must be at least 0");
+        assertInvalid(Request.fromRow("r", -5), "got [-1] and [-5]");
+        assertInvalid(Request.fromSeq("r", randomIntBetween(Integer.MIN_VALUE, -2)), "[fromSeq]");
     }
 
     public void testRequestRoundTrip() throws IOException {
-        Request request = new Request(
-            randomAlphaOfLength(8),
-            randomIntBetween(-1, Integer.MAX_VALUE),
-            randomLongBetween(-1, Long.MAX_VALUE)
-        );
+        String streamId = randomAlphaOfLength(8);
+        Request request = randomBoolean()
+            ? Request.fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
+            : Request.fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE));
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
         assertThat(copy.streamId(), equalTo(request.streamId()));
         assertThat(copy.fromSeq(), equalTo(request.fromSeq()));

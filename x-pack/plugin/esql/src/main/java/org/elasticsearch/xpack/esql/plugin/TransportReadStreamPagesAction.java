@@ -494,8 +494,12 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         private final int maxRows;
         private final long maxBytes;
 
-        public Request(String streamId, int fromSeq, long fromRow) {
-            this(streamId, fromSeq, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+        public static Request fromSeq(String streamId, int fromSeq) {
+            return new Request(streamId, fromSeq, -1, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+        }
+
+        public static Request fromRow(String streamId, long fromRow) {
+            return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
         }
 
         private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes) {
@@ -554,6 +558,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             }
             if (fromRow < 0 && fromSeq <= METADATA_SEQ) {
                 e = addValidationError("[fromSeq] or [fromRow] must be at least 0, got [" + fromSeq + "] and [" + fromRow + "]", e);
+            }
+            if (fromRow >= 0 && fromSeq > METADATA_SEQ) {
+                e = addValidationError("only one of [fromSeq] or [fromRow] can be set, got [" + fromSeq + "] and [" + fromRow + "]", e);
             }
             if (maxRows < 1) {
                 e = addValidationError("[maxRows] must be at least 1, got [" + maxRows + "]", e);

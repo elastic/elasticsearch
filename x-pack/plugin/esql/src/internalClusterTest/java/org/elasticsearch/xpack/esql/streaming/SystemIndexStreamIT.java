@@ -283,7 +283,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
         new SystemIndexStreamReader(systemIndexClient).getStreamPages(
-            new TransportReadStreamPagesAction.Request(streamId, specs[0].seq(), -1),
+            TransportReadStreamPagesAction.Request.fromSeq(streamId, specs[0].seq()),
             future.delegateFailure((l, response) -> {
                 response.incRef();
                 l.onResponse(response);

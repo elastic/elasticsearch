@@ -84,7 +84,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
      */
     private transient Map<String, ViewQuerySettings> viewSettings = Map.of();
     /**
-     * The {@code @timestamp} range the request filter asks for, once the query has got far enough to extract it.
+     * The {@code @timestamp} range the query asks for, once the query has got far enough to extract it.
      * Runtime-only state of the node that runs the query: it is not serialized, and kept when the query fails.
      */
     private transient RequestedTimeRange requestedTimeRange;
@@ -140,6 +140,14 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         this.requestSettings.putAll(source.requestSettings);
         this.canonicalRequestSettings.putAll(source.canonicalRequestSettings);
         this.tables.putAll(source.tables);
+    }
+
+    /**
+     * Copies {@code source}, except that the copy is synchronous or asynchronous as given.
+     */
+    EsqlQueryRequest(EsqlQueryRequest source, boolean async) {
+        this(source);
+        this.async = async;
     }
 
     public EsqlQueryRequest() {}
@@ -205,7 +213,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         InferenceSettings inferenceSettings,
         EsqlFlags flags
     ) {
-        EsqlStatement statement = parser.parse(query(), params(), inferenceSettings, pragmas(), flags);
+        EsqlStatement statement = parser.parse(query(), params(), inferenceSettings, pragmas(), flags, requestSettings());
         QuerySettings.validate(statement, settingsValidationCtx);
         return statement;
     }
@@ -382,8 +390,15 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     @Override
     public Task createTask(TaskId taskId, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        var status = new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
-        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, status);
+        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, newTaskStatus(taskId));
+    }
+
+    /**
+     * The status of the task of this request, which is what the tasks API and the list of running queries show for it. Every task
+     * of an ES|QL query has this status, so that the list of running queries can read it off any of them.
+     */
+    protected final EsqlQueryStatus newTaskStatus(TaskId taskId) {
+        return new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
     }
 
     private static class EsqlQueryRequestTask extends CancellableTask {
@@ -464,16 +479,15 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         return viewSettings;
     }
 
-    /** Records the {@code @timestamp} range the request filter asks for. Not serialized. */
+    /** Records the {@code @timestamp} range the query asks for. Not serialized. */
     public void setRequestedTimeRange(@Nullable RequestedTimeRange requestedTimeRange) {
         this.requestedTimeRange = requestedTimeRange;
     }
 
     /**
-     * The {@code @timestamp} range the request filter asks for, as the bounds that planning uses, or {@code null} if the filter has
-     * no range with both bounds or the query failed before it was extracted. It is extracted once the query's now is fixed, after
-     * parsing and view resolution, so a query that fails before that has none. A range in the query itself, such as
-     * {@code WHERE @timestamp > NOW() - 1 hour}, is not taken into account.
+     * The {@code @timestamp} range the query asks for, see {@link RequestedTimeRange}, or {@code null} if neither the request filter
+     * nor the query bounds {@code @timestamp} or the query failed before it was extracted. It is extracted once the query's now is
+     * fixed, after parsing and view resolution, so a query that fails before that has none.
      */
     @Nullable
     public RequestedTimeRange requestedTimeRange() {

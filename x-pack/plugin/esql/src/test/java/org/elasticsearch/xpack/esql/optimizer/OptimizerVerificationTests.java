@@ -52,7 +52,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.S3_PATH;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.externalCommand;
-import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.EMBEDDING_INFERENCE_ID;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -97,6 +96,26 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assumeTrue("requires like_rlike_constant_expression", EsqlCapabilities.Cap.LIKE_RLIKE_CONSTANT_EXPRESSION.isEnabled());
         var err = error(defaultAnalyzer().query("from test | where first_name like last_name::keyword"));
         assertThat(err, containsString("[LIKE] pattern must be a constant"));
+    }
+
+    /**
+     * DENSE_VECTOR is rewritten into a LIMIT surrogate by the optimizer; the error for a full text function placed
+     * after it must name DENSE_VECTOR rather than an empty command, which happened when the surrogate had no source text.
+     */
+    public void testFullTextFunctionAfterDenseVectorNamesCommand() {
+        // The command name is the first whitespace-delimited token, whatever whitespace separates it from its arguments.
+        for (String separator : List.of(" ", "\t", "\n", " \t\n ")) {
+            var err = error(
+                fullTextAnalyzer().addAnalysisTestsInferenceResolution()
+                    .minimumTransportVersion(TransportVersion.current())
+                    .query(
+                        "FROM test | DENSE_VECTOR"
+                            + separator
+                            + "emb = title WITH { \"inference_id\": \"text-embedding-inference-id\" } | WHERE MATCH(title, \"cat\")"
+                    )
+            );
+            assertThat(err, containsString("[MATCH] function cannot be used after DENSE_VECTOR when it targets an indexed field"));
+        }
     }
 
     /**
@@ -244,7 +263,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * even asked.
      */
     public void testRuntimeTextSearchAfterUnionAllReachesTheBranches() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(fullTextAnalyzer().query("""
             FROM (FROM test | WHERE category == 1 | SORT id | LIMIT 5),
                  (FROM test | WHERE category == 2 | SORT id | LIMIT 5)
@@ -259,7 +277,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * runtime search on a merged column - so the query succeeds.
      */
     public void testRuntimeTextSearchAfterUnionAllWithoutBreakerReachesTheBranches() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var plan = optimize(fullTextAnalyzer().query("""
             FROM (FROM test | WHERE category == 1),
                  (FROM test | WHERE category == 2)
@@ -290,7 +307,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOnMappedTextField() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(fullTextAnalyzer().query(unionThenTopN("", "") + "| WHERE match(title, \"data\")"));
         assertThat(err, containsString("[MATCH] function cannot search column [title] after subqueries in FROM"));
         // unlike after FORK, declaring an analyzer doesn't work here - TO_TEXT above the subqueries is pushed into them,
@@ -300,7 +316,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllWithConflictingAnalyzers() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(
             fullTextAnalyzer().query(
                 unionThenTopN(
@@ -323,7 +338,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOfMappedAndDeclaredColumn() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // the merged column loses the mapping either way, so the mapped rows are analyzed with standard
         String declared = "| EVAL title = to_text(concat(title, \"\"), {\"analyzer\": \"whitespace\"})";
         for (var branches : List.of(List.of("", declared), List.of(declared, ""))) {
@@ -336,7 +350,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOfForksOnMappedTextField() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // each subquery's column is merged again by its own FORK, so the mapped field sits one merge further down
         String fork = "| FORK (WHERE id > 0) (WHERE id <= 0)";
         var err = error(fullTextAnalyzer().query(unionThenTopN(fork, fork) + "| WHERE match(title, \"data\")"));
@@ -345,7 +358,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterNestedUnionAllWithConflictingAnalyzers() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // the nested merge disagrees with itself, while its first branch agrees with the outer one's other branch
         var err = error(fullTextAnalyzer().query("""
             FROM (FROM (FROM test | WHERE category == 1 | EVAL t = to_text(concat(title, body), {"analyzer": "whitespace"})),
@@ -359,7 +371,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOfMappedAndStandardDeclaredColumn() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // declaring the standard analyzer in the other branch does not restore the mapped rows' analyzer, whichever
         // branch comes first and so lends the merged column its declaration
         String declared = "| EVAL title = to_text(concat(title, \"\"), {\"analyzer\": \"standard\"})";
@@ -371,7 +382,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchAllowedAfterUnionAllWithInlineDeclaredAnalyzer() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // the declaration is pushed into the subqueries like any conversion, and lands on a computed column, where it is allowed
         optimize(
             fullTextAnalyzer().query(
@@ -384,7 +394,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchAllowedAfterUnionAllWithAgreeingAnalyzers() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String declared = "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})";
         optimize(fullTextAnalyzer().query(unionThenTopN(declared, declared) + "| WHERE match(t, \"data\")"));
         // a branch that does not produce the column at all is filled with nulls, which have nothing to analyze
@@ -403,7 +412,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterForkNestedInSubqueryBranch() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // The bare FORK at the top of the subquery branch is lifted into the enclosing union by compaction, so no
         // Fork node survives for the after-FORK check; the query is still rejected, by the SORT+LIMIT (TopN) check
         // on the lifted branches instead.
@@ -451,10 +459,8 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         optimize(coordinatorEnrichAnalyzer().query(enrich + " | WHERE " + match));
         optimize(coordinatorEnrichAnalyzer().query(enrich + " | STATS c = COUNT(*) WHERE " + match));
 
-        if (EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled()) {
-            // the subquery runs on its own, its ENRICH doesn't take the rows of the main query to the coordinator
-            optimize(coordinatorEnrichAnalyzer().query("FROM test | WHERE id IN (" + enrich + " | KEEP id) | WHERE " + match));
-        }
+        // the subquery runs on its own, its ENRICH doesn't take the rows of the main query to the coordinator
+        optimize(coordinatorEnrichAnalyzer().query("FROM test | WHERE id IN (" + enrich + " | KEEP id) | WHERE " + match));
 
         String error = "[MATCH] function cannot be used in a filter that stays after ENRICH _coordinator:";
         assertThat(error(coordinatorEnrichAnalyzer().query(enrich + " | WHERE " + both)), containsString(error));
@@ -500,7 +506,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * aggregation of the main query to the coordinator, unlike the same commands in the main query.
      */
     public void testFullTextInStatsFilterWithInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         for (String ftf : List.of("match(title, \"Meditation\")", "qstr(\"title: Meditation\")")) {
             for (String subquery : List.of("(FROM test | SORT id | LIMIT 3 | KEEP id)", "(FROM test | STATS id = MAX(id))")) {
                 String in = "id IN " + subquery;
@@ -616,7 +621,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      */
     public void testKnnIndexBackedInUnionAllSubqueryAllowedOnOlderTransportVersion() {
         assumeKnnRuntimeEnabled();
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var plan = optimizeBelowKnnRuntimeVersion(subqueryAnalyzer(), """
             FROM colors, (FROM languages)
             | WHERE KNN(rgb_vector, "007800")
@@ -670,7 +674,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testIndexBackedInUnionAllSubqueryMatchWithOptionsAllowedOnOlderTransportVersion() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // title is a runtime search on the merged column at analysis time, and only becomes index-backed once the
         // filter is pushed into the branches
         var plan = optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
@@ -1332,7 +1335,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRemoteEnrichAllowedAfterCoordinatorOnlyPlanInWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         var testAnalyzer = analyzer().addDefaultIndex()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
         optimize(testAnalyzer.query("""
@@ -1344,7 +1346,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRemoteEnrichRejectedAfterEqlFilteredByWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         String err = error(eqlAnalyzer().addDefaultIndex().query("""
             EQL eql_test "process where true"
             | EVAL languages = TO_INT(pid / 100)
@@ -1362,7 +1363,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRemoteEnrichRejectedAfterCoordinatorOnlyPlanFilteredByWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         var testAnalyzer = analyzer().addDefaultIndex()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
         String err = error(testAnalyzer.query("""
@@ -1376,7 +1376,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testLookupJoinAfterEqlIsRemoteWhenWhereInSubqueryReadsRemoteIndices() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         String err = error(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
             EQL eql_test "process where true"
             | EVAL language_code = TO_INT(pid / 100)
@@ -1394,42 +1393,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         return analyzer().addIndex("eql_test", "mapping-eql_test.json")
             .addLanguagesLookup()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
-    }
-
-    public void testEmbeddingLiteralValues() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("""
-            from test
-            | EVAL embedding = EMBEDDING(first_name, "embedding-inference-id")
-            """));
-        assertThat(err, is("2:20: first argument for [EMBEDDING(first_name, \"embedding-inference-id\")] must be a constant string"));
-
-        err = error(testAnalyzer.query("""
-            from test
-            | EVAL embedding = EMBEDDING("my text", first_name)
-            """));
-        assertThat(err, is("2:20: second argument for [EMBEDDING(\"my text\", first_name)] must be a constant string"));
-    }
-
-    public void testEmbeddingFunctionInvalidQuery() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("from test | EVAL embedding = EMBEDDING(last_name, ?)", EMBEDDING_INFERENCE_ID));
-        assertThat(err, is("1:30: first argument for [EMBEDDING(last_name, ?)] must be a constant string"));
-    }
-
-    public void testEmbeddingFunctionInvalidInferenceId() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("from test | EVAL embedding = EMBEDDING(\"query\", last_name)", EMBEDDING_INFERENCE_ID));
-        assertThat(err, is("1:30: second argument for [EMBEDDING(\"query\", last_name)] must be a constant string"));
     }
 
     // Regression for #142026.

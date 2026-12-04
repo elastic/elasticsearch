@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.Version;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
@@ -47,6 +50,7 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String STREAM_WARNINGS = "stream_warnings";
     public static final String STREAM_COLUMNS = "stream_columns";
     public static final String STREAM_TASK = "stream_task";
+    public static final String STREAM_ZONE_ID = "stream_zone_id";
     public static final String STREAM_EXPIRATION_TIME_FIELD = "stream_expiration_time";
     public static final String STREAM_STATUS = "stream_status";
     public static final String STREAM_TOTAL_PAGES = "stream_pages";
@@ -61,7 +65,7 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String PAGE_TRANSPORT_VERSION_FIELD = "transport_version";
     public static final String PAGE_FIELD = "page";
 
-    private static final int MAPPINGS_VERSION = 0;
+    private static final int MAPPINGS_VERSION = 1;
 
     /**
      * Spreads the writes of concurrent results over nodes.
@@ -118,6 +122,11 @@ public final class EsqlStreamResultsIndexDescriptor {
                 .endObject()
                 .startObject(STREAM_TASK)
                 .field("type", "keyword")
+                .field("multi_value", false)
+                .endObject()
+                .startObject(STREAM_ZONE_ID)
+                .field("type", "keyword")
+                .field("index", false)
                 .field("multi_value", false)
                 .endObject()
                 .startObject(STREAM_EXPIRATION_TIME_FIELD)
@@ -192,5 +201,17 @@ public final class EsqlStreamResultsIndexDescriptor {
             .setOrigin(ESQL_ORIGIN)
             .setNetNew()
             .build();
+    }
+
+    /**
+     * The id of the document of one page: the stream id followed by the sequence number of the page. The metadata document of a
+     * stream has the stream id itself as its id. Whatever stores, reads or deletes a page names it with this.
+     */
+    public static String pageId(String streamId, long seq) {
+        return streamId + "_" + seq;
+    }
+
+    public static Client createSystemIndexClient(Client client, ProjectId projectId) {
+        return new OriginSettingClient(client.projectClient(projectId), ESQL_ORIGIN);
     }
 }

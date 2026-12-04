@@ -619,7 +619,7 @@ required_capability: promql_histogram_quantile
 required_capability: promql_label_functions_v2
 required_capability: fix_promql_histogram_over_relabeled_label
 
-PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(round(sum by (cluster) (histogram_quantile(0.5, label_replace(label_replace(label_replace(label_replace({__name__="network.bytes_in", cluster=~"qa|staging"}, "le", "1", "pod", "one"), "le", "2", "pod", "three"), "le", "+Inf", "pod", "two"), "pod", "", "pod", ".*"))), 0.001))
+PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(round(sum by (cluster) (histogram_quantile(0.5, label_replace(label_replace(label_replace(label_replace({__name__="network.bytes_in", cluster!="prod"}, "le", "1", "pod", "one"), "le", "2", "pod", "three"), "le", "+Inf", "pod", "two"), "pod", "", "pod", ".*"))), 0.001))
 | SORT cluster;
 
 result:double | step:datetime            | cluster:keyword
@@ -634,7 +634,7 @@ required_capability: promql_histogram_fraction_classic
 required_capability: promql_label_functions_v2
 required_capability: fix_promql_histogram_over_relabeled_label
 
-PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(round(sum by (cluster) (histogram_fraction(0, 1.5, label_replace(label_replace(label_replace(label_replace({__name__="network.bytes_in", cluster=~"qa|staging"}, "le", "1", "pod", "one"), "le", "2", "pod", "three"), "le", "+Inf", "pod", "two"), "pod", "", "pod", ".*"))), 0.001))
+PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(round(sum by (cluster) (histogram_fraction(0, 1.5, label_replace(label_replace(label_replace(label_replace({__name__="network.bytes_in", cluster!="prod"}, "le", "1", "pod", "one"), "le", "2", "pod", "three"), "le", "+Inf", "pod", "two"), "pod", "", "pod", ".*"))), 0.001))
 | SORT cluster;
 
 result:double | step:datetime            | cluster:keyword

@@ -27,10 +27,14 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.engine.EngineTestCase;
@@ -41,6 +45,7 @@ import org.elasticsearch.lucene.queries.XSortedSetDocValuesRangeQuery;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -48,10 +53,12 @@ import org.elasticsearch.xcontent.XContentType;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -137,6 +144,49 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
         assertTrue("doc_values should be true when configured", mapper.docValues());
     }
 
+    public void testDocValuesFalseIsIgnoredInColumnar() throws Exception {
+        String mode = randomFrom("columnar", "logsdb_columnar");
+        var mapperService = createMapperService(
+            Settings.builder().put("index.mode", mode).build(),
+            topMapping(b -> b.startObject("_routing").field("doc_values", false).endObject())
+        );
+        RoutingFieldMapper mapper = (RoutingFieldMapper) mapperService.documentMapper().mappers().getMapper("_routing");
+        assertTrue("doc_values:false must be ignored in columnar", mapper.docValues());
+        assertThat(mapperService.documentMapper().mappingSource().toString(), not(containsString("doc_values")));
+        assertWarnings(
+            "The [doc_values] parameter of field [_routing] is ignored in columnar index modes, because doc values are "
+                + "always enabled. Remove the parameter."
+        );
+    }
+
+    /**
+     * Only {@code doc_values: false} is a deprecated no-op in columnar; an explicit {@code true} is the default and must not warn
+     * (unexpected deprecation warnings fail the test in {@code ensureNoWarnings}).
+     */
+    public void testDocValuesTrueDoesNotWarnInColumnar() throws Exception {
+        var mapperService = createMapperService(
+            Settings.builder().put("index.mode", randomFrom("columnar", "logsdb_columnar")).build(),
+            topMapping(b -> b.startObject("_routing").field("doc_values", true).endObject())
+        );
+        RoutingFieldMapper mapper = (RoutingFieldMapper) mapperService.documentMapper().mappers().getMapper("_routing");
+        assertTrue(mapper.docValues());
+    }
+
+    public void testDocValuesFalseIsHonoredInColumnarBeforeNoOpVersion() throws Exception {
+        for (IndexVersion version : List.of(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.ROUTING_DOC_VALUES_NO_OP_IN_COLUMNAR),
+            IndexVersions.DOC_VALUES_NO_OP_IN_COLUMNAR_ALL_MAPPERS
+        )) {
+            var mapperService = createMapperService(
+                version,
+                Settings.builder().put("index.mode", "columnar").build(),
+                topMapping(b -> b.startObject("_routing").field("doc_values", false).endObject())
+            );
+            RoutingFieldMapper mapper = (RoutingFieldMapper) mapperService.documentMapper().mappers().getMapper("_routing");
+            assertFalse("version " + version, mapper.docValues());
+        }
+    }
+
     public void testDocValuesRoutingStoresAsSortedDocValues() throws Exception {
         DocumentMapper docMapper = createDocumentMapper(topMapping(b -> b.startObject("_routing").field("doc_values", true).endObject()));
 
@@ -193,7 +243,7 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
                         assertSame(desc + " (two builds should return the same singleton)", first, second);
                         assertSame(
                             desc + " (build must match InstancesLookup)",
-                            RoutingFieldMapper.InstancesLookup.lookup(requiredByDefault, required, docValuesEnabledByDefault, docValues),
+                            RoutingFieldMapper.InstancesLookup.lookup(required, docValues, requiredByDefault),
                             first
                         );
                     }
@@ -229,6 +279,63 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
                 assertEquals(List.of("abcd"), valueFetcher.fetchValues(Source.empty(XContentType.JSON), 0, new ArrayList<>()));
             }
         );
+    }
+
+    /**
+     * A slice-enabled index requires routing by default, but that is a property of the index settings, not of the mapping: the
+     * default is not written to the mapping source, so a plain index with the same fields has the same source and, in the cluster
+     * state, shares the {@link MappingMetadata} instance by the hash of that source. The shared instance must say what the source
+     * says, and {@link IndexMetadata#isRoutingRequired()} adds the settings (see
+     * https://github.com/elastic/elasticsearch/issues/167192).
+     */
+    public void testSliceEnabledRequiresRoutingThroughIndexMetadata() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+
+        Settings sliced = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        DocumentMapper slicedMapper = createMapperService(sliced, mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
+            .documentMapper();
+        DocumentMapper plainMapper = createMapperService(mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
+            .documentMapper();
+        assertTrue(slicedMapper.routingFieldMapper().required());
+        assertFalse(plainMapper.routingFieldMapper().required());
+
+        // the default is not written, so the sources, and with them the hashes that share mappings across indices, are the same
+        assertThat(slicedMapper.mappingSource().string(), not(containsString("_routing")));
+        assertThat(slicedMapper.mappingSource(), equalTo(plainMapper.mappingSource()));
+
+        // the mapping metadata says what the source says, whether built from the mapper or read back from the source alone
+        MappingMetadata slicedMapping = new MappingMetadata(slicedMapper);
+        assertFalse(slicedMapping.routingRequired());
+        assertFalse(new MappingMetadata(slicedMapper.mappingSource()).routingRequired());
+        assertThat(slicedMapping, equalTo(new MappingMetadata(plainMapper)));
+
+        // the index metadata adds the settings, also for a mapping instance shared with a plain index
+        assertTrue(indexMetadata("sliced", sliced, slicedMapping).isRoutingRequired());
+        assertFalse(indexMetadata("plain", getIndexSettings(), slicedMapping).isRoutingRequired());
+    }
+
+    /**
+     * Routing required explicitly in the mapping is written to the source and is what the mapping metadata says, with or without
+     * the slice setting.
+     */
+    public void testExplicitRequiredRoutingIsInSource() throws Exception {
+        Settings settings = getIndexSettings();
+        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && randomBoolean()) {
+            settings = Settings.builder().put(settings).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        }
+        DocumentMapper mapper = createMapperService(
+            settings,
+            topMapping(b -> b.startObject("_routing").field("required", true).endObject())
+        ).documentMapper();
+        assertTrue(mapper.routingFieldMapper().required());
+        MappingMetadata mapping = new MappingMetadata(mapper);
+        assertThat(mapping.routingRequired(), equalTo(IndexSettings.SLICE_ENABLED.get(settings) == false));
+        assertThat(mapping, equalTo(new MappingMetadata(mapper.mappingSource())));
+        assertTrue(indexMetadata("index", settings, mapping).isRoutingRequired());
+    }
+
+    private static IndexMetadata indexMetadata(String name, Settings settings, MappingMetadata mapping) {
+        return IndexMetadata.builder(name).settings(settings).numberOfShards(1).numberOfReplicas(0).putMapping(mapping).build();
     }
 
     public void testSliceEnabledWritesRoutingOnNestedDocuments() throws Exception {
@@ -291,8 +398,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
             IndexSearcher searcher = newSearcher(reader);
             SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
 
-            assertNull(context.sliceFilter());
-            context.setSliceSelection(SliceSelection.ALL);
             assertNull(context.sliceFilter());
 
             context.setSliceSelection(SliceSelection.of(List.of("s1")));
@@ -466,7 +571,7 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
         assertNotNull(mapper);
         assertTrue(
             "supportsColumnarParse must be true for doc_values routing",
-            mapper.supportsColumnarParse(mapperService.getIndexSettings())
+            mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
 
         IndexRequest[] requests = new IndexRequest[] {

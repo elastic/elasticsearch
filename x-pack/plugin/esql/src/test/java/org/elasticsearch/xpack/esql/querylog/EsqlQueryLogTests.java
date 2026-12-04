@@ -11,21 +11,31 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.MockAppender;
+import org.elasticsearch.common.logging.activity.ActivityLogWriter;
+import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
+import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
+import org.elasticsearch.index.ActionLoggingFieldsContext;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
+import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.TimeSpan;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
@@ -50,6 +60,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_PREFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_QUERY;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX;
@@ -58,10 +69,12 @@ import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_Q
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_TOOK_MILLIS_SUFFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_TOOK_SUFFIX;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLog.ELASTICSEARCH_QUERYLOG_VIEW_SETTINGS;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlQueryLogTests extends ESTestCase {
@@ -170,6 +183,36 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(msg.getData().get(ELASTICSEARCH_QUERYLOG_VIEW_SETTINGS), equalTo(expected));
         // the caller's settings fields are untouched by the views' own
         assertThat(msg.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".unmapped_fields"), is("NULLIFY"));
+    }
+
+    /** A snapshot-only setting doesn't exist on a release build, so even its default is not logged there. */
+    public void testSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+        String field = ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + "." + QuerySettings.PARAM_ANY_VALUE.name();
+
+        Map<String, Object> onSnapshot = new HashMap<>();
+        EsqlQueryLog.Message.addSettingsFields(onSnapshot, RESOLVED_SETTINGS, Map.of(), true);
+        assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
+
+        Map<String, Object> onRelease = new HashMap<>();
+        EsqlQueryLog.Message.addSettingsFields(onRelease, RESOLVED_SETTINGS, Map.of(), false);
+        assertThat(onRelease, not(hasKey(field)));
+        // the settings that exist on every build are still logged
+        assertThat(onRelease.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".time_zone"), is("Europe/Paris"));
+    }
+
+    /** The activity log follows the same rule as the legacy one: no snapshot-only setting, not even its default, on a release build. */
+    public void testActivityLogSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+        String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
+
+        ESLogMessage onSnapshot = new ESLogMessage();
+        EsqlLogProducer.addSettingsFields(onSnapshot, RESOLVED_SETTINGS, true);
+        assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
+
+        ESLogMessage onRelease = new ESLogMessage();
+        EsqlLogProducer.addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
+        assertThat(onRelease.getData(), not(hasKey(field)));
+        // the settings that exist on every build are still logged
+        assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));
     }
 
     public void testPrioritiesOnSuccess() {
@@ -310,4 +353,117 @@ public class EsqlQueryLogTests extends ESTestCase {
         return new TimeSpan(startNanos / 1_000_000, startNanos, stopNanos / 1_000_000, stopNanos);
     }
 
+    /** Planning CPU is always logged, and each split discovery field only when it is not zero, as the profile writes them. */
+    public void testProducerLogsPlanningAndSplitDiscovery() {
+        long planningCpu = randomLongBetween(1, 1_000_000);
+        long splitDiscovery = randomLongBetween(1, 1_000_000);
+        long splitDiscoveryCpu = randomLongBetween(1, 1_000_000);
+
+        ESLogMessage msg = logPlanningAndSplitDiscovery(planningCpu, splitDiscovery, splitDiscoveryCpu);
+
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo(Long.toString(planningCpu)));
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), equalTo(Long.toString(splitDiscovery)));
+        assertThat(
+            msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU),
+            equalTo(Long.toString(splitDiscoveryCpu))
+        );
+    }
+
+    /** Planning CPU is logged even when it is zero, as where thread CPU time is unsupported; split discovery is absent when zero. */
+    public void testProducerLogsZeroPlanningCpuAndNoSplitDiscovery() {
+        ESLogMessage msg = logPlanningAndSplitDiscovery(0, 0, 0);
+
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU), equalTo("0"));
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), nullValue());
+        assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
+    }
+
+    /** A failure leaves the phase it failed in running: the log has it with the time it ran, and leaves it running. */
+    public void testProducerLogsThePhaseAFailureLeftRunning() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        EsqlQueryProfile profile = executionInfo.queryProfile();
+        profile.parsing().start();
+        profile.parsing().stop();
+        profile.datasetResolution().start();
+        EsqlCaptureContext context = new EsqlCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            syncEsqlQueryRequest("FROM test"),
+            executionInfo
+        ).build(new RuntimeException("dataset closed"));
+
+        ESLogMessage msg = new EsqlLogProducer().produce(
+            context,
+            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
+            ToXContent.EMPTY_PARAMS
+        ).orElseThrow();
+
+        String prefix = EsqlLogProducer.PROFILE_PREFIX;
+        assertThat(msg.get(prefix + EsqlQueryProfile.PARSING + ".took"), equalTo(Long.toString(profile.parsing().timeTook().nanos())));
+        assertThat(msg.get(prefix + EsqlQueryProfile.DATASET_RESOLUTION + ".took"), notNullValue());
+        assertThat(msg.get(prefix + EsqlQueryProfile.ANALYSIS + ".took"), nullValue());
+        assertNull("logging must not stop the marker", profile.datasetResolution().timeTook());
+    }
+
+    /** Each split discovery field is omitted by its own zero, not by the other's. */
+    public void testProducerOmitsEachZeroSplitDiscoveryFieldIndependently() {
+        long value = randomLongBetween(1, 1_000_000);
+
+        ESLogMessage onlyTime = logPlanningAndSplitDiscovery(1, value, 0);
+        assertThat(onlyTime.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), equalTo(Long.toString(value)));
+        assertThat(onlyTime.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
+
+        ESLogMessage onlyCpu = logPlanningAndSplitDiscovery(1, 0, value);
+        assertThat(onlyCpu.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY), nullValue());
+        assertThat(onlyCpu.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), equalTo(Long.toString(value)));
+    }
+
+    private static ESLogMessage logPlanningAndSplitDiscovery(long planningCpu, long splitDiscovery, long splitDiscoveryCpu) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.queryProfile().planningCpuNanos(planningCpu);
+        executionInfo.queryProfile().addSplitDiscoveryNanos(splitDiscovery);
+        executionInfo.queryProfile().addSplitDiscoveryCpuNanos(splitDiscoveryCpu);
+        return produce(executionInfo, syncEsqlQueryRequest("FROM test"));
+    }
+
+    private static ESLogMessage produce(EsqlExecutionInfo executionInfo, EsqlQueryRequest request) {
+        executionInfo.markEndQuery();
+        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, executionInfo, null);
+        EsqlCaptureContext context = new EsqlStreamCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            request,
+            executionInfo,
+            new PageStreamPublisher(),
+            () -> result
+        ).build(ActionResponse.Empty.INSTANCE);
+        return new EsqlLogProducer().produce(context, new ActionLoggingFields(new ActionLoggingFieldsContext()) {}, ToXContent.EMPTY_PARAMS)
+            .orElseThrow();
+    }
+
+    /** The datasets, data sources and views a query resolved are logged sorted, each once. */
+    public void testProducerLogsDatasetsDataSourcesAndViews() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.addDataset("sales", "s3_main");
+        executionInfo.addDataset("clicks", "gcs_web");
+        executionInfo.addDataset("returns", "s3_main");
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM sales_view, clicks, returns");
+        request.setViewSettings(Map.of("sales_view", ViewQuerySettings.DEFAULTS, "inner_view", ViewQuerySettings.DEFAULTS));
+
+        ESLogMessage msg = produce(executionInfo, request);
+
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.VIEWS_FIELD), arrayContaining("inner_view", "sales_view"));
+    }
+
+    public void testSinkDescriptionNamesTheProducer() {
+        var clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        var queryLogger = new QueryLogger<>(
+            clusterSettings,
+            new EsqlLogProducer(),
+            name -> ActivityLogWriter.NOOP,
+            context -> new ActionLoggingFields(context) {}
+        );
+
+        assertThat(queryLogger.toString(), equalTo("query_log/EsqlLogProducer"));
+    }
 }

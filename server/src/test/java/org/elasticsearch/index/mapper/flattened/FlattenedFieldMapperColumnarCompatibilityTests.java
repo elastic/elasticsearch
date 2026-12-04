@@ -63,6 +63,20 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
+    /** Dots in the key above the field's own path still give it one object, as do the nested spellings of that path. */
+    public void testDottedKeyAboveFieldPath() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject("a.flat").field("type", "flattened").endObject()),
+            columnarSettings(),
+            batch(
+                "dotted key above field path",
+                1L,
+                doc("d1", 1L, "{\"a.flat\":{\"k\":\"v\"}}"),
+                doc("d2", 2L, "{\"a\":{\"flat\":{\"k\":\"w\",\"x\":{\"y\":\"z\"}}}}")
+            )
+        );
+    }
+
     /** Array order and duplicates must survive: the keyed channel is document-order with no dedup. */
     public void testArrayValuesPreserveOrderAndDuplicates() throws IOException {
         assertColumnarMatchesXContent(
@@ -363,6 +377,23 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
                 doc("d1", 1L, "{\"flat\":{\"a\":{\"b\":\"ok\"}}}"), // dot-count 1, depth 2 = limit → accepted
                 doc("d2", 2L, "{\"flat\":{\"top\":\"v\"}}") // dot-count 0, depth 1 < limit → accepted
             )
+        );
+    }
+
+    /**
+     * The row path counts the objects it enters, not the dots in a key, so a dotted field name adds no depth. The
+     * columnar path must accept the same keys, even though their joined form has more dots than {@code depth_limit}.
+     */
+    public void testDepthLimitIgnoresDotsInFieldNames() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").field("depth_limit", 1).endObject()),
+            columnarSettings(),
+            batch("dotted leaf name", 1L, doc("d1", 1L, "{\"flat\":{\"a.b.c\":\"v\"}}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").field("depth_limit", 2).endObject()),
+            columnarSettings(),
+            batch("dotted object name", 1L, doc("d1", 1L, "{\"flat\":{\"a.b\":{\"c\":\"v\"}}}"))
         );
     }
 

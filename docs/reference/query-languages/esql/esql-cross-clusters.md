@@ -417,7 +417,7 @@ FROM my-index-000001,cluster_one:my-index-000001,cluster_two:my-index-000001
 
 {{esql}} [`LOOKUP JOIN`](/reference/query-languages/esql/esql-lookup-join.md#cross-cluster-support) is supported in cross-cluster queries. By default, {{esql}} resolves the lookup index on every cluster in the query and each cluster joins against its own local index with that name. In this case, the lookup index must exist on every cluster being queried. This follows the same pattern as [remote mode Enrich](#esql-enrich-remote).
 
-{applies_to}`stack: preview 9.6+` If the lookup index is missing from one or more remote clusters, use [coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) to join against a local cluster lookup index copy.
+{applies_to}`stack: ga 9.6+` If the lookup index is missing from one or more remote clusters, use [coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) to join against a local cluster lookup index copy.
 
 
 ## Excluding clusters or indices from {{esql}} query [ccq-exclude]
@@ -539,6 +539,22 @@ A query that uses `KNN`, `TO_DENSE_VECTOR`, or one of the `V_*` similarity funct
 A cross-cluster `LOOKUP JOIN` cannot follow a command that runs on the querying cluster. That is any pipeline-breaking command — `STATS`, `INLINE STATS`, `SORT`, `LIMIT`, `TS_INFO`, and `METRICS_INFO` among them — and any command that only ever runs there, such as `CHANGE_POINT`, `FORK`, `FUSE`, `RERANK`, `COMPLETION`, `MMR`, and coordinator-side `ENRICH`. Refer to [`LOOKUP JOIN` coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) for the workaround and its own constraints.
 
 ### Views across clusters [ccq-views]
+
+A view defined on the local cluster can reference remote indices. A view
+defined on a remote cluster can't be queried from the local cluster.
+
+::::{applies-switch}
+:::{applies-item} stack: ga 9.6+
+Remote views are invisible to source resolution. An exact remote view reference
+returns an `Unknown index` error.
+:::
+:::{applies-item} stack: preview 9.4-9.5
+A query fails if its source expression matches a remote view.
+:::
+::::
+
+For the complete view restrictions, refer to
+[Cross-cluster and serverless view limitations](/reference/query-languages/esql/esql-views.md#esql-views-cross-cluster-serverless).
 
 ### Datasets across clusters
 ```{applies_to}

@@ -51,8 +51,8 @@ public class CommonAnalysisPluginTests extends ESTestCase {
                 new StablePluginsRegistry()
             ).getAnalysisRegistry();
 
-            IndexAnalyzers firstIndex = registry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
-            IndexAnalyzers secondIndex = registry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
+            IndexAnalyzers firstIndex = closeBeforeLeakCheck(registry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
+            IndexAnalyzers secondIndex = closeBeforeLeakCheck(registry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
 
             List<PreBuiltAnalyzerProviderFactory> prebuiltAnalyzers = plugin.getPreBuiltAnalyzerProviderFactories();
             for (int i = 0; i < 5; i++) {
@@ -112,9 +112,8 @@ public class CommonAnalysisPluginTests extends ESTestCase {
                 new StablePluginsRegistry()
             ).getAnalysisRegistry();
             try (
-                IndexAnalyzers ignored = registry.build(
-                    IndexCreationContext.CREATE_INDEX,
-                    IndexSettingsModule.newIndexSettings("index_pre7", settingsPre7)
+                IndexAnalyzers ignored = closeBeforeLeakCheck(
+                    registry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index_pre7", settingsPre7))
                 )
             ) {
                 assertWarnings(
@@ -127,7 +126,9 @@ public class CommonAnalysisPluginTests extends ESTestCase {
                 );
                 IllegalArgumentException ex = expectThrows(
                     IllegalArgumentException.class,
-                    () -> registry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", settings))
+                    () -> closeBeforeLeakCheck(
+                        registry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", settings))
+                    )
                 );
                 assertEquals(
                     "The ["

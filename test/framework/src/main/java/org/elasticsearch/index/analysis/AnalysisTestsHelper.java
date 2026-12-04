@@ -63,7 +63,7 @@ public class AnalysisTestsHelper {
             new StablePluginsRegistry()
         ).getAnalysisRegistry();
         return new ESTestCase.TestAnalysis(
-            analysisRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettings),
+            ESTestCase.closeBeforeLeakCheck(analysisRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettings)),
             analysisRegistry.buildTokenFilterFactories(indexSettings),
             analysisRegistry.buildTokenizerFactories(indexSettings),
             analysisRegistry.buildCharFilterFactories(indexSettings)

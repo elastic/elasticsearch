@@ -48,7 +48,14 @@ public final class LeakTracker {
      * and vice versa. No-op (returns a no-op window) when assertions are disabled.
      */
     public static TrackingWindow newWindow() {
-        return activeTrackers == null ? TrackingWindow.NOOP : new TrackingWindow(new HashSet<>(activeTrackers));
+        return activeTrackers == null ? TrackingWindow.NOOP : new TrackingWindow(new HashSet<>(activeTrackers), false);
+    }
+
+    /**
+     * Like {@link #newWindow()}, but also checks resources registered with {@link #trackUntilSuiteEnd}. Open one per suite.
+     */
+    public static TrackingWindow newSuiteWindow() {
+        return activeTrackers == null ? TrackingWindow.NOOP : new TrackingWindow(new HashSet<>(activeTrackers), true);
     }
 
     /**
@@ -56,12 +63,23 @@ public final class LeakTracker {
      */
     public static final class TrackingWindow {
 
-        private static final TrackingWindow NOOP = new TrackingWindow(null);
+        private static final TrackingWindow NOOP = new TrackingWindow(null, false);
 
         private final Set<TrackedResource> preExistingTrackers;
+        private final boolean includeSuiteScoped;
 
-        private TrackingWindow(Set<TrackedResource> preExistingTrackers) {
+        private TrackingWindow(Set<TrackedResource> preExistingTrackers, boolean includeSuiteScoped) {
             this.preExistingTrackers = preExistingTrackers;
+            this.includeSuiteScoped = includeSuiteScoped;
+        }
+
+        private List<TrackedResource> openedInWindow() {
+            List<TrackedResource> current = new ArrayList<>(activeTrackers);
+            current.removeAll(preExistingTrackers);
+            if (includeSuiteScoped == false) {
+                current.removeIf(r -> r.suiteScoped);
+            }
+            return current;
         }
 
         /**
@@ -74,9 +92,7 @@ public final class LeakTracker {
             if (preExistingTrackers == null) {
                 return false;
             }
-            List<TrackedResource> current = new ArrayList<>(activeTrackers);
-            current.removeAll(preExistingTrackers);
-            return current.isEmpty() == false;
+            return openedInWindow().isEmpty() == false;
         }
 
         /**
@@ -87,8 +103,7 @@ public final class LeakTracker {
             if (preExistingTrackers == null) {
                 return;
             }
-            List<TrackedResource> leaked = new ArrayList<>(activeTrackers);
-            leaked.removeAll(preExistingTrackers);
+            List<TrackedResource> leaked = openedInWindow();
             activeTrackers.removeAll(leaked);
             if (leaked.isEmpty() == false) {
                 StringBuilder sb = new StringBuilder("Leaked resources (").append(leaked.size()).append("):\n");
@@ -105,8 +120,21 @@ public final class LeakTracker {
      * Use this method when {@link #wrap(Releasable)} or {@link #wrap(RefCounted)} are not applicable.
      */
     public static Releasable track(Object obj) {
+        return track(obj, false);
+    }
+
+    /**
+     * Like {@link #track(Object)}, for an object that legitimately outlives the test that created it, such as the analyzers of an index
+     * that stays open until the test cluster shuts down. Per-test windows ignore it; the suite window from {@link #newSuiteWindow()}
+     * reports it if it is still open when the suite ends.
+     */
+    public static Releasable trackUntilSuiteEnd(Object obj) {
+        return track(obj, true);
+    }
+
+    private static Releasable track(Object obj, boolean suiteScoped) {
         if (activeTrackers != null) {
-            TrackedResource trackedResource = new TrackedResource(obj);
+            TrackedResource trackedResource = new TrackedResource(obj, suiteScoped);
             activeTrackers.add(trackedResource);
             return trackedResource;
         }
@@ -219,9 +247,15 @@ public final class LeakTracker {
 
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final Object obj;
+        private final boolean suiteScoped;
 
         private TrackedResource(Object obj) {
+            this(obj, false);
+        }
+
+        private TrackedResource(Object obj, boolean suiteScoped) {
             this.obj = obj;
+            this.suiteScoped = suiteScoped;
             head = new Record(Record.BOTTOM);
         }
 

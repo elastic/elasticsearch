@@ -58,7 +58,6 @@ echo --- Building release artifacts
 # Push to the remote build cache so expensive cacheable outputs (notably the QEMU-emulated
 # :distribution:tools:server-launcher:nativeImageLinuxAarch64, ~28 min) are reused by later DRA builds.
 .ci/scripts/run-gradle.sh -Ddra.artifacts=true \
-  -Dorg.elasticsearch.build.cache.push=true \
   -Ddra.artifacts.dependency.beats="${BEATS_BUILD_ID}" \
   -Ddra.artifacts.dependency.ml-cpp="${ML_CPP_BUILD_ID}" \
   -Ddra.workflow="$WORKFLOW" \
@@ -95,8 +94,7 @@ find "$WORKSPACE" -type d -path "*/build/distributions" -exec chmod a+w {} \;
 # GCS publication of all other artifacts is handled by the dra-prep plugin, which
 # runs in this step's post-command hook on the artifacts/ directory staged below.
 echo --- Publishing maven aggregation to S3
-DRA_WORKFLOW="$WORKFLOW" \
-  .buildkite/scripts/dra-maven-publish.sh
+echo "TEST BRANCH: skipping maven publish"
 
 echo --- Consolidating distribution artifacts for DRA staging
 mkdir -p artifacts

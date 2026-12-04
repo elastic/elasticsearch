@@ -65,7 +65,6 @@ steps:
       BEATS_BUILD_ID: "${BEATS_BUILD_ID}"
       ML_CPP_BUILD_ID: "${ML_CPP_BUILD_ID}"
       USE_MAVEN_GPG: "true"
-      USE_MAVEN_S3_CREDENTIALS: "true"
       USE_PROD_DOCKER_CREDENTIALS: "true"
     agents:
       provider: gcp
@@ -75,32 +74,13 @@ steps:
       localSsdInterface: nvme
       diskSizeGb: 350
     plugins:
-      - elastic/dra-prep#v0.1.8:
+      - elastic/dra-prep#fetch-dractl-in-pre-command:
           product_id: elasticsearch
           stack_version: "${BASE_VERSION}"
           workflow: "${WORKFLOW}"
+          upload: false
           dependencies:
             - "beats:https://artifacts-${WORKFLOW}.elastic.co/beats/${BEATS_BUILD_ID}/manifest-${ES_VERSION}${VERSION_SUFFIX}.json"
             - "ml-cpp:https://artifacts-${WORKFLOW}.elastic.co/ml-cpp/${ML_CPP_BUILD_ID}/manifest-${ES_VERSION}${VERSION_SUFFIX}.json"
 
-  - label: ":pipeline: DRA processing for elasticsearch / ${BASE_VERSION} / ${WORKFLOW}"
-    trigger: unified-release-dra-processing
-    async: true
-    depends_on: dra-build
-    build:
-      env:
-        DRA_PRODUCT_ID: elasticsearch
-        DRA_STACK_VERSION: "${BASE_VERSION}"
-        DRA_WORKFLOW: "${WORKFLOW}"
-
-  - trigger: elasticsearch-hadoop-dra-workflow
-    label: "Trigger DRA staging workflow for elasticsearch-hadoop"
-    async: true
-    depends_on: dra-build
-    build:
-      branch: "${BUILDKITE_BRANCH}"
-      env:
-        DRA_WORKFLOW: staging
-        USE_PROD_DOCKER_CREDENTIALS: "true"
-    if: build.env('DRA_WORKFLOW') == 'staging'
 EOF

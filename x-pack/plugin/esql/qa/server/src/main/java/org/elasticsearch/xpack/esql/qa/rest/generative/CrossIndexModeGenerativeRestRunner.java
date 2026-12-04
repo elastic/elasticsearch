@@ -114,6 +114,8 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // wide wildcards like FROM ref_* large enough to close the REST connection / kill the
         // test cluster mid-suite.
         "many_numbers",
+        // 240 000 documents in 40 000 time series, like many_numbers. See reasoning as above.
+        "many_series",
         // cartesian_shape cannot be stored via doc values for synthetic source, leaving the cand
         // index with 0 documents while ref has the full dataset.
         "cartesian_multipolygons",

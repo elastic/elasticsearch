@@ -14,7 +14,7 @@ The attachment processor lets Elasticsearch extract file attachments in common f
 
 The source field must be a base64 encoded binary. If you do not want to incur the overhead of converting back and forth between base64, you can use the CBOR format instead of JSON and specify the field as a bytes array instead of a string representation. The processor will skip the base64 decoding then.
 
-To limit the size of the raw source value, use the [processor option `max_field_bytes`](#attachment-raw-field-size-limits). In {{stack}}, you can also set a node-wide limit.
+To limit the size of the raw source value, use the [processor option `max_field_bytes`](#attachment-raw-field-size-limits). In {{stack}}, you can also set a node-wide limit with `ingest.attachment.max_field_size`.
 
 ## Using the attachment processor in a pipeline [using-attachment]
 

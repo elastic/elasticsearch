@@ -133,7 +133,9 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
 
         Job.Builder job = createJob(jobId);
         putJob(job);
-        putDatafeed(createDatafeed(datafeedId, jobId, "FROM " + index + " | KEEP event_time, value", ChunkingConfig.newManual(BUCKET_SPAN)));
+        putDatafeed(
+            createDatafeed(datafeedId, jobId, "FROM " + index + " | KEEP event_time, value", ChunkingConfig.newManual(BUCKET_SPAN))
+        );
         openJob(jobId);
         runLookback(datafeedId, jobId, BASE_TIME, FIRST_WINDOW_END, 1L);
 
@@ -144,7 +146,10 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
             openJob(jobId);
             runLookback(datafeedId, jobId, FIRST_WINDOW_END, SECOND_WINDOW_END, loweredCap + 1L);
             assertBusy(
-                () -> assertThat(fetchAllAuditMessages(jobId).toString(), containsString("reached its row limit of " + loweredCap + " rows")),
+                () -> assertThat(
+                    fetchAllAuditMessages(jobId).toString(),
+                    containsString("reached its row limit of " + loweredCap + " rows")
+                ),
                 60,
                 TimeUnit.SECONDS
             );

@@ -196,7 +196,7 @@ final class AdaptiveEvictionController<K, V> {
     /**
      * LFU with history: frequencies come from a count-min sketch, so a key that was popular before it was evicted is remembered. Held
      * keys are kept in one LRU list per frequency level, so the victim (the least frequent key, the least recently used among those)
-     * can be found in O(1). A new key must cover the combined frequency of the victims needed to make room for its weight. Levels
+     * and every update are O(1) array operations. As in TinyLFU, a new key seen less often than that victim is not admitted. Levels
      * are exact below 16 and powers of two above, where telling a key seen 40 times from one seen 50 times does not matter. A held
      * key's level is the sketch's estimate at its last access, refreshed for all held keys whenever the sketch halves; it is
      * deliberately not re-read at eviction time, which would cost a sketch lookup per victim for counts that only differ because other
@@ -265,11 +265,10 @@ final class AdaptiveEvictionController<K, V> {
             if (weight > maxWeight) {
                 return REJECTED;
             }
-            final long available = maxWeight - total;
-            if (weight > available && canDisplace(estimate, weight - available) == false) {
+            if (held > 0 && total + weight > maxWeight && levelOf(estimate) < Long.numberOfTrailingZeros(nonEmpty)) {
                 return REJECTED;
             }
-            while (weight > maxWeight - total) {
+            while (total + weight > maxWeight && held > 0) {
                 evictLeastFrequent(listener);
             }
             final int clamped = (int) Math.min(weight, Integer.MAX_VALUE);
@@ -281,28 +280,6 @@ final class AdaptiveEvictionController<K, V> {
                 listener.inserted(fp, id);
             }
             return ADMITTED;
-        }
-
-        /**
-         * Walks the eviction order without changing membership until admission is decided. Charge each victim the lower bound of
-         * its frequency level, preserving the single-victim tie rule. Stop as soon as the candidate runs out of frequency or fits.
-         */
-        private boolean canDisplace(int frequency, long weightToFree) {
-            for (long levels = nonEmpty; levels != 0; levels &= levels - 1) {
-                final int victimLevel = Long.numberOfTrailingZeros(levels);
-                final int victimFrequency = victimLevel < 16 ? victimLevel : 1 << (victimLevel - 12);
-                for (int id = lru[victimLevel]; id != NONE; id = prev[id]) {
-                    if (frequency < victimFrequency) {
-                        return false;
-                    }
-                    frequency -= victimFrequency;
-                    weightToFree -= weights[id];
-                    if (weightToFree <= 0) {
-                        return true;
-                    }
-                }
-            }
-            throw new AssertionError("insufficient victim weight");
         }
 
         private void evictLeastFrequent(Membership listener) {

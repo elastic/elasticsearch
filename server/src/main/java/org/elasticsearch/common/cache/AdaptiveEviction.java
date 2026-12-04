@@ -17,8 +17,8 @@ package org.elasticsearch.common.cache;
  * rule with fixed share, and lazily follows the policy that is currently trusted: entries the followed policy does not hold
  * are evicted first, and a new entry the followed policy would not admit is the first to go. When the traffic changes
  * character the trust moves to the other policy. Shadow caches keep only 32-bit hash codes of keys, never the keys or values.
- * The LFU policy compares a new key's estimated frequency with the sum of the frequency bucket lower bounds of the entries it
- * would evict. Its frequency history is aged early as soon as it keeps missing keys that LRU hits, the sign that the popular keys changed.
+ * The LFU policy admits a new key only if it was seen at least as often as the key it would evict (as in TinyLFU), and its
+ * frequency history is aged early as soon as it keeps missing keys that LRU hits, the sign that the popular keys changed.
  * <p>
  * The cache must have a maximum weight. All adaptive state is guarded by the cache's LRU lock.
  * <p>

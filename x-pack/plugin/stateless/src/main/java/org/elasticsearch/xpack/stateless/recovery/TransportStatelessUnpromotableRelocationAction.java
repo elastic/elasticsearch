@@ -460,7 +460,8 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                     // Fetch the CC header from the object store to get the canonical blob locations.
                     // This is preferred over SearchDirectory#metadata because generational files
                     // are pinned to the first BCC blob that contains them, meaning generational files
-                    // from a commit might point towards different BCCs in the SearchDirectory.
+                    // from a commit might point towards different BCCs in the SearchDirectory than
+                    // in the CC, which only copies them forward when that frees enough space.
                     final var bccIterator = objectStoreService.readBatchedCompoundCommitFromStoreIncrementally(
                         shardId,
                         bccTermAndGen,

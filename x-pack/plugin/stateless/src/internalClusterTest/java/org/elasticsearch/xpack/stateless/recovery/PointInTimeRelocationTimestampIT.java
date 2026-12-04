@@ -53,6 +53,7 @@ import static java.util.stream.Collectors.toMap;
 import static org.elasticsearch.common.time.DateUtils.MAX_MILLIS_BEFORE_9999;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.STATELESS_UPLOAD_MAX_AMOUNT_COMMITS;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessUnpromotableRelocationAction.START_HANDOFF_ACTION_NAME;
 import static org.hamcrest.Matchers.anEmptyMap;
@@ -215,19 +216,18 @@ public class PointInTimeRelocationTimestampIT extends AbstractStatelessPluginInt
     ///
     ///   1. Flush A: initial docs with `tsA` → segment `_0`, all files internal to
     ///     BCC_A. SearchDirectory entries for all files carry `tsA`.
-    ///   2. Flush B: re-index one doc with `tsB`. Lucene soft-deletes the old version via a
-    ///     generational live-docs file (e.g. `_0_1.liv`) and writes the new version into a
-    ///     new segment `_1`. Because BCC_B is a single-commit VBCC, `_0_1.liv` is
-    ///     written as an _internal_ file into BCC_B. SearchDirectory pins it at BCC_B's
-    ///     offset with timestamp `tsB`.
-    ///   3. Flush C: add one new doc with `tsC` → new segment `_2`. Commit C still
-    ///     references `_0_1.liv` (segment `_0` has not been merged away). Because
-    ///     CC_C is again the first (and only) commit in VBCC_C, `_0_1.liv` is re-copied
-    ///     into BCC_C at a _new_ offset. SearchDirectory's `putIfAbsent` keeps the
-    ///     BCC_B pin.
+    ///   2. Flush B: delete one doc of segment `_0`. Lucene soft-deletes it by writing a new
+    ///     generation of doc values files for `_0` (e.g. `_0_1_Lucene90_0.dvd`), and the segment
+    ///     holding the tombstone is fully deleted and dropped. BCC_B therefore stores only those
+    ///     generational files, which SearchDirectory pins at BCC_B's offsets.
+    ///   3. Flush C: add one new doc with `tsC` → new segment `_1`. Commit C still references
+    ///     the generational files of `_0` (the segment has not been merged away) and nothing
+    ///     else in BCC_B. The compaction ratio is set to `0`, so CC_C, the first (and only)
+    ///     commit in VBCC_C, copies them into BCC_C at _new_ offsets. SearchDirectory's
+    ///     `putIfAbsent` keeps the BCC_B pin.
     ///   4. PIT opened at commit C. `overrideBlobFileRangesTimestamp` detects the location
-    ///     mismatch for `_0_1.liv` (BCC_B in SearchDirectory vs BCC_C in CC_C) and stamps
-    ///     the wire payload entry with CC_C's timestamp range `[tsC, tsC]`.
+    ///     mismatch for the generational files (BCC_B in SearchDirectory vs BCC_C in CC_C) and
+    ///     stamps the wire payload entries with CC_C's timestamp range `[tsC, tsC]`.
     public void testPitRelocationTransfersTimestampForGenerationalFileWithChangedBlobLocation() {
         final var indexNode = startMasterAndIndexNode();
         final var searchNodeA = startSearchNode();
@@ -245,9 +245,8 @@ public class PointInTimeRelocationTimestampIT extends AbstractStatelessPluginInt
         final var commitService = internalCluster().getInstance(StatelessCommitService.class, indexNode);
         final var shardId = new ShardId(resolveIndex(indexName), 0);
 
-        final long tsA = randomLongBetween(1, MAX_MILLIS_BEFORE_9999 / 3);
-        final long tsB = randomLongBetween(tsA + 1, MAX_MILLIS_BEFORE_9999 * 2 / 3);
-        final long tsC = randomLongBetween(tsB + 1, MAX_MILLIS_BEFORE_9999);
+        final long tsA = randomLongBetween(1, MAX_MILLIS_BEFORE_9999 / 2);
+        final long tsC = randomLongBetween(tsA + 1, MAX_MILLIS_BEFORE_9999);
 
         // Flush A: create segment _0 with initial docs.
         final var bulkResponse = indexDocs(
@@ -260,20 +259,16 @@ public class PointInTimeRelocationTimestampIT extends AbstractStatelessPluginInt
         final List<String> docIds = Stream.of(bulkResponse.getItems()).map(BulkItemResponse::getId).toList();
         flushAndAwaitSearchNodeCommit(indexName, commitService, shardId);
 
-        // Flush B: re-index one doc from segment _0. Lucene creates a live-docs generational file
-        // (e.g. _0_1.liv) to soft-delete the old version and writes the new version into segment _1.
-        // Because BCC_B is a single-commit VBCC, _0_1.liv is written as an internal file of BCC_B.
-        // SearchDirectory pins _0_1.liv to BCC_B's blob location with timestamp tsB.
-        client().prepareIndex(indexName)
-            .setId(randomFrom(docIds))
-            .setSource(Map.of("@timestamp", tsB, "field", randomAlphaOfLength(10)))
-            .get();
+        // Flush B: delete one doc of segment _0. Lucene soft-deletes it by writing a new generation of doc values files for _0
+        // (e.g. _0_1_Lucene90_0.dvd), and the segment holding the tombstone is fully deleted and dropped. BCC_B stores only those
+        // generational files, which SearchDirectory pins to BCC_B's blob locations.
+        client().prepareDelete(indexName, randomFrom(docIds)).get();
         flushAndAwaitSearchNodeCommit(indexName, commitService, shardId);
 
-        // Flush C: add one new doc with tsC → new segment _2. _0_1.liv is still part of commit C
-        // (segment _0 has not been merged away). Because CC_C is the first commit in VBCC_C,
-        // _0_1.liv is treated as internal and re-copied into BCC_C at a new offset.
-        // SearchDirectory's putIfAbsent keeps the original BCC_B pin.
+        // Flush C: add one new doc with tsC → new segment _1. The generational files of _0 are still part of commit C (segment _0 has
+        // not been merged away) and nothing else keeps BCC_B alive, so with the compaction ratio at 0 CC_C, the first commit in VBCC_C,
+        // copies them into BCC_C at new offsets. SearchDirectory's putIfAbsent keeps the original BCC_B pin.
+        updateClusterSettings(Settings.builder().put(STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO.getKey(), 0.0d));
         indexDocs(indexName, 1, UnaryOperator.identity(), null, () -> Map.of("@timestamp", tsC, "field", randomAlphaOfLength(10)));
         flushAndAwaitSearchNodeCommit(indexName, commitService, shardId);
 

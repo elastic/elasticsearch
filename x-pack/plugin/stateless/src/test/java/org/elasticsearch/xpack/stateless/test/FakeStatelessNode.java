@@ -59,6 +59,7 @@ import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
@@ -89,6 +90,7 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xpack.stateless.StatelessFeatures;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.action.FetchShardCommitsInUseAction;
@@ -156,6 +158,8 @@ public class FakeStatelessNode implements Closeable {
     public final IndexSettings indexSettings;
     public final MockTransport transport;
     public final ClusterService clusterService;
+    /// Declares the features of the stateless plugin, which the cluster state of [#clusterService] marks the node as supporting
+    public final FeatureService featureService;
     public final NodeClient client;
     public final ShardPath indexingShardPath;
     public final IndexDirectory indexingDirectory;
@@ -264,10 +268,12 @@ public class FakeStatelessNode implements Closeable {
             localCloseables.add(() -> TestThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS));
             transport = localCloseables.add(new MockTransport());
             clusterService = localCloseables.add(createClusterService());
+            featureService = new FeatureService(List.of(new StatelessFeatures()));
             ClusterServiceUtils.setState(
                 clusterService,
                 ClusterState.builder(clusterService.state())
                     .putProjectMetadata(ProjectMetadata.builder(ProjectId.DEFAULT).put(indexMetadata, false))
+                    .nodeFeatures(Map.of(clusterService.localNode().getId(), featureService.getNodeFeatures().keySet()))
                     .build()
             );
             client = createClient(nodeSettings, threadPool);
@@ -383,6 +389,7 @@ public class FakeStatelessNode implements Closeable {
 
     protected List<Setting<?>> additionalClusterSettings() {
         return List.of(
+            StatelessCommitService.STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO,
             SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP,
             SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING,
             SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING,
@@ -818,7 +825,8 @@ public class FakeStatelessNode implements Closeable {
             commitCleaner,
             sharedCacheService,
             warmingService,
-            telemetryProvider
+            telemetryProvider,
+            featureService
         );
     }
 

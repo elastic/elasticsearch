@@ -19,6 +19,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.shard.IndexShardNotRecoveringException;
 import org.elasticsearch.index.shard.ShardId;
@@ -502,7 +503,8 @@ public class IndexingShardRelocationAvoidListIT extends AbstractStatelessPluginI
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             return new StatelessCommitService(
                 settings,
@@ -513,7 +515,8 @@ public class IndexingShardRelocationAvoidListIT extends AbstractStatelessPluginI
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             ) {
                 @Override
                 public Set<BccBlob> getTrackedUploadedBccBlobsUpTo(ShardId shardId, long maxUploadedGeneration) {

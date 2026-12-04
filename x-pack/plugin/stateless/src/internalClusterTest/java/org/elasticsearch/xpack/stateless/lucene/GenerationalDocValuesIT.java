@@ -36,6 +36,7 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.MergePolicyConfig;
@@ -162,7 +163,8 @@ public class GenerationalDocValuesIT extends AbstractStatelessPluginIntegTestCas
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             return new GenerationalFilesTrackingStatelessCommitService(
                 settings,
@@ -173,7 +175,8 @@ public class GenerationalDocValuesIT extends AbstractStatelessPluginIntegTestCas
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             );
         }
 
@@ -267,7 +270,8 @@ public class GenerationalDocValuesIT extends AbstractStatelessPluginIntegTestCas
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             super(
                 settings,
@@ -278,7 +282,8 @@ public class GenerationalDocValuesIT extends AbstractStatelessPluginIntegTestCas
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             );
         }
 

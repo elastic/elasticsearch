@@ -22,6 +22,7 @@ import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.repositories.azure.AzureRepositoryPlugin;
@@ -298,7 +299,8 @@ public class AzureBccWriteStallIT extends AbstractStatelessPluginIntegTestCase {
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             return new StatelessCommitService(
                 settings,
@@ -309,7 +311,8 @@ public class AzureBccWriteStallIT extends AbstractStatelessPluginIntegTestCase {
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             ) {
                 @Override
                 protected VirtualBatchedCompoundCommit.UploadStreamHook uploadStreamHook() {

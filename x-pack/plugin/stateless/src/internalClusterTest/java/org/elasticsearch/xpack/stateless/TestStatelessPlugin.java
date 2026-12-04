@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
@@ -35,7 +36,8 @@ public class TestStatelessPlugin extends TestUtils.StatelessPluginWithTrialLicen
         StatelessCommitCleaner commitCleaner,
         StatelessSharedBlobCacheService cacheService,
         SharedBlobCacheWarmingService cacheWarmingService,
-        TelemetryProvider telemetryProvider
+        TelemetryProvider telemetryProvider,
+        FeatureService featureService
     ) {
         return new TestStatelessCommitService(
             settings,
@@ -46,7 +48,8 @@ public class TestStatelessPlugin extends TestUtils.StatelessPluginWithTrialLicen
             commitCleaner,
             cacheService,
             cacheWarmingService,
-            telemetryProvider
+            telemetryProvider,
+            featureService
         );
     }
 }

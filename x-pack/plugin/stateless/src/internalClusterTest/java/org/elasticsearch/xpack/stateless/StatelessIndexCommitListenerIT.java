@@ -19,6 +19,7 @@ import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.shard.ShardId;
@@ -90,7 +91,8 @@ public class StatelessIndexCommitListenerIT extends AbstractStatelessPluginInteg
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             return new CommitListenerTestCommitService(
                 settings,
@@ -101,7 +103,8 @@ public class StatelessIndexCommitListenerIT extends AbstractStatelessPluginInteg
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             );
         }
 
@@ -118,7 +121,8 @@ public class StatelessIndexCommitListenerIT extends AbstractStatelessPluginInteg
                 StatelessCommitCleaner commitCleaner,
                 StatelessSharedBlobCacheService cacheService,
                 SharedBlobCacheWarmingService cacheWarmingService,
-                TelemetryProvider telemetryProvider
+                TelemetryProvider telemetryProvider,
+                FeatureService featureService
             ) {
                 super(
                     settings,
@@ -129,7 +133,8 @@ public class StatelessIndexCommitListenerIT extends AbstractStatelessPluginInteg
                     commitCleaner,
                     cacheService,
                     cacheWarmingService,
-                    telemetryProvider
+                    telemetryProvider,
+                    featureService
                 );
             }
 

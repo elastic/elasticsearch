@@ -34,6 +34,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
@@ -172,7 +173,8 @@ public class VirtualBatchedCompoundCommitsIT extends AbstractStatelessPluginInte
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             return new TestStatelessCommitService(
                 settings,
@@ -183,7 +185,8 @@ public class VirtualBatchedCompoundCommitsIT extends AbstractStatelessPluginInte
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             ) {
                 @Override
                 public void readVirtualBatchedCompoundCommitChunk(GetVirtualBatchedCompoundCommitChunkRequest request, StreamOutput output)
@@ -224,7 +227,8 @@ public class VirtualBatchedCompoundCommitsIT extends AbstractStatelessPluginInte
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             super(
                 settings,
@@ -235,7 +239,8 @@ public class VirtualBatchedCompoundCommitsIT extends AbstractStatelessPluginInte
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             );
         }
 

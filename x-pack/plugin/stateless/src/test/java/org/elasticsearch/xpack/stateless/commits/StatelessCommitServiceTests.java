@@ -53,16 +53,20 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.shard.GlobalCheckpointListeners;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.recovery.RecoveryCommitTooNewException;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.stateless.StatelessFeatures;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.action.FetchShardCommitsInUseAction;
@@ -106,6 +110,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -115,7 +120,9 @@ import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBui
 import static org.elasticsearch.xpack.stateless.commits.BccBlob.blobNameFromGeneration;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.SHARD_INACTIVITY_DURATION_TIME_SETTING;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.SHARD_INACTIVITY_MONITOR_INTERVAL_TIME_SETTING;
+import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.STATELESS_UPLOAD_MAX_AMOUNT_COMMITS;
+import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
 import static org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration.ZERO;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -1995,10 +2002,13 @@ public class StatelessCommitServiceTests extends ESTestCase {
                     commitCleaner,
                     sharedCacheService,
                     warmingService,
-                    telemetryProvider
+                    telemetryProvider,
+                    featureService
                 ) {
                     @Override
-                    protected GenerationalFilesCopyPolicy generationalFilesCopyPolicy() {
+                    protected GenerationalFilesCopyPolicy generationalFilesCopyPolicy(
+                        ToLongFunction<PrimaryTermAndGeneration> blobLengths
+                    ) {
                         // never copy generational files forward
                         return referencedFiles -> Set.of();
                     }
@@ -2098,6 +2108,168 @@ public class StatelessCommitServiceTests extends ESTestCase {
             assertBusy(
                 () -> assertThat(deletedCommits, equalTo(bccs.stream().map(bcc -> staleCommit(shardId, bcc)).collect(Collectors.toSet())))
             );
+        }
+    }
+
+    /// Generational files are copied forward from a blob that only they keep alive when the ratio setting allows it. Later commits
+    /// reference the copy while local readers keep the original location.
+    public void testGenerationalFilesCompactionFollowsTheRatioSetting() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            var shardId = testHarness.shardId;
+            var commitService = testHarness.commitService;
+            // Commit 0 adds segment _0, commit 1 deletes a document of it and adds its live docs file, commit 2 adds segment _1, commit 3
+            // deletes a document of it and adds its live docs file, and commit 4 adds segment _2. Each commit is uploaded in its own BCC.
+            var commits = testHarness.generateCommitsAlternatingAddsAndDeletes(5);
+            var segment0LiveDocs = generationalFileAddedBy(commits.get(1));
+            var segment1LiveDocs = generationalFileAddedBy(commits.get(3));
+
+            // The blob of commit 1 stores only the live docs file of segment _0, but the ratio does not let it be copied forward
+            setGenerationalFilesCompactionRatio(testHarness, NEVER_COMPACT_RATIO);
+            for (int i = 0; i < 3; i++) {
+                uploadInOwnBcc(testHarness, commits.get(i));
+            }
+            var commit2 = readFirstCompoundCommit(testHarness, commits.get(2).getGeneration());
+            assertThat(commit2.internalFiles(), equalTo(commits.get(2).getAdditionalFiles()));
+            assertThat(blobGeneration(commit2, segment0LiveDocs), equalTo(commits.get(1).getGeneration()));
+
+            // The blob of commit 3 is the first one to copy the file forward now that the ratio is satisfied, and the commit references
+            // the copy. The blob of commit 2 stores segment _1, so generational files alone do not keep it alive and nothing is copied
+            // from it.
+            setGenerationalFilesCompactionRatio(testHarness, 0.0d);
+            uploadInOwnBcc(testHarness, commits.get(3));
+            var commit3 = readFirstCompoundCommit(testHarness, commits.get(3).getGeneration());
+            assertThat(commit3.internalFiles(), equalTo(Sets.union(commits.get(3).getAdditionalFiles(), Set.of(segment0LiveDocs))));
+            assertThat(blobGeneration(commit3, segment0LiveDocs), equalTo(commits.get(3).getGeneration()));
+            // Local readers keep reading the file from the blob that first stored it
+            assertThat(readerBlobGeneration(testHarness, segment0LiveDocs), equalTo(commits.get(1).getGeneration()));
+
+            // The blob of commit 3 is now kept alive only by the two live docs files, which the next commit copies forward from it
+            // (ratio 0) and references in the new blob
+            uploadInOwnBcc(testHarness, commits.get(4));
+            var commit4 = readFirstCompoundCommit(testHarness, commits.get(4).getGeneration());
+            assertThat(
+                commit4.internalFiles(),
+                equalTo(Sets.union(commits.get(4).getAdditionalFiles(), Set.of(segment0LiveDocs, segment1LiveDocs)))
+            );
+            assertThat(blobGeneration(commit4, segment0LiveDocs), equalTo(commits.get(4).getGeneration()));
+            assertThat(blobGeneration(commit4, segment1LiveDocs), equalTo(commits.get(4).getGeneration()));
+            assertThat(readerBlobGeneration(testHarness, segment0LiveDocs), equalTo(commits.get(1).getGeneration()));
+            assertThat(readerBlobGeneration(testHarness, segment1LiveDocs), equalTo(commits.get(3).getGeneration()));
+        }
+    }
+
+    /// Until every node of the cluster tracks generational files in the blob storing them, every generational file is copied forward
+    /// regardless of the ratio setting, as older nodes expect to find them in the blob they recover.
+    public void testGenerationalFilesAreAllCopiedUntilEveryNodeSupportsMultipleBccs() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            var shardId = testHarness.shardId;
+            var commitService = testHarness.commitService;
+            var commits = testHarness.generateCommitsAlternatingAddsAndDeletes(4);
+            var segment0LiveDocs = generationalFileAddedBy(commits.get(1));
+            setGenerationalFilesCompactionRatio(testHarness, NEVER_COMPACT_RATIO);
+
+            // The local node does not declare the feature in the cluster state
+            var localNodeId = testHarness.clusterService.localNode().getId();
+            setNodeFeatures(testHarness, Map.of(localNodeId, Set.of()));
+            for (int i = 0; i < 3; i++) {
+                uploadInOwnBcc(testHarness, commits.get(i));
+            }
+            var commit2 = readFirstCompoundCommit(testHarness, commits.get(2).getGeneration());
+            assertThat(commit2.internalFiles(), hasItem(segment0LiveDocs));
+            assertThat(blobGeneration(commit2, segment0LiveDocs), equalTo(commits.get(2).getGeneration()));
+
+            // Once every node supports it, the ratio decides again and the commit references the latest copy
+            setNodeFeatures(testHarness, Map.of(localNodeId, testHarness.featureService.getNodeFeatures().keySet()));
+            uploadInOwnBcc(testHarness, commits.get(3));
+            var commit3 = readFirstCompoundCommit(testHarness, commits.get(3).getGeneration());
+            assertThat(commit3.internalFiles(), not(hasItem(segment0LiveDocs)));
+            assertThat(blobGeneration(commit3, segment0LiveDocs), equalTo(commits.get(2).getGeneration()));
+            assertThat(readerBlobGeneration(testHarness, segment0LiveDocs), equalTo(commits.get(1).getGeneration()));
+        }
+    }
+
+    /// The commit of a relocation handoff starts a new VBCC that stores every generational file, whatever the ratio setting says, so
+    /// that the relocation target does not depend on older blobs for them.
+    public void testRelocationHandoffCommitStoresAllGenerationalFiles() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            var shardId = testHarness.shardId;
+            var commitService = testHarness.commitService;
+            var commits = testHarness.generateCommitsAlternatingAddsAndDeletes(5);
+            var segment0LiveDocs = generationalFileAddedBy(commits.get(1));
+            var segment1LiveDocs = generationalFileAddedBy(commits.get(3));
+            setGenerationalFilesCompactionRatio(testHarness, NEVER_COMPACT_RATIO);
+            uploadInOwnBcc(testHarness, commits.get(0));
+            uploadInOwnBcc(testHarness, commits.get(1));
+
+            // Commit 2 opens a VBCC that is still accepting commits when the relocation handoff starts
+            commitService.onCommitCreation(commits.get(2));
+            assertThat(
+                commitService.getCurrentVirtualBcc(shardId).getPrimaryTermAndGeneration().generation(),
+                equalTo(commits.get(2).getGeneration())
+            );
+            when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
+            var uploadBoundListener = new SubscribableListener<Long>();
+            commitService.installUploadBoundListener(testHarness.indexShard, uploadBoundListener);
+
+            // The handoff flush commit freezes that VBCC and starts one storing all generational files
+            commitService.onCommitCreation(commits.get(3));
+            var handoffVirtualBcc = commitService.getCurrentVirtualBcc(shardId);
+            assertThat(handoffVirtualBcc.getPrimaryTermAndGeneration().generation(), equalTo(commits.get(3).getGeneration()));
+            assertThat(handoffVirtualBcc.getInternalLocations().keySet(), hasItems(segment0LiveDocs, segment1LiveDocs));
+            waitUntilBCCIsUploaded(commitService, shardId, commits.get(2).getGeneration());
+            assertThat(
+                readFirstCompoundCommit(testHarness, commits.get(2).getGeneration()).internalFiles(),
+                equalTo(commits.get(2).getAdditionalFiles())
+            );
+
+            var markedRelocating = new PlainActionFuture<Void>();
+            var handoffListener = commitService.markRelocating(shardId, commits.get(3).getGeneration(), markedRelocating);
+            markedRelocating.actionGet();
+            assertThat(safeAwait(uploadBoundListener, TimeValue.ZERO), equalTo(commits.get(3).getGeneration()));
+            var commit3 = readFirstCompoundCommit(testHarness, commits.get(3).getGeneration());
+            assertThat(commit3.internalFiles(), equalTo(Sets.union(commits.get(3).getAdditionalFiles(), Set.of(segment0LiveDocs))));
+            assertThat(blobGeneration(commit3, segment0LiveDocs), equalTo(commits.get(3).getGeneration()));
+
+            // A merge commit during the handoff is above the upload bound, but its VBCC still stores all generational files
+            commitService.onCommitCreation(commits.get(4));
+            var mergeVirtualBcc = commitService.getCurrentVirtualBcc(shardId);
+            assertThat(mergeVirtualBcc.getPrimaryTermAndGeneration().generation(), equalTo(commits.get(4).getGeneration()));
+            assertThat(mergeVirtualBcc.getInternalLocations().keySet(), hasItems(segment0LiveDocs, segment1LiveDocs));
+
+            handoffListener.onResponse(null);
+        }
+    }
+
+    /// A hollow commit stores every generational file, whatever the ratio setting says, so that the node that un-hollows the shard does
+    /// not depend on older blobs for them.
+    public void testHollowCommitStoresAllGenerationalFiles() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            var shardId = testHarness.shardId;
+            var commitService = testHarness.commitService;
+            var commits = testHarness.generateCommitsAlternatingAddsAndDeletes(4);
+            var segment0LiveDocs = generationalFileAddedBy(commits.get(1));
+            var segment1LiveDocs = generationalFileAddedBy(commits.get(3));
+            setGenerationalFilesCompactionRatio(testHarness, NEVER_COMPACT_RATIO);
+            uploadInOwnBcc(testHarness, commits.get(0));
+            uploadInOwnBcc(testHarness, commits.get(1));
+
+            // Commit 2 opens a VBCC that is still accepting commits when the shard is hollowed
+            commitService.onCommitCreation(commits.get(2));
+            assertThat(
+                commitService.getCurrentVirtualBcc(shardId).getPrimaryTermAndGeneration().generation(),
+                equalTo(commits.get(2).getGeneration())
+            );
+
+            // The hollow commit freezes that VBCC and starts one storing all generational files
+            uploadInOwnBcc(testHarness, hollow(commits.get(3)));
+            assertThat(
+                readFirstCompoundCommit(testHarness, commits.get(2).getGeneration()).internalFiles(),
+                equalTo(commits.get(2).getAdditionalFiles())
+            );
+            var commit3 = readFirstCompoundCommit(testHarness, commits.get(3).getGeneration());
+            assertThat(commit3.internalFiles(), equalTo(Sets.union(commits.get(3).getAdditionalFiles(), Set.of(segment0LiveDocs))));
+            assertThat(blobGeneration(commit3, segment0LiveDocs), equalTo(commits.get(3).getGeneration()));
+            assertThat(blobGeneration(commit3, segment1LiveDocs), equalTo(commits.get(3).getGeneration()));
         }
     }
 
@@ -3792,7 +3964,8 @@ public class StatelessCommitServiceTests extends ESTestCase {
                     new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)),
                     sharedCacheService,
                     warmingService,
-                    telemetryProvider
+                    telemetryProvider,
+                    featureService
                 ) {
                     @Override
                     protected ShardCommitState createShardCommitState(
@@ -4203,6 +4376,9 @@ public class StatelessCommitServiceTests extends ESTestCase {
         var primaryShard = newShardRouting(shardId, indexNode.getId(), true, ShardRoutingState.STARTED);
 
         var discoveryNodes = DiscoveryNodes.builder().add(indexNode).localNodeId(indexNode.getId()).masterNodeId(indexNode.getId());
+        // Every node supports the features of the stateless plugin, as the cluster state tracks them per node
+        var nodeFeatures = new StatelessFeatures().getFeatures().stream().map(NodeFeature::id).collect(Collectors.toUnmodifiableSet());
+        var clusterState = ClusterState.builder(ClusterName.DEFAULT).putNodeFeatures(indexNode.getId(), nodeFeatures);
 
         var indexRoutingTable = IndexRoutingTable.builder(shardId.getIndex()).addShard(primaryShard);
 
@@ -4214,6 +4390,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 Set.of(DiscoveryNodeRole.SEARCH_ROLE)
             );
             discoveryNodes.add(searchNode);
+            clusterState.putNodeFeatures(searchNode.getId(), nodeFeatures);
 
             indexRoutingTable.addShard(
                 shardRoutingBuilder(shardId, searchNode.getId(), false, ShardRoutingState.STARTED).withRole(ShardRouting.Role.SEARCH_ONLY)
@@ -4221,8 +4398,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
         }
 
-        return ClusterState.builder(ClusterName.DEFAULT)
-            .nodes(discoveryNodes.build())
+        return clusterState.nodes(discoveryNodes.build())
             .metadata(
                 Metadata.builder()
                     .put(
@@ -4238,6 +4414,68 @@ public class StatelessCommitServiceTests extends ESTestCase {
             )
             .routingTable(RoutingTable.builder().add(indexRoutingTable).build())
             .build();
+    }
+
+    /// A compaction ratio that no blob of these tests satisfies
+    private static final double NEVER_COMPACT_RATIO = 1_000_000d;
+
+    private static void setGenerationalFilesCompactionRatio(FakeStatelessNode testHarness, double ratio) {
+        testHarness.clusterSettings.applySettings(
+            Settings.builder().put(STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO.getKey(), ratio).build()
+        );
+    }
+
+    private static void setNodeFeatures(FakeStatelessNode testHarness, Map<String, Set<String>> nodeFeatures) {
+        ClusterServiceUtils.setState(
+            testHarness.clusterService,
+            ClusterState.builder(testHarness.clusterService.state()).nodeFeatures(nodeFeatures).build()
+        );
+    }
+
+    /// Returns the single generational file added by the commit
+    private static String generationalFileAddedBy(StatelessCommitRef commit) {
+        var generationalFiles = commit.getAdditionalFiles().stream().filter(StatelessCompoundCommit::isGenerationalFile).toList();
+        assertThat(generationalFiles, hasSize(1));
+        return generationalFiles.getFirst();
+    }
+
+    /// Returns a hollow version of the commit
+    private static StatelessCommitRef hollow(StatelessCommitRef commit) {
+        return new StatelessCommitRef(
+            commit.getShardId(),
+            new Engine.IndexCommitRef(commit.getIndexCommit(), () -> {}),
+            commit.getAdditionalFiles(),
+            commit.getPrimaryTerm(),
+            HOLLOW_TRANSLOG_RECOVERY_START_FILE,
+            -1L
+        );
+    }
+
+    /// Appends the commit and uploads it in a BCC of its own
+    private static void uploadInOwnBcc(FakeStatelessNode testHarness, StatelessCommitRef commit) {
+        testHarness.commitService.onCommitCreation(commit);
+        testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit.getGeneration());
+        waitUntilBCCIsUploaded(testHarness.commitService, testHarness.shardId, commit.getGeneration());
+    }
+
+    /// Reads the first compound commit of the BCC blob of the given generation from the object store
+    private StatelessCompoundCommit readFirstCompoundCommit(FakeStatelessNode testHarness, long bccGeneration) throws IOException {
+        var blobContainer = testHarness.objectStoreService.getProjectBlobContainer(testHarness.shardId, primaryTerm);
+        try (InputStream inputStream = blobContainer.readBlob(OperationPurpose.INDICES, blobNameFromGeneration(bccGeneration))) {
+            return StatelessCompoundCommit.readFromStore(new InputStreamStreamInput(inputStream));
+        }
+    }
+
+    /// Returns the generation of the BCC blob the compound commit references the file at
+    private static long blobGeneration(StatelessCompoundCommit compoundCommit, String fileName) {
+        return compoundCommit.commitFiles().get(fileName).getBatchedCompoundCommitTermAndGeneration().generation();
+    }
+
+    /// Returns the generation of the BCC blob the node reads the file from
+    private static long readerBlobGeneration(FakeStatelessNode testHarness, String fileName) {
+        return testHarness.commitService.getBlobLocation(testHarness.shardId, fileName)
+            .getBatchedCompoundCommitTermAndGeneration()
+            .generation();
     }
 
     private ArrayList<String> returnInternalFiles(FakeStatelessNode testHarness, List<String> compoundCommitFiles) throws IOException {

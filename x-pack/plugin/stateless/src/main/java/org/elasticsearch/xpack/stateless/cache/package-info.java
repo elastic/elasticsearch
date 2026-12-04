@@ -28,8 +28,9 @@
 /// the directory we keep its owning CC's timestamp, exposed via
 /// [org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory#getTimestampMillis].
 ///
-/// Generational files are special as a generational file can appear in multiple BCCs. Search directory pins each generational
-/// file to the first blob location it sees and keeps the timestamp of the CC that wrote it to that location.
+/// Generational files are special as a generational file can appear in multiple BCCs, when a later BCC copies it forward, and the
+/// generational files of a commit can be stored in several BCCs. Search directory pins each generational file to the first blob
+/// location it sees and keeps the timestamp of the CC that wrote it to that location.
 /// See [org.elasticsearch.xpack.stateless.lucene.SearchDirectory#mergeMetadata] for exact details.
 ///
 /// ### Entry points into the cache and their granularity

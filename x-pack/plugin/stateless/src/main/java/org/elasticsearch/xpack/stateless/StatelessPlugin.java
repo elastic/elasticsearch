@@ -70,6 +70,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.discovery.DiscoveryModule;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.health.HealthIndicatorService;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexService;
@@ -803,7 +804,8 @@ public class StatelessPlugin extends Plugin
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                services.telemetryProvider()
+                services.telemetryProvider(),
+                services.featureService()
             );
             // createStatelessCommitService may return a subclass, so we bind the component explicitly
             components.add(new PluginComponentBinding<>(StatelessCommitService.class, commitService));
@@ -1247,7 +1249,8 @@ public class StatelessPlugin extends Plugin
         StatelessCommitCleaner commitCleaner,
         StatelessSharedBlobCacheService cacheService,
         SharedBlobCacheWarmingService cacheWarmingService,
-        TelemetryProvider telemetryProvider
+        TelemetryProvider telemetryProvider,
+        FeatureService featureService
     ) {
         return new StatelessCommitService(
             settings,
@@ -1258,7 +1261,8 @@ public class StatelessPlugin extends Plugin
             commitCleaner,
             cacheService,
             cacheWarmingService,
-            telemetryProvider
+            telemetryProvider,
+            featureService
         );
     }
 
@@ -1360,6 +1364,7 @@ public class StatelessPlugin extends Plugin
             StatelessCommitService.STATELESS_UPLOAD_MAX_IO_ERROR_RETRIES,
             StatelessCommitService.STATELESS_UPLOAD_SLOW_LOG_THRESHOLD,
             StatelessCommitService.STATELESS_UPLOAD_RELEASE_FILES_AFTER_NOTIFICATION_TIMEOUT,
+            StatelessCommitService.STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO,
             IndexingDiskController.INDEXING_DISK_INTERVAL_TIME_SETTING,
             IndexingDiskController.INDEXING_DISK_RESERVED_BYTES_SETTING,
             BlobStoreHealthIndicator.POLL_INTERVAL_SETTING,

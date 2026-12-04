@@ -12,6 +12,7 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -35,7 +36,8 @@ public class TestStatelessCommitService extends StatelessCommitService {
         StatelessCommitCleaner commitCleaner,
         StatelessSharedBlobCacheService cacheService,
         SharedBlobCacheWarmingService cacheWarmingService,
-        TelemetryProvider telemetryProvider
+        TelemetryProvider telemetryProvider,
+        FeatureService featureService
     ) {
         super(
             settings,
@@ -46,7 +48,8 @@ public class TestStatelessCommitService extends StatelessCommitService {
             commitCleaner,
             cacheService,
             cacheWarmingService,
-            telemetryProvider
+            telemetryProvider,
+            featureService
         );
     }
 

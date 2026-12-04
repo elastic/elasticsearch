@@ -53,6 +53,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.EngineException;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -72,6 +73,7 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.xpack.stateless.StatelessFeatures;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.action.GetVirtualBatchedCompoundCommitChunkRequest;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
@@ -114,6 +116,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -238,6 +241,20 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         Setting.Property.NodeScope
     );
 
+    /// Controls when the first commit of a new batched compound commit copies forward the generational files of an older blob that the
+    /// commit references only through those files. They are copied when the bytes of the older blob that the commit no longer references
+    /// are at least this ratio times the bytes to copy, see [CompactingGenerationalFilesCopyPolicy]. `0` copies them whenever only
+    /// generational files keep the older blob alive. Regardless of this setting, the commit of a relocation handoff or of a hollowing
+    /// copies all generational files, and so does every commit while a node of the cluster does not support reading the generational
+    /// files of a commit from several blobs (see [StatelessFeatures#GENERATIONAL_FILES_IN_MULTIPLE_BCCS]).
+    public static final Setting<Double> STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO = Setting.doubleSetting(
+        "stateless.generational_files.compaction.ratio",
+        1.0d,
+        0.0d,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final String BCC_NOTIFICATION_TIME_HISTOGRAM_METRIC = "es.bcc.notification_time.histogram";
     public static final String NOTIFICATION_UPLOADED_ATTRIBUTE_KEY = "es_notification_uploaded";
 
@@ -270,6 +287,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     private final long bccUploadSlowLogThresholdMillis;
     private final TimeValue releaseFilesAfterNotificationTimeout;
     private final boolean useInternalFilesReplicatedContent;
+    private final FeatureService featureService;
+    private volatile double generationalFilesCompactionRatio;
     private final int cacheRegionSizeInBytes;
     private final BccUploadMetrics metrics;
     private final LongHistogram bccNotificationTimeHistogram;
@@ -290,7 +309,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         StatelessCommitCleaner commitCleaner,
         StatelessSharedBlobCacheService cacheService,
         SharedBlobCacheWarmingService cacheWarmingService,
-        TelemetryProvider telemetryProvider
+        TelemetryProvider telemetryProvider,
+        FeatureService featureService
     ) {
         this(
             settings,
@@ -304,7 +324,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             commitCleaner,
             cacheService,
             cacheWarmingService,
-            telemetryProvider
+            telemetryProvider,
+            featureService
         );
     }
 
@@ -320,9 +341,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         StatelessCommitCleaner commitCleaner,
         StatelessSharedBlobCacheService cacheService,
         SharedBlobCacheWarmingService cacheWarmingService,
-        TelemetryProvider telemetryProvider
+        TelemetryProvider telemetryProvider,
+        FeatureService featureService
     ) {
         this.clusterService = clusterService;
+        this.featureService = featureService;
         this.objectStoreService = objectStoreService;
         this.indicesService = indicesService;
         this.ephemeralNodeIdSupplier = ephemeralNodeIdSupplier;
@@ -354,6 +377,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         this.bccUploadSlowLogThresholdMillis = STATELESS_UPLOAD_SLOW_LOG_THRESHOLD.get(settings).millis();
         this.releaseFilesAfterNotificationTimeout = STATELESS_UPLOAD_RELEASE_FILES_AFTER_NOTIFICATION_TIMEOUT.get(settings);
         this.useInternalFilesReplicatedContent = STATELESS_COMMIT_USE_INTERNAL_FILES_REPLICATED_CONTENT.get(settings);
+        clusterService.getClusterSettings()
+            .initializeAndWatch(STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO, ratio -> this.generationalFilesCompactionRatio = ratio);
         this.cacheRegionSizeInBytes = cacheService.getRegionSize();
         this.estimatedMaxHeaderSizeInBytes = BlobCacheUtils.toIntBytes(Math.max(0L, cacheRegionSizeInBytes - bccUploadMaxSizeInBytes));
         logger.info(
@@ -1304,11 +1329,19 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         return VirtualBatchedCompoundCommit.UploadStreamHook.NOOP;
     }
 
-    /**
-     * Returns the policy deciding which generational files the VBCCs created by this service copy forward from previous blobs.
-     */
-    protected GenerationalFilesCopyPolicy generationalFilesCopyPolicy() {
-        return GenerationalFilesCopyPolicy.COPY_ALL;
+    /// Returns the policy deciding which generational files a new VBCC copies forward from previously uploaded blobs.
+    ///
+    /// Generational files are referenced from the older blobs storing them only once every node of the cluster tracks them in the blob
+    /// storing them (see [StatelessFeatures#GENERATIONAL_FILES_IN_MULTIPLE_BCCS]). Until then all of them are copied, as older nodes
+    /// expect the generational files of a commit to be stored in the blob they recover.
+    ///
+    /// @param blobLengths resolves the length in bytes of an uploaded blob of the shard, or
+    ///                    [CompactingGenerationalFilesCopyPolicy#UNKNOWN_BLOB_LENGTH] if it is not known
+    protected GenerationalFilesCopyPolicy generationalFilesCopyPolicy(ToLongFunction<PrimaryTermAndGeneration> blobLengths) {
+        if (featureService.clusterHasFeature(clusterService.state(), StatelessFeatures.GENERATIONAL_FILES_IN_MULTIPLE_BCCS) == false) {
+            return GenerationalFilesCopyPolicy.COPY_ALL;
+        }
+        return new CompactingGenerationalFilesCopyPolicy(generationalFilesCompactionRatio, blobLengths);
     }
 
     public void markIndexDeleting(List<ShardId> shardIds) {
@@ -1557,6 +1590,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         // This ensures search nodes can still fetch VBCC chunks from the indexing node during the notification window. See
         // scheduleNotificationCleanup and STATELESS_UPLOAD_RELEASE_FILES_AFTER_NOTIFICATION_TIMEOUT.
         private volatile VirtualBatchedCompoundCommit currentVirtualBcc = null;
+        // Whether currentVirtualBcc copies all generational files of its commits, so that no node recovering one of them references an
+        // older blob through generational files. Mutated together with currentVirtualBcc, under the same synchronization.
+        private boolean currentVirtualBccCopiesAllGenerationalFiles = false;
         private final Map<Long, PendingUploadVirtualBatchCompoundCommit> pendingUploadBccGenerations = new ConcurrentHashMap<>();
         // Tracks the time when the oldest pending upload commit was submitted for upload.
         // We use this to apply backpressure when there is too much upload work.
@@ -1746,6 +1782,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // hence the empty set for the included commits in the blob reference
                     BlobReference nonRecoveredBlobReference = new BlobReference(
                         nonRecoveredTermGen,
+                        // Only the files of the recovered commit are known, not how much else the blob stores
+                        CompactingGenerationalFilesCopyPolicy.UNKNOWN_BLOB_LENGTH,
                         internalFiles.keySet(),
                         Set.of(),
                         Set.of(),
@@ -1776,6 +1814,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             var recoveryBCCBlob = new BlobReference(
                 recoveredBcc.primaryTermAndGeneration(),
+                recoveredBcc.calculateBccBlobLength(),
                 recoveredBCCFilesUsedByRecoveredCommit,
                 referencedBCCsForRecoveryCommit,
                 // During recovery we only read the latest stored commit,
@@ -2042,18 +2081,36 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             assert Thread.holdsLock(this);
 
             final String nodeEphemeralId = calculateNodeEphemeralId(reference);
+            // The commit of a relocation handoff or of a hollowing is the one the next node to own the shard recovers. Storing all its
+            // generational files in its blob lets that node release the older blobs that only generational files keep alive, which
+            // nothing else can do while the shard stays on this node. Generational files are only copied by the first commit of a
+            // VBCC, so such a commit starts a new VBCC unless the current one already copies all of them.
+            final boolean copyAllGenerationalFiles = relocationUploadBoundListener != null || reference.isHollow();
+            final var virtualBccToFreeze = currentVirtualBcc;
+            if (copyAllGenerationalFiles && virtualBccToFreeze != null && currentVirtualBccCopiesAllGenerationalFiles == false) {
+                logger.debug(
+                    () -> Strings.format(
+                        "%s freezing VBCC generation [%s] so that commit generation [%s] stores all generational files",
+                        shardId,
+                        virtualBccToFreeze.getPrimaryTermAndGeneration().generation(),
+                        reference.getGeneration()
+                    )
+                );
+                maybeFreezeAndUploadCurrentVirtualBcc(virtualBccToFreeze);
+                assert currentVirtualBcc == null || isClosed() : "VBCC should have been frozen [state=" + state + ']';
+            }
             if (currentVirtualBcc == null) {
                 final var newVirtualBcc = new VirtualBatchedCompoundCommit(
                     shardId,
                     nodeEphemeralId,
                     reference.getPrimaryTerm(),
                     reference.getGeneration(),
-                    fileName -> getBlobLocation(shardId, fileName),
+                    this::latestBlobLocation,
                     threadPool::relativeTimeInMillis,
                     cacheRegionSizeInBytes,
                     estimatedMaxHeaderSizeInBytes,
                     uploadStreamHook(),
-                    generationalFilesCopyPolicy()
+                    copyAllGenerationalFiles ? GenerationalFilesCopyPolicy.COPY_ALL : generationalFilesCopyPolicy(this::blobLength)
                 );
                 final boolean appended = newVirtualBcc.appendCommit(reference, useInternalFilesReplicatedContent, timestampFieldValueRange);
                 assert appended : "append must be successful since the VBCC is new and empty";
@@ -2065,6 +2122,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     )
                 );
                 currentVirtualBcc = newVirtualBcc;
+                currentVirtualBccCopiesAllGenerationalFiles = copyAllGenerationalFiles;
             } else {
                 // we know we flush after translog recovery.
                 assert currentVirtualBcc.assertSameNodeEphemeralId(nodeEphemeralId);
@@ -2234,7 +2292,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // a later recovery may read. Generational files copied into this blob are internal files and add no such reference: the
             // original blob tracks the file itself for as long as Lucene has it open locally (see trackedGenerationalFiles), and the
             // VBCC holds a Lucene commit reference that guarantees the file won't be deleted until the upload finishes. Generational
-            // files that are not copied into this blob are referenced like any other file.
+            // files that are not copied into this blob are referenced like any other file, at the latest location the commits of this
+            // blob reference them at (see CommitAndBlobLocation#latestBlobLocation).
             var referencedBCCs = commitFiles.stream().filter(fileName -> internalFiles.contains(fileName) == false).map(fileName -> {
                 final var commitAndBlobLocation = blobLocations.get(fileName);
                 if (commitAndBlobLocation == null) {
@@ -2253,12 +2312,13 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     assert false : message;
                     throw new IllegalStateException(message);
                 }
-                return commitAndBlobLocation.blobReference;
+                return commitAndBlobLocation.latestBlobReference;
             }).collect(Collectors.toUnmodifiableSet());
 
             // create a compound commit blob instance for the new BCC
             var blobReference = new BlobReference(
                 virtualBcc.getPrimaryTermAndGeneration(),
+                virtualBcc.getTotalSizeInBytes(),
                 additionalFiles,
                 referencedBCCs,
                 virtualBcc.getPendingCompoundCommitGenerations(),
@@ -2284,14 +2344,15 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                             && blobLocation.blob() instanceof BccBlob newBlob
                             && existingBlob.generation() < newBlob.generation() : fileName + ':' + existing + ':' + blobLocation;
                         logger.trace(
-                            "{} ignoring generational file [{}] updated location [{}]->[{}], keeping [{}]",
+                            "{} generational file [{}] copied from [{}] to [{}], keeping [{}] for local readers",
                             shardId,
                             fileName,
-                            existing.blobLocation().getBatchedCompoundCommitTermAndGeneration(),
+                            existing.latestBlobLocation().getBatchedCompoundCommitTermAndGeneration(),
                             blobLocation.getBatchedCompoundCommitTermAndGeneration(),
                             existing.blobReference().getPrimaryTermAndGeneration()
                         );
-                        return existing;
+                        // Later commits reference the copy, so that nodes recovering them do not depend on the older blob
+                        return existing.withLatest(blobReference, blobLocation);
                     }
                 });
             });
@@ -3625,6 +3686,21 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             }
         }
 
+        /// Returns the location of the file in the latest uploaded (or pending upload) blob storing it, which new commits reference, or
+        /// `null` if the file is not stored in any blob. See [CommitAndBlobLocation#latestBlobLocation].
+        @Nullable
+        private BlobLocation latestBlobLocation(String fileName) {
+            final var commitAndBlobLocation = blobLocations.get(fileName);
+            return commitAndBlobLocation != null ? commitAndBlobLocation.latestBlobLocation() : null;
+        }
+
+        /// Returns the length in bytes of the given blob of the shard, or [CompactingGenerationalFilesCopyPolicy#UNKNOWN_BLOB_LENGTH]
+        /// if the blob is not tracked or its length is not known, as for the blobs found in the object store when the shard was recovered.
+        private long blobLength(PrimaryTermAndGeneration blob) {
+            final var blobReference = primaryTermAndGenToBlobReference.get(blob);
+            return blobReference != null ? blobReference.blobLength() : CompactingGenerationalFilesCopyPolicy.UNKNOWN_BLOB_LENGTH;
+        }
+
         private void onGenerationalFileDeletion(String filename) {
             assert StatelessCompoundCommit.isGenerationalFile(filename) : filename + " is not a generational file";
             logger.trace(() -> format("%s deleted generational file [%s]", shardId, filename));
@@ -3640,6 +3716,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
          */
         final class BlobReference extends AbstractRefCounted {
             private final PrimaryTermAndGeneration primaryTermAndGeneration;
+            /// The length of the blob in bytes, or [CompactingGenerationalFilesCopyPolicy#UNKNOWN_BLOB_LENGTH] if it is not known
+            private final long blobLength;
             private final Set<PrimaryTermAndGeneration> includedCommitGenerations;
             private final Set<String> internalFiles;
             private volatile Set<BlobReference> references;
@@ -3704,23 +3782,35 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             BlobReference(
                 PrimaryTermAndGeneration primaryTermAndGeneration,
+                long blobLength,
                 Set<String> internalFiles,
                 Set<BlobReference> references,
                 Set<PrimaryTermAndGeneration> includedCommitGenerations,
                 Set<String> trackedGenerationalFiles
             ) {
-                this(primaryTermAndGeneration, internalFiles, references, includedCommitGenerations, trackedGenerationalFiles, Set.of());
+                this(
+                    primaryTermAndGeneration,
+                    blobLength,
+                    internalFiles,
+                    references,
+                    includedCommitGenerations,
+                    trackedGenerationalFiles,
+                    Set.of()
+                );
             }
 
             BlobReference(
                 PrimaryTermAndGeneration primaryTermAndGeneration,
+                long blobLength,
                 Set<String> internalFiles,
                 Set<BlobReference> references,
                 Set<PrimaryTermAndGeneration> includedCommitGenerations,
                 Set<String> trackedGenerationalFiles,
                 Set<String> searchNodes
             ) {
+                assert blobLength > 0L || blobLength == CompactingGenerationalFilesCopyPolicy.UNKNOWN_BLOB_LENGTH : blobLength;
                 this.primaryTermAndGeneration = primaryTermAndGeneration;
+                this.blobLength = blobLength;
                 this.internalFiles = Set.copyOf(internalFiles);
                 this.references = references;
                 this.includedCommitGenerations = Set.copyOf(includedCommitGenerations);
@@ -3753,6 +3843,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             public PrimaryTermAndGeneration getPrimaryTermAndGeneration() {
                 return primaryTermAndGeneration;
+            }
+
+            long blobLength() {
+                return blobLength;
             }
 
             public void closedLocalReaders() {
@@ -4141,14 +4235,47 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         }));
     }
 
-    private record CommitAndBlobLocation(ShardCommitState.BlobReference blobReference, BlobLocation blobLocation) {
-        public CommitAndBlobLocation {
+    /// The locations of a commit file in the blob store.
+    ///
+    /// @param blobReference       the blob storing the file at `blobLocation`
+    /// @param blobLocation        the location this node reads the file from, which is the first location the file was uploaded at. The
+    ///                            blob storing it tracks the file until Lucene deletes it locally (see
+    ///                            [ShardCommitState.BlobReference#trackedGenerationalFiles]), as readers keep using the file after that.
+    /// @param latestBlobReference the blob storing the file at `latestBlobLocation`
+    /// @param latestBlobLocation  the location of the file in the latest uploaded blob storing it. New commits reference the file at this
+    ///                            location, so that the copy of a generational file made by a later batched compound commit (see
+    ///                            [GenerationalFilesCopyPolicy]) is the one that nodes recovering those commits read, and the blob at
+    ///                            `blobLocation` can be deleted once nothing on this node uses it.
+    private record CommitAndBlobLocation(
+        ShardCommitState.BlobReference blobReference,
+        BlobLocation blobLocation,
+        ShardCommitState.BlobReference latestBlobReference,
+        BlobLocation latestBlobLocation
+    ) {
+        CommitAndBlobLocation(ShardCommitState.BlobReference blobReference, BlobLocation blobLocation) {
+            this(blobReference, blobLocation, blobReference, blobLocation);
+        }
+
+        CommitAndBlobLocation {
             assert blobReference != null && blobLocation != null : blobReference + ":" + blobLocation;
+            assert latestBlobReference != null && latestBlobLocation != null : latestBlobReference + ":" + latestBlobLocation;
+        }
+
+        CommitAndBlobLocation withLatest(ShardCommitState.BlobReference latestBlobReference, BlobLocation latestBlobLocation) {
+            return new CommitAndBlobLocation(blobReference, blobLocation, latestBlobReference, latestBlobLocation);
         }
 
         @Override
         public String toString() {
-            return "CommitAndBlobLocation [blobReference=" + blobReference + ", blobLocation=" + blobLocation + ']';
+            return "CommitAndBlobLocation [blobReference="
+                + blobReference
+                + ", blobLocation="
+                + blobLocation
+                + ", latestBlobReference="
+                + latestBlobReference
+                + ", latestBlobLocation="
+                + latestBlobLocation
+                + ']';
         }
     }
 

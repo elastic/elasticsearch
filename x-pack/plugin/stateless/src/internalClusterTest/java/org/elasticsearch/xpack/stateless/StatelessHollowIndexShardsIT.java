@@ -70,6 +70,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.CommitStats;
@@ -248,7 +249,8 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
             StatelessCommitCleaner commitCleaner,
             StatelessSharedBlobCacheService cacheService,
             SharedBlobCacheWarmingService cacheWarmingService,
-            TelemetryProvider telemetryProvider
+            TelemetryProvider telemetryProvider,
+            FeatureService featureService
         ) {
             return new StatelessCommitService(
                 settings,
@@ -259,7 +261,8 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                 commitCleaner,
                 cacheService,
                 cacheWarmingService,
-                telemetryProvider
+                telemetryProvider,
+                featureService
             ) {
                 @Override
                 public void ensureMaxGenerationToUploadForFlush(ShardId shardId, long generation) {

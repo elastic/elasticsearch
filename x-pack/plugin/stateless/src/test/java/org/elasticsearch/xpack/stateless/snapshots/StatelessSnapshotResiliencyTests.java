@@ -58,6 +58,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.discovery.DiscoveryModule;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexService;
@@ -99,6 +100,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.IndexShardCacheWarmer;
 import org.elasticsearch.xpack.stateless.StatelessComponents;
+import org.elasticsearch.xpack.stateless.StatelessFeatures;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
@@ -406,6 +408,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
         @Override
         protected Set<Setting<?>> clusterSettings() {
             final var res = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+            res.add(StatelessCommitService.STATELESS_GENERATIONAL_FILES_COMPACTION_RATIO);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_SEARCH_IDLE_TIME_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING);
@@ -486,6 +489,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 when(pluginServices.clusterService()).thenReturn(clusterService());
                 when(pluginServices.indicesService()).thenReturn(indicesService);
                 when(pluginServices.projectResolver()).thenReturn(projectResolver);
+                when(pluginServices.featureService()).thenReturn(new FeatureService(List.of(new StatelessFeatures())));
                 testStatelessPlugin = pluginsService.filterPlugins(TestStatelessPlugin.class).findFirst().orElseThrow();
                 testStatelessPlugin.createComponents(pluginServices);
                 actions.putAll(getActions(actionFilters));
@@ -955,7 +959,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService),
                 cacheService,
                 cacheWarmingService,
-                TelemetryProvider.NOOP
+                TelemetryProvider.NOOP,
+                services.featureService()
             );
             clusterService.addListener(statelessCommitService);
             this.snapshotsCommitService = new SnapshotsCommitService(

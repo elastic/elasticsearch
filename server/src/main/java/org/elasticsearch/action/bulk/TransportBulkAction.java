@@ -11,6 +11,7 @@ package org.elasticsearch.action.bulk;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceAlreadyExistsException;
 import org.elasticsearch.action.ActionListener;
@@ -45,8 +46,11 @@ import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.dlm.TimeSeriesEligibleWriteWindowLocator;
@@ -106,11 +110,13 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final OriginSettingClient rolloverClient;
     private final FailureStoreMetrics failureStoreMetrics;
+    private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics;
     private final DataStreamFailureStoreSettings dataStreamFailureStoreSettings;
     private final TimeSeriesEligibleWriteWindowLocator timeSeriesEligibleWriteWindowLocator;
     private final DataStreamLifecycleSettings dataStreamLifecycleSettings;
     private volatile boolean pastTsdbIndexCreationEnabled;
     private final BatchIndexingEnabled batchIndexingEnabled;
+    private final Recycler<BytesRef> bytesRefRecycler;
 
     @Inject
     public TransportBulkAction(
@@ -125,10 +131,12 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         SystemIndices systemIndices,
         ProjectResolver projectResolver,
         FailureStoreMetrics failureStoreMetrics,
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics,
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         FeatureService featureService,
         TimeSeriesEligibleWriteWindowLocator timeSeriesEligibleWriteWindowLocator,
-        DataStreamLifecycleSettings dataStreamLifecycleSettings
+        DataStreamLifecycleSettings dataStreamLifecycleSettings,
+        BigArrays bigArrays
     ) {
         this(
             threadPool,
@@ -143,10 +151,12 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
             projectResolver,
             threadPool::relativeTimeInNanos,
             failureStoreMetrics,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             featureService,
             timeSeriesEligibleWriteWindowLocator,
-            dataStreamLifecycleSettings
+            dataStreamLifecycleSettings,
+            bigArrays
         );
     }
 
@@ -163,10 +173,12 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         ProjectResolver projectResolver,
         LongSupplier relativeTimeProvider,
         FailureStoreMetrics failureStoreMetrics,
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics,
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         FeatureService featureService,
         TimeSeriesEligibleWriteWindowLocator timeSeriesEligibleWriteWindowLocator,
-        DataStreamLifecycleSettings dataStreamLifecycleSettings
+        DataStreamLifecycleSettings dataStreamLifecycleSettings,
+        BigArrays bigArrays
     ) {
         super(
             TYPE,
@@ -188,12 +200,14 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.rolloverClient = new OriginSettingClient(client, LAZY_ROLLOVER_ORIGIN);
         this.failureStoreMetrics = failureStoreMetrics;
+        this.timeSeriesRoutingMetrics = timeSeriesRoutingMetrics;
         this.timeSeriesEligibleWriteWindowLocator = timeSeriesEligibleWriteWindowLocator;
         this.dataStreamLifecycleSettings = dataStreamLifecycleSettings;
         this.pastTsdbIndexCreationEnabled = PAST_TSDB_INDEX_CREATION_ENABLED_SETTING.get(clusterService.getSettings());
         final ClusterSettings clusterSettings = clusterService.getClusterSettings();
         clusterSettings.addSettingsUpdateConsumer(PAST_TSDB_INDEX_CREATION_ENABLED_SETTING, this::setPastTsdbIndexCreationEnabled);
         this.batchIndexingEnabled = new BatchIndexingEnabled(clusterSettings);
+        this.bytesRefRecycler = bigArrays.bytesRefRecycler();
     }
 
     private void setPastTsdbIndexCreationEnabled(boolean pastTsdbIndexCreationEnabled) {
@@ -735,7 +749,8 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
     static void prohibitAppendWritesInBackingIndices(
         DocWriteRequest<?> writeRequest,
         IndexAbstraction indexAbstraction,
-        Function<Index, IndexMetadata> indexMetadataProvider
+        Function<Index, IndexMetadata> indexMetadataProvider,
+        Settings nodeSettings
     ) {
         DocWriteRequest.OpType opType = writeRequest.opType();
         if ((opType == DocWriteRequest.OpType.CREATE || opType == DocWriteRequest.OpType.INDEX) == false) {
@@ -775,7 +790,8 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         // so we allow writes with an explicit document ID directly to backing indices.
         if (writeRequest.id() != null) {
             IndexMetadata targetMetadata = indexMetadataProvider.apply(indexAbstraction.getWriteIndex());
-            if (targetMetadata != null && targetMetadata.sequenceNumbersDisabled()) {
+            // The node settings are needed because the default of the setting depends on whether the node is stateless.
+            if (targetMetadata != null && targetMetadata.sequenceNumbersDisabled(nodeSettings)) {
                 return;
             }
         }
@@ -874,9 +890,11 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
             startTimeNanos,
             listener,
             failureStoreMetrics,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             clusterSupportsFailureStore,
-            batchIndexingEnabled
+            batchIndexingEnabled,
+            bytesRefRecycler
         ).run();
     }
 

@@ -13,13 +13,8 @@ import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FloatVectorValues;
-import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.MergeState;
-import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
-import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.util.Bits;
-import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationUtils;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.ErrorModel;
@@ -185,16 +180,9 @@ public class IvfAutoCalibration {
     }
 
     /**
-     * Returns an {@link IvfMergeConfigResolver} that runs merge-time auto-calibration for the given cluster size using the
-     * {@link IvfAutoCalibrationProfile#QUALITY} profile.
-     */
-    public static IvfMergeConfigResolver mergeConfigResolver(int vectorsPerCluster) {
-        return mergeConfigResolver(vectorsPerCluster, IvfAutoCalibrationProfile.QUALITY);
-    }
-
-    /**
      * Returns an {@link IvfMergeConfigResolver} that runs merge-time auto-calibration for the given cluster size.
      */
+
     public static IvfMergeConfigResolver mergeConfigResolver(int vectorsPerCluster, IvfAutoCalibrationProfile profile) {
         return (fieldInfo, mergeState, codecDefault) -> fromProfile(vectorsPerCluster, profile).resolve(
             fieldInfo,
@@ -253,7 +241,7 @@ public class IvfAutoCalibration {
         }
 
         try {
-            KMeansFloatVectorValues sampledVectors = CalibrationUtils.buildSampled(fieldInfo, mergeState, numVectors);
+            FloatVectorValues sampledVectors = CalibrationUtils.buildSampled(fieldInfo, mergeState, numVectors);
             return calibrate(sampledVectors, similarityFunction, numVectors, CalibrationMode.FAST);
         } catch (IOException e) {
             logger.warn("calibration failed on merge, falling back to codec default encoding", e);
@@ -308,7 +296,7 @@ public class IvfAutoCalibration {
                         if (osq.calibrated() == false) {
                             continue;
                         }
-                        long vectors = liveVectorCount(reader, fieldInfo, mergeState.liveDocs[i]);
+                        long vectors = CalibrationUtils.liveVectorCount(fieldInfo, mergeState, i);
                         if (vectors == 0) {
                             continue;
                         }
@@ -382,29 +370,6 @@ public class IvfAutoCalibration {
         double oversampleWeightedSum;
         long preconditionTrueVectors;
         long preconditionFalseVectors;
-    }
-
-    /**
-     * number of live (non-deleted) vectors for {@code fieldInfo} in a single merge input.
-     */
-    private static long liveVectorCount(KnnVectorsReader reader, FieldInfo fieldInfo, Bits liveDocs) throws IOException {
-        KnnVectorValues values = fieldInfo.getVectorEncoding() == VectorEncoding.BYTE
-            ? reader.getByteVectorValues(fieldInfo.name)
-            : reader.getFloatVectorValues(fieldInfo.name);
-        if (values == null) {
-            return 0;
-        }
-        if (liveDocs == null) {
-            return values.size();
-        }
-        long live = 0;
-        KnnVectorValues.DocIndexIterator iterator = values.iterator();
-        for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
-            if (liveDocs.get(doc)) {
-                live++;
-            }
-        }
-        return live;
     }
 
     /**
@@ -518,28 +483,25 @@ public class IvfAutoCalibration {
     ) throws IOException {
 
         ManifoldModel.ManifoldParams manifold = ManifoldModel.estimateManifoldParameters(calibrationSource);
-        double alpha = manifold.alpha();
-        double invDim = manifold.invDim();
 
-        if (mode == CalibrationMode.FAST) {
-            return sweepQuantizationCandidatesRealResiduals(
+        return switch (mode) {
+            case FAST -> sweepQuantizationCandidatesRealResiduals(
                 similarityFunction,
                 calibrationSource.numVectors(),
-                alpha,
-                invDim,
+                manifold,
                 calibrationSource
             );
-        } else {
-            ErrorScalingFit scalingFit = ErrorModel.estimateErrorScalingFit(calibrationSource, vectorsPerCluster);
-            return sweepQuantizationCandidates(
-                similarityFunction,
-                calibrationSource.numVectors(),
-                alpha,
-                invDim,
-                scalingFit,
-                calibrationSource
-            );
-        }
+            case FULL -> {
+                ErrorScalingFit scalingFit = ErrorModel.estimateErrorScalingFit(calibrationSource, vectorsPerCluster);
+                yield sweepQuantizationCandidates(
+                    similarityFunction,
+                    calibrationSource.numVectors(),
+                    manifold,
+                    scalingFit,
+                    calibrationSource
+                );
+            }
+        };
     }
 
     /**
@@ -553,13 +515,13 @@ public class IvfAutoCalibration {
     private SweepOutcome sweepQuantizationCandidatesRealResiduals(
         VectorSimilarityFunction similarityFunction,
         int numVectors,
-        double alpha,
-        double invDim,
+        ManifoldModel.ManifoldParams manifold,
         CalibrationSource calibrationSource
     ) throws IOException {
-        ErrorModel.RealResidualState state = ErrorModel.newRealResidualState(calibrationSource);
+        double invDim = manifold.invDim();
+        ErrorModel.RealResidualState state = new ErrorModel.RealResidualState(calibrationSource);
         Map<EncKey, QuantizationErrorStdModel> errorModelCache = new HashMap<>();
-        return sweepCandidates(similarityFunction, numVectors, alpha, invDim, (candidate, precondition) -> {
+        return sweepCandidates(similarityFunction, numVectors, manifold, (candidate, precondition) -> {
             EncKey key = new EncKey(candidate.qbits(), candidate.dbits(), precondition);
             QuantizationErrorStdModel errorModel = errorModelCache.get(key);
             if (errorModel == null) {
@@ -601,14 +563,13 @@ public class IvfAutoCalibration {
     private SweepOutcome sweepQuantizationCandidates(
         VectorSimilarityFunction similarityFunction,
         int numVectors,
-        double alpha,
-        double invDim,
+        ManifoldModel.ManifoldParams manifold,
         ErrorScalingFit scalingFit,
         CalibrationSource calibrationSource
     ) throws IOException {
         // Error models depend only on (qbits, dbits, precondition), not on rerank depth, so cache across the sweep.
         Map<EncKey, QuantizationErrorStdModel> errorModelCache = new HashMap<>();
-        return sweepCandidates(similarityFunction, numVectors, alpha, invDim, (candidate, precondition) -> {
+        return sweepCandidates(similarityFunction, numVectors, manifold, (candidate, precondition) -> {
             EncKey key = new EncKey(candidate.qbits(), candidate.dbits(), precondition);
             QuantizationErrorStdModel errorModel = errorModelCache.computeIfAbsent(
                 key,
@@ -639,10 +600,11 @@ public class IvfAutoCalibration {
     private SweepOutcome sweepCandidates(
         VectorSimilarityFunction similarityFunction,
         int numVectors,
-        double alpha,
-        double invDim,
+        ManifoldModel.ManifoldParams manifold,
         ErrorStdProvider errorStdProvider
     ) throws IOException {
+        double alpha = manifold.alpha();
+        double invDim = manifold.invDim();
         double bestRecall = -1;
         QuantEncoding bestEncoding = QuantEncoding.ONE_BIT_4BIT_QUERY;
         float bestOversample = DEFAULT_CALIBRATED_OVERSAMPLE;

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -21,11 +22,16 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
+import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
+import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -42,9 +48,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -53,9 +61,11 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 /**
  * Coordinates parallel parsing of a sequential (non-seekable) decompressed stream
@@ -75,15 +85,15 @@ import java.util.function.Consumer;
  * </ol>
  * <p>
  * Shutdown blocking sites: when the iterator's {@code close()} is invoked the segmentator may
- * be parked on (a) the upstream {@link InputStream#read(byte[], int, int)}, (b) {@code bufferPool.take()},
- * or (c) {@code dispatchPermits.acquire()}. Dispatch no longer {@code put}s into a full chunk queue:
- * a failed {@code offer} inlines the FIFO head on the segmentator thread so a pinned parser pool
- * cannot deadlock the producer. Close CASes {@code closed} to {@code true}, releases one permit on
- * {@code dispatchPermits} (covers (c)), and drains both the chunk queue and page queues (covers (b)
- * by freeing slots so {@code take} completes after the post-acquire {@code closed} re-check). Case
- * (a) is the responsibility of the upstream stream wrapper — most stream-only codecs return on close;
- * if the upstream blocks indefinitely on read, close will time out after the iterator's close-timeout
- * and log a warning.
+ * be parked on (a) the upstream {@link InputStream#read(byte[], int, int)}, (b)
+ * {@code bufferPool.poll} inside {@code waitForRecycledBuffer}, or (c) {@code dispatchPermits.acquire()}.
+ * Dispatch no longer {@code put}s into a full chunk queue: a failed {@code offer} inlines the FIFO
+ * head on the segmentator thread so a pinned parser pool cannot deadlock the producer. Close CASes
+ * {@code closed} to {@code true}, releases one permit on {@code dispatchPermits} (covers (c)), and
+ * drains both the chunk queue and page queues (covers (b) by recycling buffers so {@code poll}
+ * returns after the post-acquire {@code closed} re-check). Case (a) is the responsibility of the
+ * upstream stream wrapper — most stream-only codecs return on close; if the upstream blocks
+ * indefinitely on read, close will time out after the iterator's close-timeout and log a warning.
  */
 public final class StreamingParallelParsingCoordinator {
 
@@ -162,6 +172,7 @@ public final class StreamingParallelParsingCoordinator {
             null,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             WarningSinks.NONE,
             StreamingSegmentatorAdmission.unbounded(),
             new NoopCircuitBreaker("streaming-parse-test"),
@@ -227,6 +238,7 @@ public final class StreamingParallelParsingCoordinator {
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks
     ) throws IOException {
         return parallelRead(
@@ -244,6 +256,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             StreamingSegmentatorAdmission.unbounded(),
             new NoopCircuitBreaker("streaming-parse-test"),
@@ -280,6 +293,7 @@ public final class StreamingParallelParsingCoordinator {
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -302,6 +316,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -338,12 +353,68 @@ public final class StreamingParallelParsingCoordinator {
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
         ExternalReadCounters readCounters,
         @Nullable FormatReadCounters formatCounters,
         @Nullable BooleanSupplier stop
+    ) throws IOException {
+        return parallelRead(
+            reader,
+            opener,
+            storageObject,
+            projectedColumns,
+            batchSize,
+            parallelism,
+            executor,
+            errorPolicy,
+            readSchema,
+            baseFileOffset,
+            maxRecordBytes,
+            captureSink,
+            statsStripeSize,
+            statsColumnScope,
+            statsMaxExtremumBytes,
+            warningSinks,
+            admission,
+            breaker,
+            readCounters,
+            formatCounters,
+            stop,
+            null
+        );
+    }
+
+    /**
+     * Production streaming path with a node-wide {@link NodeByteBudget} for extra chunk buffers.
+     * The first pooled buffer is the ungated floor; later buffers {@link NodeByteBudget#tryAdmit}
+     * and a refuse is treated as pool-full. Codec native footprints stay on the circuit breaker.
+     */
+    public static CloseableIterator<Page> parallelRead(
+        SegmentableFormatReader reader,
+        StreamOpener opener,
+        @Nullable StorageObject storageObject,
+        List<String> projectedColumns,
+        int batchSize,
+        int parallelism,
+        Executor executor,
+        ErrorPolicy errorPolicy,
+        @Nullable List<Attribute> readSchema,
+        long baseFileOffset,
+        int maxRecordBytes,
+        @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
+        long statsStripeSize,
+        StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
+        WarningSinks warningSinks,
+        StreamingSegmentatorAdmission admission,
+        CircuitBreaker breaker,
+        ExternalReadCounters readCounters,
+        @Nullable FormatReadCounters formatCounters,
+        @Nullable BooleanSupplier stop,
+        @Nullable NodeByteBudget byteBudget
     ) throws IOException {
         Objects.requireNonNull(opener, "opener");
         if (logger.isDebugEnabled()) {
@@ -358,9 +429,6 @@ public final class StreamingParallelParsingCoordinator {
 
         if (parallelism <= 1) {
             // Test/benchmark single-pass fallback: open on this thread, then read the whole stream.
-            // AESOF never takes this path (openWithParallelism returns null at parsingParallelism<=1).
-            // Same thread acquires, reads, closes, and releases, so this is not the permit×pool cycle.
-            // Thread .stats(...) here too — mirrors ParallelParsingCoordinator's single-segment fallback.
             FormatReadContext ctx = FormatReadContext.builder()
                 .projectedColumns(projectedColumns)
                 .batchSize(batchSize)
@@ -370,6 +438,7 @@ public final class StreamingParallelParsingCoordinator {
                 .maxRecordBytes(maxRecordBytes)
                 .stats(baseFileOffset, statsStripeSize, true)
                 .statsColumnScope(statsColumnScope)
+                .statsMaxExtremumBytes(statsMaxExtremumBytes)
                 .informationalWarningSink(warningSinks.informationalWarningSink())
                 .readCounters(formatCounters)
                 .build();
@@ -391,12 +460,14 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
             readCounters,
             formatCounters,
-            stop
+            stop,
+            byteBudget
         );
     }
 
@@ -419,6 +490,7 @@ public final class StreamingParallelParsingCoordinator {
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -440,6 +512,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -468,6 +541,7 @@ public final class StreamingParallelParsingCoordinator {
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -489,6 +563,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -516,9 +591,14 @@ public final class StreamingParallelParsingCoordinator {
     static final class StreamingParallelIterator implements CloseableIterator<Page> {
 
         private static final Page POISON = new Page(0);
+        /** Capacity of each {@link #pageQueues} slot. Parsers block in {@code put} once this many pages sit undrained. */
+        static final int PAGE_QUEUE_CAPACITY = 16;
         private static final String GROW_BUFFER_BREAKER_LABEL = "streaming-parse-grow-buffer";
         /** Value of {@code buffersAllocated} once {@link #close()} has refunded it; a count can never be negative. */
         private static final int POOL_CLOSED_MARKER = -1;
+        private static final String RETAINED_SCHEMA_BREAKER_LABEL = "streaming-parse-retained-schema";
+        /** Value of {@link #retainedSchemaBytes} once {@link #close()} has refunded it; a charge can never be negative. */
+        private static final long RETAINED_SCHEMA_CLOSED_MARKER = -1;
         private static final long CLOSE_TIMEOUT_SECONDS = 60;
 
         /**
@@ -567,6 +647,8 @@ public final class StreamingParallelParsingCoordinator {
         /** Compressed file being decompressed; {@code null} in tests that only supply a stream. */
         @Nullable
         private final StorageObject storageObject;
+        /** One mtime for the whole file: empty is a non-answer, null is not yet probed. */
+        private final AtomicReference<Optional<Instant>> pinnedSourceMtime = new AtomicReference<>();
 
         private final ArrayBlockingQueue<PoolBuffer> bufferPool;
         /**
@@ -578,11 +660,38 @@ public final class StreamingParallelParsingCoordinator {
         private final AtomicInteger buffersAllocated;
         /**
          * Arrays the grow loop allocated for a record larger than {@link #chunkSize}, each charged to
-         * {@link #breaker} at its length. Identity-keyed: membership makes {@link GrowBuffer#release()} single-shot
-         * against {@link #close()}, which releases whatever is still here.
+         * {@link #breaker} at its {@linkplain HeapFootprint#byteArrayBytes(long) heap footprint}. Identity-keyed:
+         * membership makes {@link GrowBuffer#release()} single-shot against {@link #close()}, which releases
+         * whatever is still here.
          */
         private final Set<GrowBuffer> growBuffers = ConcurrentHashMap.newKeySet();
+        /**
+         * Heap charged to {@link #breaker} for what chunk 0 leaves held for the rest of the read: the schema
+         * {@link #bindInferredSchema} binds and the {@link #fileHeaderColumns}, when the planner bound a schema. Their
+         * builders release their own charge on return, and a declared read is not capped by the file's width, so without
+         * this the breaker would bound them only while they are built. {@link #RETAINED_SCHEMA_CLOSED_MARKER} once
+         * {@link #close()} has refunded it.
+         */
+        private final AtomicLong retainedSchemaBytes = new AtomicLong();
         private final CircuitBreaker breaker;
+        /**
+         * Node-wide I/O byte tickets. {@code null} in tests. The first pooled buffer is an ungated
+         * {@link NodeByteBudget#add} floor (one per live iterator): it ignores the cap and does not
+         * wake Parquet {@code admitAsync} waiters. Peak floor is one fill per live streaming iterator,
+         * already bounded by {@code maxConcurrentSegmentators}. Extra pooled buffers
+         * {@link NodeByteBudget#tryAdmit}; a refuse is treated as pool-full (inline or poll). Once
+         * admitted, an extra hold lasts until {@link #close()} even while the array sits idle in the
+         * pool (over-reserve vs live arrays; occupancy is per allocated slot, not per in-use buffer).
+         * Grow arrays {@link NodeByteBudget#add} unconditionally. Refunded at {@link #close()} /
+         * {@link GrowBuffer#release()}.
+         */
+        @Nullable
+        private final NodeByteBudget byteBudget;
+        /**
+         * Extra pooled buffers admitted after the floor. Closed at {@link #close()}, not when the
+         * array is recycled into {@link #bufferPool}: a recycled extra stays charged until EOF/close.
+         */
+        private final ConcurrentLinkedQueue<NodeByteBudget.Hold> extraBufferHolds = new ConcurrentLinkedQueue<>();
         private final ArrayBlockingQueue<Chunk> chunkQueue;
         /** Capacity of {@link #bufferPool} (one pooled buffer per possible in-flight chunk-sized slice). */
         private final int bufferPoolSize;
@@ -595,6 +704,8 @@ public final class StreamingParallelParsingCoordinator {
          * (compressed size for {@link DecompressingStorageObject}, else {@link StorageObject#knownLength()}).
          */
         private final int chunkSize;
+        /** {@link HeapFootprint#byteArrayBytes(long)} of {@link #chunkSize}: what each pooled array is charged. */
+        private final long chunkCharge;
         /**
          * Canonical-stripe grid for per-stripe stats accounting, in decompressed-stream bytes
          * ({@code <= 0} disables). Stripes are orthogonal to chunking: the segmentator still cuts chunks
@@ -609,6 +720,14 @@ public final class StreamingParallelParsingCoordinator {
         private final long statsStripeSize;
         /** How much per-stripe statistics each chunk harvests (row count only / + projected / + all / nothing). */
         private final StripeColumnScope statsColumnScope;
+        private final int statsMaxExtremumBytes;
+        /**
+         * Where the chunks of this read hand their pieces of a stripe, so a stripe several chunks observed is
+         * staged once rather than once per chunk. {@code null} when there is no sink to stage into or no stripe
+         * grid to address pieces on, and each chunk then publishes its own pieces. Shared across parser threads.
+         */
+        @Nullable
+        private final StripeStatsStaging stripeStaging;
         /**
          * Grow-loop bound. In production it comes from the {@code external_max_record_size} pragma (default
          * {@link SegmentableFormatReader#DEFAULT_MAX_RECORD_BYTES}); overridable for tests.
@@ -623,14 +742,25 @@ public final class StreamingParallelParsingCoordinator {
          * Total outstanding tasks for this iterator: the segmentator (1, started at construction) plus
          * one per parser that has started ({@link #consumeChunk}, including inline parse). Increment
          * happens at the start of parse work, not at submit, so a rejected {@code execute} never leaves a
-         * stuck count. EOF: {@code currentChunk >= chunksDispatched} (every POISON consumed) and this
-         * counter is 0 (segmentator exited and every started parser finished). A queued unparsed chunk
+         * stuck count. EOF reads this counter first: a 0 means the segmentator has exited, so a later
+         * {@code chunksDispatched} read is final. The reverse order can pair a stale dispatch count
+         * with a later zero and report EOF while chunks are still unconsumed. A queued unparsed chunk
          * is not EOF: the consumer still sits behind {@code chunksDispatched}.
          */
         private final AtomicInteger tasksOutstanding;
         /** Executor used to spawn one parser task per dispatched chunk. */
         private final Executor executor;
         private final AtomicInteger chunksDispatched = new AtomicInteger();
+        /**
+         * Test-only. Invoked after a chunk is offered and before {@link #chunksDispatched} is
+         * incremented. Null in production.
+         */
+        volatile IntConsumer afterOfferBeforeDispatchCount;
+        /**
+         * Test-only. Invoked on the parser thread after {@link #tasksOutstanding} is incremented in
+         * {@link #consumeChunk}. Null in production.
+         */
+        volatile Runnable afterConsumeChunkCount;
         /**
          * Bounds how far ahead of the consumer the segmentator may dispatch. {@link #pageQueues} is
          * indexed by {@code chunk.index % pageQueueRingSize}; without this semaphore a fast parser
@@ -727,6 +857,7 @@ public final class StreamingParallelParsingCoordinator {
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
             long statsStripeSize,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
             WarningSinks warningSinks
         ) {
             this(
@@ -744,10 +875,12 @@ public final class StreamingParallelParsingCoordinator {
                 captureSink,
                 statsStripeSize,
                 statsColumnScope,
+                statsMaxExtremumBytes,
                 warningSinks,
                 StreamingSegmentatorAdmission.unbounded(),
                 new NoopCircuitBreaker("streaming-parse-test"),
                 ExternalReadCounters.NOOP,
+                null,
                 null,
                 null
             );
@@ -768,6 +901,7 @@ public final class StreamingParallelParsingCoordinator {
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
             long statsStripeSize,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
             WarningSinks warningSinks,
             StreamingSegmentatorAdmission admission,
             CircuitBreaker breaker,
@@ -775,7 +909,58 @@ public final class StreamingParallelParsingCoordinator {
             @Nullable FormatReadCounters formatCounters,
             @Nullable BooleanSupplier stop
         ) {
+            this(
+                reader,
+                opener,
+                storageObject,
+                projectedColumns,
+                batchSize,
+                parallelism,
+                executor,
+                errorPolicy,
+                readSchema,
+                baseFileOffset,
+                maxRecordBytes,
+                captureSink,
+                statsStripeSize,
+                statsColumnScope,
+                statsMaxExtremumBytes,
+                warningSinks,
+                admission,
+                breaker,
+                readCounters,
+                formatCounters,
+                stop,
+                null
+            );
+        }
+
+        StreamingParallelIterator(
+            SegmentableFormatReader reader,
+            StreamOpener opener,
+            @Nullable StorageObject storageObject,
+            List<String> projectedColumns,
+            int batchSize,
+            int parallelism,
+            Executor executor,
+            ErrorPolicy errorPolicy,
+            @Nullable List<Attribute> readSchema,
+            long baseFileOffset,
+            int maxRecordBytes,
+            @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
+            long statsStripeSize,
+            StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
+            WarningSinks warningSinks,
+            StreamingSegmentatorAdmission admission,
+            CircuitBreaker breaker,
+            ExternalReadCounters readCounters,
+            @Nullable FormatReadCounters formatCounters,
+            @Nullable BooleanSupplier stop,
+            @Nullable NodeByteBudget byteBudget
+        ) {
             this.breaker = breaker;
+            this.byteBudget = byteBudget;
             this.originalReader = reader;
             this.reader = reader;
             this.storageObject = storageObject;
@@ -787,12 +972,15 @@ public final class StreamingParallelParsingCoordinator {
             this.maxRecordBytes = maxRecordBytes;
             this.captureSink = captureSink;
             this.statsStripeSize = statsStripeSize;
+            this.stripeStaging = captureSink != null && statsStripeSize > 0 ? new StripeStatsStaging(captureSink) : null;
             this.statsColumnScope = statsColumnScope != null ? statsColumnScope : StripeColumnScope.PROJECTED;
+            this.statsMaxExtremumBytes = statsMaxExtremumBytes;
             this.warningSinks = warningSinks;
             this.bufferPoolSize = parallelism + 1;
             this.pageQueueRingSize = parallelism + 1;
 
             this.chunkSize = ExternalSourceSettings.ioFillBytes(reader.minimumSegmentSize(), streamingFillHint(storageObject));
+            this.chunkCharge = HeapFootprint.byteArrayBytes(chunkSize);
 
             this.bufferPool = new ArrayBlockingQueue<>(bufferPoolSize);
             this.buffersAllocated = new AtomicInteger(0);
@@ -805,7 +993,7 @@ public final class StreamingParallelParsingCoordinator {
             ArrayBlockingQueue<Page>[] queues = (ArrayBlockingQueue<Page>[]) new ArrayBlockingQueue<?>[pageQueueRingSize];
             this.pageQueues = queues;
             for (int i = 0; i < pageQueueRingSize; i++) {
-                pageQueues[i] = new ArrayBlockingQueue<>(16);
+                pageQueues[i] = new ArrayBlockingQueue<>(PAGE_QUEUE_CAPACITY);
             }
 
             // One-task-per-chunk model: the segmentator counts as one outstanding task, plus one per
@@ -857,7 +1045,7 @@ public final class StreamingParallelParsingCoordinator {
                     // No POISON-to-parkers fan-out anymore: parser tasks are one-shot (one per chunk)
                     // and exit on their own after processing. Segmentator's done; decrement and signal
                     // so the consumer wakes if it's the last task standing (EOF condition is
-                    // currentChunk >= chunksDispatched && tasksOutstanding == 0).
+                    // tasksOutstanding == 0 then currentChunk >= chunksDispatched).
                     if (tasksOutstanding.decrementAndGet() == 0) {
                         signalReady();
                     }
@@ -882,29 +1070,81 @@ public final class StreamingParallelParsingCoordinator {
         }
 
         /**
+         * Cancels an in-flight {@code newStream} GET. Safe on the closer thread: it does not
+         * tear down a decoder the segmentator may still be reading.
+         */
+        private void cancelStorageOpen() {
+            if (storageObject != null) {
+                try {
+                    storageObject.close();
+                } catch (IOException e) {
+                    logger.warn(
+                        "Failed to close storage object for [{}]",
+                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                        e
+                    );
+                }
+            }
+        }
+
+        /**
          * Releases {@link #decompressedStream} exactly once regardless of which path reaches it first
-         * ({@link #runSegmentator}'s finally, {@link #onSegmentatorLaunchRejected}, or {@link #close()}).
-         * Uses abort semantics via {@link StorageObject#abortStream} when a {@link #storageObject} is
-         * available, so providers such as S3 can discard the underlying HTTP connection without draining
-         * the remaining response body. A no-op when the opener never ran ({@code decompressedStream} is
-         * still null) — does not CAS {@link #streamClosed} in that case so a racing segmentator can still
-         * close the stream it is about to assign.
+         * ({@link #runSegmentator}'s finally, {@link #onSegmentatorLaunchRejected}, or {@link #close()}
+         * after tasks have exited). Always {@link StorageObject#close()} so a hung {@code newStream}
+         * GET is cancelled even when {@code decompressedStream} is still null. Then closes the
+         * assigned stream; the leaf decides drain vs drop. A no-op when the opener never ran
+         * ({@code decompressedStream} is still null) — does not CAS {@link #streamClosed} in that case
+         * so a racing segmentator can still close the stream it is about to assign.
+         * <p>
+         * Must run on the thread that owns the decoder (the segmentator) once a {@code DecompressedStream}
+         * exists. Parse {@link #close()} cancels hung opens via {@link StorageObject#close()} and aborts
+         * only the raw GET via {@link #abortTransport()}, leaving this CAS unset so this method still
+         * closes gzip/zstd on the owner thread.
          */
         private void closeStream() {
+            cancelStorageOpen();
             InputStream stream = decompressedStream;
             if (stream == null) {
                 return;
             }
             if (streamClosed.compareAndSet(false, true)) {
                 try {
-                    if (storageObject != null) {
-                        storageObject.abortStream(stream);
-                    } else {
-                        stream.close();
-                    }
-                } catch (IOException e) {
-                    logger.warn("Failed to release stream for [{}]", storageObject != null ? storageObject.path() : "<stream>", e);
+                    stream.close();
+                } catch (Exception e) {
+                    logger.warn(
+                        "Failed to release stream for [{}]",
+                        storageObject != null ? ExternalFailures.redactHttpUrl(storageObject.path().toString()) : "<stream>",
+                        e
+                    );
                 }
+            }
+        }
+
+        /**
+         * Wakes a segmentator blocked in {@code stream.read()} without closing a gzip/zstd decoder
+         * from this thread and without claiming {@link #streamClosed}. For {@link DecompressingStorageObject}
+         * that is {@code rawOwner.abortStream(raw)}; otherwise {@link StorageObject#abortStream}.
+         */
+        private void abortTransport() {
+            InputStream stream = decompressedStream;
+            if (stream == null) {
+                return;
+            }
+            try {
+                if (DecompressingStorageObject.isDecompressedStream(stream)) {
+                    // Wrapper owns the raw GET even when this coordinator has no StorageObject.
+                    DecompressingStorageObject.abortRawTransport(stream);
+                } else if (storageObject != null) {
+                    storageObject.abortStream(stream);
+                } else {
+                    stream.close();
+                }
+            } catch (Exception e) {
+                logger.warn(
+                    "Failed to abort transport for [{}]",
+                    storageObject != null ? ExternalFailures.redactHttpUrl(storageObject.path().toString()) : "<stream>",
+                    e
+                );
             }
         }
 
@@ -1004,6 +1244,10 @@ public final class StreamingParallelParsingCoordinator {
                         pooled = takeOrAllocateBuffer();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        // Same as dispatchChunk's permit wait: interrupt is a failure, not EOF.
+                        // A silent break left producersDoneAndDrained true, so the drain completed
+                        // with a prefix and no error.
+                        recordFirstError(e);
                         break;
                     }
                     if (pooled == null) {
@@ -1022,7 +1266,9 @@ public final class StreamingParallelParsingCoordinator {
                     int bytesRead = readFromStream(stream, buf, offset, buf.length - offset);
                     if (bytesRead <= 0 && offset == 0) {
                         pooled.release();
-                        reachedEof = true;
+                        if (closed.get() == false) {
+                            reachedEof = true;
+                        }
                         break;
                     }
 
@@ -1163,7 +1409,11 @@ public final class StreamingParallelParsingCoordinator {
                     // parser pool cannot stall the consumer on missing POISON.
                 }
             } catch (Exception e) {
-                recordFirstError(e);
+                // close() aborts the stream to unblock a parked read(); the resulting failure is
+                // teardown, not a query failure. LIMIT / cancellation already has its rows.
+                if (closed.get() == false) {
+                    recordFirstError(e);
+                }
             } finally {
                 // Parser tasks may sit behind a pinned pool thread and never run. Inline whatever is
                 // still queued so EOF (including non-strict truncation) does not depend on those tasks.
@@ -1181,13 +1431,13 @@ public final class StreamingParallelParsingCoordinator {
          * wins on type, so the inference cannot retype a column — it only contributes columns the projection
          * does not name, which some readers need in order to decode the ones it does.
          * <p>
-         * A header-bearing file whose declared schema binds by name additionally has to tell later chunks what
-         * its columns are called, since only chunk 0 can see the header.
+         * A header-bearing file bound against a pinned schema additionally has to tell later chunks what its
+         * columns are called, since only chunk 0 can see the header.
          */
         private void prepareFromFirstChunk(byte[] buffer, int length) throws IOException {
             // Capture before binding: the header names must come from the reader as the planner configured it,
             // not from one already swapped for a schema inferred from this chunk.
-            if (readSchema != null && readSchema.isEmpty() == false) {
+            if (readSchema != null && readSchema.isEmpty() == false && reader.readsHeaderLine()) {
                 captureFileHeaderColumns(buffer, length);
             }
             bindInferredSchema(buffer, length);
@@ -1210,6 +1460,15 @@ public final class StreamingParallelParsingCoordinator {
                 return;
             }
             if (bound instanceof SegmentableFormatReader segBound) {
+                // Only a planner-bound read can be a declared one, whose inference the file's width does not cap.
+                // Per-file inference is held to schema_max_fields, so what it binds is already bounded.
+                if (readSchema != null) {
+                    long bytes = 0;
+                    for (Attribute attribute : schema) {
+                        bytes += HeapEstimates.columnBytes(attribute.name().length());
+                    }
+                    chargeRetainedSchema(bytes);
+                }
                 this.reader = segBound;
             } else {
                 throw new IllegalStateException(
@@ -1219,34 +1478,60 @@ public final class StreamingParallelParsingCoordinator {
         }
 
         /**
-         * Reads the file's column names from chunk 0 so chunks 1..N can bind a declared schema by name.
+         * Charges {@code bytes} to {@link #breaker} for the rest of the read, refunded by {@link #close()}. A charge that
+         * lands after a close that has already refunded (the segmentator racing a close that stopped waiting early)
+         * undoes itself instead of leaking.
+         */
+        private void chargeRetainedSchema(long bytes) {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, RETAINED_SCHEMA_BREAKER_LABEL);
+            long current;
+            do {
+                current = retainedSchemaBytes.get();
+                if (current == RETAINED_SCHEMA_CLOSED_MARKER) {
+                    breaker.addWithoutBreaking(-bytes);
+                    return;
+                }
+            } while (retainedSchemaBytes.compareAndSet(current, current + bytes) == false);
+        }
+
+        /**
+         * Reads the file's header column names from chunk 0 so chunks 1..N can bind the pinned schema by name.
          * <p>
-         * Only a header-bearing format whose declared schema binds by name needs this, and only when the
-         * planner bound a schema — otherwise the reader either has no names to match or reads its own header.
-         * Chunk 0 always reads its own header and ignores what is captured here.
+         * Only when the planner bound a schema; otherwise the reader reads its own header. Chunk 0 always reads its own
+         * header and ignores what is captured here.
          * <p>
          * Runs on the segmentator thread before any chunk is dispatched, so every parser sees a fully
          * populated value. Failure is not fatal: chunks 1..N then find no names and fail loudly rather than
          * binding by position, which would shift every column silently.
          */
         private void captureFileHeaderColumns(byte[] buffer, int length) {
-            if (fileHeaderColumns != null || reader.declaredNameBindingNeedsFileStart() == false) {
+            if (fileHeaderColumns != null) {
                 return;
             }
             try {
-                SourceMetadata metadata = reader.metadata(chunkStorageObject(0, buffer, 0, length));
-                List<Attribute> schema = metadata == null ? null : metadata.schema();
-                if (schema != null && schema.isEmpty() == false) {
-                    fileHeaderColumns = schema.stream().map(Attribute::name).toList();
+                List<String> columns = reader.fileHeaderColumns(chunkStorageObject(0, buffer, 0, length));
+                // An empty list means chunk 0 holds no whole header line (a skip_rows or comment run longer than the chunk, or
+                // a header the chunk's end cut short), which says nothing about the file: it stays unset so later chunks
+                // fail loudly, as the javadoc above promises.
+                if (columns != null && columns.isEmpty() == false) {
+                    long bytes = 0;
+                    for (String name : columns) {
+                        bytes += HeapEstimates.stringBytes(name);
+                    }
+                    chargeRetainedSchema(bytes);
+                    fileHeaderColumns = columns;
                 }
+            } catch (CircuitBreakingException e) {
+                // A breaker trip is the real answer (429); swallowing it would turn it into every later chunk
+                // failing with "no header columns".
+                throw e;
             } catch (IOException | RuntimeException e) {
                 // Every later chunk will now fail with "no header columns", which says nothing about why they
                 // are missing. Log the real cause at WARN so the two can be connected — this is the only place
                 // it is visible.
                 logger.warn(
-                    () -> "could not read header columns from the first chunk of ["
-                        + (storageObject == null ? "<stream>" : storageObject.path())
-                        + "]",
+                    "could not read header columns from the first chunk of [{}]",
+                    storageObject == null ? "<stream>" : ExternalFailures.redactHttpUrl(storageObject.path().toString()),
                     e
                 );
             }
@@ -1258,8 +1543,10 @@ public final class StreamingParallelParsingCoordinator {
          * behind a parser task that cannot run.
          * <p>
          * Never {@code put}s a chunk and then parses that same chunk inline: the inlined chunk is
-         * always the current FIFO head, which was offered with a matching {@code execute} (that
-         * task then empty-polls). Rejected {@code execute} does not increment {@link #tasksOutstanding}.
+         * always the current FIFO head, which was offered with a matching {@code execute}. That leftover
+         * task may empty-poll, or it may pick up a later chunk that has been offered but not yet counted
+         * in {@link #chunksDispatched}. {@link #pageReadyNow()} must ignore pages from uncounted chunks.
+         * Rejected {@code execute} does not increment {@link #tasksOutstanding}.
          *
          * @return {@link DispatchOutcome#SUBMITTED} if a parser task was submitted (caller must not
          *         release {@code buffer}); {@link DispatchOutcome#ABORTED} if dispatch stopped before
@@ -1298,6 +1585,10 @@ public final class StreamingParallelParsingCoordinator {
                     runOneQueuedInline();
                     continue;
                 }
+                IntConsumer afterOffer = afterOfferBeforeDispatchCount;
+                if (afterOffer != null) {
+                    afterOffer.accept(index);
+                }
                 chunksDispatched.incrementAndGet();
                 // Wake any consumer that was previously parked at currentChunk == chunksDispatched.
                 signalReady();
@@ -1310,7 +1601,7 @@ public final class StreamingParallelParsingCoordinator {
                     recordFirstError(e);
                     return DispatchOutcome.QUEUED_FAILED;
                 }
-                if (last) {
+                if (last && closed.get() == false) {
                     reachedEof = true;
                 }
                 return DispatchOutcome.SUBMITTED;
@@ -1374,10 +1665,12 @@ public final class StreamingParallelParsingCoordinator {
 
         /**
          * One-shot parser: takes one queued chunk, parses it, emits its pages and POISON, and exits.
-         * An empty poll is the inline-steal case: {@link #runOneQueuedInline} already parsed the
-         * FIFO head this task was submitted for.
+         * An empty poll is the usual inline-steal case: {@link #runOneQueuedInline} already parsed the
+         * FIFO head this task was submitted for. A leftover task can also poll a later chunk that has
+         * been offered but not yet counted; {@link #pageReadyNow()} treats that slot as not ready until
+         * {@link #chunksDispatched} catches up.
          */
-        private void runParserOnce() {
+        void runParserOnce() {
             consumeChunk(chunkQueue.poll());
         }
 
@@ -1390,6 +1683,10 @@ public final class StreamingParallelParsingCoordinator {
             tasksOutstanding.incrementAndGet();
             ArrayBlockingQueue<Page> queue = chunk == null ? null : pageQueues[chunk.index % pageQueueRingSize];
             try {
+                Runnable afterCount = afterConsumeChunkCount;
+                if (afterCount != null) {
+                    afterCount.run();
+                }
                 if (chunk == null || closed.get() || firstError.get() != null) {
                     return;
                 }
@@ -1439,6 +1736,8 @@ public final class StreamingParallelParsingCoordinator {
                 .maxRecordBytes(maxRecordBytes)
                 .stats(chunkFileGlobalStart, statsStripeSize, chunk.last())
                 .statsColumnScope(statsColumnScope)
+                .statsMaxExtremumBytes(statsMaxExtremumBytes)
+                .statsStripeSink(stripeStaging)
                 .informationalWarningSink(warningSinks.informationalWarningSink())
                 .readCounters(formatCounters)
                 .build();
@@ -1473,7 +1772,8 @@ public final class StreamingParallelParsingCoordinator {
 
         /**
          * Returns a pooled buffer, or a newly charged one while the pool is below capacity, or {@code null}
-         * once {@link #close()} has begun.
+         * once {@link #close()} has begun. The first buffer is an ungated {@link NodeByteBudget#add} floor.
+         * Later buffers {@link NodeByteBudget#tryAdmit}; a refuse is treated as pool-full (inline or take).
          */
         private PoolBuffer takeOrAllocateBuffer() throws InterruptedException {
             PoolBuffer buf = keepUnlessAborting(bufferPool.poll());
@@ -1494,40 +1794,87 @@ public final class StreamingParallelParsingCoordinator {
                     return null;
                 }
                 if (allocated >= bufferPoolSize) {
-                    while (abortDispatch() == false && chunkQueue.isEmpty() == false) {
-                        if (runOneQueuedInline() == false) {
-                            break;
-                        }
-                        buf = keepUnlessAborting(bufferPool.poll());
-                        if (buf != null) {
-                            return buf;
-                        }
-                    }
-                    if (buffersAllocated.get() == POOL_CLOSED_MARKER || abortDispatch()) {
-                        return null;
-                    }
-                    // Poll rather than take() so firstError/close abort without waiting for a parser
-                    // to return a buffer. Same 50ms cadence as close()'s tasksOutstanding wait.
-                    while (abortDispatch() == false) {
-                        if (buffersAllocated.get() == POOL_CLOSED_MARKER) {
-                            return null;
-                        }
-                        buf = keepUnlessAborting(bufferPool.poll(50, TimeUnit.MILLISECONDS));
-                        if (buf != null) {
-                            return buf;
-                        }
-                    }
-                    return null;
+                    return waitForRecycledBuffer();
                 }
-                breaker.addEstimateBytesAndMaybeBreak(chunkSize, "streaming-parse-chunk-buffer");
+                NodeByteBudget.Hold extraHold = null;
+                boolean floor = false;
+                if (byteBudget != null) {
+                    if (allocated > 0) {
+                        extraHold = byteBudget.tryAdmit(chunkSize);
+                        if (extraHold == null) {
+                            return waitForRecycledBuffer();
+                        }
+                    } else {
+                        byteBudget.add(chunkSize);
+                        floor = true;
+                    }
+                }
+                try {
+                    breaker.addEstimateBytesAndMaybeBreak(chunkCharge, "streaming-parse-chunk-buffer");
+                } catch (RuntimeException e) {
+                    undoByteBudgetCharge(floor, extraHold);
+                    throw e;
+                }
                 if (buffersAllocated.compareAndSet(allocated, allocated + 1)) {
+                    if (extraHold != null) {
+                        extraBufferHolds.add(extraHold);
+                        // Close already swept an empty queue: refund this hold ourselves.
+                        // Hold.close() is idempotent if close polls it between add and this check.
+                        if (buffersAllocated.get() == POOL_CLOSED_MARKER || closed.get()) {
+                            extraHold.close();
+                        }
+                    }
                     if (abortDispatch()) {
                         new PoolBuffer().release();
                         return null;
                     }
                     return new PoolBuffer();
                 }
-                breaker.addWithoutBreaking(-chunkSize);
+                breaker.addWithoutBreaking(-chunkCharge);
+                undoByteBudgetCharge(floor, extraHold);
+            }
+        }
+
+        /**
+         * Inline queued chunks so a parser can recycle a buffer, then poll. Used when the pool is at
+         * capacity or {@link NodeByteBudget#tryAdmit} refused an extra buffer.
+         */
+        private PoolBuffer waitForRecycledBuffer() throws InterruptedException {
+            while (abortDispatch() == false && chunkQueue.isEmpty() == false) {
+                if (runOneQueuedInline() == false) {
+                    break;
+                }
+                PoolBuffer buf = keepUnlessAborting(bufferPool.poll());
+                if (buf != null) {
+                    return buf;
+                }
+            }
+            if (buffersAllocated.get() == POOL_CLOSED_MARKER || abortDispatch()) {
+                return null;
+            }
+            // Poll rather than take() so firstError/close abort without waiting for a parser
+            // to return a buffer. Same 50ms cadence as close()'s tasksOutstanding wait.
+            while (abortDispatch() == false) {
+                if (buffersAllocated.get() == POOL_CLOSED_MARKER) {
+                    return null;
+                }
+                PoolBuffer buf = keepUnlessAborting(bufferPool.poll(50, TimeUnit.MILLISECONDS));
+                if (buf != null) {
+                    return buf;
+                }
+            }
+            return null;
+        }
+
+        /** Rolls back a floor {@link NodeByteBudget#add} or an extra {@link NodeByteBudget.Hold} that did not land a pool slot. */
+        private void undoByteBudgetCharge(boolean floor, @Nullable NodeByteBudget.Hold extraHold) {
+            if (byteBudget == null) {
+                return;
+            }
+            if (floor) {
+                byteBudget.release(chunkSize);
+            } else if (extraHold != null) {
+                extraHold.close();
             }
         }
 
@@ -1557,7 +1904,10 @@ public final class StreamingParallelParsingCoordinator {
             void release();
         }
 
-        /** A {@link #chunkSize} array from {@link #bufferPool}; its charge is counted in {@link #buffersAllocated}. */
+        /**
+         * A {@link #chunkSize} array from {@link #bufferPool}; its {@link #chunkCharge} is counted in
+         * {@link #buffersAllocated}.
+         */
         private final class PoolBuffer implements ChunkBuffer {
             private final byte[] bytes = new byte[chunkSize];
 
@@ -1568,7 +1918,7 @@ public final class StreamingParallelParsingCoordinator {
 
             /**
              * Returns this buffer for reuse, also after close: a release after close (a parser's {@code finally}
-             * or close's drain) is what wakes a segmentator parked in {@code bufferPool.take()}.
+             * or close's drain) is what wakes a segmentator parked in {@code bufferPool.poll}.
              */
             @Override
             public void release() {
@@ -1579,9 +1929,11 @@ public final class StreamingParallelParsingCoordinator {
         /** An array the grow loop allocated for a record larger than {@link #chunkSize}, charged to {@link #breaker}. */
         private final class GrowBuffer implements ChunkBuffer {
             private final byte[] bytes;
+            private final long charge;
 
-            private GrowBuffer(byte[] bytes) {
+            private GrowBuffer(byte[] bytes, long charge) {
                 this.bytes = bytes;
+                this.charge = charge;
             }
 
             @Override
@@ -1589,18 +1941,22 @@ public final class StreamingParallelParsingCoordinator {
                 return bytes;
             }
 
-            /** Refunds the charge; a no-op if {@link #close()} or an earlier release already did. */
+            /** Refunds the breaker and byte-budget charge; a no-op if {@link #close()} or an earlier release already did. */
             @Override
             public void release() {
                 if (growBuffers.remove(this)) {
-                    breaker.addWithoutBreaking(-bytes.length);
+                    breaker.addWithoutBreaking(-charge);
+                    if (byteBudget != null) {
+                        byteBudget.release(bytes.length);
+                    }
                 }
             }
         }
 
         /**
          * Allocates a grow buffer of {@code length} bytes holding a copy of the first {@code copyLen}
-         * bytes of {@code from}. The array is charged to {@link #breaker} before it is allocated and stays
+         * bytes of {@code from}. The array's {@linkplain HeapFootprint#byteArrayBytes(long) heap footprint}
+         * is charged to {@link #breaker} before it is allocated and stays
          * charged until {@link GrowBuffer#release()} or {@link #close()} releases it. The breaker sees the grow
          * loop's peak: the old and the new array are both live while one is copied into the other.
          * Returns {@code null} once {@link #close()} has begun, refunding an allocation that raced it.
@@ -1609,16 +1965,30 @@ public final class StreamingParallelParsingCoordinator {
             if (closed.get()) {
                 return null;
             }
-            breaker.addEstimateBytesAndMaybeBreak(length, GROW_BUFFER_BREAKER_LABEL);
+            if (byteBudget != null) {
+                byteBudget.add(length);
+            }
+            long charge = HeapFootprint.byteArrayBytes(length);
+            try {
+                breaker.addEstimateBytesAndMaybeBreak(charge, GROW_BUFFER_BREAKER_LABEL);
+            } catch (RuntimeException e) {
+                if (byteBudget != null) {
+                    byteBudget.release(length);
+                }
+                throw e;
+            }
             byte[] bytes;
             try {
                 bytes = new byte[length];
                 System.arraycopy(from, 0, bytes, 0, copyLen);
             } catch (Throwable t) {
-                breaker.addWithoutBreaking(-length);
+                breaker.addWithoutBreaking(-charge);
+                if (byteBudget != null) {
+                    byteBudget.release(length);
+                }
                 throw t;
             }
-            GrowBuffer buf = new GrowBuffer(bytes);
+            GrowBuffer buf = new GrowBuffer(bytes, charge);
             growBuffers.add(buf);
             // Register before checking closed so either close's sweep or this allocator releases the charge.
             if (closed.get()) {
@@ -1798,7 +2168,7 @@ public final class StreamingParallelParsingCoordinator {
          * is empty AND the chunk for {@code slot} hasn't finished producing. The signal here is what
          * transitions the listener from pending to fired — without it the consumer would park
          * indefinitely while pages accumulate in the queue. The post-publish signal is also necessary
-         * for the case where the parser fills {@code pageQueues[slot]} to its capacity (16 pages):
+         * for the case where the parser fills {@code pageQueues[slot]} to {@link #PAGE_QUEUE_CAPACITY}:
          * {@code queue.put} would block, and if the consumer hasn't been woken to start draining there
          * is no one to free a slot. Signaling on every page put (one cheap {@code AtomicReference.getAndSet})
          * is the simplest correct choice; consolidating to "signal only on 0→1 transitions" is a valid
@@ -1818,18 +2188,32 @@ public final class StreamingParallelParsingCoordinator {
          * chunks emitting zero pages), the POISON signal is what unblocks the consumer to advance
          * {@code currentChunk} and release a dispatchPermit. Without this signal a healthy parse can
          * stall after the last chunk in a slot.
+         * <p>
+         * {@link InterruptedException} during {@code queue.put} is retried while the iterator is
+         * open. Once {@link #closed}, the put is skipped: close drains remaining slot pages, so a
+         * stuck put would never complete. An iterator abandoned without {@code close()} can pin
+         * the parser in {@code queue.put} until the slot drains — a caller leak, not this loop.
          */
         private void putPoisonAndSignal(ArrayBlockingQueue<Page> queue) {
-            boolean poisoned = false;
-            while (poisoned == false) {
-                try {
-                    queue.put(POISON);
-                    poisoned = true;
-                } catch (InterruptedException ie) {
+            boolean interrupted = false;
+            try {
+                while (true) {
+                    try {
+                        queue.put(POISON);
+                        return;
+                    } catch (InterruptedException ie) {
+                        interrupted = true;
+                        if (closed.get()) {
+                            return;
+                        }
+                    }
+                }
+            } finally {
+                if (interrupted) {
                     Thread.currentThread().interrupt();
                 }
+                signalReady();
             }
-            signalReady();
         }
 
         /**
@@ -1869,7 +2253,7 @@ public final class StreamingParallelParsingCoordinator {
                     if (buffered != null) {
                         return true;
                     }
-                    if (currentChunk >= chunksDispatched.get() && tasksOutstanding.get() == 0) {
+                    if (producersDoneAndDrained()) {
                         return false;
                     }
                     // Not EOF — page may have advanced past POISON; loop to re-register a listener
@@ -1909,25 +2293,28 @@ public final class StreamingParallelParsingCoordinator {
                 buffered = null;
                 return result;
             }
-            // Release POISON-held permits before throwing so a segmentator parked in acquire()
-            // does not wait for close(). Open 403/404 still surface via checkError() afterwards.
+            // Skip POISON before the closed check so a concurrent close still releases dispatch
+            // permits. takeNextPage() repeats skip+checkError; that is idle on the live path.
             skipDrainedPoison();
             checkError();
             if (closed.get()) {
                 checkError();
                 return null;
             }
-            if (currentChunk >= chunksDispatched.get()) {
-                return null;
-            }
-            int slot = currentChunk % pageQueueRingSize;
-            Page page = pageQueues[slot].poll();
-            if (page == POISON) {
-                currentChunk++;
-                dispatchPermits.release();
-                return null;
-            }
-            return page;
+            // Same bounded POISON-then-next-slot loop as {@link #takeNextPage}: a lone POISON is not
+            // async EOF. Returning null here with a page already in the next slot used to make
+            // {@code tryAdvanceOrPark} treat the gap as terminal; {@link #isExhausted()} keeps the
+            // drain retrying until producers are done.
+            return takeNextPage();
+        }
+
+        /**
+         * Consumer-thread only: may skip POISON and mutate {@code currentChunk}/{@code dispatchPermits}.
+         */
+        @Override
+        public boolean isExhausted() {
+            checkError();
+            return closed.get() || producersDoneAndDrained();
         }
 
         /**
@@ -1949,13 +2336,49 @@ public final class StreamingParallelParsingCoordinator {
             if (closed.get() || buffered != null || firstError.get() != null || openFailure.get() != null) {
                 return true;
             }
-            skipDrainedPoison();
-            int slot = currentChunk % pageQueueRingSize;
-            if (pageQueues[slot].peek() != null) {
+            if (pageReadyNow()) {
                 return true;
             }
-            // EOF: consumer has drained every dispatched chunk AND every producer has exited.
-            return currentChunk >= chunksDispatched.get() && tasksOutstanding.get() == 0;
+            if (tasksOutstanding.get() != 0) {
+                return false;
+            }
+            // Producers have exited: chunksDispatched is final. Re-peek so a page that landed in the
+            // empty-slot window is readiness, not a lost signal after the last signalReady.
+            return pageReadyNow() || currentChunk >= chunksDispatched.get();
+        }
+
+        /**
+         * EOF: every producer has exited and every dispatched chunk is consumed. Read
+         * {@code tasksOutstanding} first — a 0 means the segmentator has exited, so
+         * {@code chunksDispatched} afterwards is final. Re-skip POISON and re-peek so a page that
+         * landed after the first empty peek is not reported as EOF.
+         */
+        private boolean producersDoneAndDrained() {
+            if (tasksOutstanding.get() != 0) {
+                return false;
+            }
+            return pageReadyNow() == false && currentChunk >= chunksDispatched.get();
+        }
+
+        private boolean pageReadyNow() {
+            skipDrainedPoison();
+            // A leftover parser task can publish into the slot of a chunk that is offered but not yet
+            // counted (dispatchChunk offers before incrementing chunksDispatched). takeNextPage will not
+            // read that slot until the count catches up, so readiness must not report it either.
+            return currentChunk < chunksDispatched.get() && pageQueues[currentChunk % pageQueueRingSize].peek() != null;
+        }
+
+        /** Test-only: consumer-thread chunk cursor after POISON skips. */
+        int consumerChunkIndex() {
+            return currentChunk;
+        }
+
+        /**
+         * Test-only: unguarded peek of the consumer slot. The old {@link #pageReadyNow()} predicate;
+         * used to prove a leftover parser published into an offered-but-uncounted chunk.
+         */
+        boolean uncountedSlotHasPage() {
+            return pageQueues[currentChunk % pageQueueRingSize].peek() != null;
         }
 
         /**
@@ -1963,7 +2386,8 @@ public final class StreamingParallelParsingCoordinator {
          * consumer's slot, advancing {@link #currentChunk} and releasing one {@link #dispatchPermits}
          * permit per marker — identical accounting to {@link #takeNextPage()}'s POISON branch. Stops at
          * the first real page, an empty slot, or once no chunk is dispatched for the slot. Only ever
-         * called on the single consumer thread (via {@link #waitForReady()} / {@link #hasNext()}), so the
+         * called on the single consumer thread (via {@link #waitForReady()} / {@link #hasNext()} /
+         * {@link #isExhausted()}), so the
          * unsynchronized peek/poll/advance is safe: producers only append to the tail and never advance
          * {@code currentChunk}. Releasing the permit here (rather than deferring to {@code takeNextPage})
          * keeps the segmentator unblocked even when the async drain parks across the inter-chunk gap.
@@ -1983,25 +2407,34 @@ public final class StreamingParallelParsingCoordinator {
 
         @Override
         public SubscribableListener<Void> waitForReady() {
-            if (isReadyNow()) {
-                return SubscribableListener.newSucceeded(null);
+            while (true) {
+                if (isReadyNow()) {
+                    return SubscribableListener.newSucceeded(null);
+                }
+                // Install a listener for the next state-change event (page enqueued, POISON enqueued,
+                // chunk dispatched, EOF, or error). Re-check after CAS to close the gap where state
+                // flipped to ready between the first {@link #isReadyNow} call and the install.
+                SubscribableListener<Void> existing = pendingReady.get();
+                if (existing != null) {
+                    return existing;
+                }
+                SubscribableListener<Void> fresh = new SubscribableListener<>();
+                if (pendingReady.compareAndSet(null, fresh) == false) {
+                    return pendingReady.get();
+                }
+                if (isReadyNow()) {
+                    signalReady();
+                    return SubscribableListener.newSucceeded(null);
+                }
+                // A leftover parser can signal on a page in an offered-but-uncounted slot.
+                // That fires {@code fresh} while {@link #isReadyNow()} is still false. Do not
+                // hand a done listener to the drain; install a new one. Increment's signalReady
+                // is the wakeup that makes the replacement complete for real.
+                if (fresh.isDone()) {
+                    continue;
+                }
+                return fresh;
             }
-            // Install a listener for the next state-change event (page enqueued, POISON enqueued,
-            // chunk dispatched, EOF, or error). Re-check after CAS to close the gap where state
-            // flipped to ready between the first {@link #isReadyNow} call and the install.
-            SubscribableListener<Void> existing = pendingReady.get();
-            if (existing != null) {
-                return existing;
-            }
-            SubscribableListener<Void> fresh = new SubscribableListener<>();
-            if (pendingReady.compareAndSet(null, fresh) == false) {
-                return pendingReady.get();
-            }
-            if (isReadyNow()) {
-                signalReady();
-                return SubscribableListener.newSucceeded(null);
-            }
-            return fresh;
         }
 
         /**
@@ -2018,16 +2451,13 @@ public final class StreamingParallelParsingCoordinator {
         /**
          * Single-shot non-blocking page retrieval. Never spins, never holds the calling thread
          * waiting for upstream production — returns {@code null} as soon as no page is available
-         * in the current slot. Callers must use {@link #waitForReady()} to know when to retry;
-         * a {@code null} return value paired with an immediately-done {@link #waitForReady()}
-         * indicates terminal EOF (no further chunks will ever be dispatched), while {@code null}
-         * paired with a non-done {@link #waitForReady()} indicates the iterator is still
-         * producing but no page is in the current slot at this instant. This separation lets the
-         * producer-loop driver yield its executor slot back to the pool during the gap between
-         * draining one chunk's POISON and the segmenter+parser delivering the next chunk's pages —
-         * which is the deadlock-on-multi-file-gzip scenario {@code waitForReady} was built to fix.
-         * The previous spinning implementation held the consumer thread across that gap, blocking
-         * sub-tasks (segmenter, parsers) queued behind it on the same executor.
+         * in the current slot. A {@code null} is not EOF: a page can land in the current slot
+         * after this poll, and {@link #waitForReady()} is also done when that page (or a page in
+         * another slot) is already sitting there. Callers retry while {@link #waitForReady()} is
+         * done and {@link #isExhausted()} is false, and park on a non-done {@link #waitForReady()}
+         * across the gap between draining one chunk's POISON and the next chunk's first page.
+         * That park lets the producer-loop driver yield its executor slot — the
+         * deadlock-on-multi-file-gzip scenario {@code waitForReady} was built to fix.
          */
         private Page takeNextPage() {
             // Bounded loop — at most one POISON-advance plus one peek per call. Each POISON observed
@@ -2038,10 +2468,8 @@ public final class StreamingParallelParsingCoordinator {
                 skipDrainedPoison();
                 checkError();
                 if (currentChunk >= chunksDispatched.get()) {
-                    // No new chunk yet — either EOF (allDone fired) or we're between dispatches.
-                    // {@link #waitForReady} will return immediately-done in the EOF case (covered by
-                    // its EOF branch) and a non-done listener otherwise. Either way the caller knows
-                    // what to do next without us holding the thread.
+                    // No new chunk yet — either EOF or a dispatch is still in flight. A page can
+                    // land after this return; a done {@link #waitForReady()} is not EOF.
                     return null;
                 }
                 int slot = currentChunk % pageQueueRingSize;
@@ -2098,6 +2526,36 @@ public final class StreamingParallelParsingCoordinator {
         }
 
         /**
+         * The source's last-modified, probed on first use and reused by every later chunk, so a store that
+         * serves no last-modified costs one metadata request per file rather than one per chunk -- GCS,
+         * Azure and http/https all re-enter {@code fetchMetadata()} whenever their {@code cachedLastModified}
+         * is still null, which for such an object is every call, and S3 is the one store that memoizes the
+         * non-answer. Either non-answer is final for this read, as it is for the row readers, which probe
+         * once at open and stop caching the file on a null or a throw.
+         */
+        @Nullable
+        private Instant pinnedSourceMtime() {
+            Optional<Instant> cached = pinnedSourceMtime.get();
+            if (cached == null) {
+                Optional<Instant> probed;
+                try {
+                    probed = Optional.ofNullable(storageObject.lastModified());
+                } catch (IOException e) {
+                    probed = Optional.empty(); // No pin, so the publish guard leaves the file a safe miss.
+                    // The throwable stays out: a store's own message can quote the signed URL back.
+                    logger.debug(
+                        "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                        e.getClass().getSimpleName()
+                    );
+                }
+                pinnedSourceMtime.compareAndSet(null, probed);
+                cached = pinnedSourceMtime.get();
+            }
+            return cached.orElse(null);
+        }
+
+        /**
          * Test-only accessor: returns {@code true} when at least one thread is parked on
          * {@link #dispatchPermits}. Used by close-path tests to deterministically wait for the
          * segmentator to reach the permit-acquire blocking site instead of relying on wall-clock sleeps.
@@ -2113,13 +2571,10 @@ public final class StreamingParallelParsingCoordinator {
             // the chunk under a fabricated mtime — risking a stale warm hit if the file later changes. A null
             // mtime leaves pinnedMtimeMillis at -1, so the chunk's stats are uncacheable (safe-miss). A real
             // last-modified (including a genuine EPOCH) still flows through and stays cacheable.
+            // Only a read that harvests needs the stamp, so one that does not never probes.
             Instant mtime = null;
-            if (storageObject != null) {
-                try {
-                    mtime = storageObject.lastModified();
-                } catch (IOException e) {
-                    // Fall back to null — the chunk cannot be safely cached without a pinned mtime.
-                }
+            if (storageObject != null && captureSink != null && statsColumnScope != StripeColumnScope.NONE) {
+                mtime = pinnedSourceMtime();
             }
             return new ByteArrayStorageObject(path, buffer, offset, length, mtime);
         }
@@ -2130,7 +2585,10 @@ public final class StreamingParallelParsingCoordinator {
          * <p>
          * Phase 1: CAS {@code closed} to {@code true} (causes any in-flight parser task to bail on
          * its {@code firstError || closed} check and the segmentator to skip its next iteration), wake
-         * any segmentator parked on {@link #dispatchPermits}, and drain whatever is already queued.
+         * any segmentator parked on {@link #dispatchPermits}, abort the raw GET so a segmentator
+         * blocked in {@code stream.read()} (slow S3, retry, zstd decode) can exit, and drain whatever
+         * is already queued. Abort is transport-only: a {@code DecompressedStream} decoder is closed
+         * later on the segmentator thread, not here.
          * <p>
          * Phase 2: poll {@link #tasksOutstanding} for up to {@link #CLOSE_TIMEOUT_SECONDS} so all
          * one-shot parser tasks (and the segmentator) have a chance to exit cleanly, then drain again
@@ -2140,8 +2598,10 @@ public final class StreamingParallelParsingCoordinator {
          * deadline we log a warning and run the second drain anyway, but parser tasks may still be
          * alive at return time. Any pages they publish after that — and any blocks those pages
          * reference — are leaked. We do not interrupt the parser executor: it is shared and an
-         * interrupt could disrupt unrelated tasks. The timeout is intentionally generous (60s) to make
-         * the leak window an exceptional condition; production workloads should not hit it.
+         * interrupt could disrupt unrelated tasks. Aborting the stream first makes the 60s wait apply
+         * to parser tasks that cannot be interrupted, not to a blocked upstream read. The timeout is
+         * intentionally generous to make the leak window an exceptional condition; production
+         * workloads should not hit it.
          */
         @Override
         public void close() throws IOException {
@@ -2160,6 +2620,12 @@ public final class StreamingParallelParsingCoordinator {
             // Wake the segmentator if parked on dispatchPermits.acquire(); after a successful acquire it
             // re-checks {@code closed} and exits {@link #dispatchChunk} without enqueueing.
             dispatchPermits.release();
+            // Cancel a hung {@code newStream} and abort an assigned body GET before waiting.
+            // A segmentator blocked in stream.read() never observes {@code closed} until the read
+            // returns. Do not close the decompressed stream on this thread: the segmentator may
+            // still be inside the decoder.
+            cancelStorageOpen();
+            abortTransport();
             drainAllQueues();
             boolean neverStarted = admissionHandle.cancel();
             if (neverStarted) {
@@ -2186,10 +2652,20 @@ public final class StreamingParallelParsingCoordinator {
                 }
                 drainAllQueues();
             }
-            // Backstop for never-started (no-op while the stream is still null) and for any path that
-            // did not closeStream itself. Skip-CAS-when-null lets a racing segmentator still close
-            // a stream it assigns after this read.
-            closeStream();
+            // Stage whatever stripes this read left partly covered, for the coordinator's interval cover —
+            // the only place that can tell whether another read completes them. The wait above USUALLY means
+            // every parser has finished, but it can time out and leave one running, so a piece may arrive after
+            // this and never be staged. That costs coverage, not correctness, and only on a path that has
+            // already failed cleanCompletion and poisons the file anyway.
+            if (stripeStaging != null) {
+                stripeStaging.flush();
+            }
+            // Backstop: early cancelStorageOpen cancelled a hung GET. Close the decompressed stream
+            // only once the segmentator has exited so this thread does not free native decoder
+            // state still in use. A timed-out segmentator closes the stream in its own finally.
+            if (neverStarted || tasksOutstanding.get() == 0) {
+                closeStream();
+            }
             // Now safe to evaluate: chunksDispatched is final (the drain loop waited for every spawned
             // parser, including any dispatched in the close race window) and the consumer's currentChunk
             // is fixed. Clean = no error, the segmentator reached EOF, and the consumer drained every
@@ -2212,7 +2688,20 @@ public final class StreamingParallelParsingCoordinator {
             }
             int allocated = buffersAllocated.getAndSet(POOL_CLOSED_MARKER);
             if (allocated > 0) {
-                breaker.addWithoutBreaking(-(long) allocated * chunkSize);
+                breaker.addWithoutBreaking(-allocated * chunkCharge);
+            }
+            if (byteBudget != null) {
+                if (allocated > 0) {
+                    byteBudget.release(chunkSize);
+                }
+                NodeByteBudget.Hold extra;
+                while ((extra = extraBufferHolds.poll()) != null) {
+                    extra.close();
+                }
+            }
+            long retained = retainedSchemaBytes.getAndSet(RETAINED_SCHEMA_CLOSED_MARKER);
+            if (retained > 0) {
+                breaker.addWithoutBreaking(-retained);
             }
             // Grow buffers still held by the segmentator or a parser when the wait above ended early (timeout or
             // interrupt); queued chunks were already released by drainAllQueues(). GrowBuffer#release() is
@@ -2220,6 +2709,7 @@ public final class StreamingParallelParsingCoordinator {
             for (GrowBuffer buf : growBuffers) {
                 buf.release();
             }
+            FormatReaders.closeDistinctFrom(reader, originalReader);
         }
 
         private void poisonCapturedStats(String path) {
@@ -2269,6 +2759,10 @@ public final class StreamingParallelParsingCoordinator {
         InputStreamStorageObject(InputStream stream) {
             this.stream = stream;
         }
+
+        /** A caller-supplied stream produces no storage I/O, so there are no counters to attach. */
+        @Override
+        public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
 
         @Override
         public InputStream newStream() {

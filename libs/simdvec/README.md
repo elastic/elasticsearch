@@ -18,17 +18,16 @@ libs/simdvec/
 │   │   ├── aarch64/        #     ARM kernels (NEON baseline, SVE in *_2.cpp)
 │   │   └── amd64/          #     x64 kernels (AVX2 baseline, AVX-512 in *_2.cpp)
 │   ├── src/vec/headers/    #     Shared and platform-specific headers
-│   ├── Makefile            #     Cross-compilation build (all platforms)
-│   └── publish_vec_binaries.sh #  Builds in the toolchain image and publishes to Artifactory
-└── build.gradle            # Gradle build config (multi-release JAR, JDK 21 coverage)
+│   └── Makefile            #     Cross-compilation build (all platforms)
+└── build.gradle            # Gradle build config, including how libvec is built and published
 ```
 
 ### Related code in other modules
 
 - **`libs/foreign-library`** — the FFM binding framework. `SimdVecLibrary` (in this module) declares
   libvec's functions with its annotations, and the build generates the implementation.
-- **`libs/native/libraries`** — collects the built (or published) libvec alongside the other native
-  libraries, for tests and the distribution.
+- **`distribution`** — the `:distribution:archives` and `:distribution:packages` projects copy the built
+  (or published) libvec into `lib/platform`, with the other native libraries.
 - **`libs/native-toolchain`** — the cross-compilation toolchain image used to build libvec.
 
 ## Native code tiers
@@ -70,25 +69,13 @@ The native kernels cover single-pair and bulk scoring for:
 The native library is built via the `Makefile` in `native/`. For
 cross-compilation of all four platform binaries (darwin-aarch64,
 linux-aarch64, linux-x64, windows-x64), use the shared Docker-based toolchain image
-(`es-native-cross-toolchain`, see [`libs/native-toolchain`](../native-toolchain/README.md)):
+(`es-native-cross-toolchain`, see [`libs/native-toolchain`](../native-toolchain/README.md)).
 
-```bash
-# Build and publish binaries
-cd native
-./publish_vec_binaries.sh
-```
-
-For local development on the current platform:
-
-```bash
-cd native
-make local       # builds for the host platform
-```
-
-### Gradle integration
-
-The Gradle build can compile libvec from source instead of fetching
-from Artifactory. Set the `VEC_NATIVE_BUILD` environment variable:
+The build is integrated with Gradle; Gradle detects which version of the native
+sources are present and will fetch the matching binaries from Artifactory. If
+the source code is new (no matching binaries on Artifactory), it compiles libvec
+from source. You can drive this behaviour by setting the `VEC_NATIVE_BUILD`
+environment variable:
 
 ```bash
 # Cross-compile all platforms in Docker (CI mode)
@@ -97,16 +84,40 @@ VEC_NATIVE_BUILD=docker ./gradlew :libs:simdvec:buildNativeLibrary
 # Build for the host platform only (dev iteration)
 VEC_NATIVE_BUILD=host ./gradlew :libs:simdvec:buildNativeLibrary
 ```
+NOTE: the Gradle daemon might not be able to access your docker installation.
+If you receive a message like:
+```
+A problem occurred starting process 'command 'docker''
+```
+add `--no-daemon` to the Gradle command line.
+
+The `Makefile` uses `clang++-21`, the version in the toolchain image. For a Linux host build on a
+machine without it, set `CLANG_CXX`, for example
+`CLANG_CXX=clang++ VEC_NATIVE_BUILD=host SIMDJSON_NATIVE_BUILD=host ./gradlew --no-daemon :libs:simdvec:test`.
+Gradle forwards `CLANG_CXX` to the build, and makes it part of the hash (see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library)). simdjson forwards it too,
+and the tests depend on it (through `:test:framework`), so it needs a build mode as well.
+
+`make` only rebuilds what is out of date relative to the sources: delete `native/build` when the
+outputs must be rebuilt for another reason, such as a new toolchain image.
 
 When `VEC_NATIVE_BUILD` is unset (or set to `artifactory`), the binary is
 fetched from Artifactory (no compiler or Docker required).
 
 Building from source **replaces** the published artifact rather than
 complementing it.
-In `host` mode that means `libs/native/libraries/build/platform/` holds libvec
+In `host` mode that means `libs/simdvec/build/native-libs/` holds libvec
 for your platform only. Anything that needs other platforms (e.g. assembling
 a distribution for a different OS or architecture) needs `docker` mode or the
 published artifact.
+
+CI publishes the binaries for new sources on its own. To publish from your machine, or to build
+every platform even though the binaries are already published, see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library).
+
+In the rare case in which your changes require a new `es-native-cross-toolchain`
+docker image (e.g. new clang version, additional build tools, a missing system
+header, etc.), see [`libs/native-toolchain`](../native-toolchain/README.md).
 
 ## Testing
 

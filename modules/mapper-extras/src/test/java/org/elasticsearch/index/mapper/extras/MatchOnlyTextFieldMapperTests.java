@@ -209,12 +209,19 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
             m -> assertEquals(Collections.singletonMap("format", "mysql.access"), m.fieldType().meta())
         );
         checker.registerConflictCheck("doc_values", b -> b.field("doc_values", true));
+        checker.registerIgnoredParameter("multi_value");
+        checker.registerIgnoredParameter("nullability");
+        checker.registerIgnoredParameter("on_failure");
         checker.registerConflictCheck("index", b -> b.field("index", false));
     }
 
     @Override
     protected void minimalMapping(XContentBuilder b) throws IOException {
         b.field("type", "match_only_text");
+    }
+
+    public void testExplicitDocValuesFalseMatchesDefault() throws IOException {
+        assertExplicitDocValuesFalseMatchesDisabledDefault();
     }
 
     @Override
@@ -940,6 +947,10 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
         assertKeepsOwnDocValues(b -> b.field("null_value", "NULL"));
         assertKeepsOwnDocValues(b -> b.field("ignore_above", 10));
         assertKeepsOwnDocValues(b -> b.field("doc_values", false));
+        assertWarnings(
+            "The [doc_values] parameter of field [keyword] is ignored in columnar index modes, because doc values are always enabled. "
+                + "Remove the parameter."
+        );
     }
 
     private void assertKeepsOwnDocValues(CheckedConsumer<XContentBuilder, IOException> keywordConfig) throws IOException {

@@ -7,13 +7,21 @@
 
 package org.elasticsearch.compute.lucene.query;
 
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.search.CollectionTerminatedException;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.FilterLeafCollector;
+import org.apache.lucene.search.FilterScorable;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
@@ -36,19 +44,20 @@ import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -135,6 +144,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         private final List<SortBuilder<?>> sorts;
         private final long estimatedPerRowSortSize;
         final PerShardCollectorProvider perShardCollectorProvider;
+        @Nullable
+        private final SharedSortBound sortBound;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -149,6 +160,41 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             boolean needsScore,
             LongSupplier directoryBytesRead,
             QueryWarnings singleValueQueryWarnings
+        ) {
+            this(
+                contexts,
+                queryFunction,
+                dataPartitioning,
+                autoStrategy,
+                taskConcurrency,
+                maxPageSize,
+                limit,
+                sorts,
+                estimatedPerRowSortSize,
+                needsScore,
+                directoryBytesRead,
+                singleValueQueryWarnings,
+                null
+            );
+        }
+
+        /**
+         * @param sortBound the bound shared by the operators of the request, used when the first sort key is a field, or {@code null}
+         */
+        public Factory(
+            IndexedByShardId<? extends ShardContext> contexts,
+            Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
+            DataPartitioning dataPartitioning,
+            DataPartitioning.AutoStrategy autoStrategy,
+            int taskConcurrency,
+            int maxPageSize,
+            int limit,
+            List<SortBuilder<?>> sorts,
+            long estimatedPerRowSortSize,
+            boolean needsScore,
+            LongSupplier directoryBytesRead,
+            QueryWarnings singleValueQueryWarnings,
+            @Nullable SharedSortBound sortBound
         ) {
             super(
                 contexts,
@@ -171,6 +217,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
             // Create provider once - will be shared across all operators
             this.perShardCollectorProvider = new PerShardCollectorProvider(limit, needsScore, sorts);
+            this.sortBound = sortBound;
         }
 
         @Override
@@ -186,7 +233,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 needsScore,
                 perShardCollectorProvider,
                 directoryBytesRead,
-                singleValueQueryWarnings
+                singleValueQueryWarnings,
+                sortBound
             );
         }
 
@@ -233,6 +281,17 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
     private PerShardCollector perShardCollector;
 
+    /**
+     * The field of the first sort key, which skips the shards that can't beat the bound, or {@code null}.
+     */
+    @Nullable
+    private final String boundField;
+    private final boolean boundAscending;
+    private final boolean boundMissingFirst;
+    @Nullable
+    private final SharedSortBound sortBound;
+    private boolean skipCurrentShard;
+
     public LuceneTopNSourceOperator(
         IndexedByShardId<? extends ShardContext> contexts,
         DriverContext driverContext,
@@ -246,13 +305,58 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         LongSupplier directoryBytesRead,
         QueryWarnings singleValueQueryWarnings
     ) {
-        super(contexts, driverContext, maxPageSize, sliceQueue, directoryBytesRead, singleValueQueryWarnings);
+        this(
+            contexts,
+            driverContext,
+            maxPageSize,
+            sorts,
+            estimatedPerRowSortSize,
+            limit,
+            sliceQueue,
+            needsScore,
+            perShardCollectorProvider,
+            directoryBytesRead,
+            singleValueQueryWarnings,
+            null
+        );
+    }
+
+    public LuceneTopNSourceOperator(
+        IndexedByShardId<? extends ShardContext> contexts,
+        DriverContext driverContext,
+        int maxPageSize,
+        List<SortBuilder<?>> sorts,
+        long estimatedPerRowSortSize,
+        int limit,
+        LuceneSliceQueue sliceQueue,
+        boolean needsScore,
+        PerShardCollectorProvider perShardCollectorProvider,
+        LongSupplier directoryBytesRead,
+        QueryWarnings singleValueQueryWarnings,
+        @Nullable SharedSortBound sortBound
+    ) {
+        super(contexts, driverContext, maxPageSize, sliceQueue, directoryBytesRead, singleValueQueryWarnings, false);
         this.driverContext = driverContext;
         this.sorts = sorts;
         this.estimatedPerRowSortSize = estimatedPerRowSortSize;
         this.limit = limit;
         this.needsScore = needsScore;
         this.perShardCollectorProvider = perShardCollectorProvider;
+        // The other sort keys only order the rows that tie on the first one, so the bound only needs the first key
+        if (sortBound != null
+            && sortBound.sharedWith(sorts.size())
+            && sorts.getFirst() instanceof FieldSortBuilder field
+            && (field.missing() == null || "_last".equals(field.missing()) || "_first".equals(field.missing()))) {
+            this.boundField = field.getFieldName();
+            this.boundAscending = field.order() == SortOrder.ASC;
+            this.boundMissingFirst = "_first".equals(field.missing());
+            this.sortBound = sortBound;
+        } else {
+            this.boundField = null;
+            this.boundAscending = false;
+            this.boundMissingFirst = false;
+            this.sortBound = null;
+        }
         driverContext.breaker().addEstimateBytesAndMaybeBreak(reserveSize(), "esql lucene topn");
     }
 
@@ -299,9 +403,15 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             try {
                 if (perShardCollector == null || perShardCollector.shardContext.index() != scorer.shardContext().index()) {
                     perShardCollector = perShardCollectorProvider.newPerShardCollector(scorer.shardContext());
+                    skipCurrentShard = cannotBeatBound(scorer.shardContext());
                 }
-                var leafCollector = perShardCollector.getLeafCollector(scorer.leafReaderContext());
-                scorer.scoreNextRange(leafCollector, scorer.leafReaderContext().reader().getLiveDocs(), NUM_DOCS_INTERVAL);
+                if (skipCurrentShard) {
+                    // Collects nothing, so the shard emits like a shard without matches
+                    scorer.markAsDone();
+                } else {
+                    var leafCollector = perShardCollector.getLeafCollector(scorer.leafReaderContext());
+                    scorer.scoreNextRange(leafCollector, scorer.leafReaderContext().reader().getLiveDocs(), NUM_DOCS_INTERVAL);
+                }
             } catch (CollectionTerminatedException cte) {
                 // Lucene terminated early the collection (doing topN for an index that's sorted and the topN uses the same sorting)
                 scorer.markAsDone();
@@ -321,7 +431,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
             // When it takes a long time to start emitting pages we need to return back to the driver so we can update its status.
             // Even if this should almost never happen, we want to update the driver status even when a query runs "forever".
-            if (System.nanoTime() - start > Driver.DEFAULT_STATUS_INTERVAL.getNanos()) {
+            // But not once the last slice is done: getCurrentOrLoadNextScorer() has then set doneCollecting, which makes isFinished()
+            // true while nothing is emitting, so returning here would drop everything that was collected without an error.
+            if (doneCollecting == false && System.nanoTime() - start > Driver.DEFAULT_STATUS_INTERVAL.getNanos()) {
                 return null;
             }
         }
@@ -348,7 +460,10 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
              * array.
              */
             topDocs = perShardCollector.collector.topDocs().scoreDocs;
-            int shardId = perShardCollector.shardContext.index();
+            offerBound(perShardCollector.shardContext);
+            if (topDocs.length == limit) {
+                perShardCollector.offerLowestScore(topDocs[limit - 1]);
+            }
         } else {
             topDocs = new ScoreDoc[0];
         }
@@ -394,7 +509,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
             int shardId = shardContext.index();
             shardRowsEmitted[shardId] += size;
-            shard = blockFactory.newConstantIntBlockWith(shardId, size).asVector();
+            shard = blockFactory.newConstantIntVector(shardId, size);
             segments = currentSegmentBuilder.build();
             docs = currentDocsBuilder.build();
             docBlock = new DocVector(refCounteds, shard, segments, docs, DocVector.config()).asBlock();
@@ -452,31 +567,193 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         Releasables.close(() -> driverContext.breaker().addWithoutBreaking(-reserveSize()));
     }
 
+    /**
+     * Offers the first sort key of the last row of a full top N to the shared bound.
+     */
+    private void offerBound(ShardContext shardContext) {
+        if (sortBound == null || topDocs.length < limit || topDocs.length == 0) {
+            return;
+        }
+        DateFieldMapper.Resolution resolution = resolution(shardContext);
+        // Documents without a value sort with the extreme values, which aren't a bound
+        if (resolution != null
+            && topDocs[topDocs.length - 1] instanceof FieldDoc last
+            && last.fields[0] instanceof Long value
+            && value != Long.MIN_VALUE
+            && value != Long.MAX_VALUE) {
+            sortBound.offer(boundField, boundAscending, resolution, value);
+        }
+    }
+
+    /**
+     * Whether no value of the sort field in the shard can beat the shared bound.
+     */
+    private boolean cannotBeatBound(ShardContext shardContext) throws IOException {
+        if (sortBound == null || (shardContext.fieldType(boundField) instanceof DateFieldMapper.DateFieldType) == false) {
+            return false;
+        }
+        DateFieldMapper.DateFieldType fieldType = (DateFieldMapper.DateFieldType) shardContext.fieldType(boundField);
+        // An alias resolves to the field that holds the statistics
+        String name = fieldType.name();
+        IndexReader reader = shardContext.searcher().getIndexReader();
+        long min;
+        long max;
+        if (fieldType.indexType().hasPoints()) {
+            // Documents without a value beat any bound when they sort first
+            if (boundMissingFirst && PointValues.getDocCount(reader, name) != reader.maxDoc()) {
+                return false;
+            }
+            byte[] minPacked = PointValues.getMinPackedValue(reader, name);
+            byte[] maxPacked = PointValues.getMaxPackedValue(reader, name);
+            // Without points, no document has a value
+            min = minPacked == null ? Long.MAX_VALUE : LongPoint.decodeDimension(minPacked, 0);
+            max = maxPacked == null ? Long.MIN_VALUE : LongPoint.decodeDimension(maxPacked, 0);
+        } else if (fieldType.indexType().hasDocValuesSkipper()) {
+            if (boundMissingFirst && DocValuesSkipper.globalDocCount(reader, name) != reader.maxDoc()) {
+                return false;
+            }
+            // Unknown bounds come back as the widest range
+            min = DocValuesSkipper.globalMinValue(reader, name);
+            max = DocValuesSkipper.globalMaxValue(reader, name);
+        } else {
+            return false;
+        }
+        return sortBound.canSkip(boundField, boundAscending, fieldType.resolution(), min, max);
+    }
+
+    @Nullable
+    private DateFieldMapper.Resolution resolution(ShardContext shardContext) {
+        return shardContext.fieldType(boundField) instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
+    }
+
     private long reserveSize() {
         long perRowSize = FIELD_DOC_SIZE + estimatedPerRowSortSize;
         return limit * perRowSize;
     }
 
     static class PerShardCollector {
+        /**
+         * A collector reads the shared bound when it gets a scorer and every 1024 documents it collects. Lucene's collectors
+         * use the same interval for the score they share.
+         */
+        private static final int SHARED_SCORE_INTERVAL_MASK = 0x3ff;
+
         private final ShardContext shardContext;
         final TopDocsCollector<?> collector;
+        /**
+         * The bound shared with the other collectors, or {@code null} if this collector doesn't skip by score.
+         */
+        @Nullable
+        private final SharedScoreBound sharedScoreBound;
 
         private int leafIndex;
         private LeafCollector leafCollector;
         private Thread currentThread;
 
-        PerShardCollector(ShardContext shardContext, TopDocsCollector<?> collector) {
+        PerShardCollector(ShardContext shardContext, TopDocsCollector<?> collector, @Nullable SharedScoreBound sharedScoreBound) {
             this.shardContext = shardContext;
             this.collector = collector;
+            this.sharedScoreBound = sharedScoreBound;
+        }
+
+        /**
+         * Offers the score of the last row of a full top N. A Lucene collector with a full top N has not always set a
+         * minimum competitive score: one that sorts by more keys than the score only sets it when it collects a competitive
+         * document afterwards, and one that sorts by the score alone only once it has collected more documents than fit.
+         */
+        void offerLowestScore(ScoreDoc last) {
+            if (sharedScoreBound != null) {
+                // The score is the first sort key of every collector that shares the bound
+                sharedScoreBound.offer(last instanceof FieldDoc fieldDoc ? (Float) fieldDoc.fields[0] : last.score);
+            }
         }
 
         LeafCollector getLeafCollector(LeafReaderContext leafReaderContext) throws IOException {
             if (currentThread != Thread.currentThread() || leafIndex != leafReaderContext.ord) {
                 leafCollector = collector.getLeafCollector(leafReaderContext);
+                if (sharedScoreBound != null) {
+                    leafCollector = new SharingLeafCollector(leafCollector, sharedScoreBound);
+                }
                 leafIndex = leafReaderContext.ord;
                 currentThread = Thread.currentThread();
             }
             return leafCollector;
+        }
+
+        /**
+         * Sits between a Lucene top N collector and its scorer. The minimum competitive score the collector sets is offered
+         * to the shared bound, and the shared bound is set on the scorer.
+         */
+        private static class SharingLeafCollector extends FilterLeafCollector {
+            private final SharedScoreBound shared;
+            private SharingScorable scorer;
+            private int collected;
+
+            SharingLeafCollector(LeafCollector in, SharedScoreBound shared) {
+                super(in);
+                this.shared = shared;
+            }
+
+            @Override
+            public void setScorer(Scorable scorer) throws IOException {
+                // The operator scores a segment in several ranges. Some bulk scorers hand over the same scorer for each range
+                // and some a new one, and the wrapper of a new one doesn't know the last score set.
+                if (this.scorer == null || this.scorer.wraps(scorer) == false) {
+                    this.scorer = new SharingScorable(scorer, shared);
+                }
+                // The shared bound is at least every score set on a scorer of this segment before. Setting it before the
+                // collector sees the scorer means the collector can't set a lower one.
+                this.scorer.setSharedScore();
+                in.setScorer(this.scorer);
+            }
+
+            @Override
+            public void collect(int doc) throws IOException {
+                if ((++collected & SHARED_SCORE_INTERVAL_MASK) == 0) {
+                    scorer.setSharedScore();
+                }
+                in.collect(doc);
+            }
+
+            @Override
+            public DocIdSetIterator competitiveIterator() throws IOException {
+                return in.competitiveIterator();
+            }
+        }
+
+        private static class SharingScorable extends FilterScorable {
+            private final SharedScoreBound shared;
+            /**
+             * The last score set on the scorer. The collector can set a lower one, because it doesn't know the shared bound.
+             * That one must not reach the scorer.
+             */
+            private float minCompetitiveScore;
+
+            SharingScorable(Scorable in, SharedScoreBound shared) {
+                super(in);
+                this.shared = shared;
+            }
+
+            boolean wraps(Scorable scorer) {
+                return in == scorer;
+            }
+
+            @Override
+            public void setMinCompetitiveScore(float minScore) throws IOException {
+                shared.offer(minScore);
+                raise(minScore);
+            }
+
+            void setSharedScore() throws IOException {
+                raise(shared.get());
+            }
+
+            private void raise(float minScore) throws IOException {
+                if (minScore > minCompetitiveScore) {
+                    minCompetitiveScore = minScore;
+                    in.setMinCompetitiveScore(minScore);
+                }
+            }
         }
     }
 
@@ -495,57 +772,36 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     private static final int FIELD_DOC_SIZE = Math.toIntExact(RamUsageEstimator.shallowSizeOf(FieldDoc.class));
 
     /**
-     * Provides collector instances for TopN operations.
-     * Lazily creates and caches collector managers to be shared across multiple operators.
-     * Thread-safe for concurrent access from multiple operators created by the same Factory
+     * Creates the top N collectors of the operators of a {@link Factory}, one per driver and shard.
+     * <p>
+     *     A collector whose sort starts with {@code _score} descending skips documents by score, and Lucene gives it
+     *     {@link ScoreMode#TOP_SCORES}. Those collectors share a {@link SharedScoreBound}: a driver skips the documents
+     *     that score below a top N another driver has already filled, in any shard.
+     * </p>
+     * <p>
+     *     For {@code SORT _score DESC} alone a collector sets the next float above the lowest score of its top N, so the
+     *     other collectors also skip the documents that tie with that score. Which of the tied documents are returned is
+     *     not defined. With more sort keys a collector sets the lowest score itself, so ties are still collected and
+     *     ordered by the other keys.
+     * </p>
      */
     static class PerShardCollectorProvider {
         private final int limit;
         private final boolean needsScore;
-
-        // Lazy, thread-safe holder for TopScoreDocCollectorManager
-        volatile TopScoreDocCollectorManager topScoreDocCollectorManager;
-
-        // Cache of TopFieldCollectorManager instances per Sort configuration
-        final Map<Sort, TopFieldCollectorManager> topFieldCollectorManagers;
         private final List<SortBuilder<?>> sorts;
+        final SharedScoreBound sharedScoreBound = new SharedScoreBound();
 
         PerShardCollectorProvider(int limit, boolean needsScore, List<SortBuilder<?>> sorts) {
             this.limit = limit;
             this.needsScore = needsScore;
             this.sorts = sorts;
-            this.topFieldCollectorManagers = new ConcurrentHashMap<>();
         }
 
-        /**
-         * Gets or creates a TopScoreDocCollectorManager.
-         * Uses double-checked locking for thread-safe lazy initialization.
-         */
-        TopScoreDocCollectorManager getTopScoreDocCollectorManager() {
-            if (topScoreDocCollectorManager == null) {
-                synchronized (this) {
-                    if (topScoreDocCollectorManager == null) {
-                        topScoreDocCollectorManager = new TopScoreDocCollectorManager(limit, null, 0);
-                    }
-                }
-            }
-            return topScoreDocCollectorManager;
-        }
-
-        /**
-         * Gets or creates a TopFieldCollectorManager for the given Sort.
-         * Uses ConcurrentHashMap.computeIfAbsent for thread-safe lazy creation.
-         */
-        TopFieldCollectorManager getTopFieldCollectorManager(Sort sort) {
-            return topFieldCollectorManagers.computeIfAbsent(sort, s -> new TopFieldCollectorManager(s, limit, null, 0));
-        }
-
-        TopDocsCollector<?> newTopDocsCollector(Sort sort) {
+        private TopDocsCollector<?> newTopDocsCollector(Sort sort) {
             if (needsScore) {
                 if (Sort.RELEVANCE.equals(sort)) {
                     // SORT _score DESC, use top score collector
-                    TopScoreDocCollectorManager manager = getTopScoreDocCollectorManager();
-                    return manager.newCollector();
+                    return new TopScoreDocCollectorManager(limit, null, 0).newCollector();
                 } else {
                     // Add doc and score to sort
                     var l = new ArrayList<>(Arrays.asList(sort.getSort()));
@@ -554,14 +810,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                     sort = new Sort(l.toArray(SortField[]::new));
                 }
             }
-
-            TopFieldCollectorManager topFieldCollectorManager = getTopFieldCollectorManager(sort);
-            synchronized (topFieldCollectorManager) {
-                // Need to synchronize on the manager to ensure that only one collector is created at a time for a given Sort,
-                // since TopFieldCollectorManager is not thread-safe.
-                return topFieldCollectorManager.newCollector();
-            }
-
+            return new TopFieldCollectorManager(sort, limit, null, 0).newCollector();
         }
 
         PerShardCollector newPerShardCollector(ShardContext context) throws IOException {
@@ -570,8 +819,10 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 throw new IllegalStateException("sorts must not be disabled in TopN");
             }
 
-            Sort sort = sortAndFormats.get().sort;
-            return new PerShardCollector(context, newTopDocsCollector(sort));
+            TopDocsCollector<?> collector = newTopDocsCollector(sortAndFormats.get().sort);
+            // TOP_SCORES is the score mode of the collectors that set a minimum competitive score on their scorer
+            boolean skipsByScore = collector.scoreMode() == ScoreMode.TOP_SCORES;
+            return new PerShardCollector(context, collector, skipsByScore ? sharedScoreBound : null);
         }
     }
 }

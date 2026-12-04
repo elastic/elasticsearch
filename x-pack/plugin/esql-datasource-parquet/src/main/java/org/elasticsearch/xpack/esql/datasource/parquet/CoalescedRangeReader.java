@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
@@ -35,7 +36,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,8 +43,8 @@ import java.util.function.BooleanSupplier;
 
 /**
  * Merges adjacent byte ranges and fetches them via {@link StorageObject#readBytesAsync} or
- * {@link StorageObject#readBytes}. After all merged ranges complete, individual sub-ranges are
- * sliced from the coalesced buffers.
+ * {@link StorageObject#readBytes}. After all merged ranges complete, their buffers are retained
+ * directly and individual sub-ranges are sliced lazily when requested.
  *
  * <p>This is the I/O coalescing layer for the optimized Parquet reader. It reduces the number of
  * remote requests (e.g., S3 GETs) by merging nearby byte ranges and issuing them concurrently.
@@ -60,11 +60,11 @@ final class CoalescedRangeReader {
      * group does not become one very large contiguous array and request. This is a coalescing
      * bound, not an allocation bound: a single constituent larger than this keeps its own
      * oversized range. Matches {@link ParquetStorageObjectAdapter#MAX_WINDOW_SIZE} so merge GETs
-     * and window GETs share the same 10 MiB in-flight ceiling. Permits drop when the GET completes;
+     * and window GETs share the same (just under) 8 MiB in-flight ceiling. Permits drop when the GET completes;
      * coalesced buffers stay until that row group is decoded. {@code C × B} budgets concurrent GET
      * size, not retained prefetch. Using the adapter's 4 MiB
      * {@link ParquetStorageObjectAdapter#DEFAULT_WINDOW_SIZE} here would turn a representative
-     * 152 MiB row group from roughly 16 requests into roughly 38.
+     * 152 MiB row group from roughly 19 requests into roughly 38.
      */
     static final long MAX_MERGED_RANGE_BYTES = ParquetStorageObjectAdapter.MAX_WINDOW_SIZE;
 
@@ -97,18 +97,82 @@ final class CoalescedRangeReader {
     private CoalescedRangeReader() {}
 
     /**
-     * Result of a coalesced read: the slices delivered to each original {@link ByteRange}, plus a
-     * {@link Releasable} that owns the underlying buffers. The caller must close
-     * {@link #release()} when the slices are no longer needed (typically at row-group rollover) so
-     * the breaker-accounted bytes are released eagerly instead of waiting for GC. The {@code release}
-     * closes every {@link DirectReadBuffer} allocated for the coalesced read.
+     * Result of a coalesced read. Merged buffers are retained directly; slices for the original
+     * ranges are materialized lazily only for callers that need them. The caller must close
+     * {@link #release()} when the data is no longer needed (typically at row-group rollover).
      */
-    record CoalescedRangeResult(Map<ByteRange, ByteBuffer> ranges, Releasable release) {}
+    static final class CoalescedRangeResult {
+        private final List<MergedBuffer> mergedRanges;
+        private final Releasable release;
+        private volatile Map<ByteRange, ByteBuffer> ranges;
+
+        private CoalescedRangeResult(Map<MergedRange, ByteBuffer> mergedRanges, Releasable release) {
+            List<MergedBuffer> sorted = new ArrayList<>(mergedRanges.size());
+            mergedRanges.forEach((range, data) -> sorted.add(new MergedBuffer(range, data)));
+            sorted.sort(
+                Comparator.comparingLong((MergedBuffer buffer) -> buffer.range().offset())
+                    .thenComparingLong(buffer -> buffer.range().length())
+            );
+            this.mergedRanges = List.copyOf(sorted);
+            this.release = release;
+        }
+
+        private static CoalescedRangeResult create(Map<MergedRange, ByteBuffer> mergedRanges, Releasable release) {
+            try {
+                return new CoalescedRangeResult(mergedRanges, release);
+            } catch (Throwable t) {
+                try {
+                    release.close();
+                } catch (Throwable releaseFailure) {
+                    t.addSuppressed(releaseFailure);
+                }
+                if (t instanceof Error error) {
+                    throw error;
+                }
+                if (t instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                throw new ElasticsearchException(t);
+            }
+        }
+
+        static CoalescedRangeResult empty() {
+            return new CoalescedRangeResult(Map.of(), () -> {});
+        }
+
+        List<MergedBuffer> mergedRanges() {
+            return mergedRanges;
+        }
+
+        Map<ByteRange, ByteBuffer> ranges() {
+            Map<ByteRange, ByteBuffer> result = ranges;
+            if (result == null) {
+                synchronized (this) {
+                    result = ranges;
+                    if (result == null) {
+                        Map<ByteRange, ByteBuffer> slices = new HashMap<>();
+                        for (MergedBuffer merged : mergedRanges) {
+                            sliceConstituents(merged.data(), merged.range(), slices);
+                        }
+                        result = Collections.unmodifiableMap(slices);
+                        ranges = result;
+                    }
+                }
+            }
+            return result;
+        }
+
+        Releasable release() {
+            return release;
+        }
+    }
+
+    record MergedBuffer(MergedRange range, ByteBuffer data) {}
 
     /**
      * Merges adjacent/overlapping ranges whose gap is below {@code maxCoalesceGap}, then fetches
-     * each merged range in parallel via {@link StorageObject#readBytesAsync}. On completion, slices
-     * individual requested ranges from the coalesced buffers and delivers them to the listener.
+     * each merged range in parallel via {@link StorageObject#readBytesAsync}. On completion,
+     * delivers the merged buffers to the listener; constituent slices remain lazy.
      *
      * <p>The {@link DirectReadBuffer}s returned by each underlying read are surfaced as a single
      * composite {@link Releasable} on {@link CoalescedRangeResult#release()}; the caller owns them
@@ -119,7 +183,7 @@ final class CoalescedRangeReader {
      * @param maxCoalesceGap maximum gap in bytes between two ranges to merge them
      * @param breaker circuit breaker charged for each merged-range buffer
      * @param executor executor for async dispatch
-     * @param listener receives the per-range slices plus the composite {@link Releasable}
+     * @param listener receives the merged buffers plus the composite {@link Releasable}
      * @return a handle that cancels in-flight range GETs; no-op after the reads complete
      */
     static Releasable readCoalesced(
@@ -185,6 +249,41 @@ final class CoalescedRangeReader {
             admitHold,
             footerBytes,
             admitHold != null ? ParquetIoWatermark.ByteGate.GROUP_HOLD : ParquetIoWatermark.ByteGate.UNGATED,
+            false,
+            executor,
+            listener
+        );
+    }
+
+    /**
+     * As {@link #readCoalesced(StorageObject, List, long, CircuitBreaker, ParquetIoWatermark,
+     * ParquetIoWatermark.AdmitHold, FooterByteCache, Executor, ActionListener)}. When
+     * {@code boundWasteToUseful} is true, two ranges merge only if the gap is at most the
+     * remaining waste budget (useful bytes minus holes already merged, and at most
+     * {@code maxCoalesceGap}).
+     */
+    static Releasable readCoalesced(
+        StorageObject storageObject,
+        List<ByteRange> ranges,
+        long maxCoalesceGap,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        boolean boundWasteToUseful,
+        Executor executor,
+        ActionListener<CoalescedRangeResult> listener
+    ) {
+        return readCoalesced(
+            storageObject,
+            ranges,
+            maxCoalesceGap,
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            admitHold != null ? ParquetIoWatermark.ByteGate.GROUP_HOLD : ParquetIoWatermark.ByteGate.UNGATED,
+            boundWasteToUseful,
             executor,
             listener
         );
@@ -202,14 +301,42 @@ final class CoalescedRangeReader {
         Executor executor,
         ActionListener<CoalescedRangeResult> listener
     ) {
+        return readCoalesced(
+            storageObject,
+            ranges,
+            maxCoalesceGap,
+            breaker,
+            ioWatermark,
+            admitHold,
+            footerBytes,
+            byteGate,
+            false,
+            executor,
+            listener
+        );
+    }
+
+    static Releasable readCoalesced(
+        StorageObject storageObject,
+        List<ByteRange> ranges,
+        long maxCoalesceGap,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        boolean boundWasteToUseful,
+        Executor executor,
+        ActionListener<CoalescedRangeResult> listener
+    ) {
         if (ranges.isEmpty()) {
-            listener.onResponse(new CoalescedRangeResult(Map.of(), () -> {}));
+            listener.onResponse(CoalescedRangeResult.empty());
             return () -> {};
         }
 
-        List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap);
+        List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap, boundWasteToUseful);
 
-        Map<ByteRange, ByteBuffer> results = new HashMap<>(ranges.size());
+        Map<MergedRange, ByteBuffer> results = new HashMap<>(merged.size());
         // One DirectReadBuffer per successful merged-range read. Mutated only under the same
         // lock as {@code results}. On overall success the entire list is surfaced as the
         // CoalescedRangeResult's release; on overall failure each successful buffer is closed
@@ -261,7 +388,7 @@ final class CoalescedRangeReader {
                                 buffers.add(copied);
                                 DirectReadBuffer owned = copied;
                                 copied = null;
-                                sliceConstituents(owned.buffer(), mr, results);
+                                retainMergedRange(owned.buffer(), mr, results);
                             }
                         } finally {
                             if (copied != null) {
@@ -376,18 +503,33 @@ final class CoalescedRangeReader {
         @Nullable FooterByteCache footerBytes,
         ParquetIoWatermark.ByteGate byteGate
     ) throws IOException {
+        return readCoalescedSync(storageObject, ranges, maxCoalesceGap, breaker, ioWatermark, footerBytes, byteGate, null, false);
+    }
+
+    /** {@code boundWasteToUseful} is as in {@link #mergeRanges(List, long, boolean)}. */
+    static CoalescedRangeResult readCoalescedSync(
+        StorageObject storageObject,
+        List<ByteRange> ranges,
+        long maxCoalesceGap,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        ParquetIoWatermark.ByteGate byteGate,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold,
+        boolean boundWasteToUseful
+    ) throws IOException {
         if (ranges.isEmpty()) {
-            return new CoalescedRangeResult(Map.of(), () -> {});
+            return CoalescedRangeResult.empty();
         }
 
-        List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap);
+        List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap, boundWasteToUseful);
         for (MergedRange mr : merged) {
             if (mr.length() > Integer.MAX_VALUE) {
                 throw new IllegalArgumentException("merged range length must fit in an int for synchronous reads, got: " + mr.length());
             }
         }
 
-        Map<ByteRange, ByteBuffer> results = new HashMap<>(ranges.size());
+        Map<MergedRange, ByteBuffer> results = new HashMap<>(merged.size());
         List<Releasable> buffers = new ArrayList<>(merged.size());
         DirectBufferFactory cacheFactory = DirectBufferFactory.forBreaker(breaker);
         StorageIoAffinity.Scope scope = StorageIoAffinity.current();
@@ -405,20 +547,25 @@ final class CoalescedRangeReader {
                 } else {
                     misses.add(mr);
                     if (byteGate == ParquetIoWatermark.ByteGate.PER_GET && ioWatermark != null) {
-                        unitBytes = Math.addExact(unitBytes, mr.length());
+                        unitBytes = Math.addExact(unitBytes, HeapFootprint.byteArrayBytes(mr.length()));
                     }
                 }
             }
             if (unitBytes > 0L) {
                 unitHold = ioWatermark.wrap(admitUnitSync(ioWatermark, unitBytes, requireLease(scope)));
             }
-            DirectBufferFactory factory = byteGate == ParquetIoWatermark.ByteGate.PER_GET && unitHold != null
-                ? ParquetIoWatermark.bufferFactory(breaker, ioWatermark, unitHold)
+            ParquetIoWatermark.AdmitHold factoryHold = switch (byteGate) {
+                case GROUP_HOLD -> admitHold;
+                case PER_GET -> unitHold;
+                case UNGATED -> null;
+            };
+            DirectBufferFactory factory = factoryHold != null
+                ? ParquetIoWatermark.bufferFactory(breaker, ioWatermark, factoryHold)
                 : ParquetIoWatermark.bufferFactory(breaker, ioWatermark);
             for (int i = 0; i < hitRanges.size(); i++) {
                 DirectReadBuffer copied = copyFooterCacheHit(hits.get(i), cacheFactory);
                 buffers.add(copied);
-                sliceConstituents(copied.buffer(), hitRanges.get(i), results);
+                retainMergedRange(copied.buffer(), hitRanges.get(i), results);
             }
             for (MergedRange mr : misses) {
                 int length = (int) mr.length();
@@ -443,7 +590,7 @@ final class CoalescedRangeReader {
                     read += currentRead;
                 }
                 buffer.position(0).limit(read);
-                sliceConstituents(buffer, mr, results);
+                retainMergedRange(buffer, mr, results);
             }
         } catch (Throwable t) {
             try {
@@ -457,7 +604,7 @@ final class CoalescedRangeReader {
                 unitHold.drop();
             }
         }
-        return new CoalescedRangeResult(results, () -> Releasables.close(buffers));
+        return CoalescedRangeResult.create(results, () -> Releasables.close(buffers));
     }
 
     private static RowGroupIo requireLease(StorageIoAffinity.Scope scope) {
@@ -469,9 +616,9 @@ final class CoalescedRangeReader {
 
     /**
      * One ticket covering every coalesced GET in this call. Look-ahead {@link NodeByteBudget#tryAdmit}
-     * is attempted first; otherwise the caller waits on {@link NodeByteBudget#admitAsync} with a
-     * bounded {@link PlainActionFuture#actionGet(long, TimeUnit)} and no charge-on-expiry.
-     * Abandoning the wait cancels the ticket so a late grant cannot leak bytes.
+     * is attempted first; otherwise the caller waits on {@link NodeByteBudget#admitAsync} until grant
+     * or cancel. There is no timeout and no charge-on-expiry. Abandoning the wait cancels the
+     * ticket so a late grant cannot leak bytes.
      */
     private static NodeByteBudget.Hold admitUnitSync(ParquetIoWatermark ioWatermark, long unitBytes, RowGroupIo lease) {
         NodeByteBudget budget = ioWatermark.nodeByteBudget();
@@ -483,25 +630,26 @@ final class CoalescedRangeReader {
         AtomicReference<NodeByteBudget.Hold> granted = new AtomicReference<>();
         BooleanSupplier cancel = composeCancel(abandoned, lease);
         PlainActionFuture<NodeByteBudget.Hold> future = new PlainActionFuture<>();
-        budget.admitAsync(unitBytes, lease, cancel, Runnable::run).addListener(ActionListener.wrap(grantedHold -> {
-            if (abandoned.get()) {
-                grantedHold.close();
-                return;
-            }
-            granted.set(grantedHold);
-            if (abandoned.get()) {
-                grantedHold.close();
-                return;
-            }
-            future.onResponse(grantedHold);
-        }, e -> {
-            if (abandoned.get()) {
-                return;
-            }
-            future.onFailure(e);
-        }));
+        budget.admitAsync(unitBytes, lease, cancel, Runnable::run, NodeByteBudget.UntrackedWait.PER_GET)
+            .addListener(ActionListener.wrap(grantedHold -> {
+                if (abandoned.get()) {
+                    grantedHold.close();
+                    return;
+                }
+                granted.set(grantedHold);
+                if (abandoned.get()) {
+                    grantedHold.close();
+                    return;
+                }
+                future.onResponse(grantedHold);
+            }, e -> {
+                if (abandoned.get()) {
+                    return;
+                }
+                future.onFailure(e);
+            }));
         try {
-            return future.actionGet(ioWatermark.admitWaitMs(), TimeUnit.MILLISECONDS);
+            return future.actionGet();
         } catch (RuntimeException e) {
             abandoned.set(true);
             budget.wakeWaiters();
@@ -530,7 +678,7 @@ final class CoalescedRangeReader {
         CircuitBreaker breaker,
         ParquetIoWatermark ioWatermark,
         Executor executor,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         List<Releasable> buffers,
         List<Releasable> inflight,
         AtomicInteger remaining,
@@ -545,7 +693,7 @@ final class CoalescedRangeReader {
             boolean countGets = scope.countGets;
             long unitBytes = 0L;
             for (MergedRange mr : gets) {
-                unitBytes = Math.addExact(unitBytes, mr.length());
+                unitBytes = Math.addExact(unitBytes, HeapFootprint.byteArrayBytes(mr.length()));
             }
             BooleanSupplier cancel = composeCancel(cancelled, lease);
             NodeByteBudget.Hold immediate = ioWatermark.nodeByteBudget().tryAdmit(unitBytes);
@@ -567,51 +715,54 @@ final class CoalescedRangeReader {
                 );
                 return;
             }
-            ioWatermark.nodeByteBudget().admitAsync(unitBytes, lease, cancel, executor).addListener(ActionListener.wrap(hold -> {
-                if (cancel.getAsBoolean()) {
-                    hold.close();
-                    failUnissuedGets(
-                        gets,
-                        remaining,
-                        firstFailure,
-                        buffers,
-                        results,
-                        listener,
-                        unitHold,
-                        scope,
-                        NodeByteBudget.cancelled()
-                    );
-                    return;
-                }
-                try {
-                    StorageRetryCancellation.runWithCancellation(cancel, () -> {
-                        try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
-                            unitHold.set(ioWatermark.wrap(hold));
-                            issueGets(
-                                storageObject,
-                                gets,
-                                ParquetIoWatermark.bufferFactory(breaker, ioWatermark, unitHold.get()),
-                                executor,
-                                results,
-                                buffers,
-                                inflight,
-                                remaining,
-                                firstFailure,
-                                listener,
-                                unitHold,
-                                scope
-                            );
-                        }
-                    });
-                } catch (Exception e) {
-                    hold.close();
+            // Test-only ByteGate.PER_GET unit ticket. UntrackedWait.PER_GET lets this wait after a forceAdd.
+            ioWatermark.nodeByteBudget()
+                .admitAsync(unitBytes, lease, cancel, executor, NodeByteBudget.UntrackedWait.PER_GET)
+                .addListener(ActionListener.wrap(hold -> {
+                    if (cancel.getAsBoolean()) {
+                        hold.close();
+                        failUnissuedGets(
+                            gets,
+                            remaining,
+                            firstFailure,
+                            buffers,
+                            results,
+                            listener,
+                            unitHold,
+                            scope,
+                            NodeByteBudget.cancelled()
+                        );
+                        return;
+                    }
+                    try {
+                        StorageRetryCancellation.runWithCancellation(cancel, () -> {
+                            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
+                                unitHold.set(ioWatermark.wrap(hold));
+                                issueGets(
+                                    storageObject,
+                                    gets,
+                                    ParquetIoWatermark.bufferFactory(breaker, ioWatermark, unitHold.get()),
+                                    executor,
+                                    results,
+                                    buffers,
+                                    inflight,
+                                    remaining,
+                                    firstFailure,
+                                    listener,
+                                    unitHold,
+                                    scope
+                                );
+                            }
+                        });
+                    } catch (Exception e) {
+                        hold.close();
+                        recordFailure(firstFailure, e, inflight);
+                        failUnissuedGets(gets, remaining, firstFailure, buffers, results, listener, unitHold, scope, null);
+                    }
+                }, e -> {
                     recordFailure(firstFailure, e, inflight);
                     failUnissuedGets(gets, remaining, firstFailure, buffers, results, listener, unitHold, scope, null);
-                }
-            }, e -> {
-                recordFailure(firstFailure, e, inflight);
-                failUnissuedGets(gets, remaining, firstFailure, buffers, results, listener, unitHold, scope, null);
-            }));
+                }));
         } catch (Exception e) {
             failUnissuedGets(gets, remaining, firstFailure, buffers, results, listener, unitHold, scope, e);
         }
@@ -622,7 +773,7 @@ final class CoalescedRangeReader {
         AtomicInteger remaining,
         AtomicReference<Exception> firstFailure,
         List<Releasable> buffers,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         ActionListener<CoalescedRangeResult> listener,
         AtomicReference<ParquetIoWatermark.AdmitHold> unitHold,
         @Nullable StorageIoAffinity.Scope scope,
@@ -644,7 +795,7 @@ final class CoalescedRangeReader {
         List<MergedRange> gets,
         DirectBufferFactory factory,
         Executor executor,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         List<Releasable> buffers,
         List<Releasable> inflight,
         AtomicInteger remaining,
@@ -667,11 +818,10 @@ final class CoalescedRangeReader {
                     public void onResponse(DirectReadBuffer result) {
                         try {
                             synchronized (results) {
-                                // Track the buffer before slicing so a short-read (or any slice) failure
-                                // still hands ownership to the terminal complete(), which closes it
-                                // along with its siblings.
+                                // Track the buffer before validating it so a short read still hands
+                                // ownership to terminal complete(), which closes it with its siblings.
                                 buffers.add(result);
-                                sliceConstituents(result.buffer(), mr, results);
+                                retainMergedRange(result.buffer(), mr, results);
                             }
                         } catch (Throwable t) {
                             // Do not rethrow. {@code result} is already in {@code buffers}, so the terminal
@@ -725,18 +875,27 @@ final class CoalescedRangeReader {
      * the failure into the coalesced read.
      */
     static void sliceConstituents(ByteBuffer buffer, MergedRange mr, Map<ByteRange, ByteBuffer> results) {
-        int delivered = buffer.remaining();
-        if (delivered < mr.length()) {
-            throw new IllegalArgumentException(
-                "Short read: received [" + delivered + "] bytes but merged range requires [" + mr.length() + "]"
-            );
-        }
+        requireFullRange(buffer, mr);
         for (ByteRange original : mr.constituents()) {
             int relativeOffset = (int) (original.offset() - mr.offset());
             ByteBuffer slice = buffer.duplicate();
             slice.position(relativeOffset);
             slice.limit(relativeOffset + (int) original.length());
             results.put(original, slice.slice());
+        }
+    }
+
+    private static void retainMergedRange(ByteBuffer buffer, MergedRange mr, Map<MergedRange, ByteBuffer> results) {
+        requireFullRange(buffer, mr);
+        results.put(mr, buffer.slice());
+    }
+
+    private static void requireFullRange(ByteBuffer buffer, MergedRange mr) {
+        int delivered = buffer.remaining();
+        if (delivered < mr.length()) {
+            throw new IllegalArgumentException(
+                "Short read: received [" + delivered + "] bytes but merged range requires [" + mr.length() + "]"
+            );
         }
     }
 
@@ -776,7 +935,7 @@ final class CoalescedRangeReader {
         AtomicInteger remaining,
         AtomicReference<Exception> firstFailure,
         List<Releasable> buffers,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         ActionListener<CoalescedRangeResult> listener,
         AtomicReference<ParquetIoWatermark.AdmitHold> unitHold
     ) {
@@ -790,7 +949,14 @@ final class CoalescedRangeReader {
                 Releasables.close(buffers);
                 listener.onFailure(failure);
             } else {
-                listener.onResponse(new CoalescedRangeResult(results, () -> Releasables.close(buffers)));
+                CoalescedRangeResult result;
+                try {
+                    result = CoalescedRangeResult.create(results, () -> Releasables.close(buffers));
+                } catch (Throwable t) {
+                    listener.onFailure(t instanceof Exception e ? e : new ElasticsearchException(t));
+                    return;
+                }
+                listener.onResponse(result);
             }
         }
     }
@@ -812,6 +978,9 @@ final class CoalescedRangeReader {
             fileAbsOffset = storageObject.offsetForFooterCache(mr.offset());
         } catch (Exception e) {
             logger.debug("footer cache lookup skipped", e);
+            return null;
+        }
+        if (key == null) {
             return null;
         }
         byte[] cached = footerBytes.get(key);
@@ -861,6 +1030,16 @@ final class CoalescedRangeReader {
      * Constituents are never split, so one constituent may exceed the cap.
      */
     static List<MergedRange> mergeRanges(List<ByteRange> ranges, long maxCoalesceGap) {
+        return mergeRanges(ranges, maxCoalesceGap, false);
+    }
+
+    /**
+     * As {@link #mergeRanges(List, long)}. When {@code boundWasteToUseful} is true, two ranges
+     * merge only if the gap is at most the remaining waste budget (unique useful bytes minus
+     * holes already in the merged range, and at most {@code maxCoalesceGap}), so wasted bytes
+     * stay at most the useful bytes. Overlapping constituents count once.
+     */
+    static List<MergedRange> mergeRanges(List<ByteRange> ranges, long maxCoalesceGap, boolean boundWasteToUseful) {
         if (ranges.size() == 1) {
             return List.of(new MergedRange(ranges.getFirst().offset, ranges.getFirst().length, List.of(ranges.getFirst())));
         }
@@ -871,19 +1050,30 @@ final class CoalescedRangeReader {
         List<MergedRange> result = new ArrayList<>();
         long groupStart = sorted.getFirst().offset;
         long groupEnd = sorted.getFirst().end();
+        long usefulBytes = sorted.getFirst().length;
         List<ByteRange> constituents = new ArrayList<>();
         constituents.add(sorted.getFirst());
 
         for (int i = 1; i < sorted.size(); i++) {
             ByteRange current = sorted.get(i);
+            long prevEnd = groupEnd;
             long mergedEnd = Math.max(groupEnd, current.end());
-            if (current.offset - groupEnd <= maxCoalesceGap && mergedEnd - groupStart <= MAX_MERGED_RANGE_BYTES) {
+            long gap = current.offset - groupEnd;
+            // Remaining waste budget: useful so far minus holes already in the group.
+            // Capping at usefulBytes itself would admit a 1+2+...+(n-1) chain.
+            long wasteBytes = (groupEnd - groupStart) - usefulBytes;
+            long remainingWaste = Math.max(0L, usefulBytes - wasteBytes);
+            long allowedGap = boundWasteToUseful ? Math.min(maxCoalesceGap, remainingWaste) : maxCoalesceGap;
+            if (gap <= allowedGap && (mergedEnd - groupStart <= MAX_MERGED_RANGE_BYTES || current.offset == groupStart)) {
                 groupEnd = mergedEnd;
+                // Overlaps must not inflate usefulBytes: two [0,100)+[50,150) cover 150, not 200.
+                usefulBytes += gap < 0 ? Math.max(0L, current.end() - prevEnd) : current.length;
                 constituents.add(current);
             } else {
                 result.add(new MergedRange(groupStart, groupEnd - groupStart, List.copyOf(constituents)));
                 groupStart = current.offset;
                 groupEnd = current.end();
+                usefulBytes = current.length;
                 constituents.clear();
                 constituents.add(current);
             }

@@ -103,10 +103,7 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
     }
 
     public void testDocExample() throws IOException {
-        Run run = run(
-            "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question",
-            docRows()
-        );
+        Run run = run("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question", docRows());
         assertThat(run.questions(), contains("www.example.com"));
         assertThat(run.sourceOutput(), contains("question"));
         assertThat(run.pushedFilter(), instanceOf(ParquetNestedFilter.class));
@@ -114,7 +111,10 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
     }
 
     public void testTheTwoConditionsBelongToTheSameAnswer() throws IOException {
-        Run oneQuantifier = run("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question", docRows());
+        Run oneQuantifier = run(
+            "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question",
+            docRows()
+        );
         assertThat(oneQuantifier.questions(), contains("www.example.com"));
         Run twoQuantifiers = run(
             "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\") AND NESTED_ANY(answers, answers.ttl < 60) | KEEP question",
@@ -124,15 +124,15 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
     }
 
     public void testNegation() throws IOException {
-        Run run = run("FROM dns | WHERE NOT NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question", docRows());
+        Run run = run(
+            "FROM dns | WHERE NOT NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question",
+            docRows()
+        );
         assertThat(run.questions(), contains("api.example.com", "nx.example.com", "cdn.example.com"));
     }
 
     public void testEdgeRowsAcrossRowGroups() throws IOException {
-        Run run = run(
-            "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question",
-            allRows()
-        );
+        Run run = run("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question", allRows());
         assertThat(run.questions(), contains("www.example.com", "mixed.example.com"));
     }
 

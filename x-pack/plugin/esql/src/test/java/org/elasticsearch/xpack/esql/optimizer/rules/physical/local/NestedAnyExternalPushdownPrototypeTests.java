@@ -80,7 +80,11 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
 
         List<Expression> offered = new ArrayList<>();
-        probe("doc example", "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question", offered);
+        probe(
+            "doc example",
+            "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question",
+            offered
+        );
         probe("whole row", "FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60)", offered);
         probe("with other filter", "FROM dns | WHERE question LIKE \"www*\" AND NESTED_ANY(answers, answers.ttl < 60)", offered);
         probe("not", "FROM dns | WHERE NOT NESTED_ANY(answers, answers.ttl < 60)", offered);
@@ -175,7 +179,9 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
         public FilterPushdownSupport filterPushdownSupport() {
             return filters -> {
                 offered.addAll(filters);
-                List<Expression> pushed = filters.stream().filter(f -> f instanceof NestedPredicate || f instanceof Not not && not.field() instanceof NestedPredicate).toList();
+                List<Expression> pushed = filters.stream()
+                    .filter(f -> f instanceof NestedPredicate || f instanceof Not not && not.field() instanceof NestedPredicate)
+                    .toList();
                 List<Expression> remainder = filters.stream().filter(f -> pushed.contains(f) == false).toList();
                 return pushed.isEmpty()
                     ? FilterPushdownSupport.PushdownResult.none(filters)

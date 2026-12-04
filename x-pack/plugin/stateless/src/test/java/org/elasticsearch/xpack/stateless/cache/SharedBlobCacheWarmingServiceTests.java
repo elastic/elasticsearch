@@ -3580,8 +3580,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
-    private static WarmByteRangeFetch regionFetch(Type type, long blobOffset, long number) {
-        return new WarmByteRangeFetch(type, blobOffset, number, regionListener -> {}, ActionListener.noop());
+    private static WarmByteRangeFetch regionFetch(Type type, long blobOffset, long position) {
+        return new WarmByteRangeFetch(type, blobOffset, position, regionListener -> {}, ActionListener.noop());
     }
 
     /**
@@ -3603,6 +3603,23 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         assertThat(
             Stream.generate(queue::poll).takeWhile(Objects::nonNull).toList(),
             equalTo(List.of(fetches.get(4), fetches.get(1), fetches.get(2), fetches.get(3), fetches.get(0)))
+        );
+    }
+
+    /// A task that does not override the blob offset has a blob offset of 0, so it ties with a region fetch at the start of its blob,
+    /// and they are then ordered by position, while a region fetch deeper in a blob goes after it whatever its position.
+    public void testDefaultBlobOffsetOfWarmingTaskTiesWithRegionFetchAtBlobStart() {
+        final var type = randomFrom(Type.SEARCH, Type.INDEXING_MERGE);
+        final var task = new MyTask(type, 2);
+        final var earlierRegionFetch = regionFetch(type, 0, 1);
+        final var laterRegionFetch = regionFetch(type, 0, 3);
+        final var deeperRegionFetch = regionFetch(type, 1024, 0);
+
+        final var queue = new PriorityQueue<>(shuffledList(task, earlierRegionFetch, laterRegionFetch, deeperRegionFetch));
+
+        assertThat(
+            Stream.generate(queue::poll).takeWhile(Objects::nonNull).toList(),
+            equalTo(List.of(earlierRegionFetch, task, laterRegionFetch, deeperRegionFetch))
         );
     }
 

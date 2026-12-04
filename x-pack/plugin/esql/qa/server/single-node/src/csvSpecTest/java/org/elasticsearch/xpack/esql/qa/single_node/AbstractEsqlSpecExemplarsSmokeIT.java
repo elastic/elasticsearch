@@ -136,7 +136,7 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
         try {
             // Warnings describe the execution of the metrics query, which does not run, or fields of the exemplar data streams, so
             // the warnings the spec expects do not apply and the ones the exemplars query raises are not asserted.
-            answer = RestEsqlTestCase.runEsql(builder, (warnings, context) -> {}, profileLogger, mode);
+            answer = RestEsqlTestCase.runEsql(builder, (warnings, context) -> {}, profileLogger, restMode());
         } catch (ResponseException e) {
             // The error is parsed instead of searching the raw body: the request format is random and e.g. YAML wraps long strings
             // at an arbitrary column, which can split a message we look for.

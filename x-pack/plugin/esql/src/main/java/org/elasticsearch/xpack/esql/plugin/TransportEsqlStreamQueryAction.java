@@ -470,6 +470,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 }
                 assert streamStarted.get() : "the footer must not be delivered before the stream is started";
                 long tookMillis = tookMillis(executionInfo);
+                // Recorded before the footer is published: the footer ends the response, so a client may read the usage stats as soon
+                // as it has it.
+                planExecutor.metrics().recordTook(tookMillis);
                 List<String> warnings = footerWarnings(threadPool.getThreadContext(), result.completionInfo());
                 ChunkedToXContent profile = request.profile()
                     ? EsqlQueryResponse.profileXContent(
@@ -489,12 +492,12 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         executionInfo.isPartial(),
                         warnings,
                         result.completionInfo(),
+                        result.approximationApplied(),
                         footerClusters(executionInfo),
                         null,
                         profile
                     )
                 );
-                planExecutor.metrics().recordTook(tookMillis);
                 transportEsqlQueryAction.collectMetricsOnce(
                     metricsCollected,
                     executionInfo,
@@ -733,6 +736,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             tookMillis(executionInfo),
             executionInfo.isPartial() || completedWork.partial(),
             footerWarnings(threadContext, completedWork),
+            null,
             null,
             null,
             ex,

@@ -2255,6 +2255,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             boolean preWarmForIdLookup,
+            SubscribableListener<Map<String, Object>> warmDurationAttributes,
             ActionListener<Void> listener
         ) {
             final var gate = searchWarmingCompletionGate.get();
@@ -2278,6 +2279,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 warmingRatioProvider,
                 endTargetsToWarm,
                 preWarmForIdLookup,
+                warmDurationAttributes,
                 effectiveListener
             );
         }

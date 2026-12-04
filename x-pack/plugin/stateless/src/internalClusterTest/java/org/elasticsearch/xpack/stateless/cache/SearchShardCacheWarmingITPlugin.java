@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless.cache;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -99,6 +100,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             boolean preWarmForIdLookup,
+            SubscribableListener<Map<String, Object>> warmDurationAttributes,
             ActionListener<Void> listener
         ) {
             if (type == Type.SEARCH && endTargetsToWarm != null && listener != ActionListener.<Void>noop()) {
@@ -121,6 +123,7 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
                 warmingRatioProvider,
                 endTargetsToWarm,
                 preWarmForIdLookup,
+                warmDurationAttributes,
                 listener
             );
         }

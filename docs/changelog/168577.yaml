@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 168577
-summary: "[Telemetry] Count queries by direct client"
+summary: Count ES|QL queries by direct client in usage stats
 type: enhancement

@@ -354,9 +354,9 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
     }
 
     /**
-     * A question about one contiguous slice of this array's backing storage, {@code bytes[offset, offset + length)}.
-     * The slice is the data under test, not a pattern to search for. What is being looked for is fixed by the
-     * implementation (for example "does the slice contain a line-terminator lead byte?"). The slice is shared
+     * Decides whether one contiguous slice of this array's backing storage, {@code bytes[offset, offset + length)},
+     * has some property. The slice is the data under test, not a pattern to search for. The property is fixed by
+     * the implementation (for example "does the slice contain a line-terminator lead byte?"). The slice is shared
      * storage, so the implementation must not modify it or keep a reference to it. See {@link #anyBackingRun}.
      */
     @FunctionalInterface

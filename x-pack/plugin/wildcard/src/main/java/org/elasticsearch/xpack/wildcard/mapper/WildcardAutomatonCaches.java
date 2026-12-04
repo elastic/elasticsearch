@@ -99,7 +99,7 @@ public final class WildcardAutomatonCaches {
         );
     }
 
-    public int size() {
+    int size() {
         return caches.size();
     }
 

@@ -493,11 +493,6 @@ tests:
   - :x-pack:plugin:esql:compute:test
   method: testSourcesFinishedUnregistersSink
   issue: https://github.com/elastic/elasticsearch/issues/165591
-- class: org.elasticsearch.index.codec.postings.ES812PostingsFormatTests
-  tasks:
-  - :server:test
-  method: testDocsOnly
-  issue: https://github.com/elastic/elasticsearch/issues/165819
 - class: org.elasticsearch.xpack.vectortile.feature.FeatureFactoryTests
   tasks:
   - :x-pack:plugin:vector-tile:test
@@ -619,21 +614,11 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSnapshotPrimaryRelocations
   issue: https://github.com/elastic/elasticsearch/issues/167626
-- class: org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactoryTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFilteredLimitRampStaysParkedOnDenseFirstPageWithK1
-  issue: https://github.com/elastic/elasticsearch/issues/167690
 - class: org.elasticsearch.xpack.esql.action.EsqlFetchFailuresIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testStopFetchesTheRowsSelectedSoFar
   issue: https://github.com/elastic/elasticsearch/issues/167692
-- class: org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactoryTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFilteredLimitRampSkipsParkedWhenRemainingHitsZero
-  issue: https://github.com/elastic/elasticsearch/issues/167700
 - class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -675,11 +660,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.xpack.esql.parser.StatementParserTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testBalancedOperatorTreeFailsMaxLeftParentheses
-  issue: https://github.com/elastic/elasticsearch/issues/167941
 - class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -728,11 +708,6 @@ tests:
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/168431
-- class: org.elasticsearch.columnar.string.PlainStringColumnLifecycleTests
-  tasks:
-  - :libs:columnar:test
-  method: testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds
-  issue: https://github.com/elastic/elasticsearch/issues/168529
 - class: org.elasticsearch.datastreams.DataStreamsSnapshotsIT
   tasks:
   - :modules:data-streams:internalClusterTest

@@ -227,7 +227,7 @@ PUT _ingest/pipeline/cbor-attachment
 }
 ```
 
-The following Python script passes CBOR data to an HTTP indexing request that includes the `cbor-attachment` pipeline. Set `ELASTICSEARCH_URL` to your {{es}} endpoint and `ELASTICSEARCH_API_KEY` to your encoded API key before running the script.
+The following Python script sends a CBOR indexing request through the `cbor-attachment` pipeline with the `Content-Type` header set to `application/cbor`. Set `ELASTICSEARCH_URL` to your {{es}} endpoint and `ELASTICSEARCH_API_KEY` to your encoded API key before running the script.
 
 ::::{note}
 Not all {{es}} clients support custom HTTP request headers.

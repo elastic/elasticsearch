@@ -62,6 +62,59 @@ public class MetricsTests extends ESTestCase {
         assertThat(stats.get("queries._all.failed"), equalTo(failed));
     }
 
+    public void testDirectClientsStartAtZero() {
+        MapMatcher expected = matchesMap();
+        for (DirectClient client : DirectClient.values()) {
+            expected = expected.entry(client.toString(), operations(0, 0));
+        }
+        assertMap(directClients(newMetrics().stats()), expected);
+    }
+
+    public void testDirectClientsCountStartedAndFailedQueries() {
+        Metrics metrics = newMetrics();
+        Map<DirectClient, Long> totals = new EnumMap<>(DirectClient.class);
+        Map<DirectClient, Long> failures = new EnumMap<>(DirectClient.class);
+        int queries = between(1, 50);
+        for (int i = 0; i < queries; i++) {
+            RestOrigin origin = randomValueOtherThan(RestOrigin.KIBANA, () -> randomFrom(RestOrigin.values()));
+            DirectClient client = randomFrom(DirectClient.values());
+            metrics.incDirectClientTotal(origin, client);
+            totals.merge(client, 1L, Long::sum);
+            if (randomBoolean()) {
+                metrics.incDirectClientFailed(origin, client);
+                failures.merge(client, 1L, Long::sum);
+            }
+        }
+
+        MapMatcher expected = matchesMap();
+        for (DirectClient client : DirectClient.values()) {
+            expected = expected.entry(client.toString(), operations(totals.getOrDefault(client, 0L), failures.getOrDefault(client, 0L)));
+        }
+        assertMap(directClients(metrics.stats()), expected);
+    }
+
+    public void testDirectClientsDoNotCountKibana() {
+        Metrics metrics = newMetrics();
+        DirectClient client = randomFrom(DirectClient.values());
+        metrics.incDirectClientTotal(RestOrigin.KIBANA, client);
+        metrics.incDirectClientFailed(RestOrigin.KIBANA, client);
+
+        MapMatcher expected = matchesMap();
+        for (DirectClient directClient : DirectClient.values()) {
+            expected = expected.entry(directClient.toString(), operations(0, 0));
+        }
+        assertMap(directClients(metrics.stats()), expected);
+    }
+
+    public void testDirectClientsDoNotChangeQueries() {
+        Metrics metrics = newMetrics();
+        DirectClient client = randomFrom(DirectClient.values());
+        metrics.incDirectClientTotal(RestOrigin.NO_ORIGIN, client);
+        metrics.incDirectClientFailed(RestOrigin.NO_ORIGIN, client);
+        assertThat(metrics.stats().get("queries.rest.total"), equalTo(0L));
+        assertThat(metrics.stats().get("queries.rest.failed"), equalTo(0L));
+    }
+
     public void testSourceCommandsStartAtZeroWithLowercaseKeys() {
         MapMatcher expected = matchesMap();
         for (QuerySourceCommand sourceCommand : QuerySourceCommand.values()) {
@@ -115,6 +168,11 @@ public class MetricsTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> restOrigins(Counters stats) {
         return (Map<String, Object>) stats.toNestedMap().get("rest_origins");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> directClients(Counters stats) {
+        return (Map<String, Object>) stats.toNestedMap().get("direct_clients");
     }
 
     @SuppressWarnings("unchecked")

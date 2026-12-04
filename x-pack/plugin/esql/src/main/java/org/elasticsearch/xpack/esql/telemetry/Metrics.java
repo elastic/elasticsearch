@@ -46,6 +46,7 @@ public class Metrics {
 
     protected static final String QUERIES_PREFIX = "queries.";
     protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
+    protected static final String DIRECT_CLIENTS_PREFIX = "direct_clients.";
     protected static final String SOURCE_COMMANDS_PREFIX = "source_commands.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
@@ -58,6 +59,7 @@ public class Metrics {
     // map that holds total/failed counters for each client type (rest, kibana)
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
     private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
+    private final Map<DirectClient, Map<OperationType, CounterMetric>> directClientMetrics;
     private final Map<QuerySourceCommand, Map<OperationType, CounterMetric>> sourceCommandMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
@@ -98,6 +100,7 @@ public class Metrics {
         this.classToFunctionName = initClassToFunctionType();
         opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
         restOriginMetrics = initOperationMetrics(RestOrigin.values());
+        directClientMetrics = initOperationMetrics(DirectClient.values());
         sourceCommandMetrics = initOperationMetrics(QuerySourceCommand.values());
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
@@ -188,6 +191,26 @@ public class Metrics {
     }
 
     /**
+     * Counts a started query under the client that sent it. Queries sent by Kibana are not counted.
+     */
+    public void incDirectClientTotal(RestOrigin origin, DirectClient client) {
+        incDirectClient(origin, client, OperationType.TOTAL);
+    }
+
+    /**
+     * Counts a failed query under the client that sent it. Queries sent by Kibana are not counted.
+     */
+    public void incDirectClientFailed(RestOrigin origin, DirectClient client) {
+        incDirectClient(origin, client, OperationType.FAILED);
+    }
+
+    private void incDirectClient(RestOrigin origin, DirectClient client, OperationType op) {
+        if (origin != RestOrigin.KIBANA) {
+            directClientMetrics.get(client).get(op).inc();
+        }
+    }
+
+    /**
      * Counts a succeeded query under the source command it reads.
      */
     public void incSourceCommandSucceeded(QuerySourceCommand sourceCommand) {
@@ -275,6 +298,12 @@ public class Metrics {
         for (Entry<RestOrigin, Map<OperationType, CounterMetric>> entry : restOriginMetrics.entrySet()) {
             for (OperationType type : OperationType.values()) {
                 counters.inc(REST_ORIGINS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
+            }
+        }
+
+        for (Entry<DirectClient, Map<OperationType, CounterMetric>> entry : directClientMetrics.entrySet()) {
+            for (OperationType type : OperationType.values()) {
+                counters.inc(DIRECT_CLIENTS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
             }
         }
 

@@ -14,6 +14,8 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
@@ -36,6 +38,7 @@ import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
@@ -144,6 +147,15 @@ public class ReindexValidatorTests extends ESTestCase {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexValidator validator = validatorWithProject(projectMetadataWithDestinationSliceSetting(true));
         ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex("dest-index");
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validator.initialValidation(request));
+        assertThat(e.getMessage(), containsString("[" + SliceIndexing.FIELD_NAME + "] is required in [dest]"));
+    }
+
+    public void testRequireSliceInExistingDateMathDestination() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        ReindexValidator validator = validatorWithProject(projectMetadataWithDestinationSliceSetting(true));
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex("<dest-index>");
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validator.initialValidation(request));
         assertThat(e.getMessage(), containsString("[" + SliceIndexing.FIELD_NAME + "] is required in [dest]"));
@@ -380,6 +392,40 @@ public class ReindexValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("reindex into destination [dest-index] that requires [routing] is not supported"));
     }
 
+    /**
+     * A data stream destination is judged by its current write backing index, also while it is marked for lazy rollover.
+     */
+    public void testRejectDataStreamWhoseBackingIndexRequiresRouting() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        IndexMetadata source = IndexMetadata.builder("source-index")
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexSettings.SLICE_ENABLED.getKey(), true))
+            .build();
+        String streamName = "dest-stream";
+        IndexMetadata backingIndex = IndexMetadata.builder(DataStream.getDefaultBackingIndexName(streamName, 1))
+            .settings(indexSettings(IndexVersion.current(), 1, 0))
+            .putMapping("{\"_routing\":{\"required\":true}}")
+            .build();
+        DataStream.DataStreamIndices backingIndices = DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backingIndex.getIndex()))
+            .setRolloverOnWrite(randomBoolean())
+            .build();
+        DataStream stream = DataStream.builder(streamName, backingIndices).setGeneration(1).setAllowCustomRouting(true).build();
+        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(streamName))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(false, true))
+            .build();
+        ProjectMetadata project = ProjectMetadata.builder(randomUniqueProjectId())
+            .put(source, false)
+            .put(backingIndex, false)
+            .put(stream)
+            .put("dest-template", template)
+            .build();
+        ReindexRequest request = new ReindexRequest().setSourceIndices("source-index").setDestIndex(streamName).setDestOpType("create");
+
+        ReindexValidator validator = validatorWithProject(project);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validator.initialValidation(request));
+        assertThat(e.getMessage(), containsString("reindex into destination [dest-stream] that requires [routing] is not supported"));
+    }
+
     private ReindexValidator validatorWithProject(ProjectMetadata projectMetadata) {
         return validatorWithProject(projectMetadata, Settings.EMPTY);
     }
@@ -511,7 +557,7 @@ public class ReindexValidatorTests extends ESTestCase {
             )
             .put(
                 IndexTemplateMetadata.builder("dest-template")
-                    .patterns(java.util.List.of("dest-*"))
+                    .patterns(List.of("dest-*"))
                     .settings(
                         indexSettings(IndexVersion.current(), 1, 0).put(IndexSettings.SLICE_ENABLED.getKey(), destinationSliceEnabled)
                     )

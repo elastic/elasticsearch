@@ -12,7 +12,6 @@ package org.elasticsearch.index.snapshots.blobstore;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.common.xcontent.XContentParserUtils;
-import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot.FileInfo;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.snapshots.SnapshotId;
@@ -30,6 +29,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -306,10 +306,16 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         if (token == null) { // New parser
             token = parser.nextToken();
         }
-        // list of tuples of snapshot name and file ids in the snapshot
-        List<Tuple<String, List<String>>> snapshotsAndFiles = new ArrayList<>();
+        record SnapshotFileNames(String snapshotName, List<String> fileNames) {}
+        List<SnapshotFileNames> snapshotsAndFiles = new ArrayList<>();
         Map<String, String> historyUUIDs = new HashMap<>();
         Map<String, FileInfo> files = new HashMap<>();
+        // Every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard, so we
+        // deduplicate the names to avoid having separate copies of the same `String` file name. To deduplicate, we reuse the
+        // `fileInfo.name()` that we got when parsing the `files` array.
+        // However, if the `snapshots` object comes before the `files` array, `files` is still empty when we parse the snapshots,
+        // so we fall back to this map, which keeps the first copy of each name.
+        Map<String, String> fallbackFileNames = new HashMap<>();
         XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         String currentFieldName;
         while ((currentFieldName = parser.nextFieldName()) != null) {
@@ -335,9 +341,15 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                             token = parser.nextToken();
                             if (Fields.FILES.equals(currentFieldName)) {
                                 if (token == XContentParser.Token.START_ARRAY) {
-                                    snapshotsAndFiles.add(
-                                        Tuple.tuple(snapshot, XContentParserUtils.parseList(parser, XContentParser::text))
-                                    );
+                                    snapshotsAndFiles.add(new SnapshotFileNames(snapshot, XContentParserUtils.parseList(parser, p -> {
+                                        final String name = p.text();
+                                        final FileInfo fileInfo = files.get(name);
+                                        return fileInfo != null
+                                            // we already got the name when we parsed the `files` array, so reuse it
+                                            ? fileInfo.name()
+                                            // the `files` array has not been parsed yet, so keep the first copy of the name
+                                            : fallbackFileNames.computeIfAbsent(name, Function.identity());
+                                    })));
                                 }
                             } else if (Fields.SHARD_STATE_ID.equals(currentFieldName)) {
                                 historyUUIDs.put(snapshot, parser.text());
@@ -350,19 +362,30 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         }
 
         List<SnapshotFiles> snapshots = new ArrayList<>(snapshotsAndFiles.size());
-        for (Tuple<String, List<String>> entry : snapshotsAndFiles) {
+        for (SnapshotFileNames entry : snapshotsAndFiles) {
             List<FileInfo> fileInfosBuilder = new ArrayList<>();
-            for (String file : entry.v2()) {
-                FileInfo fileInfo = files.get(file);
+            for (String fileName : entry.fileNames()) {
+                FileInfo fileInfo = files.get(fileName);
                 if (fileInfo == null) {
                     // could happen in production if the repo contents are corrupted
-                    final var exception = new IllegalStateException("shard index inconsistent at file [" + file + "]");
+                    final var exception = new IllegalStateException("shard index inconsistent at fileName [" + fileName + "]");
                     assert INTEGRITY_ASSERTIONS_ENABLED == false : exception;
                     throw exception;
                 }
+
+                // all snapshots that list a file share the same `String` for its name, either the name of its `FileInfo`
+                // if the `files` array was parsed first, otherwise the one in `fallbackFileNames`
+                assert fileName == fileInfo.name() || fileName == fallbackFileNames.get(fileName)
+                    : "fileName name [" + fileName + "] not deduplicated";
                 fileInfosBuilder.add(fileInfo);
             }
-            snapshots.add(new SnapshotFiles(entry.v1(), Collections.unmodifiableList(fileInfosBuilder), historyUUIDs.get(entry.v1())));
+            snapshots.add(
+                new SnapshotFiles(
+                    entry.snapshotName(),
+                    Collections.unmodifiableList(fileInfosBuilder),
+                    historyUUIDs.get(entry.snapshotName())
+                )
+            );
         }
         return new BlobStoreIndexShardSnapshots(files, snapshots);
     }

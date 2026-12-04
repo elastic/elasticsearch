@@ -137,6 +137,48 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
         expectThrows(ArithmeticException.class, huge::retainedBlobBytes);
     }
 
+    public void testFromXContentWithFilesBeforeOrAfterSnapshots() throws IOException {
+        // whether the to-be-parsed `BlobStoreIndexShardSnapshots` have `files` or `snapshots` first
+        final boolean filesFirst = randomBoolean();
+
+        final BlobStoreIndexShardSnapshots parsed;
+        try (XContentBuilder builder = XContentFactory.smileBuilder()) {
+            final FileInfo a = blobFile("__a");
+            final FileInfo b = blobFile("__b");
+
+            builder.startObject();
+            if (filesFirst) {
+                writeFileTable(builder, List.of(a, b));
+            }
+            builder.startObject(BlobStoreIndexShardSnapshots.Fields.SNAPSHOTS);
+
+            // snapshots share file `a` so they have at least one in common
+            builder.startObject("snap-1").array(BlobStoreIndexShardSnapshots.Fields.FILES, a.name(), b.name()).endObject();
+            builder.startObject("snap-2").array(BlobStoreIndexShardSnapshots.Fields.FILES, a.name()).endObject();
+            builder.endObject();
+            if (!filesFirst) {
+                writeFileTable(builder, List.of(a, b));
+            }
+            builder.endObject();
+
+            try (var parser = createParser(builder)) {
+                parsed = BlobStoreIndexShardSnapshots.fromXContent(parser);
+            }
+        }
+
+        assertThat(parsed.snapshots().stream().map(SnapshotFiles::snapshot).toList(), equalTo(List.of("snap-1", "snap-2")));
+        assertThat(parsed.snapshots().get(0).indexFiles().stream().map(FileInfo::name).toList(), equalTo(List.of("__a", "__b")));
+        assertThat(parsed.snapshots().get(1).indexFiles().stream().map(FileInfo::name).toList(), equalTo(List.of("__a")));
+    }
+
+    private static void writeFileTable(XContentBuilder builder, List<FileInfo> files) throws IOException {
+        builder.startArray(BlobStoreIndexShardSnapshots.Fields.FILES);
+        for (FileInfo file : files) {
+            FileInfo.toXContent(file, builder, ToXContent.EMPTY_PARAMS);
+        }
+        builder.endArray();
+    }
+
     private static long expectedRetainedBlobBytes(Map<String, List<FileInfo>> filesBySnapshot, List<SnapshotId> retained) {
         final Set<String> seen = new HashSet<>();
         long total = 0;

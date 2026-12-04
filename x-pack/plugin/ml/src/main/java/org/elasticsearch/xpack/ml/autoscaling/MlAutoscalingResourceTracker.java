@@ -660,11 +660,10 @@ public final class MlAutoscalingResourceTracker {
         // Removing a node whose jobs fit nowhere else strands them, and the scale-up check then adds a node again.
         for (Map.Entry<String, List<MlJobRequirements>> candidate : perNodeJobRequirements.entrySet()) {
             // Allocations of a deployment are one requirement here, but the inference rebalancer can spread them over several nodes.
-            // Nodes with processor requirements are therefore only checked when they are the least loaded node.
-            if (candidate.getKey().equals(leastLoadedNode) == false && candidate.getValue().stream().anyMatch(r -> r.processors() > 0)) {
-                continue;
-            }
-            List<MlJobRequirements> candidateJobRequirements = candidate.getValue();
+            // Of a node that is not the least loaded, only the requirements without processors (AD and DFA jobs) must move whole.
+            List<MlJobRequirements> candidateJobRequirements = candidate.getKey().equals(leastLoadedNode)
+                ? candidate.getValue()
+                : candidate.getValue().stream().filter(r -> r.processors() == 0).toList();
             if (dummyAutoscalingEntity.memory > 0L || dummyAutoscalingEntity.processors > 0) {
                 candidateJobRequirements = new ArrayList<>(candidateJobRequirements);
                 candidateJobRequirements.add(MlJobRequirements.of(dummyAutoscalingEntity.memory, dummyAutoscalingEntity.processors));

@@ -2277,6 +2277,27 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         );
     }
 
+    public void testJobOfNodeWithAllocationsShouldBlockScaleDownWhenItFitsNowhere() {
+        // node_a also runs an inference allocation, but its 900 AD job fits on neither node_b nor node_c.
+        Map<String, List<MlJobRequirements>> jobsByNode = Map.of(
+            "node_a",
+            List.of(MlJobRequirements.of(900L, 0), MlJobRequirements.of(100L, 2)),
+            "node_b",
+            List.of(MlJobRequirements.of(200L, 0)),
+            "node_c",
+            List.of(MlJobRequirements.of(200L, 0))
+        );
+        assertFalse(
+            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+                jobsByNode,
+                1000L,
+                2,
+                MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
+                MlDummyAutoscalingEntity.of(0L, 0)
+            )
+        );
+    }
+
     private static void addJobs(List<String> executors, List<Long> memory, int count, String node, long jobMemory) {
         executors.addAll(Collections.nCopies(count, node));
         memory.addAll(Collections.nCopies(count, jobMemory));

@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.security.operator;
 
+import org.elasticsearch.common.util.FeatureFlag;
+
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -634,8 +636,9 @@ public class Constants {
         "indices:data/read/esql/resolve_views",
         "indices:data/read/esql/search_shards",
         "indices:data/read/esql/stream",
-        "indices:data/read/esql/stream/delete",
-        "indices:data/read/esql/stream/get",
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/delete" : null,
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/get" : null,
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/pages" : null,
         "indices:data/read/esql/tsid_prefix_histograms",
         "indices:data/read/explain",
         "indices:data/read/field_caps",
@@ -652,6 +655,7 @@ public class Constants {
         "indices:data/read/profiling/flamegraph",
         "indices:data/read/profiling/topn/functions",
         "indices:data/read/rank_eval",
+        "indices:data/read/renew_point_in_time",
         "indices:data/read/scroll",
         "indices:data/read/scroll/clear",
         "indices:data/read/search",

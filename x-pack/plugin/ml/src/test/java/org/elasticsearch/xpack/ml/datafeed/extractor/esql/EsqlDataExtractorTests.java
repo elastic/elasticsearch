@@ -198,7 +198,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         extractor.enqueueRow(List.of(column("timestamp", DATE), column("value", LONG)), isoAtEpochMillis(1500L), 42L);
 
         assertThat(extractor.hasNext(), is(true));
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
 
         assertThat(extractor.capturedOrderedQuery, equalTo(DEFAULT_QUERY + "\n| SORT ??timeField ASC\n| LIMIT 10000"));
         assertThat(extractor.capturedParams, equalTo(List.of(new EsqlQueryParam("timeField", "timestamp", IDENTIFIER))));
@@ -329,7 +329,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         RecordingSyncQuery extractor = createExtractor(0L, 10000L, DEFAULT_QUERY, TIME_FIELD);
         extractor.enqueueResponse(wrapResponse(response));
 
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
 
         assertThat(result.rowCount(), equalTo(1L));
         assertThat(cellsRead[0], equalTo(columns.size()));
@@ -957,7 +957,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
             return extractor.hasNext();
         }
 
-        DataExtractor.Result next() throws IOException {
+        EsqlResult next() throws IOException {
             return extractor.next();
         }
 

@@ -5577,6 +5577,18 @@ x:integer | a:long | b:long | c:boolean | d:boolean
 0         | 0      | 0      | false     | true
 ;
 
+inlineStatsNullAggsKeepLeftColumnAliases
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
 
 inlineStatsGroupByNull_Basic
 required_capability: fix_inline_stats_group_by_null

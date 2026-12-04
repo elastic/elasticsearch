@@ -25,8 +25,11 @@ final class EsqlDataExtractorQueryUtils {
      */
     static final long INJECTED_ROW_LIMIT = 10_000L;
 
-    /** Row limit the windowed extractor requests. ES|QL may return fewer, see {@link EsqlRowLimit}. */
-    static final long REQUESTED_ROW_LIMIT = 10_000_000L;
+    /**
+     * Row limit the windowed extractor requests: the rows one window holds in memory. ES|QL may return fewer, see
+     * {@link EsqlRowLimit}.
+     */
+    static final long REQUESTED_ROW_LIMIT = EsqlWindowPlanner.MAX_BUFFERED_ROWS;
 
     private static final String TIME_SORT = "SORT ??timeField ASC";
     private static final String ROW_LIMIT = "LIMIT " + INJECTED_ROW_LIMIT;

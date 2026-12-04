@@ -99,16 +99,7 @@ public record EsqlDataExtractorFactory(
 
     @Override
     public DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
-        EsqlDataExtractor extractor = newEsqlExtractor(start, end);
-        return new EsqlWindowedDataExtractor(
-            new EsqlSyncRowSource(extractor, timeColumn.name()),
-            extractor.getContext(),
-            extractor::getSummary,
-            bucketSpanMs,
-            multiBucket,
-            maxSpanMs,
-            esqlRowLimit()
-        );
+        return new EsqlWindowedDataExtractor(newEsqlExtractor(start, end), bucketSpanMs, multiBucket, maxSpanMs, esqlRowLimit());
     }
 
     @Override

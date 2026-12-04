@@ -8,12 +8,17 @@
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.ResourceNotFoundException;
-import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
-import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
+import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
+import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DataSummary;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.Result;
@@ -29,6 +34,8 @@ import java.util.function.BiFunction;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -36,14 +43,15 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
 
     private static final long SPAN = 900_000L;
     private static final String TIME_FIELD = "time";
+    private static final String QUERY = "FROM x";
 
     public void testRowsPostedInBucketOrder() throws IOException {
         // Bucket 0 is empty, so the second window spans buckets 1 to 3 and its rows arrive shuffled.
-        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(3 * SPAN, SPAN, 2 * SPAN, SPAN + 5, 2 * SPAN + 5));
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 4 * SPAN, 10_000);
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(3 * SPAN, SPAN, 2 * SPAN, SPAN + 5, 2 * SPAN + 5));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
 
         Result empty = extractor.next();
-        Result result = extractor.next();
+        EsqlResult result = (EsqlResult) extractor.next();
 
         assertThat(empty.data().isPresent(), equalTo(false));
         assertThat(times(result), contains(SPAN, SPAN + 5, 2 * SPAN, 2 * SPAN + 5, 3 * SPAN));
@@ -53,20 +61,20 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
 
     public void testCapExceededFallsBackToSingleBuckets() throws IOException {
         // The first bucket is empty, so the planner then grows the window to three buckets.
-        FakeRowSource rows = new FakeRowSource((start, end) -> {
+        FakeEsql esql = new FakeEsql((start, end) -> {
             if (start < SPAN) {
                 return List.of();
             }
             return end - start > SPAN ? manyRows(start, 10_000) : List.of(start);
         });
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 4 * SPAN, 10_000);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
 
         Result first = extractor.next();
         assertThat(first.data().isPresent(), equalTo(false));
         Result second = extractor.next();
 
         assertThat(
-            rows.reads,
+            esql.reads,
             contains(new SearchInterval(0, SPAN), new SearchInterval(SPAN, 4 * SPAN), new SearchInterval(SPAN, 2 * SPAN))
         );
         assertThat(times(second), contains(SPAN));
@@ -74,10 +82,10 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     }
 
     public void testTruncatedSingleBucketIsIncomplete() throws IOException {
-        FakeRowSource rows = new FakeRowSource((start, end) -> manyRows(start, 5_000));
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2 * SPAN, 5_000);
+        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, 5_000));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 5_000);
 
-        Result first = extractor.next();
+        EsqlResult first = (EsqlResult) extractor.next();
         extractor.next();
 
         assertThat(first.rowCount(), equalTo(5_000L));
@@ -85,106 +93,84 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     }
 
     public void testCancelDropsBufferedRows() throws IOException {
-        EsqlWindowedDataExtractor[] holder = new EsqlWindowedDataExtractor[1];
-        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(0L, 1L, 2L));
-        rows.afterFirstRow = () -> holder[0].cancel();
-        holder[0] = extractor(rows, 0, SPAN, 10_000);
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(0L, 1L, 2L));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 10_000);
+        esql.beforeResponse = extractor::cancel;
 
-        Result result = holder[0].next();
+        EsqlResult result = (EsqlResult) extractor.next();
 
         assertThat(result.data().isPresent(), equalTo(false));
         assertThat(result.rowCount(), equalTo(0L));
-        assertThat(holder[0].hasNext(), equalTo(false));
-        assertThat(rows.cancelled, equalTo(true));
+        assertThat(extractor.hasNext(), equalTo(false));
+        assertThat(esql.queries.isCancelled(), equalTo(true));
     }
 
     public void testSkippedClusterFailsTheWindowAndKeepsItsState() throws IOException {
-        LinkedClusterState skipped = new LinkedClusterState("remote", LinkedClusterState.Status.SKIPPED, "down", 0);
-        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(start));
-        // The sync row source fails a read whose response has a skipped cluster, after it recorded the state.
-        rows.skippedOnRead = 2;
-        rows.skippedState = skipped;
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2 * SPAN, 10_000);
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
+        esql.skippedOnRead = 2;
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 10_000);
 
         Result first = extractor.next();
         expectThrows(ResourceNotFoundException.class, extractor::next);
 
         assertThat(times(first), contains(0L));
         assertThat(first.linkedClusterStates(), empty());
-        assertThat(extractor.getLinkedClusterStates(), contains(skipped));
+        assertThat(
+            extractor.getLinkedClusterStates(),
+            contains(new LinkedClusterState("remote", LinkedClusterState.Status.SKIPPED, null, 0L))
+        );
     }
 
     public void testLookbackSkipsToEarliestData() throws IOException {
-        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(1000 * SPAN + 5));
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2000 * SPAN, 10_000, new DataSummary(1000 * SPAN + 5, 1000 * SPAN + 5, 1));
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(1000 * SPAN + 5));
+        esql.summary = new DataSummary(1000 * SPAN + 5, 1000 * SPAN + 5, 1);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2000 * SPAN, 10_000);
 
         Result result = extractor.next();
 
-        assertThat(rows.reads.get(0).startMs(), equalTo(1000 * SPAN));
+        assertThat(esql.reads.get(0).startMs(), equalTo(1000 * SPAN));
         assertThat(times(result), contains(1000 * SPAN + 5));
     }
 
     public void testNoDataEndsAfterSummary() throws IOException {
-        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(start));
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2000 * SPAN, 10_000, new DataSummary(null, null, 0));
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
+        esql.summary = new DataSummary(null, null, 0);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2000 * SPAN, 10_000);
 
         Result result = extractor.next();
 
         assertThat(result.data().isPresent(), equalTo(false));
-        assertThat(rows.reads, empty());
+        assertThat(esql.reads, empty());
         assertThat(extractor.hasNext(), equalTo(false));
     }
 
     public void testRealtimeWindowIssuesNoSummaryQuery() throws IOException {
-        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(start));
-        EsqlDataExtractorContext context = new EsqlDataExtractorContext("job", "FROM x", TIME_FIELD, 0, SPAN, Map.of(), null, null, null);
-        EsqlWindowedDataExtractor extractor = new EsqlWindowedDataExtractor(rows, context, () -> {
-            throw new AssertionError("no summary expected");
-        }, SPAN, false, 1000 * SPAN, 10_000);
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
+        esql.noSummary = true;
+        EsqlWindowedDataExtractor extractor = new EsqlWindowedDataExtractor(esql.newQueries(0, SPAN), SPAN, false, 1000 * SPAN, 10_000);
 
         assertThat(times(extractor.next()), contains(0L));
     }
 
     public void testNextAfterCancelReturnsEmptyResult() throws IOException {
-        EsqlWindowedDataExtractor extractor = extractor(new FakeRowSource((start, end) -> List.of(start)), 0, SPAN, 10_000);
+        EsqlWindowedDataExtractor extractor = extractor(new FakeEsql((start, end) -> List.of(start)), 0, SPAN, 10_000);
         extractor.cancel();
 
         assertThat(extractor.next().data().isPresent(), equalTo(false));
     }
 
     public void testFailedReadThrowsAndLeavesNoIncompleteInterval() {
-        FakeRowSource rows = new FakeRowSource((start, end) -> { throw new IllegalStateException("boom"); });
-        EsqlWindowedDataExtractor extractor = extractor(rows, 0, SPAN, 10_000);
+        FakeEsql esql = new FakeEsql((start, end) -> { throw new IllegalStateException("boom"); });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 10_000);
 
         expectThrows(IllegalStateException.class, extractor::next);
 
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
-    private static EsqlWindowedDataExtractor extractor(FakeRowSource rows, long start, long end, long effectiveRowLimit) {
-        return extractor(rows, start, end, effectiveRowLimit, new DataSummary(start, end, 1));
-    }
-
-    private static EsqlWindowedDataExtractor extractor(
-        FakeRowSource rows,
-        long start,
-        long end,
-        long effectiveRowLimit,
-        DataSummary dataSummary
-    ) {
-        EsqlDataExtractorContext context = new EsqlDataExtractorContext(
-            "job",
-            "FROM x",
-            TIME_FIELD,
-            start,
-            end,
-            Map.of(),
-            null,
-            null,
-            null
-        );
+    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long effectiveRowLimit) {
         boolean multiBucket = end - start > SPAN;
-        return new EsqlWindowedDataExtractor(rows, context, () -> dataSummary, SPAN, multiBucket, 1000 * SPAN, effectiveRowLimit);
+        return new EsqlWindowedDataExtractor(esql.newQueries(start, end), SPAN, multiBucket, 1000 * SPAN, effectiveRowLimit);
     }
 
     private static List<Long> manyRows(long start, int count) {
@@ -206,56 +192,86 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         return times;
     }
 
-    /** Stands in for the ES|QL response: every window read returns the row times the function gives for the window range. */
-    private static final class FakeRowSource implements EsqlRowSource {
+    /**
+     * Answers the queries of a real {@link EsqlDataExtractor} through its query runner. A window query returns the row times the
+     * function gives for the window range. The summary query returns {@link #summary}, which by default starts at the extraction start.
+     */
+    private static final class FakeEsql {
         final List<SearchInterval> reads = new ArrayList<>();
         final BiFunction<Long, Long, List<Long>> timesForWindow;
-        List<LinkedClusterState> states = List.of();
+        DataSummary summary;
+        boolean noSummary;
         int skippedOnRead = -1;
-        LinkedClusterState skippedState;
-        Runnable afterFirstRow = () -> {};
-        boolean cancelled;
+        Runnable beforeResponse = () -> {};
+        EsqlDataExtractor queries;
 
-        FakeRowSource(BiFunction<Long, Long, List<Long>> timesForWindow) {
+        FakeEsql(BiFunction<Long, Long, List<Long>> timesForWindow) {
             this.timesForWindow = timesForWindow;
         }
 
-        @Override
-        public long read(String query, QueryBuilder filter, List<EsqlQueryParam> params, RowConsumer consumer) throws IOException {
-            RangeQueryBuilder range = (RangeQueryBuilder) filter;
-            long start = ((Number) range.from()).longValue();
-            long end = ((Number) range.to()).longValue();
-            reads.add(new SearchInterval(start, end));
-            if (reads.size() == skippedOnRead) {
-                states = List.of(skippedState);
-                throw new ResourceNotFoundException("remote cluster skipped");
+        EsqlDataExtractor newQueries(long start, long end) {
+            if (summary == null && noSummary == false) {
+                summary = new DataSummary(start, end, 1);
             }
-            List<Long> times = timesForWindow.apply(start, end).stream().filter(t -> t >= start && t < end).toList();
-            consumer.columns(List.of(column(TIME_FIELD, "date"), column("count", "long")));
-            long seen = 0;
-            for (long time : times) {
-                seen++;
-                String iso = Instant.ofEpochMilli(time).toString();
-                boolean more = consumer.row(List.of(iso, 1L), iso);
-                if (seen == 1) {
-                    afterFirstRow.run();
+            Client client = mock(Client.class);
+            when(client.threadPool()).thenReturn(mock(ThreadPool.class));
+            var context = new EsqlDataExtractorContext("job", QUERY, TIME_FIELD, start, end, Map.of(), null, null, null);
+            queries = new EsqlDataExtractor(client, context, mock(DatafeedTimingStatsReporter.class), (query, filter, params) -> {
+                if (query.equals(EsqlDataExtractorQueryUtils.summaryQuery(QUERY))) {
+                    return summaryResponse();
                 }
-                if (more == false) {
-                    break;
+                RangeQueryBuilder range = (RangeQueryBuilder) filter;
+                long from = ((Number) range.from()).longValue();
+                long to = ((Number) range.to()).longValue();
+                reads.add(new SearchInterval(from, to));
+                List<EsqlClusterInfo> clusters = reads.size() == skippedOnRead
+                    ? List.of(new EsqlClusterInfo("remote", "x", EsqlClusterInfo.Status.SKIPPED))
+                    : List.of();
+                List<List<Object>> rows = new ArrayList<>();
+                for (long time : timesForWindow.apply(from, to)) {
+                    if (time >= from && time < to) {
+                        String iso = Instant.ofEpochMilli(time).toString();
+                        rows.add(List.of(iso, 1L));
+                    }
                 }
-            }
-            return seen;
+                beforeResponse.run();
+                return response(List.of(column(TIME_FIELD, "date"), column("count", "long")), rows, clusters);
+            });
+            return queries;
         }
 
-        @Override
-        public List<LinkedClusterState> linkedClusterStates() {
-            return states;
+        private EsqlQueryResponse summaryResponse() {
+            if (noSummary) {
+                throw new AssertionError("no summary expected");
+            }
+            List<List<Object>> rows = summary.hasData()
+                ? List.of(
+                    List.of(
+                        Instant.ofEpochMilli(summary.earliestTime()).toString(),
+                        Instant.ofEpochMilli(summary.latestTime()).toString(),
+                        summary.totalHits()
+                    )
+                )
+                : List.of();
+            return response(
+                List.of(column("earliest_time", "date"), column("latest_time", "date"), column("total_hits", "long")),
+                rows,
+                List.of()
+            );
         }
+    }
 
-        @Override
-        public void cancel() {
-            cancelled = true;
-        }
+    @SuppressWarnings("unchecked")
+    private static EsqlQueryResponse response(List<ColumnInfo> columns, List<List<Object>> rows, List<EsqlClusterInfo> clusters) {
+        EsqlResponse response = mock(EsqlResponse.class);
+        doReturn(columns).when(response).columns();
+        doReturn(clusters).when(response).clusters();
+        when(response.rows()).thenReturn((Iterable<Iterable<Object>>) (Iterable<?>) rows);
+        when(response.column(anyInt())).thenAnswer(invocation -> {
+            int index = invocation.getArgument(0);
+            return rows.stream().map(row -> row.get(index)).toList();
+        });
+        return new TestEsqlQueryResponse(response);
     }
 
     private static ColumnInfo column(String name, String outputType) {
@@ -263,5 +279,24 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         when(col.name()).thenReturn(name);
         when(col.outputType()).thenReturn(outputType);
         return col;
+    }
+
+    /** The core response type is abstract. Only its wrapped response is read. */
+    private static final class TestEsqlQueryResponse extends EsqlQueryResponse {
+        private final EsqlResponse esqlResponse;
+
+        TestEsqlQueryResponse(EsqlResponse esqlResponse) {
+            this.esqlResponse = esqlResponse;
+        }
+
+        @Override
+        protected EsqlResponse responseInternal() {
+            return esqlResponse;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) {
+            throw new UnsupportedOperationException("not needed in tests");
+        }
     }
 }

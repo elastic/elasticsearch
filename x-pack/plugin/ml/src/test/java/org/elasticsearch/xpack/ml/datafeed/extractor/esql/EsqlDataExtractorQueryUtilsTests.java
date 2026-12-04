@@ -31,7 +31,7 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
     }
 
     public void testWindowQueryAppendsLimitWithoutSort() {
-        assertThat(EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x"), equalTo("FROM x\n| LIMIT 10000000"));
+        assertThat(EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x"), equalTo("FROM x\n| LIMIT 100000"));
     }
 
     public void testOrderedQueryShouldAlwaysAppendTimeSortThenCap() {

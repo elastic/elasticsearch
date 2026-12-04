@@ -298,6 +298,17 @@ public class SharedBlobCacheWarmingService {
     );
 
     /**
+     * When enabled we will open engine earlier during search shard recovery such that new commits could be processed while offline
+     * warming is still ongoing. Specifically, this unblocks prefetching while recovery is blocked on offline warming.
+     */
+    public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING = Setting.boolSetting(
+        SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".open_engine_during_warming.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * When search shard recovery waits for blob cache warming on a <strong>relocation target</strong> whose source is not shutting down,
      * and <strong>some search node</strong> holding shards is shutting down, the maximum time to wait before resuming recovery anyway.
      * Non-relocation recoveries do not use this setting.

@@ -9,7 +9,6 @@
 
 
 import org.elasticsearch.gradle.VersionProperties
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
 apply plugin: 'elasticsearch.bwc-test'
@@ -84,7 +83,7 @@ buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
     /* This project runs the core REST tests against a 4 node cluster where two of
      the nodes has a different minor. The cluster is built by
      org.elasticsearch.backwards.Clusters in the yamlRestTest source set. */
-    def yamlRestTest = tasks.register("v${bwcVersion}#yamlRestTest", StandaloneRestIntegTestTask) {
+    def yamlRestTest = restTests.register("v${bwcVersion}#yamlRestTest") {
       // The full distribution is required both because the BWC nodes are only published as the default distribution and
       // because the core REST tests exercise features aggregated from every bundled module.
       usesDefaultDistribution("mixed-cluster BWC tests run the full core REST suite against the default distribution")

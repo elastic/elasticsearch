@@ -10,10 +10,13 @@
 package org.elasticsearch.reindex;
 
 import org.elasticsearch.Version;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -25,6 +28,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.AbstractAsyncBulkByPaginatedSearchActionTestCase;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ReindexRequest;
@@ -65,6 +69,71 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
 
     public void testMissingIndexWithTsdbTemplateClearsId() throws Exception {
         assertThat(action(stateWithTemplate(tsdbSettings())).buildRequest(doc()).getId(), nullValue());
+    }
+
+    public void testAliasToStandardIndexCopiesId() throws Exception {
+        assertThat(action(stateWithAliasedIndex(standardSettings())).buildRequest(doc()).getId(), equalTo(doc().getId()));
+    }
+
+    /**
+     * The destination names an alias, so the index mode has to come from the alias's write index and not from a lookup by name.
+     */
+    public void testAliasToTsdbIndexClearsId() throws Exception {
+        assertThat(action(stateWithAliasedIndex(tsdbSettings())).buildRequest(doc()).getId(), nullValue());
+    }
+
+    /**
+     * The write backing index wins over the template: the template may have changed since the backing index was created, and the
+     * documents are written to the backing index.
+     */
+    public void testDataStreamUsesWriteIndexMode() throws Exception {
+        assertThat(action(stateWithDataStream(tsdbSettings(), standardSettings(), false)).buildRequest(doc()).getId(), nullValue());
+        assertThat(
+            action(stateWithDataStream(standardSettings(), tsdbSettings(), false)).buildRequest(doc()).getId(),
+            equalTo(doc().getId())
+        );
+    }
+
+    /**
+     * A data stream that is marked for lazy rollover is rolled over by the first bulk request, so the documents are written to a
+     * backing index created from the template and the index mode of the current write index does not matter.
+     */
+    public void testDataStreamAwaitingLazyRolloverUsesTemplateMode() throws Exception {
+        assertThat(action(stateWithDataStream(standardSettings(), tsdbSettings(), true)).buildRequest(doc()).getId(), nullValue());
+        assertThat(
+            action(stateWithDataStream(tsdbSettings(), standardSettings(), true)).buildRequest(doc()).getId(),
+            equalTo(doc().getId())
+        );
+    }
+
+    /**
+     * Bulk checks the slice of every document against the current write index before it rolls a data stream over, and rejects the
+     * request without rolling over if that check fails. So unlike the index mode, the slice decision follows the current write index
+     * of a data stream that is marked for lazy rollover, and not the template.
+     */
+    public void testDataStreamAwaitingLazyRolloverUsesWriteIndexSliceSetting() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        for (boolean lazyRollover : new boolean[] { true, false }) {
+            IndexRequest kept = copySliceMetadata(stateWithDataStream(sliceSettings(true), sliceSettings(false), lazyRollover));
+            assertThat(kept.routing(), equalTo("tenant-a"));
+            assertTrue(kept.isRoutingFromSlice());
+
+            IndexRequest dropped = copySliceMetadata(stateWithDataStream(sliceSettings(false), sliceSettings(true), lazyRollover));
+            assertThat(dropped.routing(), nullValue());
+            assertFalse(dropped.isRoutingFromSlice());
+        }
+    }
+
+    /**
+     * The index request for a hit that was read from a slice of a slice-enabled source index, after reindex copied its metadata.
+     */
+    private IndexRequest copySliceMetadata(ProjectState state) {
+        IndexRequest index = new IndexRequest();
+        action(state).copyMetadata(
+            AbstractAsyncBulkByPaginatedSearchAction.wrap(index),
+            doc().setRouting("tenant-a").setRoutingFromSlice(true)
+        );
+        return index;
     }
 
     public void testConversionErrorContainsDocId() {
@@ -165,6 +234,53 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             .projectState(projectId);
     }
 
+    /**
+     * A state in which the destination of {@link #request()} is an alias of an index with the given settings.
+     */
+    private ProjectState stateWithAliasedIndex(Settings.Builder settings) {
+        final var projectId = randomProjectIdOrDefault();
+        IndexMetadata.Builder meta = IndexMetadata.builder("aliased_index")
+            .settings(settings.put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()))
+            .numberOfReplicas(0)
+            .numberOfShards(1)
+            .putAlias(AliasMetadata.builder(request().getDestination().index()));
+        return ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).put(meta))
+            .build()
+            .projectState(projectId);
+    }
+
+    /**
+     * A state in which the destination of {@link #request()} is a data stream with a single backing index that has the given settings,
+     * and whose matching template has the given, possibly different, settings.
+     */
+    private ProjectState stateWithDataStream(
+        Settings.Builder backingIndexSettings,
+        Settings.Builder templateSettings,
+        boolean lazyRollover
+    ) {
+        final var projectId = randomProjectIdOrDefault();
+        final String dataStreamName = request().getDestination().index();
+        IndexMetadata backingIndex = IndexMetadata.builder(DataStream.getDefaultBackingIndexName(dataStreamName, 1))
+            .settings(backingIndexSettings.put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()))
+            .numberOfReplicas(0)
+            .numberOfShards(1)
+            .build();
+        DataStream dataStream = DataStream.builder(
+            dataStreamName,
+            DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backingIndex.getIndex())).setRolloverOnWrite(lazyRollover).build()
+        ).setGeneration(1).build();
+        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(dataStreamName))
+            .template(new Template(templateSettings.build(), null, null))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+            .build();
+        return ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).put(backingIndex, false).put(dataStream).put("t", template))
+            .build()
+            .projectState(projectId);
+    }
+
     private Settings.Builder standardSettings() {
         if (randomBoolean()) {
             return Settings.builder();
@@ -176,6 +292,10 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
         return Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
             .put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "foo");
+    }
+
+    private Settings.Builder sliceSettings(boolean enabled) {
+        return Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), enabled);
     }
 
     private PaginatedHitSource.BasicHit doc() {

@@ -20,11 +20,14 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -85,6 +88,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -231,7 +235,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailAfterUnionAllOfStats() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(test(), """
             FROM
                 (FROM test
@@ -243,7 +246,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // load now supports subqueries (#142033): outer-only does_not_exist1/2 load in all branches (null-filled where dropped, e.g. the
     // STATS branch) and the statement analyzes successfully (LOOKUP JOIN inside a branch is fine).
     public void testSubquerysMixAndLookupJoinLoad() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
 
         test().addLanguages().addSampleData().addLanguagesLookup().statement(setUnmappedLoad("""
             FROM test,
@@ -263,7 +265,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailSubquerysWithNoMainAndStatsOnlyNullify() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(analyzer().addLanguages(), """
             FROM
                 (FROM languages
@@ -275,7 +276,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailSubquerysWithNoMainAndStatsOnlyLoad() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(analyzer().addLanguages(), """
             FROM
                 (FROM languages
@@ -351,7 +351,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailMetadataFieldInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(test(), """
             FROM
                 (FROM test
@@ -465,7 +464,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeAllowsSubqueryUnionForkWithDroppedUnmappedField() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         partialMappingTest().statement(setUnmappedLoad("""
             FROM (FROM partial_mapping_sample_data),(FROM partial_mapping_sample_data)
             | FORK (DROP unmapped_message) (WHERE true)
@@ -543,7 +541,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeLoadsUnmappedInSubqueryLeftKeyInsideSubqueryInFrom() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM (FROM partial_mapping_sample_data
                   | WHERE unmapped_message IN (FROM partial_mapping_sample_data | WHERE message == "42" | KEEP unmapped_message)
@@ -553,7 +550,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeLoadsUnmappedInSubqueryLeftKeyWithSubqueryInFromOnRhs() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM partial_mapping_sample_data
             | WHERE unmapped_message IN
@@ -605,7 +601,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // The outer reference (unmapped_message via EVAL) must broadcast-load into the LHS union even when the RHS union's branches
     // transiently surface the same name (3a keeps then drops it; 3b never mentions it) — both must resolve.
     public void testLoadModeBroadcastsOuterRefAcrossSiblingUnionsWhenRhsSurfacesName() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM (FROM partial_mapping_sample_data | WHERE message == "42"),
                  (FROM partial_mapping_sample_data | WHERE message == "Connected to 10.1.0.1!")
@@ -619,7 +614,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeBroadcastsOuterRefAcrossSiblingUnionsWhenRhsHidesName() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM (FROM partial_mapping_sample_data | WHERE message == "42"),
                  (FROM partial_mapping_sample_data | WHERE message == "Connected to 10.1.0.1!")
@@ -687,51 +681,42 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test)"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithWhere() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | WHERE emp_no > 1)"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithEval() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | EVAL x = emp_no + 1)"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithStats() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | STATS c = COUNT(*))"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithSort() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | SORT emp_no | LIMIT 10)"));
     }
 
     // unmapped_fields="load" now supports subqueries (#142033): a main index plus a subquery analyzes successfully.
     public void testLoadModeAllowsMainIndexPlusSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statement(setUnmappedLoad("FROM test, (FROM languages | WHERE language_code > 1)"));
     }
 
     // unmapped_fields="load" now supports subqueries (#142033): two subqueries without a main index analyze successfully.
     public void testLoadModeAllowsTwoSubqueriesWithoutMainIndex() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test),(FROM test)"));
     }
 
     // unmapped_fields="load" now supports subqueries (#142033): three subqueries analyze successfully.
     public void testLoadModeAllowsThreeSubqueries() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test),(FROM test),(FROM test)"));
     }
 
     // Nested subqueries and their optional fields are resolved bottom-up.
     public void testLoadModeAllowsNestedSubqueriesAtAnalysis() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages()
             .addSampleData()
             .statement(setUnmappedLoad("FROM test, (FROM languages, (FROM sample_data | STATS count(*)) | WHERE language_code > 10)"));
@@ -739,7 +724,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
 
     // unmapped_fields="load" now supports subqueries (#142033): a subquery containing a LOOKUP JOIN analyzes successfully.
     public void testLoadModeAllowsSubqueryWithLookupJoin() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguagesLookup().statement(setUnmappedLoad("""
             FROM test,
                 (FROM test
@@ -749,19 +733,16 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeAllowsSingleSubqueryPlusFork() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // A single subquery without a main index is merged into the main query during analysis, so there is no
         // Subquery node and the only previous blocker (FORK + load) is now allowed.
         test().statement(setUnmappedLoad("FROM (FROM test) | FORK (WHERE emp_no > 1) (WHERE emp_no < 100)"));
     }
 
     public void testLoadModeAllowsMultipleSubqueriesPlusFork() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test),(FROM test) | FORK (WHERE emp_no > 1) (WHERE emp_no < 100)"));
     }
 
     public void testLoadModeAllowsSubqueryAndFork() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var query = setUnmappedLoad("""
             FROM test, (FROM languages | WHERE language_code > 1)
             | FORK (WHERE emp_no > 1) (WHERE emp_no < 100)
@@ -1033,14 +1014,12 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
 
     // unmapped_fields="load" now supports branching views/subqueries (#142033): the branching-view equivalent analyzes successfully.
     public void testLoadModeAllowsBranchingViewEquivalent() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | WHERE emp_no > 1),(FROM test | WHERE emp_no < 100)"));
     }
 
     // does_not_exist is referenced only in the outer KEEP and is unmapped in every branch, so it is loaded from _source in all branches
     // (#142033); the branching-view equivalent analyzes successfully.
     public void testLoadModeAllowsBranchingViewEquivalentWithUnmappedField() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(
             setUnmappedLoad("FROM (FROM test | WHERE emp_no > 1),(FROM test | WHERE emp_no < 100) | KEEP emp_no, does_not_exist")
         );
@@ -1327,7 +1306,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeDisallowsCrossBranchTypeConflict() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statementError(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1337,7 +1315,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeAllowsCrossBranchTypeConflictWhenOnlyKept() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statement(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1350,7 +1327,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // not-yet-resolved RENAME alias yielded an UnresolvedAttribute whose dataType() was queried during the type cascade. It must
     // instead surface the same clean cross-branch conflict verification error as other references to the unsupported union column.
     public void testLoadModeCrossBranchTypeConflictRenameFailsCleanly() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statementError(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1362,7 +1338,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // resolved RENAME alias and retargets the OrderBy, then a later pass leaves the alias unresolved (unsupported child). It must still
     // fail cleanly with the cross-branch conflict error rather than crash in ResolveUnionTypesInUnionAll.
     public void testLoadModeCrossBranchTypeConflictRenameThenSortFailsCleanly() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statementError(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1375,7 +1350,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // {float, keyword} in the merged languages_mixed_numerics+partial_message_types_lookup relation) AND union-typed across the
     // UnionAll branches under load used to fail analysis with "Unknown column [$$language_code_float$converted_to$keyword]".
     public void testLoadModeToStringOverCrossBranchMultiTypeUnionField() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("languages_mixed_numerics", fieldResponseMap("language_code_float", "float")),
@@ -1396,7 +1370,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeToStringOverMultiTypeUnionFieldInSubqueryBranch() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("languages_mixed_numerics", fieldResponseMap("language_code_float", "float")),
@@ -1417,7 +1390,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeCrossBranchTextPunkResolvesToTextNotUnsupported() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // foo is TEXT (no KEYWORD->TEXT converter) in text_idx and unmapped in unmapped_idx -> two-legged PUNK in the merged branch.
         FieldCapabilitiesResponse mergedCaps = new FieldCapabilitiesResponse(
             List.of(
@@ -1450,7 +1422,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeCrossBranchSmallNumericPunkResolvesToWidenedNotUnsupported() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         FieldCapabilitiesResponse mergedCaps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("float_idx", fieldResponseMap(Map.of("foo", "float", "id", "long"))),
@@ -2492,6 +2463,44 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         LogicalPlan rows = test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
             .statement(setUnmappedLoadAll("TS test | SORT @timestamp | LIMIT 10"));
         assertThat(outputNames(rows), hasItem(UnmappedFieldsAttribute.ATTRIBUTE_NAME));
+    }
+
+    /**
+     * With two groupings of the same name the last wins, and the aggregates refer to it. When the last is an unmapped field, which is
+     * not resolved until the unmapped fields are, the aggregates used to bind to the first one, that the aggregate then drops.
+     */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenItIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS x = MAX(emp_no), y = COUNT(x) BY x = emp_no, x = does_not_exist", "y", 1);
+    }
+
+    /** Another unmapped grouping between the two of the same name does not change which of them the aggregates refer to. */
+    public void testStatsGroupingTwiceByTheSameNameWithAnotherUnmappedGroupingInBetween() {
+        String query = "FROM test | STATS y = COUNT(x), z = COUNT(w) BY x = emp_no, w = does_not_exist, x = does_not_exist2";
+        assertAggregateReferToTheGrouping(query, "y", 2);
+        assertAggregateReferToTheGrouping(query, "z", 1);
+    }
+
+    /** The mirror of the first: the last grouping of the name is mapped, and the first is unmapped. */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenTheFirstIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS y = COUNT(x) BY x = does_not_exist, x = emp_no", "y", 1);
+    }
+
+    /**
+     * Analyzes the query under each mode, and checks that every reference inside the aggregate {@code aggregate} is to the given
+     * grouping. The references are those of that aggregate alone, not of the whole aggregate list: STATS adds an output reference for
+     * each grouping, which would satisfy a check by name even when the argument of the aggregate is bound to another grouping.
+     */
+    private void assertAggregateReferToTheGrouping(String query, String aggregate, int grouping) {
+        for (String mode : new String[] { "nullify", "load" }) {
+            LogicalPlan plan = test().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            Aggregate stats = plan.collect(Aggregate.class).getFirst();
+            NameId expected = as(stats.groupings().get(grouping), Alias.class).id();
+            Alias function = as(stats.aggregates().stream().filter(a -> a.name().equals(aggregate)).findFirst().orElseThrow(), Alias.class);
+            List<NameId> referenced = new ArrayList<>();
+            function.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+            assertThat(mode, referenced.isEmpty(), is(false));
+            assertThat(mode, referenced, everyItem(equalTo(expected)));
+        }
     }
 
     /**

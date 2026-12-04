@@ -2253,6 +2253,10 @@ final class PartitionPruningWalk {
         }
 
         private WalkResult finishSurvivors() throws IOException {
+            return finishSurvivors(listings.get());
+        }
+
+        private WalkResult finishSurvivors(int listingsSpent) throws IOException {
             if (deferFinish) {
                 finishPending = true;
                 return null;
@@ -2269,12 +2273,16 @@ final class PartitionPruningWalk {
                     finishMode,
                     templateLayout != null,
                     forceFinishPrunedFrontier,
-                    listings.get()
+                    listingsSpent
                 )
             );
         }
 
         private void finishSurvivorsAsync(int concurrency, Executor executor, ActionListener<WalkResult> listener) {
+            finishSurvivorsAsync(concurrency, executor, listener, listings.get());
+        }
+
+        private void finishSurvivorsAsync(int concurrency, Executor executor, ActionListener<WalkResult> listener, int listingsSpent) {
             finishPending = false;
             PartitionPruningWalk.finishSurvivorsAsync(
                 collector,
@@ -2287,7 +2295,7 @@ final class PartitionPruningWalk {
                 finishMode,
                 templateLayout != null,
                 forceFinishPrunedFrontier,
-                listings.get(),
+                listingsSpent,
                 concurrency,
                 executor,
                 cancelled,
@@ -2350,8 +2358,14 @@ final class PartitionPruningWalk {
                     listener.onResponse(finished());
                     return;
                 }
-                if (pending.isEmpty() || listings.get() + dirs.size() > maxDirectoryListings || anyLevelHinted) {
-                    finishSurvivorsAsync(concurrency, executor, listener);
+                int listingsSpent = listings.get();
+                WalkDiagnostics.StopReason peekFail = peekLonePrunedDir();
+                if (peekFail != null) {
+                    withdrawAsync(listener, peekFail);
+                    return;
+                }
+                if (pending.isEmpty() || listingsSpent + dirs.size() > maxDirectoryListings || anyLevelHinted) {
+                    finishSurvivorsAsync(concurrency, executor, listener, listingsSpent);
                     return;
                 }
                 withdrawAsync(listener, WalkDiagnostics.StopReason.UNHINTED_LEVEL);
@@ -2382,10 +2396,40 @@ final class PartitionPruningWalk {
             if (dirs.isEmpty()) {
                 return finished();
             }
-            if (pending.isEmpty() || listings.get() + dirs.size() > maxDirectoryListings) {
-                return finishSurvivors();
+            // Snapshot before the type peek so that one LIST does not flip a weak prune into a finish.
+            int listingsSpent = listings.get();
+            WalkDiagnostics.StopReason peekFail = peekLonePrunedDir();
+            if (peekFail != null) {
+                return withdraw(peekFail);
             }
-            return anyLevelHinted ? finishSurvivors() : withdraw(WalkDiagnostics.StopReason.UNHINTED_LEVEL);
+            if (pending.isEmpty() || listingsSpent + dirs.size() > maxDirectoryListings) {
+                return finishSurvivors(listingsSpent);
+            }
+            return anyLevelHinted ? finishSurvivors(listingsSpent) : withdraw(WalkDiagnostics.StopReason.UNHINTED_LEVEL);
+        }
+
+        /**
+         * No hint remains, so the next key level — and its one-level type peek — never runs. A single pruned
+         * directory is still cheap to type ({@code month=abc} under the dropped year). A wider prune is left
+         * unpeeked: listing every other day is the cost this walk refuses.
+         */
+        @Nullable
+        private WalkDiagnostics.StopReason peekLonePrunedDir() throws IOException {
+            if (forceFinishPrunedFrontier == false || pendingPeeks.size() != 1) {
+                return null;
+            }
+            WalkDiagnostics.StopReason fail = processPendingPeeks(
+                provider,
+                pendingPeeks,
+                seenValues,
+                listings,
+                maxDirectoryListings,
+                cancelled,
+                templateLayout,
+                walkLevel
+            );
+            pendingPeeks = List.of();
+            return fail;
         }
 
         @Nullable

@@ -1683,7 +1683,7 @@ public final class GlobExpander {
         // the dataset. After a successful walk the bound keeps the first matching files in listing order.
         // A walk that withdraws still falls through to the bounded flat drain below.
         // A rejected walk (type mismatch, stray file) must re-list the superset. Re-applying the value filter
-        // would prune again and undo the rejection.
+        // or the folder post-filter would prune again and undo the rejection.
         boolean suppressValueFilter = false;
         WalkDiagnostics walkDiagnostics = precomputedWalkDiagnostics;
         if (walkComputed || wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
@@ -1856,8 +1856,8 @@ public final class GlobExpander {
         // page is not promoted; a match may sit past the bound. Files the value filter drops are held aside. The
         // walk's proven-column and type checks do not run when the
         // walk withdraws, so a kept subset can hide a stray (the column is file data) or narrow a type. Those files
-        // go back. A closed range is then applied again, the same post-filter main already had — except on the
-        // inference-anchor path, where re-applying it would empty the listing.
+        // go back. A closed range is then applied again, the same post-filter main already had — except on an
+        // untrusted put-back or a rejected walk, where re-applying it would empty or re-prune the listing.
         PartitionValueFilter valueFilter = suppressValueFilter
             ? PartitionValueFilter.NONE
             : PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange);
@@ -1872,8 +1872,9 @@ public final class GlobExpander {
         // when typed alone. That is a lower bound on what finishListing keeps: the pass drops a file only when
         // it is excluded both under the level's type and under its own. The files not counted stay in `matched`,
         // in listing order, and are reserved like the value-excluded files: both are held until the drain ends
-        // and are bounded by `maxListedObjects`.
-        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
+        // and are bounded by `maxListedObjects`. A rejected walk keeps every file, so this count must not
+        // pretend the post-filter will drop them.
+        FolderPostFilter postFilter = suppressValueFilter ? FolderPostFilter.NONE : FolderPostFilter.forGlob(glob, hints, partitionConfig);
         int postFilterDropped = 0;
         StorageEntry fileHintAnchor = null;
         String prefixStr = prefix.toString();
@@ -1992,7 +1993,8 @@ public final class GlobExpander {
             memory,
             cancelled,
             walkDiagnostics,
-            extents.maxFiles()
+            extents.maxFiles(),
+            suppressValueFilter
         );
     }
 
@@ -2006,6 +2008,7 @@ public final class GlobExpander {
      * @param maxFiles the file-set bound the drain ran under; {@code matched} may still hold files the folder
      *                 post-filter drops, which the drain counted against neither the bound nor {@code maxDiscoveredFiles}
      * @param drainTruncated whether the drain stopped at the bound rather than reading to the end of the pattern
+     * @param skipFolderPostFilter a rejected walk already re-listed the superset; the closed-range pass would prune it again
      */
     private static FileList finishListing(
         String pattern,
@@ -2029,7 +2032,8 @@ public final class GlobExpander {
         PlanningMemory memory,
         BooleanSupplier cancelled,
         @Nullable WalkDiagnostics walk,
-        int maxFiles
+        int maxFiles,
+        boolean skipFolderPostFilter
     ) {
         boolean truncated = drainTruncated;
         // The exclusion notice rides the listing only when this segment lists nothing, where the resolver's
@@ -2130,8 +2134,9 @@ public final class GlobExpander {
             return emptyListing(pattern, exclusionNotice, truncated);
         }
 
-        // The put-back restored files the closed-range pass would drop again.
-        if (restoredUntrusted == false) {
+        // The put-back restored files the closed-range pass would drop again. A rejected walk's re-list is the same
+        // superset: the post-filter would undo it.
+        if (restoredUntrusted == false && skipFolderPostFilter == false) {
             List<StorageEntry> inRange = withoutFoldersOutsideClosedRange(matched, hints, partitionConfig, glob);
             if (inRange.isEmpty() && truncated == false && maxDiscoveredFiles > 0) {
                 // The whole pattern was read and the post-filter kept none of it. Same answer as a value filter
@@ -3183,7 +3188,8 @@ public final class GlobExpander {
                         memory,
                         isCancelled,
                         null,
-                        Integer.MAX_VALUE
+                        Integer.MAX_VALUE,
+                        false
                     )
                 );
             } catch (Exception finishFailure) {
@@ -3761,8 +3767,8 @@ public final class GlobExpander {
      * {@code listChildren}) never does. The filtered files have to detect every pruned column, and their types
      * have to match the files the filter dropped — a stray makes the column file data, and a dropped
      * {@code month=abc} is what keeps {@code month} a keyword. A failed check puts the files back;
-     * {@link #withoutFoldersOutsideClosedRange} is skipped on that untrusted put-back so a closed range
-     * cannot undo the superset.
+     * {@link #withoutFoldersOutsideClosedRange} is skipped on that untrusted put-back, and on a walk
+     * the caller already rejected, so a closed range cannot undo the superset.
      */
     private static boolean valueFilterTrusted(
         List<StorageEntry> filtered,

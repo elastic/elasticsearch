@@ -743,3 +743,8 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
   issue: https://github.com/elastic/elasticsearch/issues/168818
+- class: org.elasticsearch.xpack.esql.streaming.TransportReadStreamPagesActionIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testReadChargesRequestBreaker
+  issue: https://github.com/elastic/elasticsearch/issues/168834

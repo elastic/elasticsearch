@@ -26,9 +26,9 @@ public final class EsqlRowLimit {
     static final int DEFAULT_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE = 10_000_000;
 
     private static final String SKIPPED = "(?:\\s++|//[^\\n]*+|(?>/\\*.*?\\*/))*+";
-    private static final String QUOTED = "\"(?:[^\"\\\\]|\\\\.)*\"";
+    private static final String QUOTED = "\"(?:[^\"\\\\]++|\\\\.)*+\"";
     private static final Pattern TIME_SERIES_SOURCE = Pattern.compile(
-        SKIPPED + "(?:SET\\b(?:[^;\"]|" + QUOTED + ")*;" + SKIPPED + ")*(?:TS|PROMQL)\\b",
+        SKIPPED + "(?:SET\\b(?:[^;\"]++|" + QUOTED + ")*+;" + SKIPPED + ")*+(?:TS|PROMQL)\\b",
         Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
 

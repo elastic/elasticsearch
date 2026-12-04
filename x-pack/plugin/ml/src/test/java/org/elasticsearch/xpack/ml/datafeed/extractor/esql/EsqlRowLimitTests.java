@@ -70,4 +70,11 @@ public class EsqlRowLimitTests extends ESTestCase {
         assertFalse(EsqlRowLimit.isTimeSeriesSource("// TS metrics-*\nFROM logs"));
         assertFalse(EsqlRowLimit.isTimeSeriesSource("/* TS */ FROM logs | LIMIT 1"));
     }
+
+    public void testIsTimeSeriesSourceHandlesLongInput() {
+        assertTrue(EsqlRowLimit.isTimeSeriesSource("SET " + "x".repeat(100_000) + "; TS m"));
+        assertTrue(EsqlRowLimit.isTimeSeriesSource("SET a=\"" + "x".repeat(100_000) + "\"; TS m"));
+        assertFalse(EsqlRowLimit.isTimeSeriesSource("SET a=1; ".repeat(20_000) + "FROM logs"));
+        assertTrue(EsqlRowLimit.isTimeSeriesSource("// c\n".repeat(20_000) + "TS m"));
+    }
 }

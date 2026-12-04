@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
@@ -718,8 +719,25 @@ public class FileSplitProvider implements SplitProvider {
         }
         // Keyed on the columns rather than the example values: a dataset with many folders that do not fit would
         // otherwise pick a different example on each query and defeat the throttle.
+        // A declared column was not sampled, so a wider sample is not its answer; the detector's notice only covers
+        // the paths resolution listed.
+        Map<String, Object> declaredExamples = new LinkedHashMap<>(examples);
+        declaredExamples.keySet().retainAll(partitionConfig.declaredTypes().keySet());
+        examples.keySet().removeAll(declaredExamples.keySet());
+        List<String> responses = new ArrayList<>(2);
+        if (declaredExamples.isEmpty() == false) {
+            String response = Strings.format(
+                "partition values do not fit the type [%s] declares for them, so those rows read null for them: %s.",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                declaredExamples
+            );
+            if (warnings.firstInWindow(location + "|does-not-fit-declared|" + declaredExamples.keySet())) {
+                LOGGER.warn("[{}]: {}", location, response);
+            }
+            responses.add(response);
+        }
         if (examples.isEmpty()) {
-            return List.of();
+            return responses;
         }
         String response = Strings.format(
             "partition values outside the sampled paths do not fit the type the sample produced, so those rows read "
@@ -736,7 +754,8 @@ public class FileSplitProvider implements SplitProvider {
                 PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
             );
         }
-        return List.of(response);
+        responses.add(response);
+        return responses;
     }
 
     /**
@@ -823,7 +842,8 @@ public class FileSplitProvider implements SplitProvider {
                     + "list the rest"
             );
         }
-        StoragePath storagePath = StoragePath.of(pattern);
+        // The resolver listed and keyed the normalized pattern; the scan must address the same cache entries.
+        StoragePath storagePath = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
         try {
             PartitionMetadata partitionInfo = context.partitionInfo();
             Set<String> partitionKeys = partitionInfo == null ? Set.of() : partitionInfo.partitionColumns().keySet();
@@ -1248,7 +1268,7 @@ public class FileSplitProvider implements SplitProvider {
         if (pattern == null || pattern.isEmpty()) {
             return;
         }
-        StoragePath location = StoragePath.of(pattern);
+        StoragePath location = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
         String storageIdentity = "";
         if (storageRegistry != null) {
             Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
@@ -1551,7 +1571,7 @@ public class FileSplitProvider implements SplitProvider {
                 long modifiedMillis = fileList.lastModifiedMillis(i);
                 Instant modified = modifiedMillis == 0L ? null : Instant.ofEpochMilli(modifiedMillis);
                 FileMetadataColumns.putValues(scratch, filePath, fileList.size(i), modified, filterDirectoryIntern, locationToWrite);
-                spec.aliasIdentityValues(scratch);
+                spec.aliasIdentityValues(scratch, filePath, partitionInfo == null ? Map.of() : partitionInfo.partitionColumns());
                 // Filter against the scratch. The survivor map is the shared tuple or the overlay view, never this map.
                 Map<String, Object> listingValues = Collections.unmodifiableMap(scratch);
                 SchemaReconciliation.FileSchemaInfo fileSchemaInfo = schemaInfo.get(filePath);
@@ -3842,15 +3862,19 @@ public class FileSplitProvider implements SplitProvider {
 
         for (SplitRange range : ranges) {
             Map<String, Object> rangeStats = range.statistics().isEmpty() ? null : range.statistics();
+            // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
+            // read states this file's own types, which is what its stats are in, so interpret them like a warm
+            // sibling's. Other paths keep their captured (or deliberately absent) types.
+            Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
             rangeStats = normalizeSplitStats(
                 rangeStats,
                 readSchema,
                 reconciledTypes,
                 declaredReadSpec,
-                inferredFileTypes,
+                fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes
+                unknownNativeTypes && fileTypes == null
             );
             splits.add(
                 FileSplit.withStatisticsAndReadSchema(
@@ -3977,8 +4001,8 @@ public class FileSplitProvider implements SplitProvider {
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
-            // Dataset-level poison must not wipe per-split epoch bounds this file independently verified.
-            return SourceStatisticsSerializer.restoreVerifiedExtrema(stats, beforeFold, unpoisoned);
+            // Dataset-level poison must not wipe per-split epoch bounds and counts this file independently verified.
+            return SourceStatisticsSerializer.restoreVerifiedColumnStats(stats, beforeFold, unpoisoned);
         }
         // Footer stats are in each file's LOCAL unit/representation (footer or inferred types, not a
         // pinned or unified type); normalize to the reconciled query type so the split-filter classifier

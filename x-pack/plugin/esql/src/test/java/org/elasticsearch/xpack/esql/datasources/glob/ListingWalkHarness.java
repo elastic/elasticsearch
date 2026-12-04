@@ -878,7 +878,7 @@ public final class ListingWalkHarness implements StorageProvider {
         }
         for (Map.Entry<String, String> binding : bindings.entrySet()) {
             List<PartitionFilterHint> forKey = PartitionValueMatcher.hintsFor(binding.getKey(), hints);
-            if (forKey.isEmpty() == false && PartitionValueMatcher.keepsIsolated(binding.getValue(), forKey) == false) {
+            if (forKey.isEmpty() == false && PartitionValueMatcher.keepsIsolated(binding.getValue(), forKey, null) == false) {
                 return false;
             }
         }

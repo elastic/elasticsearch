@@ -9,17 +9,28 @@
 
 package org.elasticsearch.index.query.bitmapterms;
 
+import org.apache.lucene.search.UsageTrackingQueryCachingPolicy;
+import org.apache.lucene.tests.util.RamUsageTester;
 import org.elasticsearch.test.ESTestCase;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -32,7 +43,7 @@ public class LongBitmapTests extends ESTestCase {
      * encoder, so every test here doubles as an interop check against the reference implementation
      * of the format that CRoaring, GoRoaring and pyroaring also speak.
      */
-    private static byte[] serializePortable(long... values) throws IOException {
+    static byte[] serializePortable(long... values) throws IOException {
         Roaring64NavigableMap bitmap = new Roaring64NavigableMap();
         bitmap.add(values);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -118,6 +129,241 @@ public class LongBitmapTests extends ESTestCase {
         expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated));
     }
 
+    /** Random buckets around a few high halves, mixing sparse, dense, run-optimized and empty bitmaps. */
+    private static byte[] randomBuckets(int[] highs) throws IOException {
+        RoaringBitmap[] lows = new RoaringBitmap[highs.length];
+        for (int i = 0; i < highs.length; i++) {
+            RoaringBitmap bucket = new RoaringBitmap();
+            switch (randomIntBetween(0, 3)) {
+                case 0 -> {
+                    int count = randomIntBetween(1, 100);
+                    for (int v = 0; v < count; v++) {
+                        bucket.add(randomInt());
+                    }
+                }
+                case 1 -> {
+                    long start = randomLongBetween(0, 0xFFFFFFFFL - 70_000);
+                    bucket.add(start, start + randomIntBetween(5_000, 70_000));
+                    for (int v = 0; v < 1000; v++) {
+                        bucket.remove((int) (start + randomIntBetween(0, 5_000)));
+                    }
+                }
+                case 2 -> {
+                    long start = randomLongBetween(0, 0xFFFFFFFFL - 200_000);
+                    bucket.add(start, start + randomIntBetween(1, 200_000));
+                    bucket.runOptimize();
+                }
+                default -> {
+                    // empty bucket, which the format permits
+                }
+            }
+            lows[i] = bucket;
+        }
+        return portableBytes(highs, lows);
+    }
+
+    private static int[] randomSortedHighs() {
+        SortedSet<Integer> highs = new TreeSet<>(Integer::compareUnsigned);
+        int count = randomIntBetween(0, 20);
+        while (highs.size() < count) {
+            highs.add(randomFrom(randomIntBetween(0, 50), randomIntBetween(0, Integer.MAX_VALUE), randomInt(), -1, Integer.MAX_VALUE, 0));
+        }
+        return highs.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static boolean inUnsignedRange(int high, int minHigh, int maxHigh) {
+        return Integer.compareUnsigned(high, minHigh) >= 0 && Integer.compareUnsigned(high, maxHigh) <= 0;
+    }
+
+    /**
+     * Decoding only a range of buckets must equal decoding everything and dropping the values outside
+     * that range, except that buckets with the sign bit set are always kept.
+     */
+    public void testRangedDecodeEqualsFilteredFullDecode() throws IOException {
+        for (int iter = 0; iter < 200; iter++) {
+            int[] highs = randomSortedHighs();
+            byte[] bytes = randomBuckets(highs);
+            int minHigh = randomFrom(0, randomIntBetween(0, 60), randomInt(), Integer.MAX_VALUE, -1);
+            int maxHigh = randomFrom(0, randomIntBetween(0, 60), randomInt(), Integer.MAX_VALUE, -1, minHigh);
+
+            LongBitmap full = LongBitmap.deserializePortable(bytes);
+            LongBitmap ranged = LongBitmap.deserializePortable(bytes, minHigh, maxHigh);
+
+            List<Long> expected = drain(full.iterator()).stream().filter(value -> {
+                int high = (int) (value >>> 32);
+                return high < 0 || inUnsignedRange(high, minHigh, maxHigh);
+            }).toList();
+            String context = "highs=" + Arrays.toString(highs) + " range=[" + minHigh + "," + maxHigh + "]";
+            assertThat(context, drain(ranged.iterator()), equalTo(expected));
+            assertThat(context, ranged.cardinality(), equalTo((long) expected.size()));
+            assertThat(context, ranged.hasNegativeValues(), equalTo(full.hasNegativeValues()));
+            assertThat(context, ranged, equalTo(LongBitmap.bitmapOf(expected.stream().mapToLong(Long::longValue).toArray())));
+        }
+    }
+
+    /**
+     * The library's reader is the reference for the format: buckets of every container layout,
+     * including empty ones, must decode to the values it reads, whether or not a range is given.
+     */
+    public void testDecodeAgreesWithLibraryReader() throws IOException {
+        for (int iter = 0; iter < 50; iter++) {
+            byte[] bytes = randomBuckets(randomSortedHighs());
+            Roaring64NavigableMap reference = new Roaring64NavigableMap();
+            reference.deserializePortable(new DataInputStream(new ByteArrayInputStream(bytes)));
+            List<Long> expected = new ArrayList<>();
+            reference.forEach(expected::add);
+            assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(expected));
+            assertThat(drain(LongBitmap.deserializePortable(bytes, 0, -1).iterator()), equalTo(expected));
+        }
+    }
+
+    /**
+     * A shard can only bound the non-negative values it holds, so negative bitmap values are kept
+     * whatever the range and the query still rejects them on every shard, as it did before ranges.
+     */
+    public void testRangedDecodeKeepsNegativeValues() throws IOException {
+        byte[] bytes = serializePortable(5L, 7L << 32, -1L);
+        LongBitmap ranged = LongBitmap.deserializePortable(bytes, 7, 7);
+        assertTrue(ranged.hasNegativeValues());
+        assertThat(drain(ranged.iterator()), equalTo(List.of(7L << 32, -1L)));
+    }
+
+    public void testRangedDecodeRejectsTrailingBytes() throws IOException {
+        byte[] valid = serializePortable(1L, 2L << 32, 3L << 32);
+        byte[] withJunk = Arrays.copyOf(valid, valid.length + 3);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> LongBitmap.deserializePortable(withJunk, 2, 2));
+        assertThat(e.getMessage(), containsString("trailing byte"));
+    }
+
+    /** Skipped buckets are walked, not trusted, so a cut anywhere is caught whether or not the cut bucket is kept. */
+    public void testRangedDecodeRejectsTruncation() throws IOException {
+        int[] highs = new int[] { 0, 1, 2, 3 };
+        byte[] valid = randomBuckets(highs);
+        int[][] ranges = new int[][] { { 0, -1 }, { 1, 0 }, { 2, 2 }, { 5, 9 } };
+        for (int cut = 0; cut < 300; cut++) {
+            int length = cut < 40 ? Math.max(0, valid.length - 1 - cut) : randomIntBetween(0, valid.length - 1);
+            byte[] truncated = Arrays.copyOf(valid, length);
+            for (int[] range : ranges) {
+                expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated, range[0], range[1]));
+            }
+        }
+    }
+
+    /**
+     * Pins the container layouts whose skipped size depends on a header detail: the offset table that run-format
+     * bitmaps carry only from four containers up, and the 4096-value line between array and bitmap containers.
+     */
+    public void testRangedDecodeSkipsEveryContainerLayout() throws IOException {
+        List<RoaringBitmap> layouts = new ArrayList<>();
+        layouts.add(runBitmap(3));
+        layouts.add(runBitmap(4));
+        layouts.add(runBitmap(9));
+        layouts.add(RoaringBitmap.bitmapOfRange(0, 4096));
+        layouts.add(RoaringBitmap.bitmapOfRange(0, 4097));
+        RoaringBitmap scattered = new RoaringBitmap();
+        for (int key = 0; key < 6; key++) {
+            scattered.add(((long) key << 16) + 1, ((long) key << 16) + 3);
+        }
+        layouts.add(scattered);
+        RoaringBitmap kept = RoaringBitmap.bitmapOf(1, 70_000);
+        for (RoaringBitmap skipped : layouts) {
+            byte[] bytes = portableBytes(new int[] { 0, 1 }, new RoaringBitmap[] { skipped, kept });
+            LongBitmap ranged = LongBitmap.deserializePortable(bytes, 1, 1);
+            assertThat(drain(ranged.iterator()), equalTo(List.of((1L << 32) | 1, (1L << 32) | 70_000)));
+        }
+    }
+
+    private static RoaringBitmap runBitmap(int containers) {
+        RoaringBitmap bitmap = new RoaringBitmap();
+        for (int key = 0; key < containers; key++) {
+            bitmap.add((long) key << 16, ((long) key << 16) + 5000);
+        }
+        assertTrue(bitmap.runOptimize());
+        return bitmap;
+    }
+
+    public void testRangedDecodeRejectsBadCookieInSkippedBucket() throws IOException {
+        byte[] bytes = portableBytes(new int[] { 0, 1 }, new RoaringBitmap[] { RoaringBitmap.bitmapOf(1), RoaringBitmap.bitmapOf(2) });
+        // The first bucket's 32-bit bitmap starts after the 8-byte count and the 4-byte high key.
+        bytes[12] ^= 0x7F;
+        byte[] corrupt = bytes;
+        expectThrows(IOException.class, () -> LongBitmap.deserializePortable(corrupt, 1, 1));
+        expectThrows(IOException.class, () -> LongBitmap.deserializePortable(corrupt));
+    }
+
+    /** Wraps one hand-written 32-bit serialization as bucket 0, followed by bucket 1 holding the value 9. */
+    private static byte[] craftedFirstBucket(ByteBuffer bucket) throws IOException {
+        byte[] second = portableBytes(new int[] { 1 }, new RoaringBitmap[] { RoaringBitmap.bitmapOf(9) });
+        ByteBuffer bytes = ByteBuffer.allocate(second.length + 4 + bucket.remaining()).order(ByteOrder.LITTLE_ENDIAN);
+        bytes.putLong(2).putInt(0).put(bucket).put(second, 8, second.length - 8);
+        return bytes.array();
+    }
+
+    private static ByteBuffer littleEndian(int capacity) {
+        return ByteBuffer.allocate(capacity).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    /**
+     * A container count the format cannot hold fails with the same exception whether the bucket is
+     * kept or skipped, so the error a client sees does not depend on which shard reports it.
+     */
+    public void testInvalidContainerCountFailsAlikeWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(8).putInt(12346).putInt(randomFrom(-1, Integer.MIN_VALUE, (1 << 16) + 1)).flip();
+        byte[] bytes = craftedFirstBucket(bucket);
+        IOException kept = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 0, 0));
+        IOException skipped = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 1, 1));
+        assertThat(kept.getMessage(), equalTo(skipped.getMessage()));
+        assertThat(kept.getClass(), equalTo(skipped.getClass()));
+    }
+
+    /**
+     * A run container needs at least one run: the library reads one without, but its first and last
+     * values then fail, so it must be rejected the same way whether its bucket is kept or skipped.
+     */
+    public void testRunContainerWithoutRunsFailsAlikeWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(11).putInt(12347).put((byte) 1).putChar((char) 0).putChar((char) 0).putChar((char) 0).flip();
+        byte[] bytes = craftedFirstBucket(bucket);
+        IOException kept = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 0, 0));
+        IOException skipped = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 1, 1));
+        assertThat(kept.getMessage(), equalTo("run container without runs"));
+        assertThat(skipped.getMessage(), equalTo(kept.getMessage()));
+    }
+
+    /**
+     * A run-format header whose run flags are all clear is valid: the library reads it, but would
+     * write the same bitmap back with the shorter no-run header, so its size cannot be taken from a
+     * re-serialization.
+     */
+    public void testRunCookieWithoutRunsIsDecodedAndSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(15).putInt(12347).put((byte) 0).putChar((char) 0).putChar((char) 2);
+        bucket.putChar((char) 3).putChar((char) 5).putChar((char) 7).flip();
+        byte[] bytes = craftedFirstBucket(bucket);
+        assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(List.of(3L, 5L, 7L, (1L << 32) | 9)));
+        assertThat(drain(LongBitmap.deserializePortable(bytes, 1, 1).iterator()), equalTo(List.of((1L << 32) | 9)));
+    }
+
+    /**
+     * The offset table is redundant with the container headers, and the library's deserializer
+     * ignores it. A skipped bucket must ignore it too, or bytes with a wrong table would be read one
+     * way where the bucket is decoded and another where it is skipped.
+     */
+    public void testWrongOffsetTableIsIgnoredWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(20).putInt(12346).putInt(1).putChar((char) 0).putChar((char) 1);
+        bucket.putInt(randomValueOtherThan(16, ESTestCase::randomInt)).putChar((char) 4).putChar((char) 6).flip();
+        byte[] bytes = craftedFirstBucket(bucket);
+        assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(List.of(4L, 6L, (1L << 32) | 9)));
+        assertThat(drain(LongBitmap.deserializePortable(bytes, 1, 1).iterator()), equalTo(List.of((1L << 32) | 9)));
+    }
+
+    /** A repeated key replaces the bucket read before it, also when the copies are kept and skipped alternately. */
+    public void testRepeatedKeyAcrossTheRangeKeepsTheLastCopy() throws IOException {
+        RoaringBitmap[] lows = { RoaringBitmap.bitmapOf(1), RoaringBitmap.bitmapOf(2), RoaringBitmap.bitmapOf(3) };
+        byte[] bytes = portableBytes(new int[] { 5, 1, 5 }, lows);
+        assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(List.of((1L << 32) | 2, (5L << 32) | 3)));
+        assertThat(drain(LongBitmap.deserializePortable(bytes, 5, 5).iterator()), equalTo(List.of((5L << 32) | 3)));
+        assertThat(drain(LongBitmap.deserializePortable(bytes, 1, 1).iterator()), equalTo(List.of((1L << 32) | 2)));
+    }
+
     /**
      * The portable format orders values as unsigned, so a value with its sign bit set sorts last
      * even though it is a negative signed long. The merge-scan queries compare against signed
@@ -177,6 +423,119 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(iterator.next(), equalTo(20L));
     }
 
+    public void testIteratorAdvanceToBetweenBuckets() {
+        LongBitmap bitmap = LongBitmap.bitmapOf(1L, 3L << 32, (3L << 32) + 7, 9L << 32);
+
+        // No bucket holds the target, so the first value of the next bucket up is pending
+        LongBitmap.PeekableIterator iterator = bitmap.iterator();
+        iterator.advanceTo((2L << 32) + 5);
+        assertThat(iterator.next(), equalTo(3L << 32));
+
+        // The target's bucket exists but holds nothing that high
+        iterator.advanceTo((3L << 32) + 8);
+        assertThat(iterator.next(), equalTo(9L << 32));
+        assertThat(iterator.hasNext(), equalTo(false));
+    }
+
+    public void testIteratorAdvanceToMatchesLinearScan() {
+        long[] values = new long[randomIntBetween(1, 2000)];
+        for (int i = 0; i < values.length; i++) {
+            // Few buckets with clustered low halves, so seeks land inside, between and past buckets
+            values[i] = ((long) randomIntBetween(0, 20) << 32) | randomClusteredLow();
+        }
+        long[] sorted = Arrays.stream(values).distinct().sorted().toArray();
+        LongBitmap.PeekableIterator iterator = LongBitmap.bitmapOf(values).iterator();
+        int position = 0;
+        while (position < sorted.length) {
+            assertThat(iterator.hasNext(), equalTo(true));
+            assertThat(iterator.peek(), equalTo(sorted[position]));
+            if (randomBoolean()) {
+                iterator.next();
+                position++;
+            } else {
+                long target = ((long) randomIntBetween(0, 22) << 32) | randomClusteredLow();
+                iterator.advanceTo(target);
+                while (position < sorted.length && sorted[position] < target) {
+                    position++;
+                }
+            }
+        }
+        assertThat(iterator.hasNext(), equalTo(false));
+    }
+
+    /** A low half clustered near 0, around 2^31 or just below 2^32, so seeks cross the unsigned midpoint. */
+    private static long randomClusteredLow() {
+        return randomFrom(0L, 0x7FFF_0000L, 0xFFFC_0000L) + randomIntBetween(0, 200_000);
+    }
+
+    /** The library's own 64-bit bitmap, fed the same portable bytes, is the reference for iteration and seeks. */
+    public void testAgreesWithRoaring64NavigableMap() throws IOException {
+        Roaring64NavigableMap reference = new Roaring64NavigableMap();
+        int count = randomIntBetween(1, 5000);
+        for (int i = 0; i < count; i++) {
+            reference.addLong(((long) randomIntBetween(0, 50) << 32) | (randomInt() & 0xFFFFFFFFL));
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            reference.serializePortable(out);
+        }
+        LongBitmap bitmap = LongBitmap.deserializePortable(bytes.toByteArray());
+        long[] expected = reference.toArray();
+
+        assertThat(bitmap.cardinality(), equalTo(reference.getLongCardinality()));
+        assertThat(bitmap.first(), equalTo(reference.first()));
+        assertThat(bitmap.last(), equalTo(reference.last()));
+        assertThat(drain(bitmap.iterator()), equalTo(Arrays.stream(expected).boxed().toList()));
+        for (int i = 0; i < 20; i++) {
+            long target = ((long) randomIntBetween(0, 52) << 32) | (randomInt() & 0xFFFFFFFFL);
+            LongBitmap.PeekableIterator iterator = bitmap.iterator();
+            iterator.advanceTo(target);
+            assertThat(drain(iterator), equalTo(Arrays.stream(expected).filter(value -> value >= target).boxed().toList()));
+        }
+    }
+
+    public void testAdvanceToAssertsNoNegativeValues() {
+        LongBitmap.PeekableIterator iterator = LongBitmap.bitmapOf(5L, -1L).iterator();
+        assertThat(iterator.next(), equalTo(5L));
+        expectThrows(AssertionError.class, () -> iterator.advanceTo(7L));
+    }
+
+    /** Low halves are unsigned even though the seek API accepts an int. */
+    public void testIteratorAdvanceToUnsignedLowBoundaries() throws IOException {
+        long[] values = { 0, 0x7FFFFFFFL, 0x80000000L, 0xFFFFFFFEL, 0xFFFFFFFFL, 1L << 32, Long.MAX_VALUE };
+        for (LongBitmap bitmap : List.of(LongBitmap.bitmapOf(values), LongBitmap.deserializePortable(serializePortable(values)))) {
+            for (long target : new long[] { 0, 1, 0x7FFFFFFFL, 0x80000000L, 0x80000001L, 0xFFFFFFFFL, 1L << 32, Long.MAX_VALUE }) {
+                LongBitmap.PeekableIterator iterator = bitmap.iterator();
+                iterator.advanceTo(target);
+                assertThat(drain(iterator), equalTo(Arrays.stream(values).filter(value -> value >= target).boxed().toList()));
+                iterator.advanceTo(Long.MAX_VALUE);
+                assertFalse(iterator.hasNext());
+            }
+        }
+    }
+
+    /** Exercise the library's bitmap and run container seek implementations using portable input. */
+    public void testIteratorAdvanceToDenseAndRunContainers() throws IOException {
+        for (boolean optimize : new boolean[] { false, true }) {
+            RoaringBitmap lows = new RoaringBitmap();
+            lows.add(0L, 10_000L);
+            lows.add(0x80000000L, 0x80000000L + 10_000);
+            lows.add(0xFFFF0000L, 1L << 32);
+            if (optimize) {
+                assertTrue(lows.runOptimize());
+            }
+            LongBitmap bitmap = LongBitmap.deserializePortable(
+                portableBytes(new int[] { 0, 2 }, new RoaringBitmap[] { lows, RoaringBitmap.bitmapOf(7) })
+            );
+            List<Long> expected = drain(bitmap.iterator());
+            for (long target : new long[] { 5000, 10_000, 0x80000000L, 0x80000000L + 5000, 0xFFFF8000L, 0xFFFFFFFFL, 1L << 32 }) {
+                LongBitmap.PeekableIterator iterator = bitmap.iterator();
+                iterator.advanceTo(target);
+                assertThat(drain(iterator), equalTo(expected.stream().filter(value -> value >= target).toList()));
+            }
+        }
+    }
+
     public void testIteratorsAreIndependent() {
         LongBitmap bitmap = LongBitmap.bitmapOf(1L, 2L, 3L);
         LongBitmap.PeekableIterator first = bitmap.iterator();
@@ -187,11 +546,7 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(second.peek(), equalTo(2L));
     }
 
-    /**
-     * {@code Roaring64NavigableMap#getLongCardinality} is a documented mutator, so the wrapper reads
-     * it once during construction. Repeated reads of the derived values must stay stable, and iterators
-     * taken after them must still see every value.
-     */
+    /** Repeated reads of the derived values must stay stable, and iterators taken after them must still see every value. */
     public void testDerivedValuesAreStable() throws IOException {
         LongBitmap bitmap = LongBitmap.deserializePortable(serializePortable(3L, 1L << 32, Long.MAX_VALUE));
         for (int i = 0; i < 3; i++) {
@@ -204,10 +559,8 @@ public class LongBitmapTests extends ESTestCase {
     }
 
     /**
-     * The portable format permits a bucket holding an empty 32-bit bitmap. Reading the cardinality is
-     * what prunes those, so it has to happen before {@code first()}/{@code last()} &mdash; otherwise the
-     * leading empty bucket is what those read, and it has no first or last value. Guards the ordering
-     * inside the constructor.
+     * The portable format permits a bucket holding an empty 32-bit bitmap, which has no first or last
+     * value and must not surface in {@code first()}/{@code last()} or stall iteration.
      */
     public void testEmptyBucketAheadOfNonEmptyBucket() throws IOException {
         byte[] bytes = portableBytes(new int[] { 0, 1 }, new RoaringBitmap[] { new RoaringBitmap(), RoaringBitmap.bitmapOf(5) });
@@ -221,6 +574,31 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(drain(bitmap.iterator()), equalTo(List.of(expected)));
     }
 
+    /** Empty buckets in the middle and at the end must be skipped by iteration and by seeks alike. */
+    public void testEmptyBucketsInTheMiddleAndAtTheEnd() throws IOException {
+        long low = 5L;
+        long high = (2L << 32) + 7;
+        byte[] bytes = portableBytes(
+            new int[] { 0, 1, 2, 3 },
+            new RoaringBitmap[] { RoaringBitmap.bitmapOf(5), new RoaringBitmap(), RoaringBitmap.bitmapOf(7), new RoaringBitmap() }
+        );
+
+        LongBitmap bitmap = LongBitmap.deserializePortable(bytes);
+        assertThat(bitmap.cardinality(), equalTo(2L));
+        assertThat(bitmap.first(), equalTo(low));
+        assertThat(bitmap.last(), equalTo(high));
+        assertThat(drain(bitmap.iterator()), equalTo(List.of(low, high)));
+        assertThat(bitmap, equalTo(LongBitmap.bitmapOf(low, high)));
+
+        LongBitmap.PeekableIterator iterator = bitmap.iterator();
+        iterator.advanceTo(1L << 32);
+        assertThat(iterator.next(), equalTo(high));
+
+        iterator = bitmap.iterator();
+        iterator.advanceTo(3L << 32);
+        assertThat(iterator.hasNext(), equalTo(false));
+    }
+
     public void testEqualsAndHashCode() {
         LongBitmap a = LongBitmap.bitmapOf(1L, 1L << 32);
         LongBitmap b = LongBitmap.bitmapOf(1L, 1L << 32);
@@ -228,6 +606,53 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(a, equalTo(b));
         assertThat(a.hashCode(), equalTo(b.hashCode()));
         assertThat(a, not(equalTo(c)));
+    }
+
+    /**
+     * Clients may send the same values with array, bitmap or run containers depending on whether
+     * they called runOptimize. Those decode to equal bitmaps, so they must hash alike or the query
+     * cache keeps them as separate entries.
+     */
+    public void testEqualBitmapsHashAlikeAcrossEncodings() throws IOException {
+        List<long[]> ranges = List.of(new long[] { 1, 101 }, new long[] { 1L << 32, (1L << 32) + 10_000 }, new long[] { 5, 70_000 });
+        for (long[] range : ranges) {
+            // Added one value at a time, the library keeps array and bitmap containers until runOptimize.
+            Roaring64NavigableMap plain = new Roaring64NavigableMap();
+            Roaring64NavigableMap optimized = new Roaring64NavigableMap();
+            for (long value = range[0]; value < range[1]; value++) {
+                plain.addLong(value);
+                optimized.addLong(value);
+            }
+            assertTrue(optimized.runOptimize());
+            LongBitmap a = LongBitmap.deserializePortable(serializePortable(plain));
+            LongBitmap b = LongBitmap.deserializePortable(serializePortable(optimized));
+            assertThat(a, equalTo(b));
+            assertThat(a.hashCode(), equalTo(b.hashCode()));
+            assertTrue(new HashSet<>(List.of(a)).contains(b));
+        }
+    }
+
+    /**
+     * Lucene's caching policy counts a filter's uses by its hash, so distinct one-value filters, as id
+     * lookups send, must not share one: if they did, a query never seen before would look frequent.
+     */
+    public void testDistinctSingletonsDoNotLookFrequentToTheCachingPolicy() throws IOException {
+        long first = randomFrom(0L, 7L << 32) + randomIntBetween(0, 1000);
+        Set<Integer> hashes = new HashSet<>();
+        UsageTrackingQueryCachingPolicy policy = new UsageTrackingQueryCachingPolicy();
+        for (int i = 0; i < 32; i++) {
+            LongBitmap bitmap = LongBitmap.bitmapOf(first + i);
+            hashes.add(bitmap.hashCode());
+            policy.onUse(new BitmapTermsQuery("id", bitmap));
+        }
+        assertThat("one container, 32 distinct values", hashes.size(), equalTo(32));
+        assertFalse(policy.shouldCache(new BitmapTermsQuery("id", LongBitmap.bitmapOf(first + 32))));
+    }
+
+    private static byte[] serializePortable(Roaring64NavigableMap bitmap) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        bitmap.serializePortable(new DataOutputStream(bytes));
+        return bytes.toByteArray();
     }
 
     public void testRamBytesUsedGrowsWithBitmap() {
@@ -239,6 +664,35 @@ public class LongBitmapTests extends ESTestCase {
         long largeBytes = LongBitmap.bitmapOf(many).ramBytesUsed();
         assertThat(smallBytes, greaterThan(0L));
         assertThat(largeBytes, greaterThan(smallBytes));
+    }
+
+    /**
+     * The query cache evicts by this estimate, so it must track the heap the bitmap really retains,
+     * including the per-bucket and per-container objects that dominate sparse bitmaps.
+     */
+    public void testRamBytesUsedMatchesRetainedHeap() throws IOException {
+        Roaring64NavigableMap sparse = new Roaring64NavigableMap();
+        Roaring64NavigableMap dense = new Roaring64NavigableMap();
+        Roaring64NavigableMap runs = new Roaring64NavigableMap();
+        for (long high = 0; high < 200; high++) {
+            sparse.addLong((high << 32) | randomIntBetween(0, Integer.MAX_VALUE));
+            for (int container = 0; container < 3; container++) {
+                long start = (high << 32) | ((long) container << 16);
+                for (int low = 0; low < 6000; low++) {
+                    dense.addLong(start + randomIntBetween(0, 0xFFFF));
+                }
+                runs.addRange(start + 10, start + randomIntBetween(100, 0xFFFF));
+            }
+        }
+        runs.runOptimize();
+        for (Roaring64NavigableMap reference : List.of(sparse, dense, runs)) {
+            LongBitmap decoded = LongBitmap.deserializePortable(serializePortable(reference));
+            LongBitmap built = LongBitmap.bitmapOf(reference.toArray());
+            for (LongBitmap bitmap : List.of(decoded, built)) {
+                long retained = RamUsageTester.ramUsed(bitmap);
+                assertThat(bitmap.toString(), (double) bitmap.ramBytesUsed(), closeTo(retained, retained * 0.05));
+            }
+        }
     }
 
     public void testToString() {

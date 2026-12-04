@@ -5,6 +5,16 @@ if command -v choco > /dev/null; then
   export PATH=$(cmd.exe //c "refreshenv > nul & bash -c 'echo \$PATH' ")
 fi
 
+# A process killed by the kernel for lack of memory, such as the Gradle daemon, leaves no trace in the job log,
+# and the agent's kernel log is gone once the job ends
+if [[ "${BUILDKITE_COMMAND_EXIT_STATUS:-0}" != "0" ]]; then
+  oom_kills="$(sudo -n dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill')"
+  if [[ -n "$oom_kills" ]]; then
+    echo "+++ Kernel out-of-memory kills"
+    echo "$oom_kills"
+  fi
+fi
+
 if [[ -f build/task-status.json ]]; then
   # pnpm creates symlinks for the packages inside node_modules
   # But something in our build is deleting those symlinks (I'm not sure what)

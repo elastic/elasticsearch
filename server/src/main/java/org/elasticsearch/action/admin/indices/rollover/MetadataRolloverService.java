@@ -478,14 +478,12 @@ public class MetadataRolloverService {
         if (rolloverTemplate != template) {
             final String key = IndexSettings.SLICE_ENABLED.getKey();
             logger.info(
-                "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] and [allow_custom_routing] at [{}] instead of [{}] "
-                    + "from the index template, to match the current write index. Create a new data stream to use the template values",
+                "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] from the index template, to match the current "
+                    + "write index. Create a new data stream to use the template values",
                 dataStream.getName(),
                 key,
                 MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates()).getAsBoolean(key, false),
-                MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()).getAsBoolean(key, false),
-                rolloverTemplate.getDataStreamTemplate().isAllowCustomRouting(),
-                template.getDataStreamTemplate().isAllowCustomRouting()
+                MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()).getAsBoolean(key, false)
             );
         }
         return rolloverTemplate;

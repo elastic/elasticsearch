@@ -957,9 +957,9 @@ public class SearchTransportService {
                             bytesToSend = responseChunk.toReleasableBytesReference(fetchSearchReq.getCoordinatingTaskId());
                             BytesTransportRequest request = new BytesTransportRequest(bytesToSend, connection.getTransportVersion());
 
-                            final ReleasableBytesReference bytesRef = bytesToSend;
-                            bytesToSend = null;
-
+                            // The response handler releases its own reference, and may complete before sendChildRequest returns.
+                            final ReleasableBytesReference handlerRef = bytesToSend;
+                            handlerRef.mustIncRef();
                             transportService.sendChildRequest(
                                 connection,
                                 TransportFetchPhaseResponseChunkAction.ZERO_COPY_ACTION_NAME,
@@ -967,14 +967,15 @@ public class SearchTransportService {
                                 task,
                                 TransportRequestOptions.EMPTY,
                                 new ActionListenerResponseHandler<>(
-                                    ActionListener.releaseBefore(bytesRef, listener.map(r -> null)),
+                                    ActionListener.releaseBefore(handlerRef, listener.map(r -> null)),
                                     in -> ActionResponse.Empty.INSTANCE,
                                     EsExecutors.DIRECT_EXECUTOR_SERVICE
                                 )
                             );
                         } catch (Exception e) {
-                            Releasables.closeWhileHandlingException(bytesToSend);
                             listener.onFailure(e);
+                        } finally {
+                            Releasables.close(bytesToSend);
                         }
                     }
 

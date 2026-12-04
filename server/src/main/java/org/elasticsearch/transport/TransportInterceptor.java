@@ -46,7 +46,10 @@ public interface TransportInterceptor {
 
     /**
      * A simple interface to decorate
-     * {@link #sendRequest(Transport.Connection, String, TransportRequest, TransportRequestOptions, TransportResponseHandler)}
+     * {@link #sendRequest(Transport.Connection, String, TransportRequest, TransportRequestOptions, TransportResponseHandler)}.
+     * <p>
+     * The caller holds a reference to a ref-counted {@code request} only until this method returns. An implementation that sends the
+     * request later, for instance from a listener, must take its own reference first.
      */
     interface AsyncSender {
         <T extends TransportResponse> void sendRequest(

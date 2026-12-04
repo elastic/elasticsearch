@@ -15,6 +15,9 @@ import org.elasticsearch.entitlement.rules.function.Call2;
 import org.elasticsearch.entitlement.rules.function.CheckMethod;
 
 import java.io.File;
+import java.lang.reflect.AccessibleObject;
+import java.lang.reflect.Member;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.file.OpenOption;
@@ -252,6 +255,63 @@ public class Policies {
     }
 
     /**
+     * Returns a check method for private access to JDK classes.
+     *
+     * @return a check method that verifies entitlement for private access to JDK classes
+     */
+    public static CheckMethod privateJdkAccess() {
+        return (callingClass, policyChecker) -> policyChecker.checkPrivateJdkAccess(callingClass);
+    }
+
+    /**
+     * Returns a check method for getting private access to a class.
+     * <p>
+     * Modules keep most JDK classes away from other code, but some JDK packages are open.
+     * Private access to a JDK class needs an entitlement. All other classes pass without a check.
+     *
+     * @param target the class being accessed
+     * @return a check method that verifies entitlement for private access to the class
+     */
+    public static CheckMethod privateAccess(Class<?> target) {
+        return isJdkClass(target) ? privateJdkAccess() : empty();
+    }
+
+    /**
+     * Returns a check method for getting private access to a field, method or constructor.
+     * <p>
+     * A public member of a public class in an exported package needs no private access,
+     * so it passes without a check.
+     *
+     * @param target the member being accessed
+     * @return a check method that verifies entitlement for private access to the member's class
+     * @see #privateAccess(Class)
+     */
+    public static CheckMethod privateAccess(AccessibleObject target) {
+        if (target instanceof Member member) {
+            Class<?> declaringClass = member.getDeclaringClass();
+            return isPublicApi(member, declaringClass) ? empty() : privateAccess(declaringClass);
+        }
+        return empty();
+    }
+
+    /**
+     * Returns a check method for getting private access to several fields, methods or constructors.
+     *
+     * @param targets the members being accessed
+     * @return a check method that verifies entitlement for private access to each member's class
+     * @see #privateAccess(Class)
+     */
+    public static CheckMethod privateAccess(AccessibleObject[] targets) {
+        CheckMethod check = empty();
+        if (targets != null) {
+            for (AccessibleObject target : targets) {
+                check = check.and(privateAccess(target));
+            }
+        }
+        return check;
+    }
+
+    /**
      * Returns a check method for using logging file handlers.
      *
      * @return a check method that verifies entitlement for logging file handlers
@@ -377,5 +437,20 @@ public class Policies {
     private static Path resolveLinkTarget(Path path, Path target) {
         var parent = path.getParent();
         return parent == null ? target : parent.resolve(target);
+    }
+
+    // JDK classes come from the boot or platform class loader.
+    private static boolean isJdkClass(Class<?> target) {
+        if (target == null || target.isPrimitive() || target.isArray()) {
+            return false;
+        }
+        ClassLoader loader = target.getClassLoader();
+        return loader == null || loader == ClassLoader.getPlatformClassLoader();
+    }
+
+    private static boolean isPublicApi(Member member, Class<?> declaringClass) {
+        return Modifier.isPublic(member.getModifiers())
+            && Modifier.isPublic(declaringClass.getModifiers())
+            && declaringClass.getModule().isExported(declaringClass.getPackageName());
     }
 }

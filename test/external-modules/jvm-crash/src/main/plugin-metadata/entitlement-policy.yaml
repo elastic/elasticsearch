@@ -1,0 +1,3 @@
+ALL-UNNAMED:
+  # RestJvmCrashAction opens the private theUnsafe field of sun.misc.Unsafe to crash the JVM.
+  - private_jdk_access

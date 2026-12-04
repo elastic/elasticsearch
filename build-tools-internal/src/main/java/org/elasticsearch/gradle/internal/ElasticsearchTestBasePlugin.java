@@ -382,7 +382,8 @@ public abstract class ElasticsearchTestBasePlugin implements Plugin<Project> {
                 // "entitlementBridgeJavaBasePatch"), where it is patched into java.base. Registering the same
                 // configuration as an input again here would only fingerprint identical content under a second
                 // property name, so we don't.
-                String modulesContainingEntitlementInstrumentation = "java.logging,java.net.http,java.naming,jdk.net,jdk.zipfs";
+                String modulesContainingEntitlementInstrumentation =
+                    "java.logging,java.net.http,java.naming,jdk.net,jdk.zipfs,jdk.unsupported";
                 // Tests may not be modular, but the JDK still is
                 test.jvmArgs(
                     "--add-exports=java.base/org.elasticsearch.entitlement.bridge=ALL-UNNAMED,"

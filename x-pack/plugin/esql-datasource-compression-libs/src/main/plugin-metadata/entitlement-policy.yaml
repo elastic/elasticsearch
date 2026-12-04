@@ -1,7 +1,6 @@
 # One stanza per bundled native-loading compression library, scoped to its auto-module name.
 # When adding a new native-loading lib here, also update `module-info.java` (see the "four
-# coordinated edits" javadoc on that file). Pure-Java libraries (e.g. aircompressor) do not
-# need a stanza. The `/proc/self/maps` read covers musl detection: on Linux x86_64,
+# coordinated edits" javadoc on that file). The `/proc/self/maps` read covers musl detection: on Linux x86_64,
 # snappy-java scans that file for `/ld-musl-` or `/libc.musl-` before choosing its
 # native library. A denied read is reported as an IOException and treated as glibc.
 #
@@ -13,3 +12,7 @@ org.xerial.snappy:
   - files:
     - path: "/proc/self/maps"
       mode: "read"
+# The LZ4, LZO, Snappy and Zstd codecs of aircompressor open the private theUnsafe field of
+# sun.misc.Unsafe and have no fallback.
+aircompressor:
+  - private_jdk_access

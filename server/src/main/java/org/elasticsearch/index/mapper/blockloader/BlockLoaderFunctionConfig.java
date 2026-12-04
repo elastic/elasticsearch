@@ -178,7 +178,9 @@ public interface BlockLoaderFunctionConfig {
             if (function != Function.ST_SIMPLIFY && function != Function.ST_SIMPLIFYPRESERVETOPOLOGY && function != Function.ST_BUFFER) {
                 throw new IllegalArgumentException("not a geometry transform function [" + function + "]");
             }
-            Objects.requireNonNull(options);
+            if (options == null) {
+                throw new IllegalArgumentException("options must not be null, use an empty string for none");
+            }
         }
 
         public GeometryTransform(Function function, double parameter, GeometryTransformerFactory transformers) {

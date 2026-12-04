@@ -29,9 +29,13 @@ import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
+import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.BoundsAndCentroidBlockLoader;
+import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.BoundsBlockLoader;
+import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.CentroidBlockLoader;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType.GeometryBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.MockWarnings;
+import org.elasticsearch.index.mapper.blockloader.docvalues.BlockDocValuesReader;
 import org.elasticsearch.lucene.spatial.CentroidCalculator;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
 import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
@@ -98,9 +102,16 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
                         return null;
                     }
                 };
-                GeometryBlockLoader loader = new GeometryBlockLoader(FIELD, CoordinateEncoder.GEO);
-                expectThrows(IOException.class, () -> loader.reader(breaker, failing.getContext()));
-                assertThat(breaker.getUsed(), equalTo(0L));
+                List<BlockDocValuesReader.DocValuesBlockLoader> loaders = List.of(
+                    new GeometryBlockLoader(FIELD, CoordinateEncoder.GEO),
+                    new BoundsBlockLoader(FIELD, GeometryDocValueFormat.V2),
+                    new CentroidBlockLoader(FIELD, CoordinateEncoder.GEO, GeometryDocValueFormat.V2),
+                    new BoundsAndCentroidBlockLoader(FIELD, CoordinateEncoder.GEO, GeometryDocValueFormat.V2)
+                );
+                for (BlockDocValuesReader.DocValuesBlockLoader loader : loaders) {
+                    expectThrows(IOException.class, () -> loader.reader(breaker, failing.getContext()));
+                    assertThat(loader.toString(), breaker.getUsed(), equalTo(0L));
+                }
             }
         }
     }
@@ -134,6 +145,10 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
         expectThrows(
             IllegalArgumentException.class,
             () -> new BlockLoaderFunctionConfig.GeometryTransform(BlockLoaderFunctionConfig.Function.ST_GEOHASH, 1, w -> g -> null)
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new BlockLoaderFunctionConfig.GeometryTransform(BlockLoaderFunctionConfig.Function.ST_BUFFER, 1, null, w -> g -> null)
         );
     }
 

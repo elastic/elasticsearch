@@ -33,6 +33,7 @@ import java.io.IOException;
 import java.nio.ByteOrder;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Base class for shape field mappers
@@ -110,6 +111,34 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             return nullValue;
         }
 
+        /**
+         * Reserves the circuit breaker space of a reader, which the reader releases when it is closed. The reservation is
+         * released here instead if no reader is created, because the segment has no doc values for the field or because
+         * opening them or creating the reader fails.
+         */
+        private static BlockLoader.ColumnAtATimeReader openReader(
+            CircuitBreaker breaker,
+            LeafReaderContext context,
+            String fieldName,
+            Function<BinaryDocValues, ShapeDocValuesReader> readerFactory
+        ) throws IOException {
+            breaker.addEstimateBytesAndMaybeBreak(BLOCK_LOADER_ESTIMATED_SIZE, "load blocks");
+            boolean success = false;
+            try {
+                BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
+                if (binaryDocValues == null) {
+                    return ConstantNull.COLUMN_READER;
+                }
+                ShapeDocValuesReader reader = readerFactory.apply(binaryDocValues);
+                success = true;
+                return reader;
+            } finally {
+                if (success == false) {
+                    breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
+                }
+            }
+        }
+
         protected static class BoundsBlockLoader extends BlockDocValuesReader.DocValuesBlockLoader {
             private final String fieldName;
             private final GeometryDocValueFormat format;
@@ -121,13 +150,7 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
 
             @Override
             public BlockLoader.ColumnAtATimeReader reader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
-                breaker.addEstimateBytesAndMaybeBreak(BLOCK_LOADER_ESTIMATED_SIZE, "load blocks");
-                BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
-                if (binaryDocValues == null) {
-                    breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
-                    return ConstantNull.COLUMN_READER;
-                }
-                return new BoundsReader(breaker, binaryDocValues, format);
+                return openReader(breaker, context, fieldName, binaryDocValues -> new BoundsReader(breaker, binaryDocValues, format));
             }
 
             @Override
@@ -219,13 +242,12 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
 
             @Override
             public BlockLoader.ColumnAtATimeReader reader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
-                breaker.addEstimateBytesAndMaybeBreak(BLOCK_LOADER_ESTIMATED_SIZE, "load blocks");
-                BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
-                if (binaryDocValues == null) {
-                    breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
-                    return ConstantNull.COLUMN_READER;
-                }
-                return new CentroidReader(breaker, binaryDocValues, encoder, format);
+                return openReader(
+                    breaker,
+                    context,
+                    fieldName,
+                    binaryDocValues -> new CentroidReader(breaker, binaryDocValues, encoder, format)
+                );
             }
 
             @Override
@@ -299,13 +321,12 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
 
             @Override
             public BlockLoader.ColumnAtATimeReader reader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
-                breaker.addEstimateBytesAndMaybeBreak(BLOCK_LOADER_ESTIMATED_SIZE, "load blocks");
-                BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
-                if (binaryDocValues == null) {
-                    breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
-                    return ConstantNull.COLUMN_READER;
-                }
-                return new BoundsAndCentroidReader(breaker, binaryDocValues, encoder, this);
+                return openReader(
+                    breaker,
+                    context,
+                    fieldName,
+                    binaryDocValues -> new BoundsAndCentroidReader(breaker, binaryDocValues, encoder, this)
+                );
             }
 
             @Override
@@ -412,23 +433,11 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
 
             @Override
             public BlockLoader.ColumnAtATimeReader reader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
-                breaker.addEstimateBytesAndMaybeBreak(BLOCK_LOADER_ESTIMATED_SIZE, "load blocks");
-                boolean success = false;
-                try {
-                    BinaryDocValues binaryDocValues = context.reader().getBinaryDocValues(fieldName);
-                    if (binaryDocValues == null) {
-                        return ConstantNull.COLUMN_READER;
-                    }
+                return openReader(breaker, context, fieldName, binaryDocValues -> {
                     // Transformers may carry scratch state, so every reader gets its own
                     var transformer = transform == null ? null : transform.transformers().create(warnings);
-                    var reader = new GeometryReader(breaker, binaryDocValues, encoder, transformer);
-                    success = true;
-                    return reader;
-                } finally {
-                    if (success == false) {
-                        breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
-                    }
-                }
+                    return new GeometryReader(breaker, binaryDocValues, encoder, transformer);
+                });
             }
 
             @Override

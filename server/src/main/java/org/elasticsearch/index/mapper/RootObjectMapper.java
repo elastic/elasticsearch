@@ -583,20 +583,27 @@ public class RootObjectMapper extends ObjectMapper {
     }
 
     private static void validateTemplateForEnabledFalse(MappingParserContext parserContext, DynamicTemplate template) {
-        // This check only looks at literals, so it also runs for templates containing {name}, which are skipped by the
-        // full validation below. Otherwise the error would only surface when the first document matches the template.
+        // This check runs before the full validation below, which is skipped for templates containing {name}. Otherwise the
+        // error would only surface when the first document matches the template.
         if (template.isRuntimeMapping() == false
             && parserContext.getIndexSettings().getMode().isStrictColumnar()
-            && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS)) {
-            rejectLiteralEnabledFalse(template, parserContext.getIndexSettings().getMode(), template.getMapping());
+            && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS)
+            && Arrays.asList(template.getXContentFieldTypes()).contains(XContentFieldType.OBJECT)) {
+            // Render the mapping the way it would be for an object, so that placeholders such as {dynamic_type} in "type" resolve
+            // to "object" instead of being read literally.
+            Map<String, Object> objectMapping = template.mappingForName(
+                "__dynamic__" + template.name(),
+                XContentFieldType.OBJECT.defaultMappingType()
+            );
+            rejectEnabledFalse(template, parserContext.getIndexSettings().getMode(), objectMapping);
         }
     }
 
     /**
-     * Rejects a literal {@code enabled: false} on an object (or nested) mapping of a dynamic template, recursing into
-     * {@code properties}. Mappings whose {@code type} is not an object type, or is itself templated, are left alone.
+     * Rejects {@code enabled: false} on an object (or nested) mapping of a dynamic template, recursing into {@code properties}.
+     * The mapping must already be rendered for the object dynamic type. Mappings whose {@code type} is not an object type are left alone.
      */
-    private static void rejectLiteralEnabledFalse(DynamicTemplate template, IndexMode mode, Map<?, ?> mapping) {
+    private static void rejectEnabledFalse(DynamicTemplate template, IndexMode mode, Map<?, ?> mapping) {
         Object type = mapping.get("type");
         boolean objectLike = type == null || "object".equals(type) || "nested".equals(type);
         if (objectLike) {
@@ -614,7 +621,7 @@ public class RootObjectMapper extends ObjectMapper {
         if (mapping.get("properties") instanceof Map<?, ?> properties) {
             for (Object child : properties.values()) {
                 if (child instanceof Map<?, ?> childMapping) {
-                    rejectLiteralEnabledFalse(template, mode, childMapping);
+                    rejectEnabledFalse(template, mode, childMapping);
                 }
             }
         }

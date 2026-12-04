@@ -1116,6 +1116,32 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /**
+     * A template with {@code match_mapping_type: object} and {@code type: "{dynamic_type}"} renders to an object mapping, so its
+     * {@code enabled: false} must be rejected when the template is registered, not only when the first object matches it.
+     * The {@code {name}} snippet in a child skips the full validation, so the up-front check is the only thing that can catch it.
+     */
+    public void testStrictColumnarRejectsEnabledFalseInDynamicTypeTemplate() {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, topMapping(b -> {
+                b.startArray("dynamic_templates");
+                b.startObject().startObject("obj");
+                b.field("match_mapping_type", "object");
+                b.startObject("mapping");
+                b.field("type", "{dynamic_type}");
+                b.field("enabled", false);
+                b.startObject("properties");
+                b.startObject("child").field("type", "keyword").field("copy_to", "{name}_copy").endObject();
+                b.endObject();
+                b.endObject();
+                b.endObject().endObject();
+                b.endArray();
+            })));
+            assertThat(e.getMessage(), containsString("parameter [enabled] cannot be [false] on object in dynamic template"));
+        }
+    }
+
     public void testStrictColumnarBeforeGateAcceptsEnabledFalseInDynamicTemplate() throws IOException {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();

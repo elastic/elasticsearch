@@ -11,6 +11,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.time.FormatNames;
@@ -144,7 +145,11 @@ public abstract class StandardVersusLogsIndexModeChallengeRestIT extends Abstrac
 
         indexDocuments(documents);
 
-        final SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder().query(QueryBuilders.termQuery("method", "put"))
+        // "method" is drawn randomly per document, so query for a value that is actually present to guarantee at least one hit.
+        final XContentBuilder document = randomFrom(documents);
+        final Object method = XContentHelper.convertToMap(XContentType.JSON.xContent(), Strings.toString(document), true).get("method");
+
+        final SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder().query(QueryBuilders.termQuery("method", method))
             .size(numberOfDocuments);
 
         final MatchResult matchResult = Matcher.matchSource()

@@ -331,8 +331,8 @@ public record MergeBlobHeader(
     public static long headerSizeFromPrefix(BytesReference prefix) throws IOException {
         try {
             final int xContentLength = readXContentLength(new BufferedChecksumStreamInput(prefix.streamInput(), CODEC));
-            if (xContentLength < 0) {
-                throw new IOException("negative XContent length [" + xContentLength + ']');
+            if (xContentLength <= 0) {
+                throw new IOException("XContent length that is not positive [" + xContentLength + ']');
             }
             return headerSize(xContentLength);
         } catch (Exception e) {
@@ -368,7 +368,7 @@ public record MergeBlobHeader(
     /// verified: to allocate the bytes of the XContent, and to compute the size of the header in [#headerSizeFromPrefix]. The checksum is what
     /// makes it safe to use, as otherwise a corrupted length would be a request for a huge allocation, or a huge read.
     ///
-    /// @return the length of the XContent. It can still be negative if it was written like that, which the callers have to handle.
+    /// @return the length of the XContent. It can still be zero or negative if it was written like that, which the callers have to handle.
     private static int readXContentLength(BufferedChecksumStreamInput input) throws IOException {
         CodecUtil.checkHeader(new InputStreamDataInput(input), CODEC, VERSION, VERSION);
         final int xContentLength = input.readInt();

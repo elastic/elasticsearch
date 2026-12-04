@@ -167,7 +167,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         FederationLicense federationLicense,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         // TODO replace SAME when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
         super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -277,7 +278,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             client,
             externalWorkerReadiness,
             escfBulkService,
-            searchTransportService
+            searchTransportService,
+            replicaSelectionStats
         );
 
         var queryLogger = new QueryLogger<>(

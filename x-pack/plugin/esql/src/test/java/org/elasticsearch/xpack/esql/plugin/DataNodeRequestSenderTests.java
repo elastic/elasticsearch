@@ -19,8 +19,10 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker.Durability;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -34,6 +36,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
@@ -61,7 +64,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -106,6 +108,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
 
     private ThreadPool threadPool;
     private Executor executor = null;
+    private ReplicaSelectionStats replicaSelectionStats;
 
     private final DiscoveryNode node1 = DiscoveryNodeUtils.builder("node-1").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
     private final DiscoveryNode node2 = DiscoveryNodeUtils.builder("node-2").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
@@ -133,6 +136,16 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             new FixedExecutorBuilder(Settings.EMPTY, ThreadPool.Names.SEARCH, numThreads, 1024, "", EsExecutors.TaskTrackingConfig.DEFAULT)
         );
         executor = threadPool.executor(ThreadPool.Names.SEARCH);
+        ClusterService clusterService = new ClusterService(
+            Settings.EMPTY,
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            threadPool,
+            null
+        );
+        replicaSelectionStats = new ReplicaSelectionStats(
+            new ResponseCollectorService(clusterService),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
     }
 
     @After
@@ -164,80 +177,39 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
         });
         safeGet(future);
-        // shard3 would join shard1 on node1, so it takes node2 and shard2 moves on to node4: one shard per node
-        assertThat(sent.size(), equalTo(4));
-        assertThat(
-            sent,
-            containsInAnyOrder(
-                nodeRequest(node1, shard1),
-                nodeRequest(node2, shard3),
-                nodeRequest(node3, shard4),
-                nodeRequest(node4, shard2)
-            )
-        );
-    }
-
-    /**
-     * Adaptive replica selection lists first a node it has no statistics for, here node1 for every shard it holds a copy of. The
-     * shards still spread over their copies: each node gets three of the nine, in one request.
-     */
-    public void testSpreadShardsOverTheirCopies() {
-        List<List<DiscoveryNode>> copies = List.of(List.of(node1, node2), List.of(node1, node3), List.of(node2, node3));
-        var targetShards = new ArrayList<DataNodeRequestSender.TargetShard>();
-        for (int i = 0; i < 9; i++) {
-            targetShards.add(targetShard(shard(i), copies.get(i % 3).toArray(DiscoveryNode[]::new)));
-        }
-        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
-        safeGet(sendRequests(randomBoolean(), -1, targetShards, (node, shards, aliasFilters, listener) -> {
-            sent.add(nodeRequest(node, shards));
-            runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
-        }));
-        assertThat(
-            sent,
-            containsInAnyOrder(
-                nodeRequest(node1, shard(0), shard(3), shard(6)),
-                nodeRequest(node2, shard(2), shard(5), shard(8)),
-                nodeRequest(node3, shard(1), shard(4), shard(7))
-            )
-        );
-    }
-
-    /**
-     * The spread does not depend on the order of the shards.
-     */
-    public void testSpreadShardsOverTheirCopiesInAnyOrder() {
-        List<List<DiscoveryNode>> copies = List.of(List.of(node1, node2), List.of(node1, node3), List.of(node2, node3));
-        var targetShards = new ArrayList<DataNodeRequestSender.TargetShard>();
-        for (int i = 0; i < 9; i++) {
-            targetShards.add(targetShard(shard(i), copies.get(i % 3).toArray(DiscoveryNode[]::new)));
-        }
-        Map<DiscoveryNode, Integer> shardsPerNode = ConcurrentCollections.newConcurrentMap();
-        var response = safeGet(sendRequests(randomBoolean(), -1, shuffledList(targetShards), (node, shards, aliasFilters, listener) -> {
-            assertNull("one request per node", shardsPerNode.put(node, shards.size()));
-            runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
-        }));
-        assertThat(response.successfulShards, equalTo(9));
-        assertThat(shardsPerNode.keySet(), containsInAnyOrder(node1, node2, node3));
-        assertThat(shardsPerNode.toString(), Set.copyOf(shardsPerNode.values()), equalTo(Set.of(3)));
-    }
-
-    /**
-     * Only the nodes that can start a request take shards: with two requests at a time, the shards spread over the first two nodes
-     * and the third gets none.
-     */
-    public void testSpreadShardsWithinTheConcurrencyLimit() {
-        var targetShards = List.of(
-            targetShard(shard1, node1, node2, node3),
-            targetShard(shard2, node1, node2, node3),
-            targetShard(shard3, node1, node2, node3),
-            targetShard(shard4, node1, node2, node3)
-        );
-        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
-        safeGet(sendRequests(randomBoolean(), 2, targetShards, (node, shards, aliasFilters, listener) -> {
-            sent.add(nodeRequest(node, shards));
-            runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
-        }));
+        assertThat(sent.size(), equalTo(2));
         assertThat(sent, containsInAnyOrder(nodeRequest(node1, shard1, shard3), nodeRequest(node2, shard2, shard4)));
+    }
+
+    /**
+     * Each response feeds the load that its node reported into the statistics that rank the copies for later queries. A request
+     * counts as in flight from its sending to its completion, whether it succeeds or fails.
+     */
+    public void testFeedsReplicaSelectionStats() {
+        var targetShards = List.of(targetShard(shard1, node1), targetShard(shard2, node2), targetShard(shard3, node3));
+        Map<String, Map<String, Long>> pendingWhenSent = ConcurrentCollections.newConcurrentMap();
+        var future = sendRequests(true, -1, targetShards, (node, shards, aliasFilters, listener) -> {
+            pendingWhenSent.put(node.getId(), replicaSelectionStats.pendingRequests());
+            var response = new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of());
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onResponse(response.withNodeLoad(3, 5_000_000)));
+            } else if (node.equals(node2)) {
+                // a node of an older version reports no load
+                runWithDelay(() -> listener.onResponse(response));
+            } else {
+                runWithDelay(() -> listener.onFailure(new IOException("test request level failure"), true));
+            }
+        });
+        var response = safeGet(future);
+        assertThat(response.failedShards, equalTo(1));
+        for (DiscoveryNode node : List.of(node1, node2, node3)) {
+            assertThat(pendingWhenSent.get(node.getId()).get(node.getId()), equalTo(1L));
+        }
+        assertThat(replicaSelectionStats.pendingRequests(), equalTo(Map.of()));
+        var stats = replicaSelectionStats.collector().getAllNodeStatistics();
+        assertThat(stats.keySet(), equalTo(Set.of(node1.getId())));
+        assertThat(stats.get(node1.getId()).queueSize, equalTo(3));
+        assertThat(stats.get(node1.getId()).serviceTime, equalTo(5_000_000.0));
     }
 
     public void testMissingShards() {
@@ -269,15 +241,15 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var targetShards = List.of(
             targetShard(shard1, node1),
             targetShard(shard2, node4, node2),
-            targetShard(shard3, node2),
-            targetShard(shard4, node2),
-            targetShard(shard5, node5, node3, node2)
+            targetShard(shard3, node2, node3),
+            targetShard(shard4, node2, node3),
+            targetShard(shard5, node1, node3, node2)
         );
         Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
         var future = sendRequests(randomBoolean(), -1, targetShards, (node, shardIds, aliasFilters, listener) -> {
             sent.add(nodeRequest(node, shardIds));
             Map<ShardId, Exception> failures = new HashMap<>();
-            if (node.equals(node5) && shardIds.contains(shard5)) {
+            if (node.equals(node1) && shardIds.contains(shard5)) {
                 failures.put(shard5.shardId(), new IOException("test"));
             }
             if (node.equals(node4) && shardIds.contains(shard2)) {
@@ -290,15 +262,10 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        assertThat(sent, hasSize(6));
+        assertThat(sent, hasSize(5));
         assertThat(
-            take(sent, 4),
-            containsInAnyOrder(
-                nodeRequest(node1, shard1),
-                nodeRequest(node4, shard2),
-                nodeRequest(node2, shard3, shard4),
-                nodeRequest(node5, shard5)
-            )
+            take(sent, 3),
+            containsInAnyOrder(nodeRequest(node1, shard1, shard5), nodeRequest(node4, shard2), nodeRequest(node2, shard3, shard4))
         );
         assertThat(take(sent, 2), containsInAnyOrder(nodeRequest(node2, shard2), nodeRequest(node3, shard5)));
     }
@@ -307,9 +274,9 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var targetShards = List.of(
             targetShard(shard1, node1),
             targetShard(shard2, node4, node2),
-            targetShard(shard3, node2),
-            targetShard(shard4, node2),
-            targetShard(shard5, node5, node3, node2)
+            targetShard(shard3, node2, node3),
+            targetShard(shard4, node2, node3),
+            targetShard(shard5, node1, node3, node2)
         );
         Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
         var future = sendRequests(false, -1, targetShards, (node, shardIds, aliasFilters, listener) -> {
@@ -322,16 +289,11 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         });
         var error = expectThrows(Exception.class, future::actionGet);
         assertNotNull(ExceptionsHelper.unwrap(error, IOException.class));
-        // {node-1, node-2, node-4, node-5}, {node-3}, {node-2}
-        assertThat(sent.size(), equalTo(6));
+        // {node-1, node-2, node-4}, {node-3}, {node-2}
+        assertThat(sent.size(), equalTo(5));
         assertThat(
-            take(sent, 4),
-            containsInAnyOrder(
-                nodeRequest(node1, shard1),
-                nodeRequest(node2, shard3, shard4),
-                nodeRequest(node4, shard2),
-                nodeRequest(node5, shard5)
-            )
+            take(sent, 3),
+            containsInAnyOrder(nodeRequest(node1, shard1, shard5), nodeRequest(node2, shard3, shard4), nodeRequest(node4, shard2))
         );
         assertThat(take(sent, 1), containsInAnyOrder(nodeRequest(node3, shard5)));
         assertThat(take(sent, 1), containsInAnyOrder(nodeRequest(node2, shard5)));
@@ -1350,10 +1312,6 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         );
     }
 
-    private static DataNodeRequest.Shard shard(int id) {
-        return new DataNodeRequest.Shard(new ShardId("index", "n/a", id), SplitShardCountSummary.UNSET);
-    }
-
     static DataNodeRequestSender.NodeRequest nodeRequest(DiscoveryNode node, DataNodeRequest.Shard... shardIds) {
         return nodeRequest(node, Arrays.asList(shardIds));
     }
@@ -1504,16 +1462,16 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             "",
             allowPartialResults,
             concurrentRequests,
-            unavailableShardResolutionAttempts
+            unavailableShardResolutionAttempts,
+            replicaSelectionStats
         ) {
             @Override
             void searchShards(Set<String> concreteIndices, ActionListener<TargetShards> listener) {
-                // in the order of the list: the shards of a tier pick their copies in that order, so a test can tell which they get
-                Map<ShardId, TargetShard> targetShards = new LinkedHashMap<>();
-                for (TargetShard shard : shards) {
-                    targetShards.put(shard.shardId(), shard);
-                }
-                runWithDelay(() -> listener.onResponse(new TargetShards(targetShards, shards.size(), 0)));
+                runWithDelay(
+                    () -> listener.onResponse(
+                        new TargetShards(shards.stream().collect(toMap(TargetShard::shardId, Function.identity())), shards.size(), 0)
+                    )
+                );
             }
 
             @Override

@@ -8,12 +8,16 @@
 package org.elasticsearch.xpack.prometheus.rest;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.CheckedBiConsumer;
+import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestChannel;
@@ -31,9 +35,14 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.time.ZoneId;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Listens for an {@link EsqlQueryResponse}, converts its columnar result into the
@@ -77,6 +86,8 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
     // Column names expected in the ES|QL PROMQL response.
     static final String VALUE_COLUMN = "value";
     static final String STEP_PARAM = "step";
+    /** The {@code _timeseries} object holding the labels of a Prometheus series, which are named without its prefix. */
+    private static final String LABELS_NAMESPACE = "labels";
 
     // Fixed column indices produced by the PROMQL command + EVAL step = TO_LONG(step).
     // EVAL appends the new step column at the end, so dimension columns occupy indices 1..N-2.
@@ -89,11 +100,18 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
     }
 
     private final RestChannel channel;
-    private final String resultType;
+    private final Supplier<String> resultType;
     private final QueryMode mode;
     private final int limit;
 
     PrometheusQueryResponseListener(RestChannel channel, String resultType, QueryMode mode, int limit) {
+        this(channel, () -> resultType, mode, limit);
+    }
+
+    /**
+     * @param resultType supplies the result type once the query has run, as it is only known once the query is parsed
+     */
+    PrometheusQueryResponseListener(RestChannel channel, Supplier<String> resultType, QueryMode mode, int limit) {
         this.channel = channel;
         this.resultType = resultType;
         this.mode = mode;
@@ -107,19 +125,40 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         // and crash the node. Reading its pages/blocks directly (without incRef/decRef/close) is safe: the
         // response holds a live reference for the duration of this synchronous callback, same as the
         // generic EsqlResponse.rows()/ResponseValueUtils path this class used to go through.
+        // The body goes into the channel's output, which writes to recycled pages and fails with an exception near 2 GB
+        // instead of growing a single byte array until the node runs out of memory. A plain JSON builder keeps the
+        // response media type independent of the request's Accept header.
+        // TODO: the whole body is still buffered, next to the pages it is built from, and the circuit breaker does not see
+        // it. Send it as a chunked response instead, serializing each page into chunks and releasing the page once it is
+        // written, so the JSON never exceeds a chunk and memory goes down while the body is sent.
+        RestResponse response;
         try {
             XContentBuilder builder = convertToPrometheusJson(
+                XContentFactory.jsonBuilder(Streams.flushOnCloseStream(channel.bytesOutput())),
                 queryResponse.pages(),
                 queryResponse.columns(),
                 queryResponse.zoneId(),
-                resultType,
+                resultType.get(),
                 mode,
                 limit
             );
-            channel.sendResponse(new RestResponse(RestStatus.OK, builder));
+            // Building the response closes the builder, which flushes the rest of the body and can hit the limit too.
+            response = new RestResponse(RestStatus.OK, builder);
         } catch (Exception e) {
-            sendErrorResponse(e);
+            // The partial body is never sent: free its pages now rather than when the error response is written.
+            channel.releaseOutputBuffer();
+            // The query already ran, so failing to write its result, for example past the output's 2 GB limit, is a server
+            // error even when the exception, like that limit's IllegalArgumentException, would otherwise map to 400.
+            sendErrorResponse(
+                new ElasticsearchStatusException(
+                    "failed to write the query response: " + e.getMessage(),
+                    RestStatus.INTERNAL_SERVER_ERROR,
+                    e
+                )
+            );
+            return;
         }
+        channel.sendResponse(response);
     }
 
     @Override
@@ -128,7 +167,6 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
     }
 
     private void sendErrorResponse(Exception e) {
-        logger.debug("PromQL {} request failed", mode == QueryMode.RANGE ? "query_range" : "query", e);
         PrometheusErrorResponse.send(channel, e, logger);
     }
 
@@ -162,6 +200,22 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         QueryMode mode,
         int limit
     ) throws IOException {
+        return convertToPrometheusJson(XContentFactory.jsonBuilder(), pages, columns, zoneId, resultType, mode, limit);
+    }
+
+    /**
+     * Writes the Prometheus-compatible JSON response into {@code builder}, see
+     * {@link #convertToPrometheusJson(List, List, ZoneId, String, QueryMode)}.
+     */
+    static XContentBuilder convertToPrometheusJson(
+        XContentBuilder builder,
+        List<Page> pages,
+        List<ColumnInfoImpl> columns,
+        ZoneId zoneId,
+        String resultType,
+        QueryMode mode,
+        int limit
+    ) throws IOException {
         if (columns.size() < 1 || VALUE_COLUMN.equals(columns.get(VALUE_COL_IDX).name()) == false) {
             throw new IllegalStateException("PROMQL response is missing required 'value' column at index " + VALUE_COL_IDX);
         }
@@ -169,10 +223,8 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         if (columns.size() < 2 || STEP_PARAM.equals(columns.get(stepColIdx).name()) == false) {
             throw new IllegalStateException("PROMQL response is missing required 'step' column at last index " + stepColIdx);
         }
-        // Column 1 is either _timeseries (a JSON blob) or the first of the individual dimension columns
-        final boolean useSeriesCol = columns.size() > 2 && MetadataAttribute.TIMESERIES.equals(columns.get(DIMENSION_COL_START_IDX).name());
+        final int timeseriesColIdx = findTimeseriesColumn(columns, stepColIdx);
 
-        XContentBuilder builder = XContentFactory.jsonBuilder();
         builder.startObject();
         builder.field("status", "success");
         builder.startObject("data");
@@ -183,7 +235,7 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
             truncated = false;
         } else {
             builder.startArray("result");
-            truncated = writeResultArray(builder, pages, mode, limit, columns, zoneId, stepColIdx, useSeriesCol);
+            truncated = writeResultArray(builder, pages, mode, limit, columns, zoneId, stepColIdx, timeseriesColIdx);
             builder.endArray(); // result
         }
         builder.endObject(); // data
@@ -224,10 +276,11 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         List<ColumnInfoImpl> columns,
         ZoneId zoneId,
         int stepColIdx,
-        boolean useSeriesCol
+        int timeseriesColIdx
     ) throws IOException {
         int seriesCount = 0;
         BytesRef scratch = new BytesRef();
+        Map<String, Integer> labelColumns = labelColumns(columns, stepColIdx);
         StringBuilder valueBuffer = new StringBuilder(24);
 
         for (Page page : pages) {
@@ -264,7 +317,7 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
                 assert timestampsAreAscending(stepBlock, stepStart, count) : "PROMQL response step timestamps must be ascending";
 
                 builder.startObject();
-                buildMetricLabels(builder, useSeriesCol, page, position, stepColIdx, columns, zoneId, scratch);
+                buildMetricLabels(builder, timeseriesColIdx, labelColumns, page, position, stepColIdx, columns, zoneId, scratch);
                 buildMetricValues(mode, builder, valueBuffer, valueBlock, stepBlock, valueStart, stepStart, count);
                 builder.endObject(); // result entry
             }
@@ -272,9 +325,45 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         return false;
     }
 
+    /** The {@code _timeseries} column, which label columns may precede, or -1 if the labels are columns only. */
+    private static int findTimeseriesColumn(List<ColumnInfoImpl> columns, int stepColIdx) {
+        for (int i = DIMENSION_COL_START_IDX; i < stepColIdx; i++) {
+            if (MetadataAttribute.TIMESERIES.equals(columns.get(i).name())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * The label columns by their Prometheus names. A label column holding a value takes precedence over the label of
+     * {@code _timeseries}; a null one does not, as a union fills the column of a branch that holds the label in its container.
+     */
+    private static Map<String, Integer> labelColumns(List<ColumnInfoImpl> columns, int stepColIdx) {
+        Map<String, Integer> labelColumns = new HashMap<>();
+        for (int i = DIMENSION_COL_START_IDX; i < stepColIdx; i++) {
+            String name = columns.get(i).name();
+            if (MetadataAttribute.TIMESERIES.equals(name) == false) {
+                labelColumns.put(prometheusLabelName(name), i);
+            }
+        }
+        return labelColumns;
+    }
+
+    /**
+     * Writes the labels of a series: those of its {@code _timeseries} that no label column holds a value for, then the label
+     * columns. A null or empty label is left out: Prometheus treats a label with an empty value as absent.
+     * PromQL {@code by}-labels are almost always {@code keyword}-typed: that case writes the UTF-8 bytes straight
+     * into the builder, avoiding a {@code utf8ToString()} allocation per label per row (profiling showed this was
+     * a measurable cost once done correctly for every row of a wide-cardinality result). Other types (IP, VERSION,
+     * DATETIME, etc. - all still backed by BytesRefBlock/LongBlock, not plain strings) fall back to ES|QL's own
+     * type-to-value extraction table for correctness; that fallback is not a hot path since it only runs for the
+     * rare non-keyword dimension column, not for every row's multi-valued value/step data.
+     */
     private static void buildMetricLabels(
         XContentBuilder builder,
-        boolean useSeriesCol,
+        int timeseriesColIdx,
+        Map<String, Integer> labelColumns,
         Page page,
         int position,
         int stepColIdx,
@@ -282,50 +371,54 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         ZoneId zoneId,
         BytesRef scratch
     ) throws IOException {
-        // metric labels
         builder.startObject("metric");
-        if (useSeriesCol) {
-            Block seriesBlock = page.getBlock(DIMENSION_COL_START_IDX);
-            String seriesJson = "{}";
-            if (seriesBlock.isNull(position) == false) {
-                BytesRef val = ((BytesRefBlock) seriesBlock).getBytesRef(seriesBlock.getFirstValueIndex(position), scratch);
-                seriesJson = val.utf8ToString();
+        if (timeseriesColIdx >= 0) {
+            Block timeseries = page.getBlock(timeseriesColIdx);
+            if (timeseries.isNull(position) == false) {
+                BytesRef json = ((BytesRefBlock) timeseries).getBytesRef(timeseries.getFirstValueIndex(position), scratch);
+                writeMetricFromSeriesJson(builder, json.utf8ToString(), name -> {
+                    Integer column = labelColumns.get(name);
+                    return column != null && page.getBlock(column).isNull(position) == false;
+                });
             }
-            writeMetricFromSeriesJson(builder, seriesJson);
-        } else {
-            for (int i = DIMENSION_COL_START_IDX; i < stepColIdx; i++) {
-                Block labelBlock = page.getBlock(i);
-                // Omit null labels (e.g. a null-filled missing BY label) rather than emitting "". PromQL distinguishes
-                // an absent label from one whose value is empty; this mirrors writeMetricFields on the _timeseries path.
-                if (labelBlock.isNull(position)) {
-                    continue;
+        }
+        for (int i = DIMENSION_COL_START_IDX; i < stepColIdx; i++) {
+            ColumnInfoImpl column = columns.get(i);
+            Block block = page.getBlock(i);
+            if (i == timeseriesColIdx || block.isNull(position)) {
+                continue;
+            }
+            String name = prometheusLabelName(column.name());
+            int index = block.getFirstValueIndex(position);
+            if (column.type() == DataType.KEYWORD || column.type() == DataType.TEXT) {
+                BytesRef value = ((BytesRefBlock) block).getBytesRef(index, scratch);
+                if (value.length > 0) {
+                    builder.field(name);
+                    builder.utf8Value(value.bytes, value.offset, value.length);
                 }
-                builder.field(columns.get(i).name());
-                writeLabelValue(builder, labelBlock, columns.get(i).type(), position, zoneId, scratch);
+                continue;
+            }
+            Object value = ResponseValueUtils.valueExtractorFor(column.type(), zoneId).extract(block, index, scratch);
+            String text = value == null ? null : labelValue(value);
+            if (text != null) {
+                builder.field(name, text);
             }
         }
         builder.endObject(); // metric
     }
 
     /**
-     * Writes a single-valued dimension/label column's value at {@code position} as a Prometheus label string.
-     * PromQL {@code by}-labels are almost always {@code keyword}-typed: that case writes the UTF-8 bytes straight
-     * into the builder, avoiding a {@code utf8ToString()} allocation per label per row (profiling showed this was
-     * a measurable cost once done correctly for every row of a wide-cardinality result). Other types (IP, VERSION,
-     * DATETIME, etc. — all still backed by BytesRefBlock/LongBlock, not plain strings) fall back to ES|QL's own
-     * type-to-value extraction table for correctness; that fallback is not a hot path since it only runs for the
-     * rare non-keyword dimension column, not for every row's multi-valued value/step data.
+     * The Prometheus name of a label column. A label named like a built-in column travels as {@code labels.<name>}, so it does
+     * not collide with it; any other column is named as the label, {@code labels.} included.
      */
-    private static void writeLabelValue(XContentBuilder builder, Block block, DataType type, int position, ZoneId zoneId, BytesRef scratch)
-        throws IOException {
-        int valueIndex = block.getFirstValueIndex(position);
-        if (type == DataType.KEYWORD || type == DataType.TEXT) {
-            BytesRef val = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
-            builder.utf8Value(val.bytes, val.offset, val.length);
-        } else {
-            Object value = ResponseValueUtils.valueExtractorFor(type, zoneId).extract(block, valueIndex, scratch);
-            builder.value(value.toString());
+    static String prometheusLabelName(String columnName) {
+        if (columnName != null && columnName.startsWith("labels.")) {
+            String label = columnName.substring("labels.".length());
+            if (label.equals(VALUE_COLUMN) || label.equals(STEP_PARAM)) {
+                return label;
+            }
         }
+        return columnName;
     }
 
     private static void buildMetricValues(
@@ -419,15 +512,31 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
      * Converts a timestamp from the ES|QL response into Unix epoch seconds.
      * The step column is cast to {@code LONG} (epoch milliseconds) via {@code TO_LONG(step)} in the ES|QL query.
      */
-    private static double parseTimestamp(long millis) {
+    public static double parseTimestamp(long millis) {
         return millis / 1000.0;
+    }
+
+    /** The response of a string literal instant query: Prometheus renders it as {@code [<unix_time>, "<string>"]}. */
+    static XContentBuilder buildStringResult(Instant time, String value) throws IOException {
+        XContentBuilder builder = XContentFactory.jsonBuilder();
+        builder.startObject();
+        builder.field("status", "success");
+        builder.startObject("data");
+        builder.field("resultType", "string");
+        builder.startArray("result");
+        builder.value(parseTimestamp(time.toEpochMilli()));
+        builder.value(value);
+        builder.endArray();
+        builder.endObject(); // data
+        builder.endObject(); // root
+        return builder;
     }
 
     /**
      * Formats a sample value for the Prometheus JSON response.
      * Prometheus represents values as strings, with special handling for NaN and Infinity.
      */
-    static String formatSampleValue(double value) {
+    public static String formatSampleValue(double value) {
         if (Double.isNaN(value)) {
             return "NaN";
         } else if (Double.isInfinite(value)) {
@@ -437,32 +546,71 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
     }
 
     /**
-     * Writes metric labels from a {@code _timeseries} JSON value.
+     * Writes metric labels from a {@code _timeseries} JSON value, leaving out empty ones and those {@code skip} matches.
      * <ul>
      *   <li>The {@code labels} namespace is unwrapped without a prefix:
-     *       {@code {"labels":{"__name__":"up","job":"prometheus"}}} → fields {@code __name__}, {@code job}.</li>
+     *       {@code {"labels":{"__name__":"up","job":"prometheus"}}} -> fields {@code __name__}, {@code job}.</li>
      *   <li>All other namespaces are flattened recursively with dot-separated paths:
-     *       {@code {"attributes":{"resource":{"service.name":"foo"}}}} → field {@code attributes.resource.service.name}.</li>
+     *       {@code {"attributes":{"resource":{"service.name":"foo"}}}} -> field {@code attributes.resource.service.name}.</li>
      * </ul>
      */
-    static void writeMetricFromSeriesJson(XContentBuilder builder, String seriesJson) throws IOException {
-        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, seriesJson)) {
-            Map<String, Object> root = parser.map();
-            Object labelsObj = root.remove("labels");
-            if (labelsObj instanceof Map<?, ?> labels) {
-                writeMetricFields(builder, "", labels);
+    static void writeMetricFromSeriesJson(XContentBuilder builder, String seriesJson, Predicate<String> skip) throws IOException {
+        forEachEntryFlattened(parseLabelsJson(seriesJson, true), (name, value) -> {
+            String labelValue = labelValue(value);
+            if (labelValue != null && skip.test(name) == false) {
+                builder.field(name, labelValue);
             }
-            writeMetricFields(builder, "", root);
-        }
+        });
     }
 
-    private static void writeMetricFields(XContentBuilder builder, String prefix, Map<?, ?> map) throws IOException {
+    /**
+     * The Prometheus value of a label with the given value: its string representation, or {@code null} if that is empty, as a label
+     * with an empty value is absent in Prometheus.
+     */
+    @Nullable
+    public static String labelValue(Object value) {
+        String string = value.toString();
+        return string.isEmpty() ? null : string;
+    }
+
+    /**
+     * Parses a JSON object of labels, such as a {@code _timeseries} value. If {@code removeLabelsPrefix} is set, the {@code labels}
+     * namespace is unwrapped: the labels of a Prometheus series are named without its prefix.
+     */
+    public static Map<String, Object> parseLabelsJson(String labelsJson, boolean removeLabelsPrefix) throws IOException {
+        Map<String, Object> root;
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, labelsJson)) {
+            root = parser.map();
+        }
+        if (removeLabelsPrefix == false) {
+            return root;
+        }
+        Map<String, Object> dimensions = new LinkedHashMap<>();
+        if (root.remove(LABELS_NAMESPACE) instanceof Map<?, ?> labels) {
+            for (Map.Entry<?, ?> label : labels.entrySet()) {
+                dimensions.put(label.getKey().toString(), label.getValue());
+            }
+        }
+        dimensions.putAll(root);
+        return dimensions;
+    }
+
+    /**
+     * Calls {@code consumer} with the name and non-null value of each entry of {@code map}, with nested objects flattened into
+     * dot-separated names.
+     */
+    public static void forEachEntryFlattened(Map<?, ?> map, CheckedBiConsumer<String, Object, IOException> consumer) throws IOException {
+        forEachEntryFlattened("", map, consumer);
+    }
+
+    private static void forEachEntryFlattened(String prefix, Map<?, ?> map, CheckedBiConsumer<String, Object, IOException> consumer)
+        throws IOException {
         for (Map.Entry<?, ?> entry : map.entrySet()) {
-            String key = prefix + entry.getKey();
+            String name = prefix + entry.getKey();
             if (entry.getValue() instanceof Map<?, ?> nested) {
-                writeMetricFields(builder, key + ".", nested);
+                forEachEntryFlattened(name + ".", nested, consumer);
             } else if (entry.getValue() != null) {
-                builder.field(key, entry.getValue().toString());
+                consumer.accept(name, entry.getValue());
             }
         }
     }

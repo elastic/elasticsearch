@@ -32,6 +32,9 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.results.StreamingUnifiedChatCompletionResults;
+import org.elasticsearch.xpack.inference.common.amazon.AwsProxyConfiguration;
+import org.elasticsearch.xpack.inference.external.http.HttpSettings;
+import org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockExceptions;
 import org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockModel;
 import org.reactivestreams.FlowAdapters;
 import org.slf4j.LoggerFactory;
@@ -39,8 +42,6 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 
 /**
@@ -61,17 +62,27 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
     private final BedrockRuntimeAsyncClient internalClient;
     private final ThreadPool threadPool;
 
-    public static AmazonBedrockBaseClient create(AmazonBedrockModel model, @Nullable TimeValue timeout, ThreadPool threadPool) {
+    public static AmazonBedrockBaseClient create(
+        AmazonBedrockModel model,
+        @Nullable TimeValue timeout,
+        ThreadPool threadPool,
+        @Nullable HttpSettings.ProxySettings proxySettings
+    ) {
         try {
-            return new AmazonBedrockInferenceClient(model, timeout, threadPool);
+            return new AmazonBedrockInferenceClient(model, timeout, threadPool, proxySettings);
         } catch (Exception e) {
-            throw new ElasticsearchException("Failed to create Amazon Bedrock Client", e);
+            throw AmazonBedrockExceptions.wrap("Failed to create Amazon Bedrock Client", e);
         }
     }
 
-    protected AmazonBedrockInferenceClient(AmazonBedrockModel model, @Nullable TimeValue timeout, ThreadPool threadPool) {
+    protected AmazonBedrockInferenceClient(
+        AmazonBedrockModel model,
+        @Nullable TimeValue timeout,
+        ThreadPool threadPool,
+        @Nullable HttpSettings.ProxySettings proxySettings
+    ) {
         super(model, timeout);
-        this.internalClient = createAmazonBedrockClient(model, timeout);
+        this.internalClient = createAmazonBedrockClient(model, timeout, proxySettings);
         this.threadPool = Objects.requireNonNull(threadPool);
         setExpiryTimestamp();
     }
@@ -99,7 +110,7 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
     ) throws ElasticsearchException {
         return getAmazonBedrockStreamingProcessor(
             request,
-            new AmazonBedrockChatCompletionStreamingProcessor(threadPool, bedrockModel.model())
+            new AmazonBedrockChatCompletionStreamingProcessor(threadPool, bedrockModel.model(), bedrockModel.provider())
         );
     }
 
@@ -119,22 +130,10 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
 
     private void onFailure(ActionListener<?> listener, Throwable t, String method) {
         ExceptionsHelper.maybeDieOnAnotherThread(t);
-        var unwrappedException = t;
-        if (t instanceof CompletionException || t instanceof ExecutionException) {
-            unwrappedException = t.getCause() != null ? t.getCause() : t;
-        }
-
-        if (unwrappedException instanceof BedrockRuntimeException amazonBedrockRuntimeException) {
-            listener.onFailure(
-                new ElasticsearchException(
-                    Strings.format("AmazonBedrock %s failure: [%s]", method, amazonBedrockRuntimeException.getMessage()),
-                    amazonBedrockRuntimeException
-                )
-            );
-        } else if (unwrappedException instanceof ElasticsearchException elasticsearchException) {
+        if (ExceptionsHelper.unwrap(t, ElasticsearchException.class) instanceof ElasticsearchException elasticsearchException) {
             listener.onFailure(elasticsearchException);
         } else {
-            listener.onFailure(new ElasticsearchException(Strings.format("Amazon Bedrock %s call failed", method), unwrappedException));
+            listener.onFailure(AmazonBedrockExceptions.wrap(Strings.format("Amazon Bedrock %s call failed", method), t));
         }
     }
 
@@ -150,7 +149,11 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
     }
 
     // allow this to be overridden for test mocks
-    protected BedrockRuntimeAsyncClient createAmazonBedrockClient(AmazonBedrockModel model, @Nullable TimeValue timeout) {
+    protected BedrockRuntimeAsyncClient createAmazonBedrockClient(
+        AmazonBedrockModel model,
+        @Nullable TimeValue timeout,
+        @Nullable HttpSettings.ProxySettings proxySettings
+    ) {
         var secretSettings = model.getSecretSettings();
 
         var serviceSettings = model.getServiceSettings();
@@ -158,9 +161,10 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
         try {
             var credentials = AwsBasicCredentials.create(secretSettings.accessKey().toString(), secretSettings.secretKey().toString());
             var credentialsProvider = StaticCredentialsProvider.create(credentials);
-            var clientConfig = timeout == null
-                ? NettyNioAsyncHttpClient.builder().connectionTimeout(DEFAULT_CLIENT_TIMEOUT_MS)
-                : NettyNioAsyncHttpClient.builder().connectionTimeout(Duration.ofMillis(timeout.millis()));
+            var connectionTimeout = timeout == null ? DEFAULT_CLIENT_TIMEOUT_MS : Duration.ofMillis(timeout.millis());
+            var clientConfig = NettyNioAsyncHttpClient.builder()
+                .proxyConfiguration(AwsProxyConfiguration.from(proxySettings))
+                .connectionTimeout(connectionTimeout);
             var override = ClientOverrideConfiguration.builder()
                 // disable profileFile, user credentials will always come from the configured Model Secrets
                 .defaultProfileFileSupplier(ProfileFile.aggregator()::build)
@@ -176,7 +180,7 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
                 .overrideConfiguration(override)
                 .build();
         } catch (BedrockRuntimeException amazonBedrockRuntimeException) {
-            throw new ElasticsearchException(
+            throw AmazonBedrockExceptions.fromBedrockException(
                 Strings.format("failed to create AmazonBedrockRuntime client: [%s]", amazonBedrockRuntimeException.getMessage()),
                 amazonBedrockRuntimeException
             );

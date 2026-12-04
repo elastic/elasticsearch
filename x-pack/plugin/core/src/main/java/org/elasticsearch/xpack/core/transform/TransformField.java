@@ -47,6 +47,7 @@ public final class TransformField {
     public static final ParseField DEDUCE_MAPPINGS = new ParseField("deduce_mappings");
     public static final ParseField NUM_FAILURE_RETRIES = new ParseField("num_failure_retries");
     public static final ParseField UNATTENDED = new ParseField("unattended");
+    public static final ParseField INDEXER_REQUEST_TIMEOUT = new ParseField("indexer_request_timeout");
     public static final ParseField MAX_TERMS_FOR_CHANGE_DETECTION = new ParseField("max_terms_for_change_detection");
 
     public static final ParseField FIELD = new ParseField("field");

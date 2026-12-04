@@ -348,7 +348,6 @@ public class TransformConfigTests extends AbstractSerializingTransformTestCase<T
     }
 
     public static TransformConfig mutateForVersion(TransformConfig instance, TransportVersion version) {
-        SettingsConfig settings = instance.getSettings();
         PivotConfig pivotConfig = instance.getPivotConfig();
         if (pivotConfig != null && version.supports(TermsGroupSource.MAX_TERMS_FOR_CHANGE_DETECTION) == false) {
             pivotConfig = new PivotConfig(
@@ -367,7 +366,7 @@ public class TransformConfigTests extends AbstractSerializingTransformTestCase<T
             pivotConfig,
             instance.getLatestConfig(),
             instance.getDescription(),
-            settings,
+            SettingsConfigTests.mutateForVersion(instance.getSettings(), version),
             instance.getMetadata(),
             instance.getRetentionPolicyConfig(),
             instance.getCreateTime(),

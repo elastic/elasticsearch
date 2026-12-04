@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -47,7 +48,7 @@ public class CsvStatsCaptureTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() throws Exception {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /** SKIP_ROW emits HeaderWarning; drop the context so ensureNoWarnings sees an empty list. */
@@ -260,6 +261,29 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals("control col value_count", 3L, stats.columnValueCount("col"));
     }
 
+    /**
+     * The CSV whole-file publish reaches {@code TextFormatStats} through {@code publishToCaptureSink}.
+     */
+    public void testTheWidthSettingReachesTheWholeFilePublish() throws Exception {
+        String csv = "a:integer,k:keyword\n1,alpha\n2,bravo\n";
+
+        Map<String, Object> atDefault = capture(
+            obj(csv),
+            FormatReadContext.builder().batchSize(10).projectedColumns(List.of("a", "k")).build()
+        );
+        assertNotNull("the default publishes a contribution", atDefault);
+        assertEquals("a five-byte extremum publishes under the default", new BytesRef("alpha"), SplitStats.of(atDefault).columnMin("k"));
+
+        Map<String, Object> narrowed = capture(
+            obj(csv),
+            FormatReadContext.builder().batchSize(10).projectedColumns(List.of("a", "k")).statsMaxExtremumBytes(4).build()
+        );
+        assertNotNull("the narrowed read still publishes", narrowed);
+        assertNull("four bytes withholds it", SplitStats.of(narrowed).columnMin("k"));
+        assertNull("four bytes withholds it", SplitStats.of(narrowed).columnMax("k"));
+        assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
+    }
+
     private static org.elasticsearch.xpack.esql.core.expression.Attribute attr(
         String name,
         org.elasticsearch.xpack.esql.core.type.DataType type
@@ -316,6 +340,9 @@ public class CsvStatsCaptureTests extends ESTestCase {
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         Instant fixedMtime = Instant.now();
         return new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
             @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;

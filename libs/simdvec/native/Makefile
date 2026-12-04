@@ -16,11 +16,14 @@
 # use the baseline -march for each architecture.
 #
 # Intended to be run inside the cross-compilation toolchain container
-# (es-native-cross-toolchain:7 — clang-21 plus GCC 8 libstdc++ cross libs and llvm-mingw;
-# the open-source Darwin sysroot baked in). See publish_vec_binaries.sh.
+# (es-native-cross-toolchain:8 — clang-21 plus GCC 8 libstdc++ cross libs and llvm-mingw;
+# the open-source Darwin sysroot baked in). Gradle runs it through the nativeLibraryBuild block in
+# ../build.gradle; see libs/native-toolchain/README.md.
 
 HEADERS    = -I src/vec/headers/
-CXXFLAGS   = -std=c++17 -O3 -fpic -g -fstandalone-debug -DNDEBUG
+# -MMD -MP write a .d file next to each object, listing the project headers it includes (included at
+# the end of this file), so editing a header rebuilds the objects that use it.
+CXXFLAGS   = -std=c++17 -O3 -fpic -g -fstandalone-debug -DNDEBUG -MMD -MP
 
 # Per-architecture march flags
 MARCH_AARCH64_TIER1 = armv8.2-a+dotprod
@@ -39,7 +42,7 @@ LLVM_SUFFIX := $(patsubst clang++%,%,$(firstword $(CLANG_CXX)))
 
 # Darwin cross-compilation. The sysroot is assembled from Apple's open-source
 # distributions plus upstream libc++ headers and baked into the toolchain image; see
-# darwin-sysroot/assemble.sh. -nostdinc blocks the host (glibc) headers, then the three
+# libs/native-toolchain/darwin-sysroot/assemble.sh. -nostdinc blocks the host (glibc) headers, then the three
 # -isystem paths are added in this order deliberately: libc++ must come before the clang
 # resource directory (otherwise libc++'s <cstddef> cannot find its own <stddef.h>), and the
 # resource directory before the sysroot so clang supplies the target headers (arm_neon.h,
@@ -223,3 +226,6 @@ $(OBJ_DARWIN) $(OBJ_LIN_ARM) $(OBJ_LIN_X64) $(OBJ_WIN_X64) $(OUT_DIR_AARCH64) $(
 
 clean:
 	rm -rf build/obj build/libs/vec/shared
+
+# Header dependencies written by -MMD. Included last so that none of their rules becomes the default goal.
+-include $(wildcard build/obj/*/*.d)

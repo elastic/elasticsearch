@@ -109,7 +109,7 @@ public final class MlAutoscalingResourceTracker {
         );
 
         // Todo: MAX_LOW_PRIORITY_MODELS_PER_NODE not checked yet
-        int maxOpenJobsPerNode = MAX_OPEN_JOBS_PER_NODE.get(settings);
+        int maxOpenJobsPerNode = clusterSettings.get(MAX_OPEN_JOBS_PER_NODE);
 
         getMemoryAndProcessors(
             new MlAutoscalingContext(clusterState),
@@ -649,9 +649,21 @@ public final class MlAutoscalingResourceTracker {
             )
             .collect(Collectors.toMap(Tuple::v1, Tuple::v2));
 
+        // we define least loaded exclusively on memory, not CPU load
+        String leastLoadedNode = perNodeMlJobRequirementSum.entrySet()
+            .stream()
+            .min(Comparator.comparingLong(entry -> entry.getValue().memory))
+            .orElseThrow()
+            .getKey();
+
         // The autoscaler lowers the replica count and Kubernetes picks the pod to delete, so any node may go away.
         // Removing a node whose jobs fit nowhere else strands them, and the scale-up check then adds a node again.
         for (Map.Entry<String, List<MlJobRequirements>> candidate : perNodeJobRequirements.entrySet()) {
+            // Allocations of a deployment are one requirement here, but the inference rebalancer can spread them over several nodes.
+            // Nodes with processor requirements are therefore only checked when they are the least loaded node.
+            if (candidate.getKey().equals(leastLoadedNode) == false && candidate.getValue().stream().anyMatch(r -> r.processors() > 0)) {
+                continue;
+            }
             List<MlJobRequirements> candidateJobRequirements = candidate.getValue();
             if (dummyAutoscalingEntity.memory > 0L || dummyAutoscalingEntity.processors > 0) {
                 candidateJobRequirements = new ArrayList<>(candidateJobRequirements);
@@ -722,6 +734,10 @@ public final class MlAutoscalingResourceTracker {
 
             if (jobRequirement.processors == 0) {
                 MlJobRequirements nodeWithSpareCapacity = nodesWithSpareCapacitySortedByMemory.poll();
+                if (nodeWithSpareCapacity == null) {
+                    // no node has a free job slot
+                    break;
+                }
                 long memoryAfterAddingJobMemory = nodeWithSpareCapacity.memory + jobRequirement.memory;
                 if (memoryAfterAddingJobMemory <= perNodeMemoryInBytes) {
                     if (nodeWithSpareCapacity.jobs + jobRequirement.jobs < maxOpenJobsPerNode) {

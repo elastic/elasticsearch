@@ -1133,9 +1133,9 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
     }
 
     public void testCheckIfOneNodeCouldBeRemovedProcessorAndMemory() {
-        // plenty of processors, but node_a is full and its jobs do not move in the least efficient placement
+        // plenty of processors and memory
         assertEquals(
-            false,
+            true,
             MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
@@ -2218,6 +2218,63 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 );
             }
         }
+    }
+
+    /**
+     * Nodes have 4716MiB of ML memory and 30MiB of it is native code overhead, so a node holds 4686MiB of jobs.
+     * Two nodes with 2 x 2350MiB cannot merge onto one node, although 4700MiB is below 4716MiB.
+     */
+    public void testNativeCodeOverheadShouldDecideScaleDown() throws InterruptedException {
+        List<String> assignments = List.of("ml-1", "ml-2");
+        assertStats(adJobs(assignments), List.of("ml-1", "ml-2"), Set.of(), List.of(2350L * 1024 * 1024, 2350L * 1024 * 1024), stats -> {
+            assertEquals(0, stats.unwantedNodeMemoryBytesToRemove());
+        });
+        // 4600MiB fits on one node, so the same layout scales down and the zero above is caused by the overhead
+        assertStats(adJobs(assignments), List.of("ml-1", "ml-2"), Set.of(), List.of(2300L * 1024 * 1024, 2300L * 1024 * 1024), stats -> {
+            assertEquals(NODE_SIZE, stats.unwantedNodeMemoryBytesToRemove());
+        });
+    }
+
+    public void testNodeWithoutFreeJobSlotShouldNotFailScaleDownCheck() {
+        // node_a has no free job slot, so the 500 job of node_b has no destination
+        Map<String, List<MlJobRequirements>> jobsByNode = Map.of(
+            "node_a",
+            List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(100L, 0)),
+            "node_b",
+            List.of(MlJobRequirements.of(500L, 0))
+        );
+        assertEquals(
+            500L,
+            MlAutoscalingResourceTracker.checkIfJobsCanBeMovedInLeastEfficientWay(
+                jobsByNode.get("node_b"),
+                Map.of("node_a", MlJobRequirements.of(200L, 0, 2)),
+                1000L,
+                0,
+                2
+            )
+        );
+        assertFalse(MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(jobsByNode, 1000L, 0, 2, MlDummyAutoscalingEntity.of(0L, 0)));
+    }
+
+    public void testNodeWithSplittableAllocationsShouldNotBlockScaleDown() {
+        // node_a runs two one-thread allocations (500, 2 processors) and could be drained by moving one allocation to each other node.
+        Map<String, List<MlJobRequirements>> jobsByNode = Map.of(
+            "node_a",
+            List.of(MlJobRequirements.of(500L, 2)),
+            "node_b",
+            List.of(MlJobRequirements.of(100L, 1)),
+            "node_c",
+            List.of(MlJobRequirements.of(100L, 1))
+        );
+        assertTrue(
+            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+                jobsByNode,
+                1000L,
+                2,
+                MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
+                MlDummyAutoscalingEntity.of(0L, 0)
+            )
+        );
     }
 
     private static void addJobs(List<String> executors, List<Long> memory, int count, String node, long jobMemory) {

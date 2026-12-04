@@ -290,11 +290,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSuccessfulSnapshotWithConcurrentDynamicMappingUpdates
   issue: https://github.com/elastic/elasticsearch/issues/154731
-- class: org.elasticsearch.xpack.searchablesnapshots.cache.shared.NodesCachesStatsIntegTests
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:internalClusterTest
-  method: testNodesCachesStats
-  issue: https://github.com/elastic/elasticsearch/issues/166076
 - class: org.elasticsearch.cluster.routing.allocation.decider.DiskThresholdDeciderIT
   tasks:
   - :server:internalClusterTest
@@ -320,10 +315,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testEstimatedHeapAllocationDecider
   issue: https://github.com/elastic/elasticsearch/issues/167386
-- class: org.elasticsearch.indices.mapping.UpdateMappingIntegrationIT
-  tasks:
-  - :server:internalClusterTest
-  issue: https://github.com/elastic/elasticsearch/issues/167818
 - class: org.elasticsearch.search.KnnSearchIT
   tasks:
   - :server:internalClusterTest
@@ -344,16 +335,6 @@ tests:
   - :x-pack:plugin:inference:internalClusterTest
   method: testDisableCCM_RemovesAuthorizationTask
   issue: https://github.com/elastic/elasticsearch/issues/155579
-- class: org.elasticsearch.xpack.esql.type.MultiTypeEsFieldMemoryTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testCompactMultiTypeEsFieldIsAtLeastTenTimesSmallerThanLegacy
-  issue: https://github.com/elastic/elasticsearch/issues/168217
-- class: org.elasticsearch.xpack.esql.type.MultiTypeEsFieldMemoryTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testCompactInvalidMappedFieldIsAtLeastTenTimesSmallerThanLegacy
-  issue: https://github.com/elastic/elasticsearch/issues/168219
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -364,3 +345,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:k8s-timeseries-increase.increase_of_double_no_grouping_promql}
   issue: https://github.com/elastic/elasticsearch/issues/168543
+- class: org.elasticsearch.repositories.s3.S3BlobContainerRetriesTests
+  tasks:
+  - :modules:repository-s3:test
+  method: testReadWithIndicesPurposeRetriesForever
+  issue: https://github.com/elastic/elasticsearch/issues/168729

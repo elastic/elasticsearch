@@ -30,6 +30,7 @@ import org.apache.hadoop.hdfs.server.namenode.ha.HATestUtil;
 import org.apache.hadoop.hdfs.tools.DFSHAAdmin;
 import org.apache.hadoop.security.SecurityUtil;
 import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.hadoop.security.authentication.util.KerberosName;
 import org.junit.Assume;
 import org.junit.rules.ExternalResource;
 import org.junit.rules.TemporaryFolder;
@@ -284,6 +285,10 @@ public class HdfsFixture extends ExternalResource {
             cfg.set(DFSConfigKeys.DFS_ENCRYPT_DATA_TRANSFER_KEY, "true");
         }
         refreshKrb5Config();
+        // Hadoop 2 reads the default realm once, when KerberosName is loaded. If a fixture without Kerberos ran earlier in this
+        // JVM, it is empty, and principals of the fixture's realm then keep their realm in their short names, so the NameNode
+        // does not match them to the elasticsearch user's ACL. Read it again from the current krb5 configuration.
+        KerberosName.resetDefaultRealm();
         UserGroupInformation.setConfiguration(cfg);
 
         MiniDFSCluster.Builder builder = new MiniDFSCluster.Builder(cfg);

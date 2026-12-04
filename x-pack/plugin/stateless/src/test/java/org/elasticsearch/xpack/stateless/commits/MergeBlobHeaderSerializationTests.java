@@ -178,7 +178,7 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
 
     private static byte[] framed(BytesReference xContent) throws IOException {
         final var out = new ByteArrayOutputStream();
-        BlobHeaders.writeFrame(out, MergeBlobHeader.CODEC, MergeBlobHeader.VERSION, xContent);
+        BlobHeaders.writeHeader(out, MergeBlobHeader.CODEC, MergeBlobHeader.VERSION, xContent);
         return out.toByteArray();
     }
 
@@ -385,7 +385,7 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
         final int xContentStart = CodecUtil.headerLength(MergeBlobHeader.CODEC) + 2 * Integer.BYTES;
         final var xContent = new BytesArray(bytes, xContentStart, bytes.length - xContentStart - Integer.BYTES);
         final var newer = new ByteArrayOutputStream();
-        BlobHeaders.writeFrame(newer, MergeBlobHeader.CODEC, MergeBlobHeader.VERSION + 1, xContent);
+        BlobHeaders.writeHeader(newer, MergeBlobHeader.CODEC, MergeBlobHeader.VERSION + 1, xContent);
         expectThrows(IOException.class, () -> read(newer.toByteArray()));
     }
 

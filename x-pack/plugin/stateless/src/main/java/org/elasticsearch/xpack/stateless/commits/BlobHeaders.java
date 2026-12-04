@@ -34,7 +34,7 @@ final class BlobHeaders {
     /// Writes a codec header, the length of the XContent, a checksum, the XContent, and a checksum.
     ///
     /// @return the size in bytes of what was written
-    static long writeFrame(OutputStream outputStream, String codec, int version, BytesReference xContent) throws IOException {
+    static long writeHeader(OutputStream outputStream, String codec, int version, BytesReference xContent) throws IOException {
         final var positionTracking = new OutputStreamStreamOutput(outputStream);
         final var out = new BufferedChecksumStreamOutput(positionTracking);
         CodecUtil.writeHeader(new OutputStreamDataOutput(out), codec, version);

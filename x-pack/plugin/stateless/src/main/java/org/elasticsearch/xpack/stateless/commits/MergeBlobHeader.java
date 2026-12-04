@@ -353,7 +353,7 @@ public record MergeBlobHeader(
         if (size != headerSizeInBytes) {
             throw new IllegalStateException("header of [" + headerSizeInBytes + "] bytes would be written as [" + size + "] bytes");
         }
-        BlobHeaders.writeFrame(outputStream, CODEC, VERSION, xContent);
+        BlobHeaders.writeHeader(outputStream, CODEC, VERSION, xContent);
     }
 
     /// @return the length of the content, which is the total length of the files

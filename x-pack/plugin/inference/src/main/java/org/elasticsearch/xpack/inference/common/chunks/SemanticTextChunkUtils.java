@@ -19,8 +19,10 @@ import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.BitSet;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
 import org.elasticsearch.index.mapper.vectors.SparseVectorFieldMapper;
@@ -106,7 +108,25 @@ public class SemanticTextChunkUtils {
         List<Query> leafQueries
     ) throws IOException {
         var bitSet = context.bitsetFilter(fieldType.getChunksField().parentTypeFilter()).getBitSet(reader.getContext());
-        int previousParent = docId > 0 ? bitSet.prevSetBit(docId - 1) : -1;
+        return extractOffsetAndScores(bitSet, context.indexVersionCreated(), reader, fieldType, docId, leafQueries);
+    }
+
+    /**
+     * Same as {@link #extractOffsetAndScores(SearchExecutionContext, LeafReader, SemanticFieldType, int, List)}, for callers that have no
+     * {@link SearchExecutionContext}, such as block loaders. The search context was only ever used to find these two values.
+     *
+     * @param parentBitSet the segment's bit set of parent documents, as built from the field's {@code parentTypeFilter()}
+     * @param indexVersionCreated the version the index was created with, used to decode the stored offsets
+     */
+    public static List<OffsetAndScore> extractOffsetAndScores(
+        BitSet parentBitSet,
+        IndexVersion indexVersionCreated,
+        LeafReader reader,
+        SemanticFieldType fieldType,
+        int docId,
+        List<Query> leafQueries
+    ) throws IOException {
+        int previousParent = docId > 0 ? parentBitSet.prevSetBit(docId - 1) : -1;
 
         BooleanQuery.Builder bq = new BooleanQuery.Builder().add(fieldType.getChunksField().nestedTypeFilter(), BooleanClause.Occur.FILTER);
         leafQueries.stream().forEach(q -> bq.add(q, BooleanClause.Occur.SHOULD));
@@ -138,7 +158,7 @@ public class SemanticTextChunkUtils {
         int index = 0;
         while (scorer.docID() < docId) {
             if (offsetReader != null) {
-                var offset = offsetReader.advanceTo(scorer.docID(), context.indexVersionCreated());
+                var offset = offsetReader.advanceTo(scorer.docID(), indexVersionCreated);
                 if (offset == null) {
                     throw new IllegalStateException(
                         "Cannot highlight field [" + fieldType.name() + "], missing offsets for doc [" + docId + "]"

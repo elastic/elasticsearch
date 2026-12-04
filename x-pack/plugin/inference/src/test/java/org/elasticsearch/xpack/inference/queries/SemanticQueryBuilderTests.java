@@ -402,6 +402,72 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         assertThat(e.getMessage(), equalTo(SemanticQueryBuilder.NAME + " should have been rewritten to another query type"));
     }
 
+    public void testFindInferenceResultsPrefersPlaceholderEntry() {
+        InferenceResults placeholder = randomSparseResults();
+        Map<FullyQualifiedInferenceId, InferenceResults> resultsMap = new HashMap<>(
+            SemanticQueryBuilder.buildSingleResultInferenceResultsMap(placeholder)
+        );
+        resultsMap.put(new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID), randomSparseResults());
+
+        assertSame(placeholder, SemanticQueryBuilder.findInferenceResults(resultsMap, LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID));
+        assertSame(placeholder, SemanticQueryBuilder.findInferenceResults(resultsMap, null, INFERENCE_ID));
+    }
+
+    public void testFindInferenceResultsByClusterAndEndpoint() {
+        InferenceResults local = randomSparseResults();
+        InferenceResults remote = randomSparseResults();
+        InferenceResults otherEndpoint = randomSparseResults();
+        Map<FullyQualifiedInferenceId, InferenceResults> resultsMap = Map.of(
+            new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID),
+            local,
+            new FullyQualifiedInferenceId("remote", INFERENCE_ID),
+            remote,
+            new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, SEARCH_INFERENCE_ID),
+            otherEndpoint
+        );
+
+        assertSame(local, SemanticQueryBuilder.findInferenceResults(resultsMap, null, INFERENCE_ID));
+        assertSame(local, SemanticQueryBuilder.findInferenceResults(resultsMap, LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID));
+        assertSame(remote, SemanticQueryBuilder.findInferenceResults(resultsMap, "remote", INFERENCE_ID));
+        assertSame(otherEndpoint, SemanticQueryBuilder.findInferenceResults(resultsMap, null, SEARCH_INFERENCE_ID));
+    }
+
+    public void testFindInferenceResultsMissingEntry() {
+        Map<FullyQualifiedInferenceId, InferenceResults> resultsMap = Map.of(
+            new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID),
+            randomSparseResults()
+        );
+
+        assertNull(SemanticQueryBuilder.findInferenceResults(resultsMap, "remote", INFERENCE_ID));
+    }
+
+    public void testRewriteWithMissingInferenceResultsNamesFieldAndEndpoint() throws IOException {
+        var resultsMap = Map.of(new FullyQualifiedInferenceId("remote", "unrelated_endpoint"), randomSparseResults());
+        SemanticQueryBuilder builder = new SemanticQueryBuilder(SEMANTIC_TEXT_FIELD, "query text", null, resultsMap);
+        SearchExecutionContext context = createSearchExecutionContext();
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> builder.rewrite(context));
+        String expectedInferenceId = useSearchInferenceId ? SEARCH_INFERENCE_ID : INFERENCE_ID;
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "No inference results set for [semantic_text] field ["
+                    + SEMANTIC_TEXT_FIELD
+                    + "] with inference ID ["
+                    + expectedInferenceId
+                    + "]"
+            )
+        );
+    }
+
+    private static InferenceResults randomSparseResults() {
+        return new TextExpansionResults(
+            DEFAULT_RESULTS_FIELD,
+            List.of(new WeightedToken(randomAlphaOfLength(5), randomFloat() + 0.1f)),
+            false
+        );
+    }
+
     public void testIllegalValues() {
         {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new SemanticQueryBuilder(null, "query"));

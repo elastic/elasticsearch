@@ -768,3 +768,8 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDataVisibility
   issue: https://github.com/elastic/elasticsearch/issues/168731
+- class: org.elasticsearch.xpack.esql.action.EsqlNodeShutdownIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
+  issue: https://github.com/elastic/elasticsearch/issues/168737

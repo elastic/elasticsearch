@@ -476,7 +476,7 @@ public class MapperUtils {
         }
         if (hashJoin.unique()) {
             // `UNIQUE` tells operator to throw on duplicate matches
-            join = new DistinctByExec(hashJoin.source(), join, marker, true);
+            join = new DistinctByExec(hashJoin.source(), join, marker, true, HashJoin.REPEATED_PROBE_KEY);
         }
         return join;
     }

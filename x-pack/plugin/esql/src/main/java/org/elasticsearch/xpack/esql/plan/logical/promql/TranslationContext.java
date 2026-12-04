@@ -834,14 +834,18 @@ public record TranslationContext(
         );
     }
 
-    /** How Prometheus fails a group_left or group_right match that leaves two series with one label set. */
-    static final String DUPLICATE_SERIES = "multiple matches for labels: grouping labels must ensure unique matches";
+    /**
+     * How Prometheus fails a {@code group_left} or {@code group_right} match that leaves two series of one match group with
+     * one label set.
+     */
+    public static final String DUPLICATE_MATCH = "multiple matches for labels: grouping labels must ensure unique matches";
 
     /**
-     * {@code plan} failing the query where two of its series share a label set at a step, as Prometheus fails a result
-     * vector holding one label set twice. {@code labels} are the columns the label set reads from.
+     * {@code plan} failing the query with {@code message} where two of its series share a label set at a step, as Prometheus
+     * fails a result vector holding one label set twice, with Prometheus' own text for the node that checks, as
+     * {@link #DUPLICATE_MATCH} for a match. {@code labels} are the columns the label set reads from.
      */
-    public static LogicalPlan uniqueSeries(Source source, LogicalPlan plan, Attribute step, List<Attribute> labels) {
+    public static LogicalPlan uniqueSeries(Source source, LogicalPlan plan, Attribute step, List<Attribute> labels, String message) {
         // Binary, not keyword: a sort the optimizer pushes below the result's projection carries it along. Named apart from
         // a join key packed below.
         Attribute packed = PackDims.newPackedAttribute(
@@ -850,7 +854,7 @@ public record TranslationContext(
         );
         var keys = new ArrayList<Attribute>(List.of(step));
         keys.addAll(labels);
-        return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true, DUPLICATE_SERIES);
+        return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true, message);
     }
 
     /**

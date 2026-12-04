@@ -2044,7 +2044,10 @@ public class LocalExecutionPlanner {
         var key = source.layout.get(distinctBy.key().id());
         ElementType keyType = key == null ? null : PlannerUtils.toElementType(key.type());
         if (keyType == ElementType.INT) {
-            return source.with(new DistinctByOperator.OrdinalIntKeyFactory(key.channel(), distinctBy.failOnDuplicate()), source.layout);
+            return source.with(
+                new DistinctByOperator.OrdinalIntKeyFactory(key.channel(), distinctBy.failOnDuplicate(), distinctBy.duplicateMessage()),
+                source.layout
+            );
         }
         if (keyType == ElementType.BYTES_REF) {
             return source.with(

@@ -93,7 +93,7 @@ A metric name with the label matchers `=`, `!=`, `=~`, and `!~`, such as `http_r
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 6 | Negative matcher on `__name__` | `{__name__!="up", job="node"}` | {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` The series of the excluded metric, `up{job="node"}`<br>{applies_to}`stack: ga =9.5` No results | Every other matching metric | [#168132]({{es-issue}}168132) |
+| 6 | Negative matcher on `__name__` | `{__name__!="up", job="node"}` | {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A client error (`400`)<br>{applies_to}`stack: ga =9.6` The series of the excluded metric, `up{job="node"}`<br>{applies_to}`stack: ga =9.5` No results | Every other matching metric | [#168132]({{es-issue}}168132) |
 :::
 
 #### Range vector selectors [prometheus-compatibility-range-vector-selectors]

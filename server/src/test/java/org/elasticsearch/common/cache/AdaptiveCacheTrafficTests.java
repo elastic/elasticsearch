@@ -12,13 +12,14 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 /**
- * Compares the stock LRU {@link Cache} with the adaptive eviction on synthetic traffic. Seeds are fixed so the numbers are
+ * Compares stock LRU, fixed LFU with periodic aging, and adaptive eviction on synthetic traffic. Seeds are fixed so the numbers are
  * reproducible; run with {@code -Dtests.output=always} to see the table.
  */
 public class AdaptiveCacheTrafficTests extends ESTestCase {
@@ -26,7 +27,7 @@ public class AdaptiveCacheTrafficTests extends ESTestCase {
     private static final int REQUESTS = 600_000;
     private static final long CAPACITY = 2_000;
 
-    private record Result(double lru, double adaptive, AdaptiveEviction.Stats stats) {}
+    private record Result(double lru, double fixedLfu, double adaptive, AdaptiveEviction.Stats stats) {}
 
     private static double replay(CacheTraffic traffic, Cache<Integer, Boolean> cache) throws Exception {
         for (int key : traffic.keys) {
@@ -36,12 +37,23 @@ public class AdaptiveCacheTrafficTests extends ESTestCase {
         return (double) s.getHits() / (s.getHits() + s.getMisses());
     }
 
-    private static Result run(CacheTraffic traffic, long capacity) throws Exception {
-        Cache<Integer, Boolean> lru = newCache(capacity, false);
-        Cache<Integer, Boolean> adaptive = newCache(capacity, true);
+    private static Result run(CacheTraffic traffic, long capacity, IntUnaryOperator weight) throws Exception {
+        Cache<Integer, Boolean> lru = newCache(capacity, false, weight);
+        Cache<Integer, Boolean> adaptive = newCache(capacity, true, weight);
         double l = replay(traffic, lru);
         double a = replay(traffic, adaptive);
-        return new Result(l, a, adaptive.adaptiveStats());
+        return new Result(l, fixedLfuHitRatio(traffic, capacity, weight), a, adaptive.adaptiveStats());
+    }
+
+    private static double fixedLfuHitRatio(CacheTraffic traffic, long capacity, IntUnaryOperator weight) {
+        FixedLfu fixedLfu = new FixedLfu(capacity);
+        int hits = 0;
+        for (int key : traffic.keys) {
+            if (fixedLfu.access(key, weight.applyAsInt(key)) == AdaptiveEvictionController.Ghost.HIT) {
+                hits++;
+            }
+        }
+        return (double) hits / traffic.keys.length;
     }
 
     public void testScenarios() throws Exception {
@@ -55,22 +67,33 @@ public class AdaptiveCacheTrafficTests extends ESTestCase {
             () -> CacheTraffic.phaseMix(REQUESTS, seed)
         );
         logger.info(
-            String.format(Locale.ROOT, "%n%-18s %9s %10s %10s   follow[lru,lfu] switches%n", "scenario", "LRU(stock)", "adaptive", "gain")
+            String.format(
+                Locale.ROOT,
+                "%n%-18s %9s %10s %10s %10s   follow[lru,lfu] switches%n",
+                "scenario",
+                "LRU",
+                "fixed LFU",
+                "adaptive",
+                "gain/LRU"
+            )
         );
         double[] lru = new double[scenarios.size()];
+        double[] fixedLfu = new double[scenarios.size()];
         double[] adaptive = new double[scenarios.size()];
         for (int i = 0; i < scenarios.size(); i++) {
             CacheTraffic traffic = scenarios.get(i).get();
-            Result r = run(traffic, CAPACITY);
+            Result r = run(traffic, CAPACITY, k -> 1);
             lru[i] = r.lru();
+            fixedLfu[i] = r.fixedLfu();
             adaptive[i] = r.adaptive();
             AdaptiveEviction.Stats st = r.stats();
             logger.info(
                 String.format(
                     Locale.ROOT,
-                    "%-18s %9.4f %10.4f %+10.4f   [%.2f, %.2f] %d%n",
+                    "%-18s %9.4f %10.4f %10.4f %+10.4f   [%.2f, %.2f] %d%n",
                     traffic.name,
                     r.lru(),
+                    r.fixedLfu(),
                     r.adaptive(),
                     r.adaptive() - r.lru(),
                     st.followShare()[0],
@@ -88,10 +111,23 @@ public class AdaptiveCacheTrafficTests extends ESTestCase {
         assertThat(adaptive[2], greaterThan(lru[2] + 0.07));   // abrupt re-rank: needs the early aging of a stale LFU history
         assertThat(adaptive[3], greaterThan(lru[3] + 0.05));   // zipf + scans
         assertThat(adaptive[5], greaterThan(lru[5] + 0.043));  // phase mix
+        assertThat("mixed phases", adaptive[5], greaterThan(fixedLfu[5] + 0.05));
     }
 
-    private static Cache<Integer, Boolean> newCache(long capacity, boolean adaptive) {
-        CacheBuilder<Integer, Boolean> b = CacheBuilder.<Integer, Boolean>builder().setMaximumWeight(capacity);
+    public void testLargeScanResults() throws Exception {
+        CacheTraffic scans = CacheTraffic.scans(REQUESTS, 2);
+        // One in 64 one-off scan results occupies a tenth of the available cache.
+        Result result = run(scans, CAPACITY, key -> key >= CacheTraffic.OFF_SCAN && (key - CacheTraffic.OFF_SCAN) % 64 == 0 ? 200 : 1);
+        logger.info("large scan results: LRU [{}], fixed LFU [{}], adaptive [{}]", result.lru(), result.fixedLfu(), result.adaptive());
+        assertThat(result.adaptive(), greaterThan(result.lru()));
+        // Large one-offs should preserve almost all hits that LFU gets when those same scan results weigh one each.
+        assertThat(result.adaptive(), greaterThanOrEqualTo(fixedLfuHitRatio(scans, CAPACITY, key -> 1) - 0.002));
+    }
+
+    private static Cache<Integer, Boolean> newCache(long capacity, boolean adaptive, IntUnaryOperator weight) {
+        CacheBuilder<Integer, Boolean> b = CacheBuilder.<Integer, Boolean>builder()
+            .setMaximumWeight(capacity)
+            .weigher((k, v) -> weight.applyAsInt(k));
         if (adaptive) {
             b.setAdaptiveEviction(AdaptiveEviction.<Integer>builder().seed(1).build());
         }

@@ -64,6 +64,33 @@ public class AdaptiveEvictionTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> AdaptiveEviction.<Integer>builder().sketchSample(1L << 31));
     }
 
+    public void testLargeResultMustCoverEveryVictim() {
+        FixedLfu lfu = new FixedLfu(100);
+        for (int round = 0; round < 20; round++) {
+            for (int key = 0; key < 99; key++) {
+                lfu.access(key, 1);
+            }
+        }
+        lfu.access(99, 1);
+        assertEquals(AdaptiveEvictionController.Ghost.REJECTED, lfu.access(100, 80));
+        for (int key = 0; key < 100; key++) {
+            assertEquals(AdaptiveEvictionController.Ghost.HIT, lfu.access(key, 1));
+        }
+    }
+
+    public void testLargeResultAdmittedWhenItEarnsEnoughHits() {
+        FixedLfu lfu = new FixedLfu(4);
+        for (int key = 0; key < 4; key++) {
+            lfu.access(key, 1);
+        }
+        // Only two of the four residents have to leave. The first request cannot cover both, the second ties their combined frequency.
+        assertEquals(AdaptiveEvictionController.Ghost.REJECTED, lfu.access(4, 2));
+        assertEquals(AdaptiveEvictionController.Ghost.ADMITTED, lfu.access(4, 2));
+        assertEquals(AdaptiveEvictionController.Ghost.HIT, lfu.access(4, 2));
+        assertEquals(AdaptiveEvictionController.Ghost.HIT, lfu.access(2, 1));
+        assertEquals(AdaptiveEvictionController.Ghost.HIT, lfu.access(3, 1));
+    }
+
     /** With weights the cache must never exceed its maximum weight, and removal notifications must account for every entry. */
     public void testWeightBoundAndNotifications() throws Exception {
         final long max = 200;

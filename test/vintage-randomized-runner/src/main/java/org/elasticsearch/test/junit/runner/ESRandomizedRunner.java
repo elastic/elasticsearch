@@ -71,7 +71,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             try {
                 delegate = new RandomizedRunner(suiteClass);
             } catch (InitializationError e) {
-                throw new IllegalStateException("could not create the runner of [" + suiteClass.getName() + "] again", e);
+                throw new AssertionError(e);
             }
         }
         return delegate;
@@ -110,11 +110,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         ExposingNotifier notifier = new ExposingNotifier(actualNotifier);
         // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
         notifier.addListener(new ReproduceInfoPrinter());
-        try {
-            delegate().run(notifier);
-        } finally {
-            delegate = null;
-        }
+        delegate().run(notifier);
     }
 
     /**

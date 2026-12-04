@@ -717,10 +717,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
                 failures.add(failure);
             }
         });
-        withIterations(1, () -> {
-            runner.run(notifier);
-            return null;
-        });
+        runWithIterations(1, runner, notifier);
         return failures;
     }
 
@@ -852,7 +849,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
     private static final String VINTAGE_SELECTING_FILTER_PREFIX = ESRandomizedRunnerTests.class.getName() + "$VintageLikeSelecting";
 
     /** The runner creates its {@link RandomizedRunner} again to run, which reads {@code tests.iters} again. */
-    private static void runWithIterations(int iters, ESRandomizedRunner runner, RunNotifier notifier) throws Exception {
+    private static void runWithIterations(int iters, Runner runner, RunNotifier notifier) throws Exception {
         withIterations(iters, () -> {
             runner.run(notifier);
             return null;

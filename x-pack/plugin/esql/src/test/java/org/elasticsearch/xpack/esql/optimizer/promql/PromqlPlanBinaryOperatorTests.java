@@ -67,6 +67,7 @@ import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -1008,4 +1009,22 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             .query("PROMQL index=remote_write step=1h result=(" + promql + ")");
         return logicalOptimizer.optimize(analyzed);
     }
+
+    /**
+     * Arithmetic drops the metric name of the many side, and a {@code group_left (__name__)} then copies the one side's, as
+     * Prometheus' {@code resultMetric} does: the result keeps {@code __name__}.
+     */
+    public void testGroupModifierKeepsTheMetricNameItCopies() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        for (String promql : List.of(
+            "sum by (instance, job) (node_memory_MemAvailable_bytes) * on (instance) group_left (__name__) "
+                + "sum by (__name__, instance) (node_memory_MemTotal_bytes)",
+            "sum by (__name__, instance) (node_memory_MemTotal_bytes) * on (instance) group_right (__name__) "
+                + "sum by (instance, job) (node_memory_MemAvailable_bytes)"
+        )) {
+            List<String> output = planPrometheusLayout(promql).output().stream().map(Attribute::name).toList();
+            assertThat(promql, output, hasItem(LabelMatcher.NAME));
+        }
+    }
+
 }

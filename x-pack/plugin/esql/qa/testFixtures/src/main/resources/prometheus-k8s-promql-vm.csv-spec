@@ -1325,3 +1325,26 @@ PROMQL index=prometheus-k8s step=10m result=(sum by (cluster) (network.eth0.tx) 
 
 result:double | step:datetime | cluster:keyword
 ;
+
+// group_left (__name__) copies the metric name of the one side after the arithmetic drops the many side's, as Prometheus'
+// resultMetric does: every result series is named after rx. The rows are Prometheus' own.
+group_left_copies_the_metric_name_after_arithmetic
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_group_modifier_copies_metric_name
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:10:00Z" end="2024-05-10T00:10:00Z" result=(sum by (cluster, pod) (network.eth0.tx) * on (cluster) group_left (__name__) sum by (__name__, cluster) (network.eth0.rx))
+| KEEP result, __name__, cluster, pod
+| SORT cluster, pod;
+
+result:double | __name__:keyword | cluster:keyword | pod:keyword
+1583648.0     | network.eth0.rx  | prod            | one
+1397792.0     | network.eth0.rx  | prod            | three
+1153856.0     | network.eth0.rx  | prod            | two
+995302.0      | network.eth0.rx  | qa              | one
+983500.0      | network.eth0.rx  | qa              | three
+1786036.0     | network.eth0.rx  | qa              | two
+468830.0      | network.eth0.rx  | staging         | one
+607040.0      | network.eth0.rx  | staging         | three
+639560.0      | network.eth0.rx  | staging         | two
+;

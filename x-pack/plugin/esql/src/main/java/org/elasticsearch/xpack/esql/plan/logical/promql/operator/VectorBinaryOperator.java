@@ -192,7 +192,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             outputLabels = new HashSet<>(leftLabels);
         }
 
-        if (dropMetricName) {
+        // Prometheus drops the metric name before it copies the group_left / group_right labels from the one side, so a
+        // copied __name__ stays.
+        if (dropMetricName && match.groupingLabels().contains(LabelMatcher.NAME) == false) {
             outputLabels.remove(LabelMatcher.NAME);
         }
 

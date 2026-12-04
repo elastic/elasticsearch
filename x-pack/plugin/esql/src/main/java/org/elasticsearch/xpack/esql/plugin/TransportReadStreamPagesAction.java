@@ -177,8 +177,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
 
     /**
      * Reads the pages from {@code fromSeq} on, or from the first stored page if it is later, while they are stored and within
-     * {@code maxRows} and {@code maxBytes}. The first page is read whatever its size. A page that trips the breaker fails the read. The response tells whether the result ends with
-     * the last page read, or before it if there is none.
+     * {@code maxRows} and {@code maxBytes}. The first page is read whatever its size. A page that trips the breaker fails the read.
+     * The response tells whether the result ends with the last page read, or before it if there is none.
      */
     @Override
     protected Response shardOperation(Request request, ShardId shardId) throws IOException {

@@ -10,8 +10,13 @@
 package org.elasticsearch.index.engine;
 
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.LockObtainFailedException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
@@ -25,6 +30,7 @@ import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.seqno.ReplicationTracker;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.DocsStats;
+import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.test.IndexSettingsModule;
@@ -33,9 +39,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -154,6 +162,56 @@ public class NoOpEngineTests extends EngineTestCase {
                 logger.error(config.getMergePolicy());
                 throw e;
             }
+        }
+    }
+
+    /**
+     * The {@link ReadOnlyEngine} constructor acquires a store reference, the index writer lock and a reader manager. If reading the
+     * segments afterwards in the {@link NoOpEngine} constructor fails, these resources must be released, otherwise the store (and with it
+     * the shard lock) is never closed.
+     */
+    public void testReleasesResourcesWhenFailingToReadSegments() throws Exception {
+        IOUtils.close(engine, store);
+        final AtomicBoolean failSegmentReads = new AtomicBoolean(false);
+        final Directory directory = new FilterDirectory(newDirectory()) {
+            @Override
+            public IndexInput openInput(String name, IOContext context) throws IOException {
+                // Only fail the files that NoOpEngine reads after the ReadOnlyEngine constructor completed, which itself reads only the
+                // segments_N file and the segment infos
+                if (failSegmentReads.get()
+                    && name.startsWith(IndexFileNames.SEGMENTS) == false
+                    && name.endsWith("." + LuceneFilesExtensions.SI.getExtension()) == false) {
+                    throw new IOException("simulated failure to read [" + name + "]");
+                }
+                return super.openInput(name, context);
+            }
+        };
+
+        final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
+        try (Store store = createStore(directory)) {
+            final EngineConfig config = config(INDEX_SETTINGS, store, createTempDir(), NoMergePolicy.INSTANCE, globalCheckpoint::get);
+            try (InternalEngine engine = createEngine(config)) {
+                final int numDocs = randomIntBetween(1, 10);
+                for (int i = 0; i < numDocs; i++) {
+                    engine.index(indexForDoc(createParsedDoc(Integer.toString(i), null)));
+                }
+                engine.syncTranslog(); // advance persisted local checkpoint
+                globalCheckpoint.set(engine.getPersistedLocalCheckpoint());
+                engine.flush(true, true);
+            }
+            assertThat(store.refCount(), equalTo(1));
+
+            failSegmentReads.set(true);
+            final UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> new NoOpEngine(config));
+            assertThat(e.getCause().getMessage(), containsString("simulated failure to read"));
+            assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
+
+            // the index writer lock must have been released as well
+            failSegmentReads.set(false);
+            try (NoOpEngine noOpEngine = new NoOpEngine(config)) {
+                assertThat(noOpEngine.docStats().getCount(), greaterThanOrEqualTo(1L));
+            }
+            assertThat(store.refCount(), equalTo(1));
         }
     }
 

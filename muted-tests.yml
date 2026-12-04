@@ -763,3 +763,8 @@ tests:
   - :server:internalClusterTest
   method: testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting
   issue: https://github.com/elastic/elasticsearch/issues/168714
+- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testDataVisibility
+  issue: https://github.com/elastic/elasticsearch/issues/168731

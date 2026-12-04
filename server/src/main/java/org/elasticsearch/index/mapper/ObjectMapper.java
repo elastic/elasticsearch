@@ -1510,20 +1510,15 @@ public class ObjectMapper extends Mapper {
             }
 
             class IgnoredSource implements FieldWriter {
-                private final XContentParserConfiguration parserConfig;
+                private final SourceFilter filter;
+                // Compiled on first use, see parserConfig().
+                private XContentParserConfiguration parserConfig;
                 private final String fieldName;
                 private final String leafName;
                 private final List<BytesRef> encodedValues;
 
                 IgnoredSource(SourceFilter filter, IgnoredSourceFieldMapper.NameValue initialValue) {
-                    parserConfig = filter == null
-                        ? XContentParserConfiguration.EMPTY
-                        : XContentParserConfiguration.EMPTY.withFiltering(
-                            initialValue.name(),
-                            filter.getIncludes() != null ? Set.of(filter.getIncludes()) : null,
-                            filter.getExcludes() != null ? Set.of(filter.getExcludes()) : null,
-                            true
-                        );
+                    this.filter = filter;
                     this.fieldName = initialValue.name();
                     this.leafName = initialValue.getFieldName();
                     this.encodedValues = new ArrayList<>();
@@ -1532,9 +1527,32 @@ public class ObjectMapper extends Mapper {
                     }
                 }
 
+                /**
+                 * The configuration to parse a value with, so that it is filtered, when it is stored as XContent. Compiling the filter
+                 * costs time in the number of paths it has, and is only needed for such a value: a value stored in one of the dedicated
+                 * scalar encodings is written as it is, and so are several of them, which are merged into an array that is assembled
+                 * when it is written and not parsed. Which one a value is depends on how it was stored and not on what it holds, so a
+                 * value that a mapper keeps whole as XContent needs it even when it is a single scalar. It is compiled here, when the
+                 * first value that is parsed is written, rather than for every ignored value of every document, which took time in the
+                 * square of the number of unmapped fields that a query names.
+                 */
+                private XContentParserConfiguration parserConfig() {
+                    if (parserConfig == null) {
+                        parserConfig = filter == null
+                            ? XContentParserConfiguration.EMPTY
+                            : XContentParserConfiguration.EMPTY.withFiltering(
+                                fieldName,
+                                filter.getIncludes() != null ? Set.of(filter.getIncludes()) : null,
+                                filter.getExcludes() != null ? Set.of(filter.getExcludes()) : null,
+                                true
+                            );
+                    }
+                    return parserConfig;
+                }
+
                 @Override
                 public void writeTo(XContentBuilder builder) throws IOException {
-                    XContentDataHelper.writeMerged(parserConfig, builder, leafName, encodedValues);
+                    XContentDataHelper.writeMerged(this::parserConfig, builder, leafName, encodedValues);
                 }
 
                 @Override

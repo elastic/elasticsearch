@@ -337,26 +337,32 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
         expectThrows(IOException.class, () -> read(newer.toByteArray()));
     }
 
-    public void testSizeFromPrefix() throws IOException {
+    public void testHeaderSizeFromPrefix() throws IOException {
         final var bytes = write(randomHeader());
 
-        assertThat(MergeBlobHeader.sizeFromPrefix(new BytesArray(bytes, 0, MergeBlobHeader.prefixLength())), equalTo((long) bytes.length));
+        assertThat(
+            MergeBlobHeader.headerSizeFromPrefix(new BytesArray(bytes, 0, MergeBlobHeader.prefixLength())),
+            equalTo((long) bytes.length)
+        );
         // more than the prefix is fine
-        assertThat(MergeBlobHeader.sizeFromPrefix(new BytesArray(bytes)), equalTo((long) bytes.length));
+        assertThat(MergeBlobHeader.headerSizeFromPrefix(new BytesArray(bytes)), equalTo((long) bytes.length));
         // too short
         expectThrows(
             IOException.class,
-            () -> MergeBlobHeader.sizeFromPrefix(new BytesArray(bytes, 0, between(0, MergeBlobHeader.prefixLength() - 1)))
+            () -> MergeBlobHeader.headerSizeFromPrefix(new BytesArray(bytes, 0, between(0, MergeBlobHeader.prefixLength() - 1)))
         );
         // not the start of a merge blob header
         expectThrows(
             IOException.class,
-            () -> MergeBlobHeader.sizeFromPrefix(new BytesArray(randomByteArrayOfLength(MergeBlobHeader.prefixLength())))
+            () -> MergeBlobHeader.headerSizeFromPrefix(new BytesArray(randomByteArrayOfLength(MergeBlobHeader.prefixLength())))
         );
         // a corrupted length
         final var corrupted = bytes.clone();
         corrupted[between(CodecUtil.headerLength(MergeBlobHeader.CODEC), MergeBlobHeader.prefixLength() - 1)] ^= (byte) between(1, 255);
-        expectThrows(IOException.class, () -> MergeBlobHeader.sizeFromPrefix(new BytesArray(corrupted, 0, MergeBlobHeader.prefixLength())));
+        expectThrows(
+            IOException.class,
+            () -> MergeBlobHeader.headerSizeFromPrefix(new BytesArray(corrupted, 0, MergeBlobHeader.prefixLength()))
+        );
     }
 
     public void testBlobLength() {

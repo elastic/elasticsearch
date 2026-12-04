@@ -83,7 +83,7 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 /// - The codec header is Lucene's: a magic number, the name of the codec `stateless_merge_blob`, and the version of the format.
 /// - The length of the XContent is an int, which is the number of bytes of the XContent.
 /// - The checksum 1 is the CRC32 of the codec header and the length, as an int. It is verified before the length is used, because it is
-///   what tells how many bytes to allocate and read, and to compute the size of the header from its prefix, see [#sizeFromPrefix].
+///   what tells how many bytes to allocate and read, and to compute the size of the header from its prefix, see [#headerSizeFromPrefix].
 /// - The XContent is a SMILE object, see below. The header is always XContent, whose parser ignores unknown fields so that fields can be
 ///   added later, except in the shard and in the timestamp range, which are parsed the same way as in the header of a compound commit.
 ///   Unlike that header, there is no older encoding to read.
@@ -314,7 +314,7 @@ public record MergeBlobHeader(
     }
 
     /// The prefix of a header is its first bytes, which have what is needed to know the size of the whole header: the codec header, the
-    /// length of the XContent, and the checksum 1 that verifies them. See [#sizeFromPrefix].
+    /// length of the XContent, and the checksum 1 that verifies them. See [#headerSizeFromPrefix].
     ///
     /// @return the length of the prefix of a header
     public static int prefixLength() {
@@ -328,7 +328,7 @@ public record MergeBlobHeader(
     /// @param prefix the prefix of a header, which has [#prefixLength()] bytes. It can be followed by more bytes, which are not read.
     /// @return the size of the whole header, including the bytes of the prefix
     /// @throws IOException if the bytes are not the prefix of a header, there are too few of them, or the length in them is corrupted
-    public static long sizeFromPrefix(BytesReference prefix) throws IOException {
+    public static long headerSizeFromPrefix(BytesReference prefix) throws IOException {
         try {
             final int xContentLength = readXContentLength(new BufferedChecksumStreamInput(prefix.streamInput(), CODEC));
             if (xContentLength < 0) {
@@ -365,7 +365,7 @@ public record MergeBlobHeader(
     /// Reads the codec header and the length of the XContent, and verifies the checksum that follows them.
     ///
     /// The length is what tells how many bytes the rest of the header has, so it is used before anything else of the header can be
-    /// verified: to allocate the bytes of the XContent, and to compute the size of the header in [#sizeFromPrefix]. The checksum is what
+    /// verified: to allocate the bytes of the XContent, and to compute the size of the header in [#headerSizeFromPrefix]. The checksum is what
     /// makes it safe to use, as otherwise a corrupted length would be a request for a huge allocation, or a huge read.
     ///
     /// @return the length of the XContent. It can still be negative if it was written like that, which the callers have to handle.

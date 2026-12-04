@@ -1,0 +1,86 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
+
+import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+/**
+ * Plans consecutive, gap-free windows over [start, end) aligned to multiples of the bucket span. A multi-bucket planner sizes each
+ * window from the rows the previous one returned.
+ */
+final class EsqlWindowPlanner {
+
+    static final int MAX_BUFFERED_ROWS = 100_000;
+
+    private final long end;
+    private final long bucketSpanMs;
+    private final boolean multiBucket;
+    private final long maxBuckets;
+    private final long maxRowsPerWindow;
+    private final Deque<SearchInterval> requeued = new ArrayDeque<>();
+
+    private long cursor;
+    private long bucketsPerWindow = 1;
+    private SearchInterval current;
+
+    EsqlWindowPlanner(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs, long maxRowsPerWindow) {
+        this.cursor = start;
+        this.end = end;
+        this.bucketSpanMs = bucketSpanMs;
+        this.multiBucket = multiBucket;
+        this.maxBuckets = Math.max(1, maxSpanMs / bucketSpanMs);
+        this.maxRowsPerWindow = maxRowsPerWindow;
+    }
+
+    boolean hasNext() {
+        return requeued.isEmpty() == false || cursor < end;
+    }
+
+    SearchInterval next() {
+        if (requeued.isEmpty() == false) {
+            current = requeued.poll();
+            return current;
+        }
+        long windowEnd = Math.min(end, (Math.floorDiv(cursor, bucketSpanMs) + bucketsPerWindow) * bucketSpanMs);
+        current = new SearchInterval(cursor, windowEnd);
+        cursor = windowEnd;
+        return current;
+    }
+
+    /** Records how many rows {@code window} returned and sizes the next multi-bucket window from it. */
+    void onWindowRead(SearchInterval window, long rows) {
+        if (multiBucket == false) {
+            return;
+        }
+        long rowsPerBucket = rows / bucketsCovered(window);
+        bucketsPerWindow = rowsPerBucket == 0 ? maxBuckets : Math.max(1, Math.min(maxBuckets, maxRowsPerWindow / 2 / rowsPerBucket));
+    }
+
+    /** Whether a window that returned {@code rows} may have been cut off: only possible for a multi-bucket window. */
+    boolean isOverWindowLimit(long rows) {
+        return current != null && bucketsCovered(current) > 1 && rows >= maxRowsPerWindow;
+    }
+
+    /** Re-queues the last window as single-bucket windows and resumes planning from one bucket per window. */
+    void splitCurrentIntoSingleBuckets() {
+        long from = current.startMs();
+        while (from < current.endMs()) {
+            long to = Math.min(current.endMs(), (Math.floorDiv(from, bucketSpanMs) + 1) * bucketSpanMs);
+            requeued.add(new SearchInterval(from, to));
+            from = to;
+        }
+        bucketsPerWindow = 1;
+    }
+
+    private long bucketsCovered(SearchInterval window) {
+        return Math.floorDiv(window.endMs() - 1, bucketSpanMs) - Math.floorDiv(window.startMs(), bucketSpanMs) + 1;
+    }
+}

@@ -1,0 +1,101 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
+
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.hamcrest.Matchers.equalTo;
+
+public class EsqlWindowPlannerTests extends ESTestCase {
+
+    private static final long SPAN = 900_000L;
+
+    public void testSingleBucketWindowsAreAligned() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 4 * SPAN, SPAN, false, 1000 * SPAN, 10_000);
+        List<SearchInterval> windows = drain(planner);
+        assertThat(windows.size(), equalTo(4));
+        for (int i = 0; i < 4; i++) {
+            assertThat(windows.get(i), equalTo(new SearchInterval(i * SPAN, (i + 1) * SPAN)));
+        }
+    }
+
+    public void testUnalignedStartAndEndProducePartialEdgeWindows() {
+        long start = SPAN / 3;
+        long end = 2 * SPAN + SPAN / 2;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(start, end, SPAN, false, 1000 * SPAN, 10_000);
+        assertThat(
+            drain(planner),
+            equalTo(List.of(new SearchInterval(start, SPAN), new SearchInterval(SPAN, 2 * SPAN), new SearchInterval(2 * SPAN, end)))
+        );
+    }
+
+    public void testMultiBucketGrowsFromObservedRows() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 1000 * SPAN, 100_000);
+        SearchInterval first = planner.next();
+        assertThat(first, equalTo(new SearchInterval(0, SPAN)));
+        planner.onWindowRead(first, 10_000);
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, 6 * SPAN)));
+    }
+
+    public void testEmptyWindowGrowsToMaxSpan() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 20 * SPAN, 100_000);
+        SearchInterval first = planner.next();
+        planner.onWindowRead(first, 0);
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, 21 * SPAN)));
+    }
+
+    public void testMultiBucketWindowIsOverLimitAtRowLimitButSingleBucketIsNot() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 1000 * SPAN, 1000);
+        SearchInterval first = planner.next();
+        assertFalse(planner.isOverWindowLimit(1000));
+        planner.onWindowRead(first, 0);
+        planner.next();
+        assertTrue(planner.isOverWindowLimit(1000));
+        assertFalse(planner.isOverWindowLimit(999));
+    }
+
+    public void testSplitCurrentIntoSingleBuckets() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 6 * SPAN, 100_000);
+        SearchInterval first = planner.next();
+        planner.onWindowRead(first, 0);
+        SearchInterval six = planner.next();
+        assertThat(six, equalTo(new SearchInterval(SPAN, 7 * SPAN)));
+
+        planner.splitCurrentIntoSingleBuckets();
+
+        for (int i = 1; i <= 6; i++) {
+            SearchInterval single = planner.next();
+            assertThat(single, equalTo(new SearchInterval(i * SPAN, (i + 1) * SPAN)));
+            assertFalse(planner.isOverWindowLimit(Long.MAX_VALUE));
+        }
+        assertThat(planner.next().startMs(), equalTo(7 * SPAN));
+    }
+
+    public void testWindowsNeverCrossEnd() {
+        long end = 3 * SPAN + 10;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, end, SPAN, true, 1000 * SPAN, 100_000);
+        SearchInterval first = planner.next();
+        planner.onWindowRead(first, 0);
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, end)));
+        assertFalse(planner.hasNext());
+    }
+
+    private static List<SearchInterval> drain(EsqlWindowPlanner planner) {
+        List<SearchInterval> windows = new ArrayList<>();
+        while (planner.hasNext()) {
+            SearchInterval window = planner.next();
+            windows.add(window);
+            planner.onWindowRead(window, 1);
+        }
+        return windows;
+    }
+}

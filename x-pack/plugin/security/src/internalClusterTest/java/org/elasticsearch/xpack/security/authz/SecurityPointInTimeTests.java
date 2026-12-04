@@ -12,11 +12,14 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
+import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchContextIdForNode;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -117,6 +120,54 @@ public class SecurityPointInTimeTests extends SecurityIntegTestCase {
         } finally {
             client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet();
         }
+    }
+
+    /**
+     * The user who opened a point in time can renew it on every node that holds its readers.
+     */
+    public void testRenewPointInTime() {
+        createSecurityIndexWithWaitForActiveShards();
+        final SecureString password = SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING;
+        createReadUser("owner", "read-owned", "owned", password);
+        createIndex("owned", 5, 0);
+        ensureGreen("owned");
+
+        BytesReference pit = openPointInTime("owner", password, TimeValue.timeValueMinutes(1), "owned");
+        try {
+            RenewPointInTimeResponse response = client().filterWithHeader(
+                Map.of(BASIC_AUTH_HEADER, basicAuthHeaderValue("owner", password))
+            ).execute(TransportRenewPointInTimeAction.TYPE, new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(5))).actionGet();
+            assertThat(response.total(), equalTo(5));
+            assertThat(response.renewed(), equalTo(5));
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet();
+        }
+    }
+
+    /**
+     * A user who can't search the indices of a point in time can't renew it, but can still close it.
+     */
+    public void testCannotRenewPointInTimeOnInaccessibleIndex() {
+        createSecurityIndexWithWaitForActiveShards();
+        final SecureString password = SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING;
+        createReadUser("owner", "read-owned", "owned", password);
+        createReadUser("outsider", "read-other", "other", password);
+        createIndex("owned", "other");
+        ensureGreen("owned", "other");
+
+        BytesReference pit = openPointInTime("owner", password, TimeValue.timeValueMinutes(1), "owned");
+        var outsider = client().filterWithHeader(Map.of(BASIC_AUTH_HEADER, basicAuthHeaderValue("outsider", password)));
+        ElasticsearchSecurityException denied = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> outsider.execute(TransportRenewPointInTimeAction.TYPE, new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(5)))
+                .actionGet()
+        );
+        assertThat(denied.status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(
+            denied.getMessage(),
+            containsString("action [indices:data/read/renew_point_in_time] is unauthorized for user [outsider]")
+        );
+        assertTrue(outsider.execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet().isSucceeded());
     }
 
     public void testPointInTimeReaderMustMatchAuthorizedShard() {

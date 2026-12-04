@@ -13,6 +13,7 @@ import org.apache.arrow.memory.rounding.RoundingPolicy;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefArray;
@@ -219,6 +220,32 @@ public class BlockFactory {
     }
 
     /**
+     * A factory for blocks built off a driver's run loop, e.g. by the I/O and parser threads of one external-source
+     * operator, that charges through {@code producerBreaker}'s reserve instead of hitting this factory's shared
+     * breaker on every block.
+     * <p>
+     * The new factory is a root of its own: its breaker is thread-safe, so {@link Block#allowPassingToDifferentDriver()}
+     * keeps blocks on it and their releases refill the reserve too. Its {@link BigArrays}, which back e.g. the
+     * {@link BytesRefArray} of a bytes ref vector, charge the same reserve. Arrow buffers still come from this factory's
+     * allocator. The caller owns {@code producerBreaker} and may close it while producers still run: blocks allocated
+     * or released after that pass straight through to this factory's breaker.
+     */
+    public BlockFactory newProducerFactory(ConcurrentReservingCircuitBreaker producerBreaker) {
+        if (producerBreaker.parentBreaker() != breaker) {
+            throw new IllegalStateException("Different parent breaker");
+        }
+        return new BlockFactory(
+            BlockFactory.builder(producerBreaker.bigArrays(bigArrays))
+                .breaker(producerBreaker)
+                .maxPrimitiveArraySize(maxPrimitiveArrayBytes)
+                .bytesRefRamOverestimateThreshold(bytesRefRamOverestimateThreshold)
+                .bytesRefRamOverestimateFactor(bytesRefRamOverestimateFactor),
+            null,
+            this
+        );
+    }
+
+    /**
      * Adjust the circuit breaker with the given delta, if the delta is negative, the breaker will
      * be adjusted without tripping.
      * @throws CircuitBreakingException if the breaker was put above its limit
@@ -236,6 +263,18 @@ public class BlockFactory {
     /** Pre-adjusts the breaker for the given position count and element type. Returns the pre-adjusted amount. */
     public long preAdjustBreakerForBoolean(int positionCount) {
         long bytes = (long) positionCount * Byte.BYTES;
+        adjustBreaker(bytes);
+        return bytes;
+    }
+
+    public long preAdjustBreakerForByte(int positionCount) {
+        long bytes = (long) positionCount * Byte.BYTES;
+        adjustBreaker(bytes);
+        return bytes;
+    }
+
+    public long preAdjustBreakerForShort(int positionCount) {
+        long bytes = (long) positionCount * Short.BYTES;
         adjustBreaker(bytes);
         return bytes;
     }
@@ -376,6 +415,43 @@ public class BlockFactory {
         return b;
     }
 
+    /**
+     * Creates a new {@link IntVector} backed by a {@code byte[]}. Nothing is checked here: the caller must only use this
+     * when the source range fits in a signed byte, as for example when the decoder knows the minimum and maximum of the
+     * values, and must have narrowed the values without loss.
+     */
+    public final IntVector newIntArrayVector(byte[] values, int positionCount) {
+        return newIntArrayVector(values, positionCount, 0L);
+    }
+
+    /**
+     * Like {@link #newIntArrayVector(byte[], int)}, where the caller has already pre-adjusted a number of bytes with the
+     * factory's breaker.
+     */
+    public IntVector newIntArrayVector(byte[] values, int positionCount, long preAdjustedBytes) {
+        var b = new IntByteArrayVector(values, positionCount, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * Creates a new {@link IntVector} backed by a {@code short[]}. Nothing is checked here: the caller must only use this
+     * when the source range fits in a signed short and must have narrowed the values without loss.
+     */
+    public final IntVector newIntArrayVector(short[] values, int positionCount) {
+        return newIntArrayVector(values, positionCount, 0L);
+    }
+
+    /**
+     * Like {@link #newIntArrayVector(short[], int)}, where the caller has already pre-adjusted a number of bytes with the
+     * factory's breaker.
+     */
+    public IntVector newIntArrayVector(short[] values, int positionCount, long preAdjustedBytes) {
+        var b = new IntShortArrayVector(values, positionCount, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
     public final IntBlock newConstantIntBlockWith(int value, int positions) {
         return newConstantIntBlockWith(value, positions, 0L);
     }
@@ -494,6 +570,61 @@ public class BlockFactory {
 
     public LongVector newLongArrayVector(long[] values, int positionCount, long preAdjustedBytes) {
         var b = new LongArrayVector(values, positionCount, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * Creates a new {@link LongVector} backed by a {@code byte[]}. Nothing is checked here: the caller must only use this
+     * when the source range fits in a signed byte, as for example when the decoder knows the minimum and maximum of the
+     * values, and must have narrowed the values without loss.
+     */
+    public final LongVector newLongArrayVector(byte[] values, int positionCount) {
+        return newLongArrayVector(values, positionCount, 0L);
+    }
+
+    /**
+     * Like {@link #newLongArrayVector(byte[], int)}, where the caller has already pre-adjusted a number of bytes with the
+     * factory's breaker.
+     */
+    public LongVector newLongArrayVector(byte[] values, int positionCount, long preAdjustedBytes) {
+        var b = new LongByteArrayVector(values, positionCount, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * Creates a new {@link LongVector} backed by a {@code short[]}. Nothing is checked here: the caller must only use this
+     * when the source range fits in a signed short and must have narrowed the values without loss.
+     */
+    public final LongVector newLongArrayVector(short[] values, int positionCount) {
+        return newLongArrayVector(values, positionCount, 0L);
+    }
+
+    /**
+     * Like {@link #newLongArrayVector(short[], int)}, where the caller has already pre-adjusted a number of bytes with the
+     * factory's breaker.
+     */
+    public LongVector newLongArrayVector(short[] values, int positionCount, long preAdjustedBytes) {
+        var b = new LongShortArrayVector(values, positionCount, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * Creates a new {@link LongVector} backed by an {@code int[]}. Nothing is checked here: the caller must only use this
+     * when the source range fits in a signed int and must have narrowed the values without loss.
+     */
+    public final LongVector newLongArrayVector(int[] values, int positionCount) {
+        return newLongArrayVector(values, positionCount, 0L);
+    }
+
+    /**
+     * Like {@link #newLongArrayVector(int[], int)}, where the caller has already pre-adjusted a number of bytes with the
+     * factory's breaker.
+     */
+    public LongVector newLongArrayVector(int[] values, int positionCount, long preAdjustedBytes) {
+        var b = new LongIntArrayVector(values, positionCount, this);
         adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
         return b;
     }
@@ -629,6 +760,31 @@ public class BlockFactory {
         long preadjusted = ConstantBytesRefVector.ramBytesEstimated(value, bytesRefRamOverestimateThreshold, bytesRefRamOverestimateFactor);
         adjustBreaker(preadjusted);
         var v = new ConstantBytesRefVector(BytesRef.deepCopyOf(value), positions, this);
+        assert v.ramBytesUsed() == preadjusted;
+        return v;
+    }
+
+    /**
+     * Builds a constant vector from a value read through a cursor. Asks the breaker for the copy before
+     * allocating it, then fills it straight from the cursor's pages. Consumes the cursor.
+     */
+    public BytesRefVector newConstantBytesRefVector(PagedBytesCursor value, int positions) {
+        int length = value.remaining();
+        long preadjusted = ConstantBytesRefVector.ramBytesEstimated(
+            length,
+            bytesRefRamOverestimateThreshold,
+            bytesRefRamOverestimateFactor
+        );
+        adjustBreaker(preadjusted);
+        byte[] bytes = new byte[length];
+        BytesRef chunk = new BytesRef();
+        int copied = 0;
+        while (value.remaining() > 0) {
+            value.readPageChunk(chunk);
+            System.arraycopy(chunk.bytes, chunk.offset, bytes, copied, chunk.length);
+            copied += chunk.length;
+        }
+        var v = new ConstantBytesRefVector(new BytesRef(bytes), positions, this);
         assert v.ramBytesUsed() == preadjusted;
         return v;
     }

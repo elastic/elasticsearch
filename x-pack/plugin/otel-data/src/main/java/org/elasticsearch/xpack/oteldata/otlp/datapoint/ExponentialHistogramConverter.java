@@ -15,7 +15,7 @@ import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.exponentialhistogram.ExponentialScaleUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.exponentialhistogram.ExponentialHistogramEscfSchema;
-import org.elasticsearch.xpack.oteldata.otlp.docbuilder.AbstractOTLPBatchBuilder;
+import org.elasticsearch.xpack.oteldata.otlp.docbuilder.OTLPMetricBatchBuilder;
 
 import java.io.IOException;
 
@@ -84,7 +84,7 @@ public class ExponentialHistogramConverter {
      */
     public static void writeExponentialHistogram(
         ExponentialHistogramDataPoint dataPoint,
-        AbstractOTLPBatchBuilder builder,
+        OTLPMetricBatchBuilder builder,
         ExponentialHistogramEscfSchema schema
     ) {
         builder.longField(schema.scaleColIdx(), dataPoint.getScale());
@@ -112,7 +112,7 @@ public class ExponentialHistogramConverter {
     }
 
     private static void writeExponentialBuckets(
-        AbstractOTLPBatchBuilder builder,
+        OTLPMetricBatchBuilder builder,
         int indicesColIdx,
         int countsColIdx,
         ExponentialHistogramDataPoint.Buckets buckets
@@ -198,7 +198,7 @@ public class ExponentialHistogramConverter {
     public static void writeExponentialHistogram(
         HistogramDataPoint dataPoint,
         AggregationTemporality temporality,
-        AbstractOTLPBatchBuilder builder,
+        OTLPMetricBatchBuilder builder,
         ExponentialHistogramEscfSchema schema,
         BucketBuffer bucketsScratch
     ) {
@@ -422,7 +422,7 @@ public class ExponentialHistogramConverter {
             }
         }
 
-        private void writeBuckets(AbstractOTLPBatchBuilder builder, ExponentialHistogramEscfSchema schema) {
+        private void writeBuckets(OTLPMetricBatchBuilder builder, ExponentialHistogramEscfSchema schema) {
             if (zeroCount > 0) {
                 builder.longField(schema.zeroCountColIdx(), zeroCount);
             }

@@ -20,6 +20,8 @@ import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
@@ -35,6 +37,7 @@ import org.elasticsearch.search.query.ThrowingQueryBuilder;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.ContextParser;
@@ -119,10 +122,33 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
     }
 
     @After
-    public void pauseMaintenanceService() {
-        for (AsyncTaskMaintenanceService service : internalCluster().getDataNodeInstances(AsyncTaskMaintenanceService.class)) {
-            service.pause();
+    public void pauseMaintenanceServiceAndAwaitCleanup() throws Exception {
+        pauseMaintenanceService();
+        awaitMaintenanceDeleteByQuery();
+    }
+
+    protected void pauseMaintenanceService() {
+        for (String nodeName : internalCluster().getNodeNames()) {
+            ClusterService clusterService = internalCluster().getInstance(ClusterService.class, nodeName);
+            if (clusterService.localNode().canContainData() == false) {
+                continue;
+            }
+            AsyncTaskMaintenanceService service = internalCluster().getInstance(AsyncTaskMaintenanceService.class, nodeName);
+            ESTestCase.<Void>safeAwait(
+                listener -> clusterService.getClusterApplierService()
+                    .runOnApplierThread("pause async task maintenance", Priority.IMMEDIATE, state -> service.pause(), listener)
+            );
         }
+    }
+
+    private void awaitMaintenanceDeleteByQuery() throws Exception {
+        assertBusy(() -> {
+            for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+                for (CancellableTask task : transportService.getTaskManager().getCancellableTasks().values()) {
+                    assertNotEquals("delete-by-query still running", DeleteByQueryAction.NAME, task.getAction());
+                }
+            }
+        });
     }
 
     @After
@@ -166,13 +192,7 @@ public abstract class AsyncSearchIntegTestCase extends ESIntegTestCase {
         // pause() only cancels the next scheduled run. Wait for a delete-by-query already in
         // flight: that task is removed only after its scroll is cleared.
         pauseMaintenanceService();
-        assertBusy(() -> {
-            for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
-                for (CancellableTask task : transportService.getTaskManager().getCancellableTasks().values()) {
-                    assertNotEquals("delete-by-query still running", DeleteByQueryAction.NAME, task.getAction());
-                }
-            }
-        });
+        awaitMaintenanceDeleteByQuery();
         ensureAllSearchContextsReleased();
 
         // Wait for the replica of the just-created async results index to finish peer recovery. Restarting its node mid-recovery

@@ -61,9 +61,9 @@ public final class PartitionValueMatcher {
      * reads null and is kept, like the NULL partition.
      * <p>
      * An {@linkplain PartitionFilterHint#identityBind identity} hint compares the physical file column. A declared
-     * {@code double} that cannot hold the folder text governs the virtual column only: {@code 9007199254740993} rounds
-     * to {@code 9007199254740992.0}, and that must not exclude {@code account > 9007199254740992} when the file's
-     * long is still greater.
+     * {@code double} governs the virtual column only when it is not that file value: an integer the double rounds,
+     * or a fractional token a parquet {@code FLOAT} would widen differently ({@code (double) 0.1f} is greater than
+     * {@code 0.1d}, so {@code reading > 0.1} must not drop {@code code=0.1}).
      */
     public static boolean[] matchesFolders(List<String> values, List<PartitionFilterHint> hints, @Nullable DataType declared) {
         DataType levelType = declared != null ? declared : HivePartitionDetector.inferType(values);
@@ -77,7 +77,7 @@ public final class PartitionValueMatcher {
             Object levelTyped = PartitionMetadata.under(raw, levelType);
             DataType aloneType = declared != null ? declared : HivePartitionDetector.inferType(List.of(raw));
             Object aloneTyped = aloneType == levelType ? levelTyped : HivePartitionDetector.castValue(raw, aloneType);
-            boolean lossyDouble = declared == DataType.DOUBLE && doubleHolds(raw) == false;
+            boolean lossyDouble = declared == DataType.DOUBLE && identityHolds(raw) == false;
             for (PartitionFilterHint hint : hints) {
                 if (hint.identityBind() && lossyDouble) {
                     continue;
@@ -92,11 +92,12 @@ public final class PartitionValueMatcher {
     }
 
     /**
-     * Whether {@code raw} may stand in for a file column of the same number. An integral token the double rounds
-     * onto a neighbour may not: that neighbour is not the file long. A fractional token such as {@code 0.1} may:
-     * both sides already use that double. The double's exact value decides the integral case. Its shortest decimal
-     * form does not, because past 2^53 that form can name a different integer ({@code 36028797018963970} prints
-     * back as itself while the double is {@code 36028797018963968}).
+     * Whether {@code raw} is the declared double. An integral token the double rounds onto a neighbour is not:
+     * that neighbour is not the file long. A fractional token is that double, so the virtual column compares as
+     * one. The double's exact value decides the integral case. Its shortest decimal form does not, because past
+     * 2^53 that form can name a different integer ({@code 36028797018963970} prints back as itself while the
+     * double is {@code 36028797018963968}). Identity binds use {@link #identityHolds}: a file column may be a
+     * narrower float.
      */
     static boolean doubleHolds(@Nullable String raw) {
         if (raw == null) {
@@ -120,6 +121,29 @@ public final class PartitionValueMatcher {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether a declared double of {@code raw} may stand in for the bound file column. The column may be a parquet
+     * {@code FLOAT}, which is read by widening, not by parsing the folder text. {@code 0.1} is the double, but
+     * {@code (double) 0.1f} is greater, so the bind must stay unknown: listing does not know which width the file
+     * used. A token is safe only when that widening equals the double (a float column and a double column then
+     * compare the same) and {@link #doubleHolds} says the double did not round an integer onto a neighbour.
+     */
+    static boolean identityHolds(@Nullable String raw) {
+        if (doubleHolds(raw) == false) {
+            return false;
+        }
+        try {
+            float widened = Float.parseFloat(raw.trim());
+            if (Float.isFinite(widened) == false) {
+                return false;
+            }
+            Object cast = HivePartitionDetector.castValue(raw, DataType.DOUBLE);
+            return cast instanceof Double d && (double) widened == d;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     /** Whether {@code value} is a whole number, so {@code 1.0} and {@code 1e1} are and {@code 0.1} is not. */

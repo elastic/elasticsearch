@@ -1234,10 +1234,12 @@ public final class PartitionSpec {
      * certify {@code account} null and drop the file for {@code IS NOT NULL}. The failed cast and a real null
      * share one cell, so neither is copied; the file column stays absent and the bind is unknown for pruning.
      * <p>
-     * A declared {@code double} that rounds the folder text is the same kind of lie. {@code code:double} on
+     * A declared {@code double} that is not the file column's value is the same kind of lie. {@code code:double} on
      * {@code code=9007199254740993} stores {@code 9007199254740992.0}; copying that onto {@code account} makes
-     * {@code account > 9007199254740992} false while the file's long is still greater. The virtual column keeps
-     * the double. The file column is left absent unless {@code path} shows the double holds the folder text exactly.
+     * {@code account > 9007199254740992} false while the file's long is still greater. A fractional token can lie
+     * the same way when the file column is a parquet {@code FLOAT}: {@code code=0.1} is {@code 0.1d}, but
+     * {@code 0.1f} widens to a greater double, so copying it drops {@code reading > 0.1}. The virtual column keeps
+     * the double. The file column is left absent unless the path token agrees as both widths.
      */
     public void aliasIdentityValues(Map<String, Object> partitionValues) {
         aliasIdentityValues(partitionValues, null, Map.of());
@@ -1263,10 +1265,10 @@ public final class PartitionSpec {
                 continue;
             }
             // No Hive key= segment (a template path): the folder text is not here, so keep the typed value.
-            // A token the double cannot hold is the virtual column only and must not be copied.
+            // A token the file column may not hold is the virtual column only and must not be copied.
             if (path != null && columnTypes != null && columnTypes.get(field.key()) == DataType.DOUBLE) {
                 String raw = folderToken(path, field.key());
-                if (raw != null && PartitionValueMatcher.doubleHolds(raw) == false) {
+                if (raw != null && PartitionValueMatcher.identityHolds(raw) == false) {
                     continue;
                 }
             }

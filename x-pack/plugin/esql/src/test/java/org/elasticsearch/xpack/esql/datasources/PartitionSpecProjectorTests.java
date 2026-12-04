@@ -458,13 +458,22 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         assertFalse(values.containsKey("account"));
     }
 
-    /** {@code 0.1} is that double's decimal value, so the identity copy still prunes on it. */
-    public void testAliasIdentityValuesCopiesAnOrdinaryDecimalDouble() {
+    /**
+     * {@code 0.1} widens to a greater double as a parquet {@code FLOAT}, so it is the virtual column only.
+     * {@code 0.5} is the same value in both widths, so the identity copy still prunes on it.
+     */
+    public void testAliasIdentityValuesDoesNotCopyAFloatInexactDouble() {
         PartitionSpec spec = PartitionSpec.parse("code=account");
-        Map<String, Object> values = new HashMap<>();
-        values.put("code", 0.1d);
-        spec.aliasIdentityValues(values, StoragePath.of("s3://bucket/code=0.1/a.parquet"), Map.of("code", DataType.DOUBLE));
-        assertEquals(0.1d, values.get("account"));
+        Map<String, Object> inexact = new HashMap<>();
+        inexact.put("code", 0.1d);
+        spec.aliasIdentityValues(inexact, StoragePath.of("s3://bucket/code=0.1/a.parquet"), Map.of("code", DataType.DOUBLE));
+        assertEquals(0.1d, inexact.get("code"));
+        assertFalse(inexact.containsKey("account"));
+
+        Map<String, Object> exact = new HashMap<>();
+        exact.put("code", 0.5d);
+        spec.aliasIdentityValues(exact, StoragePath.of("s3://bucket/code=0.5/a.parquet"), Map.of("code", DataType.DOUBLE));
+        assertEquals(0.5d, exact.get("account"));
     }
 
     /**

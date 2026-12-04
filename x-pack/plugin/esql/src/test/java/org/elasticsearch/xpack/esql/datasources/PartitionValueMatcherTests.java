@@ -105,19 +105,33 @@ public class PartitionValueMatcherTests extends ESTestCase {
     }
 
     /**
-     * {@code 0.1} is that double's decimal value, so an identity bind may prune on it. An integer the double
-     * rounds must stay unknown even when {@link Double#toString(double)} prints the original token:
-     * {@code 36028797018963970} collapses onto {@code 36028797018963968}, and the file long is still greater.
+     * {@code 0.1} is that double, but a parquet {@code FLOAT} {@code 0.1f} widens to a greater one, so an identity
+     * bind must not prune on it: {@code reading > 0.1} would drop a matching folder. A value exact in both widths,
+     * such as {@code 0.5}, still prunes. The virtual column keeps comparing as the double. An integer the double
+     * rounds stays unknown even when {@link Double#toString(double)} prints the original token.
      */
-    public void testIdentityBindPrunesOnAnOrdinaryDecimalDouble() {
-        List<PartitionFilterHint> decimal = List.of(PartitionFilterHint.identityBind("code", Operator.EQUALS, List.of(0.1d)));
+    public void testIdentityBindDoesNotPruneOnAFloatInexactDecimal() {
+        List<PartitionFilterHint> widened = List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(0.1d)));
+        // 0.1 stays: the double is not greater, but the float widening is. 0.0 is exact in both widths, so it drops.
         assertArrayEquals(
             new boolean[] { true, false },
-            PartitionValueMatcher.matchesFolders(List.of("0.1", "0.2"), decimal, DataType.DOUBLE)
+            PartitionValueMatcher.matchesFolders(List.of("0.1", "0.0"), widened, DataType.DOUBLE)
+        );
+        List<PartitionFilterHint> exact = List.of(PartitionFilterHint.identityBind("code", Operator.EQUALS, List.of(0.5d)));
+        assertArrayEquals(
+            new boolean[] { true, false },
+            PartitionValueMatcher.matchesFolders(List.of("0.5", "0.0"), exact, DataType.DOUBLE)
+        );
+        assertArrayEquals(
+            new boolean[] { false, true },
+            PartitionValueMatcher.matchesFolders(List.of("0.1", "0.2"), List.of(hint("code", Operator.GREATER_THAN, 0.1d)), DataType.DOUBLE)
         );
         assertTrue(PartitionValueMatcher.doubleHolds("0.1"));
-        assertTrue(PartitionValueMatcher.doubleHolds("1.5"));
-        assertTrue(PartitionValueMatcher.doubleHolds("1e1"));
+        assertFalse(PartitionValueMatcher.identityHolds("0.1"));
+        assertTrue(PartitionValueMatcher.identityHolds("0.5"));
+        assertTrue(PartitionValueMatcher.identityHolds("1.5"));
+        assertTrue(PartitionValueMatcher.identityHolds("1e1"));
+        assertFalse(PartitionValueMatcher.identityHolds("16777217"));
         assertTrue(PartitionValueMatcher.doubleHolds("36028797018963968"));
         assertFalse(PartitionValueMatcher.doubleHolds("9007199254740993"));
         assertFalse(PartitionValueMatcher.doubleHolds("36028797018963970"));

@@ -90,6 +90,8 @@ public final class GenerativeFunctionCatalog {
         // top_snippets(field, query): query must be a constant — but it must also be a valid
         // full-text search query string tied to the field's analyzer. Hard to synthesise safely.
         "top_snippets",
+        // top_semantic_chunks needs a semantic_text column and a literal query.
+        "top_semantic_chunks",
         // Functions whose required input must be a specific constant string value that cannot
         // be produced generically (time duration literals, inference model IDs, etc.)
         "to_timeduration",

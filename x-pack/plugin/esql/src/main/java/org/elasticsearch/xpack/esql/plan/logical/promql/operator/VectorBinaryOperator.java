@@ -921,6 +921,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         boolean scalarLeft = PromqlPlan.returnsScalar(left());
         IntermediateResult scalar = context.translate(scalarLeft ? left() : right());
         if (scalar.kind() == Kind.AFTER_INITIAL_AGGREGATE) {
+            context.joining(this);
             return translateContainerJoin(context);
         }
         LogicalPlan operand = scalarLeft ? right() : left();

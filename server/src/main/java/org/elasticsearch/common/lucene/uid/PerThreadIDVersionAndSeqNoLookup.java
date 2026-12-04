@@ -120,6 +120,14 @@ final class PerThreadIDVersionAndSeqNoLookup {
         this.maxTimestamp = maxTimestamp;
     }
 
+    /**
+     * Segments without a {@code @timestamp} field (for example tombstone-only segments) keep the unbounded default range.
+     * {@link DataStream#TIMESERIES_LEAF_READERS_SORTER} places them last, so they do not take part in the descending order.
+     */
+    boolean hasTimestampRange() {
+        return maxTimestamp != Long.MAX_VALUE;
+    }
+
     PerThreadIDVersionAndSeqNoLookup(LeafReader reader, boolean loadTimestampRange) throws IOException {
         this(reader, true, loadTimestampRange);
     }

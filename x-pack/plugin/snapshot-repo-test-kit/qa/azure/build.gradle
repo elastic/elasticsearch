@@ -5,8 +5,6 @@
  * 2.0.
  */
 
-import org.elasticsearch.gradle.internal.test.RestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
 
 dependencies {
@@ -52,7 +50,7 @@ tasks.register("azureThirdPartyTest") {
   dependsOn "javaRestTest"
 }
 
-tasks.register("managedIdentityJavaRestTest", RestIntegTestTask) {
+restTests.register("managedIdentityJavaRestTest") {
   testClassesDirs = sourceSets.javaRestTest.output.classesDirs
   classpath = sourceSets.javaRestTest.runtimeClasspath
   systemProperty 'test.azure.fixture', Boolean.toString(useFixture)
@@ -63,7 +61,7 @@ tasks.register("managedIdentityJavaRestTest", RestIntegTestTask) {
   nonInputProperties.systemProperty 'test.azure.base_path', buildParams.testSeedProvider.map { seed -> azureBasePath + "_repository_test_kit_tests_" + seed }
 }
 
-tasks.register("workloadIdentityJavaRestTest", RestIntegTestTask) {
+restTests.register("workloadIdentityJavaRestTest") {
   testClassesDirs = sourceSets.javaRestTest.output.classesDirs
   classpath = sourceSets.javaRestTest.runtimeClasspath
   systemProperty 'test.azure.fixture', Boolean.toString(useFixture)

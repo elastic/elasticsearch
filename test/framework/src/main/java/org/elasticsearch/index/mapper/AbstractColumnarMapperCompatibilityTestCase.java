@@ -512,7 +512,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         Set<String> floatElementPaths
     ) throws IOException {
-        try (EscfEncoder escfEncoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE, encoder.allowSimd, floatElementPaths)) {
+        // The coordinating node keeps the elements at float element paths in 4-byte children once every node supports them,
+        // and in 8-byte children before; the shard must index the same either way.
+        try (
+            EscfEncoder escfEncoder = new EscfEncoder(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                encoder.allowSimd,
+                floatElementPaths,
+                randomBoolean()
+            )
+        ) {
             // a leaf that the other shard adds first is filled with absent rows per document, one it adds last is backfilled
             final boolean otherShardFirst = randomBoolean();
             if (otherShardFirst) {

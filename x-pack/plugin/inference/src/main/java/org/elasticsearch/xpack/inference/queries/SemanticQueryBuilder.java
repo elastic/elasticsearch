@@ -13,6 +13,7 @@ import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.LeafQueryBuilder;
@@ -276,6 +277,30 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
         return inferenceResultsMap.get(new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, PLACEHOLDER_INFERENCE_ID));
     }
 
+    /**
+     * Find the inference results to use for one field: the placeholder entry if there is one, otherwise the entry for the given
+     * cluster and inference endpoint.
+     *
+     * @param inferenceResultsMap The inference results map
+     * @param clusterAlias The cluster alias, or {@code null} for the local cluster
+     * @param inferenceId The inference endpoint the field searches with
+     * @return the inference results, or {@code null} if the map has no entry for the cluster and inference endpoint
+     */
+    @Nullable
+    static InferenceResults findInferenceResults(
+        Map<FullyQualifiedInferenceId, InferenceResults> inferenceResultsMap,
+        @Nullable String clusterAlias,
+        String inferenceId
+    ) {
+        InferenceResults inferenceResults = getSingleInferenceResult(inferenceResultsMap);
+        if (inferenceResults == null) {
+            inferenceResults = inferenceResultsMap.get(
+                new FullyQualifiedInferenceId(clusterAlias != null ? clusterAlias : LOCAL_CLUSTER_GROUP_KEY, inferenceId)
+            );
+        }
+        return inferenceResults;
+    }
+
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(NAME);
@@ -316,12 +341,11 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
             }
 
             String inferenceId = semanticFieldType.getSearchInferenceId();
-            InferenceResults inferenceResults = getSingleInferenceResult(inferenceResultsMap);
-            if (inferenceResults == null) {
-                inferenceResults = inferenceResultsMap.get(
-                    new FullyQualifiedInferenceId(searchExecutionContext.getLocalClusterAlias(), inferenceId)
-                );
-            }
+            InferenceResults inferenceResults = findInferenceResults(
+                inferenceResultsMap,
+                searchExecutionContext.getLocalClusterAlias(),
+                inferenceId
+            );
 
             if (inferenceResults == null) {
                 throw new IllegalStateException(

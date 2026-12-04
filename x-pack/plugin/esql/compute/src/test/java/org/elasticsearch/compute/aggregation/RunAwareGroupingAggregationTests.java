@@ -20,18 +20,21 @@ import org.elasticsearch.compute.test.ComputeTestCase;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.matchesPattern;
 
 /**
- * {@code SUM(int)}, {@code COUNT(field)}, {@code COUNT(*)} and {@code MAX(int)} over an int key whose group ids reach the
+ * {@code SUM(int)}, {@code COUNT(field)}, {@code COUNT(*)} and {@code VALUES(int)} over an int key whose group ids reach the
  * aggregators as runs when equal keys are adjacent. Combining a run before touching its group's state must give what adding
- * every position does, so each case is compared with the result computed from the rows themselves. {@code MAX} has no run
- * form of its own, so it covers the default that expands the runs.
+ * every position does, so each case is compared with the result computed from the rows themselves. {@code VALUES} has no run
+ * form of its own, so it covers the default that expands the runs. The aggregators that do have a run form, like
+ * {@code MIN}, {@code MAX} and the other sums, are covered by {@link RunAwareNumericAggregationTests}.
  */
 public class RunAwareGroupingAggregationTests extends ComputeTestCase {
 
@@ -169,12 +172,12 @@ public class RunAwareGroupingAggregationTests extends ComputeTestCase {
     }
 
     /**
-     * Per key: the sum of its values or null when it has none, the count of its values, the count of its rows, and the maximum
-     * of its values or null when it has none.
+     * Per key: the sum of its values or null when it has none, the count of its values, the count of its rows, and the sorted
+     * distinct values or null when it has none.
      */
     private static Map<Integer, List<Object>> expected(Input input) {
         final Map<Integer, long[]> acc = new TreeMap<>();
-        final Map<Integer, Integer> max = new TreeMap<>();
+        final Map<Integer, TreeSet<Integer>> distinct = new TreeMap<>();
         for (int page = 0; page < input.keys().size(); page++) {
             final int[] keys = input.keys().get(page);
             final Integer[] values = input.values().get(page);
@@ -184,7 +187,7 @@ public class RunAwareGroupingAggregationTests extends ComputeTestCase {
                 if (values[row] != null) {
                     counts[0] += values[row];
                     counts[1]++;
-                    max.merge(keys[row], values[row], Math::max);
+                    distinct.computeIfAbsent(keys[row], k -> new TreeSet<>()).add(values[row]);
                 }
             }
         }
@@ -192,7 +195,12 @@ public class RunAwareGroupingAggregationTests extends ComputeTestCase {
         acc.forEach(
             (key, counts) -> result.put(
                 key,
-                Arrays.asList(max.containsKey(key) ? counts[0] : null, counts[1], counts[2], max.getOrDefault(key, null))
+                Arrays.asList(
+                    distinct.containsKey(key) ? counts[0] : null,
+                    counts[1],
+                    counts[2],
+                    distinct.containsKey(key) ? new ArrayList<>(distinct.get(key)) : null
+                )
             )
         );
         return result;
@@ -214,7 +222,7 @@ public class RunAwareGroupingAggregationTests extends ComputeTestCase {
                         new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(mode, List.of(1)),
                         CountAggregatorFunction.supplier().groupingAggregatorFactory(mode, List.of(1)),
                         CountAggregatorFunction.supplier().groupingAggregatorFactory(mode, List.of()),
-                        new MaxIntAggregatorFunctionSupplier().groupingAggregatorFactory(mode, List.of(1))
+                        new ValuesIntAggregatorFunctionSupplier().groupingAggregatorFactory(mode, List.of(1))
                     )
                 )
                 .build()
@@ -232,13 +240,13 @@ public class RunAwareGroupingAggregationTests extends ComputeTestCase {
                     final LongBlock sums = out.getBlock(1);
                     final LongBlock valueCounts = out.getBlock(2);
                     final LongBlock rowCounts = out.getBlock(3);
-                    final IntBlock maxes = out.getBlock(4);
+                    final IntBlock distinctValues = out.getBlock(4);
                     for (int p = 0; p < out.getPositionCount(); p++) {
                         final List<Object> row = Arrays.asList(
                             sums.isNull(p) ? null : sums.getLong(sums.getFirstValueIndex(p)),
                             valueCounts.getLong(valueCounts.getFirstValueIndex(p)),
                             rowCounts.getLong(rowCounts.getFirstValueIndex(p)),
-                            maxes.isNull(p) ? null : maxes.getInt(maxes.getFirstValueIndex(p))
+                            sortedValues(distinctValues, p)
                         );
                         assertNull("a group read twice", result.put(keys.getInt(keys.getFirstValueIndex(p)), row));
                     }
@@ -248,6 +256,19 @@ public class RunAwareGroupingAggregationTests extends ComputeTestCase {
             }
         }
         return result;
+    }
+
+    /** The values of position {@code p}, sorted because {@code VALUES} does not promise an order, or null when it has none. */
+    private static List<Integer> sortedValues(IntBlock block, int p) {
+        if (block.isNull(p)) {
+            return null;
+        }
+        final List<Integer> values = new ArrayList<>();
+        for (int i = block.getFirstValueIndex(p), end = i + block.getValueCount(p); i < end; i++) {
+            values.add(block.getInt(i));
+        }
+        Collections.sort(values);
+        return values;
     }
 
     /** A page whose values are a vector when none is missing, as the loaders hand them over, and a block with nulls otherwise. */

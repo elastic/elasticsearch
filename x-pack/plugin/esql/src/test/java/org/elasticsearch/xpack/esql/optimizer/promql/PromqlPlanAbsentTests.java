@@ -29,9 +29,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
- * Plan shape of PromQL {@code absent} and {@code absent_over_time}: every evaluation step of the range, anti-joined against the steps where the argument
- * has an element. Assertions are on the analyzed plan, because the optimizer replaces an anti join whose right side is known
- * to be empty by its left side.
+ * Plan shape of PromQL {@code absent} and {@code absent_over_time}: every evaluation step of the range, anti-joined
+ * against the steps where the argument has an element. Assertions are on the analyzed plan, because the optimizer
+ * replaces an anti join whose right side is known to be empty by its left side.
  */
 public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
 

@@ -98,9 +98,9 @@ public final class AbsentFunction extends PromqlFunctionCall {
 
     /**
      * The labels Prometheus puts on the result ({@code createLabelsForAbsentFunction}), as label name to value in matcher
-     * order. Only a selector argument, instant or range, has any: a label takes the value of its first equality matcher unless a later matcher
-     * names the same label, and the metadata labels are skipped. An empty value counts as set but adds nothing, since an empty
-     * label is no label.
+     * order. Only a selector argument, instant or range, has any: a label takes the value of its first equality matcher
+     * unless a later matcher names the same label, and the metadata labels are skipped. An empty value counts as set but
+     * adds nothing, since an empty label is no label.
      */
     static Map<String, String> absentLabels(LogicalPlan child) {
         if (child instanceof InstantSelector == false && child instanceof RangeSelector == false) {

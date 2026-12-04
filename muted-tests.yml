@@ -561,11 +561,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSuccessfulSnapshotWithConcurrentDynamicMappingUpdates
   issue: https://github.com/elastic/elasticsearch/issues/154731
-- class: org.elasticsearch.xpack.searchablesnapshots.cache.shared.NodesCachesStatsIntegTests
-  tasks:
-  - :x-pack:plugin:searchable-snapshots:internalClusterTest
-  method: testNodesCachesStats
-  issue: https://github.com/elastic/elasticsearch/issues/166076
 - class: org.elasticsearch.repositories.s3.RepositoryS3ContentIntegrityRestIT
   tasks:
   - :modules:repository-s3:javaRestTest

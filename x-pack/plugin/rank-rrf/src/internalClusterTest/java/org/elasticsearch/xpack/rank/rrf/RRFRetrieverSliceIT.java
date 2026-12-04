@@ -74,7 +74,8 @@ public class RRFRetrieverSliceIT extends ESIntegTestCase {
                         60
                     )
                 );
-            SearchRequestBuilder search = prepareSearch().setSource(source);
+            // The test client sets a random preference and only clears it in setPointInTime, which a point in time in the source skips.
+            SearchRequestBuilder search = prepareSearch().setPreference(null).setSource(source);
             search.request().searchSlice("tenant-a");
             assertResponse(search, response -> {
                 assertHitCount(response, 1);

@@ -18,6 +18,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.repositories.fs.FsRepository;
+import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.test.BackgroundIndexer;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.searchablesnapshots.BaseFrozenSearchableSnapshotsIntegTestCase;
@@ -123,7 +124,14 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
             .collect(toSet())
             .toArray(String[]::new);
 
-        // Shard failures are not ignored by the searches below, because a shard that failed to search did not use its node's cache either.
+        // Make sure we have at least one query that matches docs on all shards. Shard failures are not ignored, because a shard that
+        // failed to search did not use its node's cache either.
+        assertNoFailures(
+            prepareSearch(mountedIndex).addAggregation(
+                AggregationBuilders.global("all").subAggregation(AggregationBuilders.histogram("by_id").field("id").interval(100))
+            ).setSize(0)
+        );
+
         for (int i = 0; i < 20; i++) {
             assertNoFailures(
                 prepareSearch(mountedIndex).setQuery(

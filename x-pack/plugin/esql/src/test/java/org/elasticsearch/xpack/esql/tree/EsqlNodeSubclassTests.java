@@ -88,6 +88,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramFraction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramQuantile;
@@ -533,6 +534,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == FileList.class) {
             // FileList implementations are package-private; use coordinator sentinel.
             return FileList.UNRESOLVED;
+        } else if (argClass == LocalSupplier.class) {
+            // ImmediateLocalSupplier equals by Page; vary position count so transform tests can pick another.
+            return LocalSupplier.of(new Page(randomIntBetween(1, 16)));
         } else if (argClass == StoragePath.class) {
             // StoragePath has no public no-arg ctor and is final; provide a deterministic instance.
             return StoragePath.of("s3://bucket/" + randomAlphaOfLength(8));

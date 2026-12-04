@@ -1504,6 +1504,11 @@ public class EsqlCapabilities {
         QUERY_MONITORING,
 
         /**
+         * Getting a query keeps the status of the original failure, so an unknown task returns 404 instead of 500.
+         */
+        QUERY_MONITORING_GET_PRESERVES_FAILURE_STATUS,
+
+        /**
          * Support for FORK out of snapshot
          */
         FORK_V9,
@@ -4417,6 +4422,12 @@ public class EsqlCapabilities {
         PROMQL_ABSENT(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL label matchers {@code =~} and {@code !~} read their regex in RE2 syntax, as Prometheus does, rather than in
+         * Lucene's regexp syntax.
+         */
+        PROMQL_RE2_LABEL_MATCHERS(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Fix PromQL {@code count_values} over a metric the index does not map: like Prometheus, it gives no element rather than
          * failing to plan.
          */
@@ -5278,6 +5289,13 @@ public class EsqlCapabilities {
          * {@code FORK}, such as a runtime {@code MATCH}, adds to it instead of being dropped.
          */
         FORK_MERGE_KEEPS_METADATA_SCORE,
+
+        /**
+         * Spatial functions such as {@code ST_ENVELOPE}, {@code ST_XMAX} and {@code ST_SIMPLIFY} read {@code geo_shape} and
+         * {@code shape} fields from doc values, at index precision, when the field can be reconstructed from them and the
+         * original field is not returned.
+         */
+        SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

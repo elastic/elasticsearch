@@ -464,40 +464,11 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:unmapped-type-conflicts.typeConflictPartiallyUnmappedTextFieldNotLoadedWithDrop}
   issue: https://github.com/elastic/elasticsearch/issues/165306
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.1.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#javaRestTest
-  method: testMergeKeywordAndFlattenedKey {STORED}
-  issue: https://github.com/elastic/elasticsearch/issues/165487
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.1.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#javaRestTest
-  method: testMergeKeywordAndFlattenedKey {null}
-  issue: https://github.com/elastic/elasticsearch/issues/165489
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.1.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#javaRestTest
-  method: testMergeKeywordAndFlattenedKey {NONE}
-  issue: https://github.com/elastic/elasticsearch/issues/165491
 - class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
   tasks:
   - :x-pack:plugin:esql:compute:test
   method: testSourcesFinishedUnregistersSink
   issue: https://github.com/elastic/elasticsearch/issues/165591
-- class: org.elasticsearch.index.codec.postings.ES812PostingsFormatTests
-  tasks:
-  - :server:test
-  method: testDocsOnly
-  issue: https://github.com/elastic/elasticsearch/issues/165819
 - class: org.elasticsearch.xpack.vectortile.feature.FeatureFactoryTests
   tasks:
   - :x-pack:plugin:vector-tile:test
@@ -594,11 +565,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSplitCopyOutlivingSourceRelocationAwayAndBack
   issue: https://github.com/elastic/elasticsearch/issues/167505
-- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/167507
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest
@@ -619,21 +585,11 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSnapshotPrimaryRelocations
   issue: https://github.com/elastic/elasticsearch/issues/167626
-- class: org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactoryTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFilteredLimitRampStaysParkedOnDenseFirstPageWithK1
-  issue: https://github.com/elastic/elasticsearch/issues/167690
 - class: org.elasticsearch.xpack.esql.action.EsqlFetchFailuresIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testStopFetchesTheRowsSelectedSoFar
   issue: https://github.com/elastic/elasticsearch/issues/167692
-- class: org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactoryTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFilteredLimitRampSkipsParkedWhenRemainingHitsZero
-  issue: https://github.com/elastic/elasticsearch/issues/167700
 - class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -659,12 +615,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDisableThrottlingUsingTheSetting
   issue: https://github.com/elastic/elasticsearch/issues/163114
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.5.8#yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/167785
 - class: org.elasticsearch.xpack.security.SecurityPluginTests
   tasks:
   - :x-pack:plugin:security:internalClusterTest
@@ -675,16 +625,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.xpack.esql.parser.StatementParserTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testBalancedOperatorTreeFailsMaxLeftParentheses
-  issue: https://github.com/elastic/elasticsearch/issues/167941
-- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
-  issue: https://github.com/elastic/elasticsearch/issues/164484
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -728,11 +668,6 @@ tests:
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/168431
-- class: org.elasticsearch.columnar.string.PlainStringColumnLifecycleTests
-  tasks:
-  - :libs:columnar:test
-  method: testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds
-  issue: https://github.com/elastic/elasticsearch/issues/168529
 - class: org.elasticsearch.datastreams.DataStreamsSnapshotsIT
   tasks:
   - :modules:data-streams:internalClusterTest
@@ -753,13 +688,28 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
-- class: org.elasticsearch.xpack.rank.rrf.RRFRetrieverSliceIT
-  tasks:
-  - :x-pack:plugin:rank-rrf:internalClusterTest
-  method: testSliceOfTheRequestOverACallerOpenedPointInTime
-  issue: https://github.com/elastic/elasticsearch/issues/168705
 - class: org.elasticsearch.index.SliceRoutingRequiredIT
   tasks:
   - :server:internalClusterTest
   method: testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting
   issue: https://github.com/elastic/elasticsearch/issues/168714
+- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testDataVisibility
+  issue: https://github.com/elastic/elasticsearch/issues/168731
+- class: org.elasticsearch.xpack.esql.action.EsqlNodeShutdownIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
+  issue: https://github.com/elastic/elasticsearch/issues/168737
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleDisruptionIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
+  issue: https://github.com/elastic/elasticsearch/issues/168818
+- class: org.elasticsearch.xpack.esql.streaming.TransportReadStreamPagesActionIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testReadChargesRequestBreaker
+  issue: https://github.com/elastic/elasticsearch/issues/168834

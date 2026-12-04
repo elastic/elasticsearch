@@ -456,3 +456,85 @@ id:l | result:geo_shape
 10   | POLYGON ((15.0 5.0, 15.0 -15.0, -15.0 -15.0, -15.0 15.0, 5.0 15.0, 15.0 15.0, 15.0 5.0))
 11   | POLYGON ((1.0 -1.0, 1.0 -11.0, -11.0 -11.0, -11.0 1.0, -1.0 1.0, -1.0 11.0, 11.0 11.0, 11.0 -1.0, 1.0 -1.0))
 ;
+
+stSimplifyMultiValueGeoShapes
+required_capability: fn_st_simplify_multi_value_fix
+
+FROM multivalue_geometries
+| EVAL result = ST_SIMPLIFY(shape, 0.1)
+// Compare the counts and rounded bounds, so the test also holds where shapes are read at index precision
+| EVAL points = ST_NPOINTS(result), xmin = ROUND(ST_XMIN(result), 5), xmax = ROUND(ST_XMAX(result), 5)
+| EVAL ymin = ROUND(ST_YMIN(result), 5), ymax = ROUND(ST_YMAX(result), 5)
+| KEEP id, points, xmin, xmax, ymin, ymax
+| SORT id
+;
+
+id:l | points:i | xmin:d | xmax:d | ymin:d | ymax:d
+0    | 10       | -10.0  | 10.0   | -10.0  | 10.0
+1    | 10       | -10.0  | 10.0   | -10.0  | 10.0
+2    | 5        | -15.0  | 15.0   | -15.0  | 15.0
+3    | 10       | -15.0  | 25.0   | -15.0  | 25.0
+4    | 10       | -10.0  | 10.0   | -10.0  | 10.0
+5    | 5        | -5.0   | 5.0    | -5.0   | 5.0
+6    | 10       | -5.0   | 25.0   | -5.0   | 25.0
+7    | 10       | -9.0   | 9.0    | -9.0   | 9.0
+8    | 5        | 15.0   | 25.0   | 15.0   | 25.0
+9    | 10       | -25.0  | 25.0   | -25.0  | 25.0
+10   | 10       | -15.0  | 15.0   | -15.0  | 15.0
+11   | 10       | -11.0  | 11.0   | -11.0  | 11.0
+;
+
+stSimplifyPreserveTopologyMultiValueGeoShapes
+required_capability: fn_st_simplifypreservetopology_multi_value_fix
+
+FROM multivalue_geometries
+| EVAL result = ST_SIMPLIFYPRESERVETOPOLOGY(shape, 0.1)
+// Compare the counts and rounded bounds, so the test also holds where shapes are read at index precision
+| EVAL points = ST_NPOINTS(result), xmin = ROUND(ST_XMIN(result), 5), xmax = ROUND(ST_XMAX(result), 5)
+| EVAL ymin = ROUND(ST_YMIN(result), 5), ymax = ROUND(ST_YMAX(result), 5)
+| KEEP id, points, xmin, xmax, ymin, ymax
+| SORT id
+;
+
+id:l | points:i | xmin:d | xmax:d | ymin:d | ymax:d
+0    | 10       | -10.0  | 10.0   | -10.0  | 10.0
+1    | 10       | -10.0  | 10.0   | -10.0  | 10.0
+2    | 5        | -15.0  | 15.0   | -15.0  | 15.0
+3    | 10       | -15.0  | 25.0   | -15.0  | 25.0
+4    | 10       | -10.0  | 10.0   | -10.0  | 10.0
+5    | 5        | -5.0   | 5.0    | -5.0   | 5.0
+6    | 10       | -5.0   | 25.0   | -5.0   | 25.0
+7    | 10       | -9.0   | 9.0    | -9.0   | 9.0
+8    | 5        | 15.0   | 25.0   | 15.0   | 25.0
+9    | 10       | -25.0  | 25.0   | -25.0  | 25.0
+10   | 10       | -15.0  | 15.0   | -15.0  | 15.0
+11   | 10       | -11.0  | 11.0   | -11.0  | 11.0
+;
+
+stBufferMultiValueGeoShapes
+required_capability: fn_st_simplify_multi_value_fix
+// ST_BUFFER shares the fix in SpatialGeometryBlockProcessor, so the ST_SIMPLIFY capability also covers it
+
+FROM multivalue_geometries
+| EVAL result = ST_BUFFER(shape, -1)
+// Compare the counts and rounded bounds, so the test also holds where shapes are read at index precision
+| EVAL points = ST_NPOINTS(result), xmin = ROUND(ST_XMIN(result), 5), xmax = ROUND(ST_XMAX(result), 5)
+| EVAL ymin = ROUND(ST_YMIN(result), 5), ymax = ROUND(ST_YMAX(result), 5)
+| KEEP id, points, xmin, xmax, ymin, ymax
+| SORT id
+;
+
+id:l | points:i | xmin:d | xmax:d | ymin:d | ymax:d
+0    | 10       | -9.0   | 9.0    | -9.0   | 9.0
+1    | 10       | -9.0   | 9.0    | -9.0   | 9.0
+2    | 5        | -14.0  | 14.0   | -14.0  | 14.0
+3    | 10       | -14.0  | 24.0   | -14.0  | 24.0
+4    | 10       | -9.0   | 9.0    | -9.0   | 9.0
+5    | 5        | -4.0   | 4.0    | -4.0   | 4.0
+6    | 10       | -4.0   | 24.0   | -4.0   | 24.0
+7    | 10       | -8.0   | 8.0    | -8.0   | 8.0
+8    | 5        | 16.0   | 24.0   | 16.0   | 24.0
+9    | 10       | -24.0  | 24.0   | -24.0  | 24.0
+10   | 7        | -14.0  | 14.0   | -14.0  | 14.0
+11   | 10       | -10.0  | 10.0   | -10.0  | 10.0
+;

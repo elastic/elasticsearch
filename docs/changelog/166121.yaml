@@ -18,4 +18,4 @@ issues:
 pr: 166121
 summary: "Reject index mappings with `enabled: false` in strict columnar modes for\
   \ 9.7.0+ indices. Old indices still partially support it."
-type: "breaking, feature"
+type: breaking

@@ -26,7 +26,7 @@ $$$attachment-options$$$
 | `target_field` | no | attachment | The field that will hold the attachment information |
 | `indexed_chars` | no | 100000 | The number of chars being used for extraction to prevent huge fields. Use `-1` for no limit. |
 | `indexed_chars_field` | no | `null` | Field name from which you can overwrite the number of chars being used for extraction. See `indexed_chars`. |
-| `max_field_bytes` {applies_to}`stack: ga 9.5` {applies_to}`serverless: ga` | no | `-1` | Maximum allowed size of the attachment `field` value in bytes: length of a string (if base64 in JSON, checked before base64 decoding) or `byte[]` length for binary (for example, CBOR). If set to `-1`, there is no per-processor limit. Refer to [Limit raw attachment field size](#attachment-raw-field-size-limits). |
+| `max_field_bytes` {applies_to}`stack: ga 9.5` | no | `-1` | Maximum allowed size of the attachment `field` value in bytes: length of a string (if base64 in JSON, checked before base64 decoding) or `byte[]` length for binary (for example, CBOR). If set to `-1`, there is no per-processor limit. Refer to [Limit raw attachment field size](#attachment-raw-field-size-limits). |
 | `properties` | no | all properties |  Array of properties to select to be stored. Can be `content`, `title`, `name`, `author`, `keywords`, `date`, `content_type`, `content_length`, `language` |
 | `ignore_missing` | no | `false` | If `true` and `field` does not exist, the processor quietly exits without modifying the document |
 | `remove_binary` | encouraged | `false` | If `true`, the binary `field` will be removed from the document. This option is not required, but setting it explicitly is encouraged, and omitting it will result in a warning. |
@@ -91,7 +91,6 @@ The document’s `attachment` object contains extracted properties for the file:
 ## Limit raw attachment field size [attachment-raw-field-size-limits]
 ```{applies_to}
 stack: ga 9.5
-serverless: ga
 ```
 
 Large attachments and processing by Apache Tika can use significant memory. Set the processor parameter `max_field_bytes` to limit the raw size of the attachment source field. It accepts only integer values and defaults to `-1`, which means no per-processor limit.

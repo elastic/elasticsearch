@@ -76,6 +76,37 @@ many objects.
 The [`esql.external.max_glob_expansion` cluster setting](esql-data-federation-cluster-settings.md#glob-and-file-discovery-limits)
 limits the number of direct checks. If a pattern exceeds the limit, the prefix is listed instead.
 
+## Write the resource for a partitioned dataset
+
+When objects sit in Hive `key=value` folders, write each partition level as `key=*`:
+
+`s3://logs/vpc/year=*/month=*/day=*/hour=*/*.parquet`
+
+{{es}} walks those folders and lists only the ones that match the query's filters, unless the walk
+hits [`esql.external.max_directory_listings`](esql-data-federation-cluster-settings.md#esql-external-max-directory-listings)
+and falls back to the prefix. Integer and boolean partition values are matched by type, so
+`WHERE month == 6` keeps both `month=6` and `month=06`.
+
+`**` also walks, but it is wider: it can match extra directory levels and can stop at an unfiltered
+level, so filtering only `month` can still list every year. Prefer `key=*` when the layout is a
+fixed Hive tree.
+
+A resource of bare `*` segments such as `s3://logs/vpc/*/*/*/*/*.parquet` is not a walk. {{es}}
+lists every object under the prefix. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+An integer or boolean `==` or `IN` filter still drops non-matching files before
+[`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files),
+so the query can succeed when the matching files fit the cap. Listing cost stays the whole prefix.
+Write `key=*` when you care about how many objects the query lists.
+
+For date folders that are not Hive `key=value`, set [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
+to `template`, use a [`partition_path`](#define-partition-paths) template, and a `*` per placeholder.
+Leaving detection at `auto` can infer columns from `partition_path` without walking those folders.
+A fixed-depth template such as `AWSLogs/*/vpcflowlogs/*/*/*/*/*.log.gz` with
+`partition_path: {account}/vpcflowlogs/{region}/{year}/{month}/{day}` walks matching folders. A
+numeric account folder stays `*` in the glob and still walks. For AWS log recipes, refer to
+[](esql-data-federation-aws-logs.md). For which filters shrink the listing, refer to
+[Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
+
 ## Pattern constructs
 
 The following table summarizes the supported pattern constructs:
@@ -268,6 +299,9 @@ Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would r
 `year`, which almost certainly does not exist, and the query would report that the pattern matched no files.
 `{second}` in `partition_path` is a path placeholder for a folder level. It isn't the `epoch_second` unit of
 [`partition_spec`](esql-data-federation-partition-spec.md).
+
+For Hive `key=value` folders, write `key=*` in the resource rather than a bare `*`. Refer to
+[Write the resource for a partitioned dataset](#write-the-resource-for-a-partitioned-dataset).
 
 ### Exclude non-data objects
 ```{applies_to}

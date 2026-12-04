@@ -99,11 +99,14 @@ public class FillNullGenerator implements CommandGenerator {
             }
         }
         if (candidates == null || candidates.isEmpty()) {
-            // Targeted FILLNULL with type-appropriate defaults: any usable field except unsupported (which cannot resolve).
+            // Targeted FILLNULL with type-appropriate defaults: any usable field except unsupported (which cannot resolve)
+            // and the LOAD_ALL _unmapped_fields column, which by contract cannot be touched by a command, so naming it - or
+            // a bare pattern that only covers it - fails the query with "No matches found" (elastic/elasticsearch#162182).
             fillValue = null;
             candidates = previousOutput.stream()
                 .filter(EsqlQueryGenerator::fieldCanBeUsed)
                 .filter(c -> c.type().equals("unsupported") == false)
+                .filter(c -> EsqlQueryGenerator.isUnmappedFieldsColumn(c) == false)
                 .toList();
         }
         if (candidates.isEmpty()) {

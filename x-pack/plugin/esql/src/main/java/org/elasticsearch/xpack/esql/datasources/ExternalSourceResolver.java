@@ -699,13 +699,13 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Publishes one discovery pass (wall time + the discovered file count and estimated byte total) to node
+     * Publishes one discovery pass (wall time + the discovered file count and the total size of those files) to node
      * telemetry. Best-effort: {@link ExternalSourceMetrics#recordDiscovery} self-guards, so an instrumentation
      * failure never fails resolution.
      */
     private void recordDiscovery(FileList list, long startNanos, String scheme, FormatReader.SchemaResolution schemaResolution) {
         long durationMs = (System.nanoTime() - startNanos) / 1_000_000;
-        metrics.recordDiscovery(durationMs, list.fileCount(), list.estimatedBytes(), scheme, schemaResolution, list.isTruncated());
+        metrics.recordDiscovery(durationMs, list.fileCount(), list.totalSizeInBytes(), scheme, schemaResolution, list.isTruncated());
     }
 
     /**

@@ -5233,8 +5233,13 @@ public final class GlobExpander {
      * under that type and under the value's own, so a file this keeps is one the pass keeps whatever else is
      * listed. A drain uses it to count, before the pass can run, files the listing is certain to keep.
      */
-    private record FolderPostFilter(boolean hive, @Nullable String template, Map<String, List<PartitionFilterHint>> byColumn) {
-        static final FolderPostFilter NONE = new FolderPostFilter(true, null, Map.of());
+    private record FolderPostFilter(
+        boolean hive,
+        @Nullable String template,
+        Map<String, List<PartitionFilterHint>> byColumn,
+        Map<String, DataType> declaredTypes
+    ) {
+        static final FolderPostFilter NONE = new FolderPostFilter(true, null, Map.of(), Map.of());
 
         static FolderPostFilter forGlob(@Nullable String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig config) {
             List<PartitionFilterHint> filterHints = folderPostFilterHints(hints, config, glob);
@@ -5246,7 +5251,7 @@ public final class GlobExpander {
                 grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
             }
             boolean hive = walkableStrategy(config);
-            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped);
+            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped, config.declaredTypes());
         }
 
         /** Whether the file is excluded when its folder values are typed on their own; only such a file can be dropped. */
@@ -5255,7 +5260,8 @@ public final class GlobExpander {
                 FoundValue found = hive
                     ? hivePartitionValue(entry.path(), column.getKey())
                     : templatePartitionValue(entry.path(), column.getKey(), template);
-                if (found != null && PartitionValueMatcher.keepsIsolated(found.value(), column.getValue()) == false) {
+                if (found != null
+                    && PartitionValueMatcher.keepsIsolated(found.value(), column.getValue(), declaredTypes.get(column.getKey())) == false) {
                     return true;
                 }
             }

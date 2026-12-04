@@ -33,11 +33,12 @@ class AssertingFormatWrapper extends ElasticsearchCodec.FormatWrapper {
     public DocValuesFormat wrap(DocValuesFormat format) {
         return new AssertingDocValuesFormat(format);
     }
-/*  knn is broken at the moment
+
+    /*  knn is broken at the moment
     public KnnVectorsFormat wrap(KnnVectorsFormat format) {
         return new AssertingKnnVectorsFormat(format);
     }
-*/
+    */
     public StoredFieldsFormat wrap(StoredFieldsFormat format) {
         return new AssertingStoredFieldsFormat(format);
     }

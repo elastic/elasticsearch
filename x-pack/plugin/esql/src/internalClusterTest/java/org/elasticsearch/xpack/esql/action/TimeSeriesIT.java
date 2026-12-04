@@ -1646,11 +1646,12 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     /**
      * A Prometheus label value is a string, so a numeric or boolean dimension matches by its text: the label a selector reads
      * from the source, a number there, matches the same label an aggregate groups by, a column, whichever side each is on.
+     * The unsigned_long mapper is a plugin this cluster lacks; the label container function tests cover its text.
      */
     public void testPromqlMatchingOnNumericDimensions() {
         assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
         String index = "promql-matching-on-numeric-dimensions";
-        List<String> dimensions = List.of("shard", "slot", "ok", "big", "ratio");
+        List<String> dimensions = List.of("shard", "slot", "ok", "ratio");
         assertAcked(
             indicesAdmin().prepareCreate(index)
                 .setSettings(
@@ -1671,8 +1672,6 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     "type=integer,time_series_dimension=true",
                     "ok",
                     "type=boolean,time_series_dimension=true",
-                    "big",
-                    "type=unsigned_long,time_series_dimension=true",
                     "ratio",
                     "type=double,time_series_dimension=true",
                     "tx",
@@ -1681,26 +1680,8 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     "type=double,time_series_metric=gauge"
                 )
         );
-        indexPromqlSample(
-            index,
-            "cluster",
-            "prod",
-            "shard",
-            1,
-            "slot",
-            7,
-            "ok",
-            true,
-            "big",
-            "18446744073709551615",
-            "ratio",
-            1.25,
-            "tx",
-            3.0,
-            "rx",
-            2.0
-        );
-        indexPromqlSample(index, "cluster", "prod", "shard", 2, "slot", 8, "ok", false, "big", 1, "ratio", -3.5, "tx", 5.0, "rx", 4.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "slot", 7, "ok", true, "ratio", 1.25, "tx", 3.0, "rx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 2, "slot", 8, "ok", false, "ratio", -3.5, "tx", 5.0, "rx", 4.0);
         refresh(index);
         for (String dimension : dimensions) {
             for (String expression : List.of(

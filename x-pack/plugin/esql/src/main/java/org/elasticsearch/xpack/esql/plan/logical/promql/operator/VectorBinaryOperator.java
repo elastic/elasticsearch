@@ -342,10 +342,46 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Translates the operator as a join: on the operands' label containers when an operand's labels stay packed. */
     public IntermediateResult translateMatched(TranslationContext context) {
-        if (context.enableTsMetaFunctions() && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()))) {
+        if (context.enableTsMetaFunctions()
+            && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()) || matchesOnMetricNames(context))) {
             return translateContainerJoin(context);
         }
         return translateJoin(context);
+    }
+
+    /**
+     * Whether the match lists {@code __name__} in {@code on(...)} where the source stores no name, beside an operand whose
+     * series carry one in Prometheus: its labels lack the name the match compares, which only the label container join
+     * writes into them.
+     */
+    private boolean matchesOnMetricNames(TranslationContext context) {
+        return listsMetricName(context) && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
+    }
+
+    private boolean listsMetricName(TranslationContext context) {
+        return match.filter() == VectorMatch.Filter.ON
+            && match.filterLabels().contains(LabelMatcher.NAME)
+            && context.cmd().storesMetricName() == false;
+    }
+
+    /**
+     * {@code labels} of a series of {@code operand} as the match compares them: where it lists {@code __name__} and the source
+     * stores none, with the name the operand's series carry in Prometheus, the metric its selector reads. Prometheus keeps
+     * the series of different metrics apart there, and so does the match.
+     */
+    private Expression matchedLabels(TranslationContext context, Expression labels, LogicalPlan operand) {
+        String name = listsMetricName(context) ? PromqlLabels.metricName(operand) : null;
+        if (name == null) {
+            return labels;
+        }
+        return new TimeSeriesMetadataSet(
+            labels.source(),
+            labels,
+            Literal.keyword(labels.source(), LabelMatcher.NAME),
+            Literal.keyword(labels.source(), name),
+            context.labelPath(LabelMatcher.NAME),
+            context.roots()
+        );
     }
 
     /**
@@ -473,10 +509,20 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression leftValue = probeRight ? build.value() : probe.value();
         Expression rightValue = probeRight ? probe.value() : build.value();
 
-        Alias probeSignature = new Alias(cmd.source(), TranslationContext.SIGNATURE, signature(context, probeLabels));
+        LogicalPlan probeOperand = probeRight ? right() : left();
+        LogicalPlan buildOperand = probeRight ? left() : right();
+        Alias probeSignature = new Alias(
+            cmd.source(),
+            TranslationContext.SIGNATURE,
+            signature(context, matchedLabels(context, probeLabels, probeOperand))
+        );
         LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
         Expression buildLabels = context.labels(build);
-        Alias buildSignature = new Alias(cmd.source(), TranslationContext.SIGNATURE, signature(context, buildLabels));
+        Alias buildSignature = new Alias(
+            cmd.source(),
+            TranslationContext.SIGNATURE,
+            signature(context, matchedLabels(context, buildLabels, buildOperand))
+        );
         var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
         List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
         Attribute oneLabels = null;

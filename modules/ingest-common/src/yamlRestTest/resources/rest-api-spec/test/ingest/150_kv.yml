@@ -94,3 +94,58 @@ teardown:
   - match: { _source.bar.hello: "world" }
   - match: { _source.goodbye: "everybody" }
   - match: { _source.hello: "world" }
+
+---
+"Test KV Processor with a key nested deeper than the source can be serialized":
+  # Each gsub doubles the dot-separated parts of the key, so kv receives a key with 2^14 parts and builds a source nested far
+  # deeper than the write limit. The document must fail on its own without the error message rendering the whole source.
+  - do:
+      ingest.put_pipeline:
+        id: "1"
+        body:  >
+          {
+            "processors": [
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              { "gsub": { "field": "kvdata", "pattern": "x", "replacement": "x.x" } },
+              {
+                "kv" : {
+                  "field" : "kvdata",
+                  "field_split": " ",
+                  "value_split": "=",
+                  "target_field": "md"
+                }
+              }
+            ]
+          }
+  - match: { acknowledged: true }
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "test", "_id": "1", "pipeline": "1"}}'
+          - '{"kvdata": "x=1"}'
+  - match: { errors: true }
+  - match: { items.0.index.status: 500 }
+  - match: { items.0.index.error.type: "generation_exception" }
+  - match: { items.0.index.error.reason: "Failed to generate the source document" }
+  - match: { items.0.index.error.caused_by.type: "stream_constraints_exception" }
+
+  - do:
+      index:
+        index: test
+        id: "2"
+        body: { foo: "bar" }
+  - match: { result: "created" }

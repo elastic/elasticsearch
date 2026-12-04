@@ -1,0 +1,400 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.cluster;
+
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
+import org.elasticsearch.cluster.routing.RoutingNodes;
+import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.test.ESTestCase;
+
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
+import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
+import static org.hamcrest.Matchers.aMapWithSize;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
+
+/**
+ * The {@link NodeSearchLoadCalculator} returns the search load for each node in the cluster, and then an averaged load for each
+ * search copy (replica shard). When nodes report their search load, we expect this to be returned. When they don't, we expect
+ * the load to be the average of other shards in the cluster
+ */
+public class NodeSearchLoadCalculatorTests extends ESTestCase {
+
+    /**
+     * Tests when a cluster has two nodes, each reporting search load. The calculator should return the node load for each node
+     * and correctly compute the average
+     */
+    public void testSearchCopyDemandWithMultipleNodes() {
+        final int numberOfReplicas = randomIntBetween(2, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+
+        final String node1Name = randomIdentifier();
+        final String node2Name = randomValueOtherThan(node1Name, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThan(node1Name, () -> randomValueOtherThan(node2Name, ESTestCase::randomIdentifier));
+        final SearchCopyDemand node1SearchCopyDemand = randomSearchcopyDemand();
+        final SearchCopyDemand node2SearchCopyDemand = randomSearchcopyDemand();
+
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(node1Name, shardId),
+            node1SearchCopyDemand,
+            new ClusterInfo.NodeAndShard(node2Name, shardId),
+            node2SearchCopyDemand
+        );
+        final NodeSearchCapacity nodeSearchCapacity = randomNodeSearchCapacity();
+
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(node1Name, nodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
+            buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
+        );
+
+        // Each node is charged the demand it reported. Only node1 has a capacity, so only node1 has a utilization.
+        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeSearchLoads.nodeLoads().get(node1Name);
+        assertThat(node1NodeLoad.cpuCharge(), equalTo(node1SearchCopyDemand.cpuDemand()));
+        assertThat(node1NodeLoad.threadCharge(), equalTo(node1SearchCopyDemand.threadDemand()));
+        assertThat(node1NodeLoad.utilCpu(), equalTo(node1SearchCopyDemand.cpuDemand() / nodeSearchCapacity.nodeCompute()));
+        assertThat(node1NodeLoad.utilThreads(), equalTo(node1SearchCopyDemand.threadDemand() / nodeSearchCapacity.threadBudget()));
+
+        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeSearchLoads.nodeLoads().get(node2Name);
+        assertThat(node2NodeLoad.cpuCharge(), equalTo(node2SearchCopyDemand.cpuDemand()));
+        assertThat(node2NodeLoad.threadCharge(), equalTo(node2SearchCopyDemand.threadDemand()));
+        assertThat(node2NodeLoad.utilCpu(), nullValue());
+        assertThat(node2NodeLoad.utilThreads(), nullValue());
+
+        // The index-tier copy is not a search copy, so that node is left out
+        assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(primaryNodeName)));
+
+        // However, the average load should factor in all search shards
+        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
+        assertThat(
+            perReplicaDemand.cpu(),
+            equalTo((node1SearchCopyDemand.cpuDemand() + node2SearchCopyDemand.cpuDemand()) / numberOfReplicas)
+        );
+        assertThat(
+            perReplicaDemand.threads(),
+            equalTo((node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas)
+        );
+    }
+
+    /**
+     * Tests when the node holding a search copy has not reported demand, but other nodes have reported demand for that shard.
+     * The calculator should charge the node the average of the reported demand.
+     */
+    public void testSearchCopyWithoutReportedDemand() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+
+        final String hostingNodeName = randomIdentifier();
+        final String node1Name = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final String node2Name = randomValueOtherThan(hostingNodeName, () -> randomValueOtherThan(node1Name, ESTestCase::randomIdentifier));
+
+        final SearchCopyDemand node1SearchCopyDemand = randomSearchcopyDemand();
+        final SearchCopyDemand node2SearchCopyDemand = randomSearchcopyDemand();
+        final NodeSearchCapacity hostingNodeSearchCapacity = randomNodeSearchCapacity();
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(node1Name, shardId),
+            node1SearchCopyDemand,
+            new ClusterInfo.NodeAndShard(node2Name, shardId),
+            node2SearchCopyDemand
+        );
+        final double averageCpu = (node1SearchCopyDemand.cpuDemand() + node2SearchCopyDemand.cpuDemand()) / numberOfReplicas;
+        final double averageThreads = (node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas;
+
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(hostingNodeName, hostingNodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier)),
+            buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
+            buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
+        );
+
+        // The hosting node has no measurement of its own, so it is charged the average, then divided by its capacity
+        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeSearchLoads.nodeLoads().get(hostingNodeName);
+        assertThat(hostingNodeLoad.cpuCharge(), equalTo(averageCpu));
+        assertThat(hostingNodeLoad.threadCharge(), equalTo(averageThreads));
+        assertThat(hostingNodeLoad.utilCpu(), equalTo(averageCpu / hostingNodeSearchCapacity.nodeCompute()));
+        assertThat(hostingNodeLoad.utilThreads(), equalTo(averageThreads / hostingNodeSearchCapacity.threadBudget()));
+
+        // The nodes that reported demand host started copies, so each is charged its own demand
+        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeSearchLoads.nodeLoads().get(node1Name);
+        assertThat(node1NodeLoad.cpuCharge(), equalTo(node1SearchCopyDemand.cpuDemand()));
+        assertThat(node1NodeLoad.threadCharge(), equalTo(node1SearchCopyDemand.threadDemand()));
+        assertThat(node1NodeLoad.utilCpu(), nullValue());
+        assertThat(node1NodeLoad.utilThreads(), nullValue());
+
+        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeSearchLoads.nodeLoads().get(node2Name);
+        assertThat(node2NodeLoad.cpuCharge(), equalTo(node2SearchCopyDemand.cpuDemand()));
+        assertThat(node2NodeLoad.threadCharge(), equalTo(node2SearchCopyDemand.threadDemand()));
+        assertThat(node2NodeLoad.utilCpu(), nullValue());
+        assertThat(node2NodeLoad.utilThreads(), nullValue());
+    }
+
+    /**
+     * Tests when no node has reported search demand for a shard. The calculator should return zero load and zero average
+     */
+    public void testNoReportedSearchCopyDemandOnAnyNodes() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String nodeName = randomIdentifier();
+        final NodeSearchCapacity nodeSearchCapacity = randomNodeSearchCapacity();
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            Map.of(),
+            Map.of(nodeName, nodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildSearchCopy(indexMetadata, 0, nodeName, STARTED)
+        );
+
+        // Nothing was reported, so the average and the node's charge are zero
+        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
+        assertThat(perReplicaDemand.cpu(), equalTo(0d));
+        assertThat(perReplicaDemand.threads(), equalTo(0d));
+
+        final NodeSearchLoadCalculator.NodeLoad nodeLoad = nodeSearchLoads.nodeLoads().get(nodeName);
+        assertThat(nodeLoad.cpuCharge(), equalTo(0d));
+        assertThat(nodeLoad.threadCharge(), equalTo(0d));
+        assertThat(nodeLoad.utilCpu(), equalTo(0d / nodeSearchCapacity.nodeCompute()));
+        assertThat(nodeLoad.utilThreads(), equalTo(0d / nodeSearchCapacity.threadBudget()));
+    }
+
+    /**
+     * A search copy whose index has {@code number_of_replicas} below one is not a serverless placement, so the per-replica share is
+     * refused.
+     */
+    public void testSearchCopyDemandWithNoReplicas() {
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
+        final String hostingNodeName = randomIdentifier();
+        final String reportingNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+
+        expectThrows(
+            AssertionError.class,
+            () -> calculate(
+                0,
+                Map.of(new ClusterInfo.NodeAndShard(reportingNodeName, shardId), randomSearchcopyDemand()),
+                Map.of(hostingNodeName, randomNodeSearchCapacity()),
+                indexMetadata,
+                buildPrimary(indexMetadata, 0, randomIdentifier()),
+                buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
+                buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
+            )
+        );
+    }
+
+    /**
+     * Tests a search copy that is moving from one node to another. The node it is leaving should be charged the search load.
+     * The node it is moving to has not started the copy, so that node is left out.
+     */
+    public void testRelocatingSearchCopy() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+
+        final String sourceNodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand sourceSearchCopyDemand = randomSearchcopyDemand();
+        final ShardRouting relocatingSearchCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED).relocate(
+            targetNodeName,
+            randomLongBetween(0, 1_000),
+            RecoveryPriority.RELOCATION_CAN_REMAIN_NO
+        );
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
+            sourceSearchCopyDemand,
+            new ClusterInfo.NodeAndShard(targetNodeName, shardId),
+            randomSearchcopyDemand()
+        );
+
+        final NodeSearchCapacity sourceNodeSearchCapacity = randomNodeSearchCapacity();
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(sourceNodeName, sourceNodeSearchCapacity, targetNodeName, randomNodeSearchCapacity()),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            relocatingSearchCopy
+        );
+
+        // The node the search copy is leaving keeps the demand it reported, divided by its capacity
+        assertThat(nodeSearchLoads.nodeLoads(), aMapWithSize(1));
+        final NodeSearchLoadCalculator.NodeLoad sourceNodeLoad = nodeSearchLoads.nodeLoads().get(sourceNodeName);
+        assertThat(sourceNodeLoad.cpuCharge(), equalTo(sourceSearchCopyDemand.cpuDemand()));
+        assertThat(sourceNodeLoad.threadCharge(), equalTo(sourceSearchCopyDemand.threadDemand()));
+        assertThat(sourceNodeLoad.utilCpu(), equalTo(sourceSearchCopyDemand.cpuDemand() / sourceNodeSearchCapacity.nodeCompute()));
+        assertThat(sourceNodeLoad.utilThreads(), equalTo(sourceSearchCopyDemand.threadDemand() / sourceNodeSearchCapacity.threadBudget()));
+
+        // The destination has not started the copy
+        assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(targetNodeName)));
+    }
+
+    /**
+     * A simulated relocation recomputes the source and target totals and keeps the per-replica map already published.
+     */
+    public void testRelocationReusesPerReplicaDemands() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String sourceNodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final ShardRouting sourceCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED);
+        final Metadata metadata = Metadata.builder().put(indexMetadata, false).build();
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
+            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, randomIdentifier()), sourceCopy),
+                Map.of(new ClusterInfo.NodeAndShard(sourceNodeName, shardId), measured),
+                Map.of(sourceNodeName, randomNodeSearchCapacity()),
+                metadata
+            );
+        final Map<ShardId, NodeSearchLoadCalculator.PerReplicaDemand> before = calculation.calculation().perReplicaDemands();
+
+        calculation.onShardStarted(
+            sourceCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
+                .getTargetRelocatingShard()
+        );
+
+        final NodeSearchLoadCalculator.NodeSearchLoads after = calculation.calculation();
+        assertThat(after.perReplicaDemands(), sameInstance(before));
+        assertThat(after.perReplicaDemands().keySet(), equalTo(Set.of(shardId)));
+        assertThat(after.nodeLoads().get(targetNodeName).cpuCharge(), equalTo(measured.cpuDemand() / numberOfReplicas));
+        assertThat(after.nodeLoads().get(targetNodeName).threadCharge(), equalTo(measured.threadDemand() / numberOfReplicas));
+        assertThat(after.nodeLoads(), not(hasKey(sourceNodeName)));
+    }
+
+    /**
+     * Tests one node holding two search copies. CPU demand and thread demand are added separately across those copies.
+     */
+    public void testTwoSearchCopiesOnOneNode() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(2, numberOfReplicas);
+        final String searchNodeName = randomIdentifier();
+        final ShardId firstShardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardId secondShardId = new ShardId(indexMetadata.getIndex(), 1);
+        final SearchCopyDemand firstSearchCopyDemand = randomSearchcopyDemand();
+        final SearchCopyDemand secondSearchCopyDemand = randomSearchcopyDemand();
+        final NodeSearchCapacity searchNodeSearchCapacity = randomNodeSearchCapacity();
+        final double cpuCharge = firstSearchCopyDemand.cpuDemand() + secondSearchCopyDemand.cpuDemand();
+        final double threadCharge = firstSearchCopyDemand.threadDemand() + secondSearchCopyDemand.threadDemand();
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(searchNodeName, firstShardId),
+            firstSearchCopyDemand,
+            new ClusterInfo.NodeAndShard(searchNodeName, secondShardId),
+            secondSearchCopyDemand
+        );
+
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(searchNodeName, searchNodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildPrimary(indexMetadata, 1, randomIdentifier()),
+            buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 1, searchNodeName, STARTED)
+        );
+
+        // Each resource is the sum of that resource across the two copies, then divided by the node's capacity
+        final NodeSearchLoadCalculator.NodeLoad searchNodeLoad = nodeSearchLoads.nodeLoads().get(searchNodeName);
+        assertThat(searchNodeLoad.cpuCharge(), equalTo(cpuCharge));
+        assertThat(searchNodeLoad.threadCharge(), equalTo(threadCharge));
+        assertThat(searchNodeLoad.utilCpu(), equalTo(cpuCharge / searchNodeSearchCapacity.nodeCompute()));
+        assertThat(searchNodeLoad.utilThreads(), equalTo(threadCharge / searchNodeSearchCapacity.threadBudget()));
+    }
+
+    private static NodeSearchLoadCalculator.NodeSearchLoads calculate(
+        int replicas,
+        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands,
+        Map<String, NodeSearchCapacity> capacities,
+        IndexMetadata index,
+        ShardRouting... shards
+    ) {
+        assert replicas == index.getNumberOfReplicas();
+        final Metadata metadata = Metadata.builder().put(index, false).build();
+        return new NodeSearchLoadCalculator(demands, capacities, metadata).calculate(routingNodes(index, shards));
+    }
+
+    private static RoutingNodes routingNodes(IndexMetadata index, ShardRouting... shards) {
+        final Set<String> nodeIds = new HashSet<>();
+        for (ShardRouting shard : shards) {
+            if (shard.currentNodeId() != null) {
+                nodeIds.add(shard.currentNodeId());
+            }
+            if (shard.relocatingNodeId() != null) {
+                nodeIds.add(shard.relocatingNodeId());
+            }
+        }
+        final DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
+        for (String nodeId : nodeIds) {
+            nodes.add(DiscoveryNodeUtils.builder(nodeId).name(nodeId).roles(Set.of(DiscoveryNodeRole.SEARCH_ROLE)).build());
+        }
+        final IndexRoutingTable.Builder indexRouting = IndexRoutingTable.builder(index.getIndex());
+        for (ShardRouting shard : shards) {
+            indexRouting.addShard(shard);
+        }
+        return ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(nodes)
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().add(indexRouting.build()))
+            .build()
+            .getRoutingNodes();
+    }
+
+    private static IndexMetadata buildIndexMetadata(int shards, int replicas) {
+        return IndexMetadata.builder(randomIdentifier()).settings(indexSettings(IndexVersion.current(), shards, replicas)).build();
+    }
+
+    private static ShardRouting buildPrimary(IndexMetadata index, int shard, String nodeId) {
+        return shardRoutingBuilder(new ShardId(index.getIndex(), shard), nodeId, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY)
+            .build();
+    }
+
+    private static ShardRouting buildSearchCopy(IndexMetadata index, int shard, String nodeId, ShardRoutingState state) {
+        return shardRoutingBuilder(new ShardId(index.getIndex(), shard), nodeId, false, state).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+    }
+
+    private static SearchCopyDemand randomSearchcopyDemand() {
+        return new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true));
+    }
+
+    private static NodeSearchCapacity randomNodeSearchCapacity() {
+        return new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true));
+    }
+}

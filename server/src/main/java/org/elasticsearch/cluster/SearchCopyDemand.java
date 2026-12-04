@@ -34,4 +34,8 @@ public record SearchCopyDemand(double cpuDemand, double threadDemand) implements
         out.writeDouble(cpuDemand);
         out.writeDouble(threadDemand);
     }
+
+    public SearchCopyDemand addTo(SearchCopyDemand other) {
+        return new SearchCopyDemand(cpuDemand + other.cpuDemand(), threadDemand + other.threadDemand());
+    }
 }

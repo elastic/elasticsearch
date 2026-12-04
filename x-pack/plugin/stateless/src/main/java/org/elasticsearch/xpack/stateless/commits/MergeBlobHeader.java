@@ -93,7 +93,8 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 /// The ints are big-endian. The size of the header is the one of the codec header, plus 4 bytes for each of the length and the two
 /// checksums, plus the length of the XContent.
 ///
-/// The XContent has the fields of the header, but not its size, which is the one of the framing that it is read from:
+/// All the fields of the header except `headerSizeInBytes` are stored in the XContent. The size is derived on read from the codec header
+/// and the length of the XContent:
 ///
 /// ```
 /// {

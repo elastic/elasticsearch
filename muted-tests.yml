@@ -728,11 +728,6 @@ tests:
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/168431
-- class: org.elasticsearch.columnar.string.PlainStringColumnLifecycleTests
-  tasks:
-  - :libs:columnar:test
-  method: testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds
-  issue: https://github.com/elastic/elasticsearch/issues/168529
 - class: org.elasticsearch.datastreams.DataStreamsSnapshotsIT
   tasks:
   - :modules:data-streams:internalClusterTest

@@ -131,6 +131,14 @@ def filterIntermediatePatches = { List<Version> versions ->
 }
 
 tasks.register("updateCIBwcVersions") {
+  // resolve files via a captured directory; calling project.file() from closures at execution time is unsupported by the configuration cache
+  def projectDir = layout.projectDirectory
+  // BwcVersions itself is not configuration cache safe (its version list is transient), so capture the lists
+  def indexCompatible = project.buildParams.bwcVersions.indexCompatible
+  def unreleasedIndexCompatible = project.buildParams.bwcVersions.unreleasedIndexCompatible
+  def released = project.buildParams.bwcVersions.released
+  def currentMajor = VersionProperties.elasticsearchVersion.major
+  def currentMinor = VersionProperties.elasticsearchVersion.minor
   def writeVersions = { File file, List<Version> versions ->
     file.text = ""
     file << "BWC_VERSION:\n"
@@ -143,8 +151,8 @@ tasks.register("updateCIBwcVersions") {
                                  String pipelineTemplatePath,
                                  List<ListExpansion> listExpansions,
                                  List<StepExpansion> stepExpansions = [] ->
-    def outputFile = file(outputFilePath)
-    def pipelineTemplate = file(pipelineTemplatePath)
+    def outputFile = projectDir.file(outputFilePath).asFile
+    def pipelineTemplate = projectDir.file(pipelineTemplatePath).asFile
 
     def pipeline = pipelineTemplate.text
 
@@ -156,7 +164,7 @@ tasks.register("updateCIBwcVersions") {
     stepExpansions.each { expansion ->
       def steps = ""
       expansion.versions.each {
-        steps += "\n" + file(expansion.templatePath).text.replaceAll('\\$BWC_VERSION', it.toString())
+        steps += "\n" + projectDir.file(expansion.templatePath).asFile.text.replaceAll('\\$BWC_VERSION', it.toString())
       }
       pipeline = pipeline.replaceAll(' *\\$' + expansion.variable, steps)
     }
@@ -182,30 +190,30 @@ tasks.register("updateCIBwcVersions") {
   }
 
   doLast {
-    writeVersions(file(".ci/bwcVersions"), filterIntermediatePatches(buildParams.bwcVersions.indexCompatible))
-    writeVersions(file(".ci/snapshotBwcVersions"), filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible))
+    writeVersions(projectDir.file(".ci/bwcVersions").asFile, filterIntermediatePatches(indexCompatible))
+    writeVersions(projectDir.file(".ci/snapshotBwcVersions").asFile, filterIntermediatePatches(unreleasedIndexCompatible))
     expandList(
       ".buildkite/pipelines/intake.yml",
       ".buildkite/pipelines/intake.template.yml",
       "BWC_LIST",
-      filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible)
+      filterIntermediatePatches(unreleasedIndexCompatible)
     )
     expandList(
       ".buildkite/pipelines/periodic-fwc.yml",
       ".buildkite/pipelines/periodic-fwc.template.yml",
       "FWC_LIST",
-      buildParams.bwcVersions.released.findAll { it.major == VersionProperties.elasticsearchVersion.major && it.minor == VersionProperties.elasticsearchVersion.minor }
+      released.findAll { it.major == currentMajor && it.minor == currentMinor }
     )
     writeBuildkitePipeline(
       ".buildkite/pipelines/periodic.yml",
       ".buildkite/pipelines/periodic.template.yml",
       [
-        new ListExpansion(versions: filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible), variable: "BWC_LIST"),
+        new ListExpansion(versions: filterIntermediatePatches(unreleasedIndexCompatible), variable: "BWC_LIST"),
       ],
       [
         new StepExpansion(
           templatePath: ".buildkite/pipelines/periodic.bwc.template.yml",
-          versions: filterIntermediatePatches(buildParams.bwcVersions.indexCompatible),
+          versions: filterIntermediatePatches(indexCompatible),
           variable: "BWC_STEPS"
         ),
       ]
@@ -215,12 +223,12 @@ tasks.register("updateCIBwcVersions") {
       ".buildkite/pipelines/periodic-java-ea.yml",
       ".buildkite/pipelines/periodic-java-ea.template.yml",
       [
-        new ListExpansion(versions: filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible), variable: "BWC_LIST"),
+        new ListExpansion(versions: filterIntermediatePatches(unreleasedIndexCompatible), variable: "BWC_LIST"),
       ],
       [
         new StepExpansion(
           templatePath: ".buildkite/pipelines/periodic-java-ea.bwc.template.yml",
-          versions: filterIntermediatePatches(buildParams.bwcVersions.indexCompatible),
+          versions: filterIntermediatePatches(indexCompatible),
           variable: "BWC_STEPS"
         ),
       ]
@@ -230,7 +238,7 @@ tasks.register("updateCIBwcVersions") {
       ".buildkite/pipelines/periodic-packaging.yml",
       ".buildkite/pipelines/periodic-packaging.template.yml",
       ".buildkite/pipelines/periodic-packaging.bwc.template.yml",
-      filterIntermediatePatches(buildParams.bwcVersions.indexCompatible)
+      filterIntermediatePatches(indexCompatible)
     )
   }
 }
@@ -594,7 +602,6 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
     ],
     // Measured on main ff3ed1ce5a62. Counts are direct model references, not action counts.
     'execution-closure-project-reference': [
-      'build.gradle::2',
       'modules/lang-painless/build.gradle::4',
       'qa/vector/build.gradle::1',
     ],

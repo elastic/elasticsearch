@@ -28,6 +28,8 @@ Pick the layout that matches the objects in your bucket. Prefer Hive-compatible 
 | [CloudTrail](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-examples.html) | Gzip JSON (`Records` array; convert to NDJSON or Parquet) | `AWSLogs/<account>/CloudTrail/<region>/YYYY/MM/DD/*.json.gz` |
 | [ALB access logs](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-access-logs.html) | Gzip text | `AWSLogs/<account>/elasticloadbalancing/<region>/YYYY/MM/DD/*_app.*.log.gz` |
 
+Write Hive folders as `key=*`. Refer to [Write the resource for a partitioned dataset](esql-data-federation-patterns.md#write-the-resource-for-a-partitioned-dataset) and [Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
+
 A wide multi-account VPC Flow Logs bucket is often more than 100 accounts and tens of regions (about 150 prefixes), hundreds of thousands of files per day, and tens of days of retention. Filter account and region on every query. A time filter alone still has to walk every prefix.
 
 ## VPC Flow Logs as Hive Parquet [vpc-hive]
@@ -195,7 +197,7 @@ That `LIKE` does not reduce the objects visited during listing ([`esql.external.
 
 ## Size queries against listing limits [scale]
 
-[`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files) caps files kept after `_file.*` filters. Its default is 15% of node heap divided by about 1180 bytes per file, minimum 25,000 and maximum 10,000,000. On a 4 GB heap that default is about 546,000 kept files. [`esql.external.max_listed_objects`](esql-data-federation-cluster-settings.md#esql-external-max-listed-objects) caps objects visited while listing. A `_file.*` LIKE does not shrink the listed-objects count.
+[`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files) caps files kept after partition value filters, case-sensitive `_file.*` LIKE, and closed-range folder filters, not every listed key. Its default is 15% of node heap divided by about 1180 bytes per file, minimum 25,000 and maximum 10,000,000. On a 4 GB heap that default is about 546,000 kept files. [`esql.external.max_listed_objects`](esql-data-federation-cluster-settings.md#esql-external-max-listed-objects) caps objects visited while listing. A `_file.*` LIKE does not shrink the listed-objects count.
 
 On measured Hive VPC Flow Logs (up to four partition keys per file), a one-day listing that keeps 360,000 to 517,000 files after account, region, time, and lag pruning fits on any heap of 4 GB or more. At that default 4 GB cap, the 4-key Hive listing used about 18% of heap, which is under the 60% request breaker. Gzip text and 1-key Hive are charged closer to the 1180-byte planning budget per file, so the file-count cap trips before the breaker.
 
@@ -209,13 +211,16 @@ For heap and cores once the files are listed, refer to [Amazon S3 sizing](esql-d
 - Account IDs lose leading zeros. All-digit folder names are inferred as integers, so `AWSLogs/012345678901/...` becomes `account` / `aws-account-id` = `12345678901`. Filter on the inferred integer so pruning still runs.
 - {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` To keep the ID as written, set [`partition_types`](esql-data-federation-dataset-settings.md#partition-types) to `aws-account-id:keyword` for the Hive layout or `account:keyword` for the `{account}` layouts, then filter on it as a string. Pruning still runs. Declare it in `partition_types`, not in `mappings`, which rejects partition columns.
 - `_file.*` LIKE does not prune `max_listed_objects`. It does drop non-matching files before `max_discovered_files`.
+- A wraparound such as `hour >= 22 OR hour <= 1` does not narrow the listing. For the rest of the listing-cost table, refer to [Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
+- {applies_to}`stack: preview =9.6` An OR of partition equalities does not narrow the listing. Rewrite it as `IN`.
 
 For the `partition_spec` syntax these examples use, refer to [Skip folders with file column filters](esql-data-federation-partition-spec.md).
 
 ## Related pages [related]
 
 * [Skip folders with file column filters](esql-data-federation-partition-spec.md): `partition_spec`, `lag`, and `lead`
-* [Resource patterns](esql-data-federation-patterns.md): glob syntax and template placeholders
+* [Resource patterns](esql-data-federation-patterns.md): glob syntax, `key=*` Hive resources, and template placeholders
+* [Query datasets](esql-data-federation-querying.md#filters-that-narrow-the-listing): which globs and filters shrink the listing
 * [File formats](esql-data-federation-file-formats.md): Parquet, CSV, and NDJSON
 * [Amazon S3 sizing](esql-data-federation-sizing-s3.md): heap, cores, and file layout
 * [Amazon S3 costs](esql-data-federation-costs-s3.md): LIST, GET, and transfer charges

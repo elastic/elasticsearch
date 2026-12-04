@@ -442,8 +442,7 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
         var indexWriterConfig = getIndexWriterConfig(useCFS, false);
         // unlike the other tests, this one needs a merge, which is only triggered explicitly
         var mergePolicy = new TieredMergePolicy();
-        mergePolicy.setNoCFSRatio(useCFS ? 1.0D : 0.0D);
-        mergePolicy.setMaxCFSSegmentSizeMB(useCFS ? Double.POSITIVE_INFINITY : 0.0D);
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164): CFS thresholds moved to CompoundFormat
         indexWriterConfig.setMergePolicy(mergePolicy);
 
         try (Directory directory = newDirectory()) {
@@ -535,8 +534,7 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
         boolean useCFS = randomBoolean();
         var indexWriterConfig = getIndexWriterConfig(useCFS, false);
         var mergePolicy = new TieredMergePolicy();
-        mergePolicy.setNoCFSRatio(useCFS ? 1.0D : 0.0D);
-        mergePolicy.setMaxCFSSegmentSizeMB(useCFS ? Double.POSITIVE_INFINITY : 0.0D);
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164): CFS thresholds moved to CompoundFormat
         indexWriterConfig.setMergePolicy(mergePolicy);
 
         try (Directory directory = newDirectory()) {

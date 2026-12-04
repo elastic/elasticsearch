@@ -23,11 +23,9 @@ public class XContentImplUtils {
             StreamReadConstraints.builder().maxStringLength(Integer.MAX_VALUE).maxNameLength(Integer.MAX_VALUE).build()
         )
             // Jackson interns each field name that its symbol table adds, in the JVM wide string table. That table is shared by every
-            // thread, and a
-            // document with many distinct field names, as the unmapped fields of ES|QL can have, spends seconds in it on a thread that
-            // cannot
-            // spare them, including the event loops of the network. The symbol table of a parser already shares the names that it finds
-            // again, and nothing here compares field names by identity.
+            // thread, and a document with many distinct field names, as the unmapped fields of ES|QL can have, spends seconds in it on a
+            // thread that cannot spare them, including the event loops of the network. The symbol table of a parser already shares the
+            // names that it finds again, and nothing here compares field names by identity.
             // see https://github.com/elastic/elasticsearch/issues/168351
             .disable(JsonFactory.Feature.INTERN_FIELD_NAMES)
             .build();

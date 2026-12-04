@@ -32,17 +32,6 @@ public record EsqlDataExtractorFactory(
     EsqlRowLimit rowLimit
 ) implements DataExtractorFactory {
 
-    public EsqlDataExtractorFactory(
-        Client client,
-        DatafeedConfig datafeed,
-        Job job,
-        DatafeedTimingStatsReporter timingStatsReporter,
-        TimeColumn timeColumn,
-        @Nullable QueryBuilder extraFilters
-    ) {
-        this(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters, EsqlRowLimit.DEFAULT);
-    }
-
     /**
      * Runs the master's {@code DESCRIBE} checks again and keeps the time column it reports, for {@link #timeColumn}. The remote
      * sources are extracted on the master only. A failure of this {@code DESCRIBE} fails the task.
@@ -53,33 +42,10 @@ public record EsqlDataExtractorFactory(
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
         @Nullable QueryBuilder extraFilters,
-        ActionListener<DataExtractorFactory> factoryHandler
-    ) {
-        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, EsqlRowLimit.DEFAULT, factoryHandler);
-    }
-
-    public static void create(
-        Client client,
-        DatafeedConfig datafeed,
-        Job job,
-        DatafeedTimingStatsReporter timingStatsReporter,
-        @Nullable QueryBuilder extraFilters,
         EsqlRowLimit rowLimit,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
         create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, rowLimit, factoryHandler);
-    }
-
-    static void create(
-        EsqlQueryRunner queryRunner,
-        Client client,
-        DatafeedConfig datafeed,
-        Job job,
-        DatafeedTimingStatsReporter timingStatsReporter,
-        @Nullable QueryBuilder extraFilters,
-        ActionListener<DataExtractorFactory> factoryHandler
-    ) {
-        create(queryRunner, client, datafeed, job, timingStatsReporter, extraFilters, EsqlRowLimit.DEFAULT, factoryHandler);
     }
 
     static void create(

@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.ml.MachineLearning;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlRowLimit;
 import org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase;
 import org.junit.BeforeClass;
 
@@ -171,6 +172,7 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
             job,
             new DatafeedTimingStatsReporter(new DatafeedTimingStats(job.getId()), (stats, refreshPolicy, listener) -> {}),
             null,
+            EsqlRowLimit.DEFAULT,
             factory
         );
         return factory.actionGet().timeBucketMillis();

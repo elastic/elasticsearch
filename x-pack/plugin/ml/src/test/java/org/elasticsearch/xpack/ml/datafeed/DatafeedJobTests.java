@@ -904,6 +904,16 @@ public class DatafeedJobTests extends ESTestCase {
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }
 
+    public void testEsqlTruncatedChunkShouldAuditTheEffectiveRowLimit() throws Exception {
+        when(dataExtractorFactory.esqlRowLimit()).thenReturn(5_000L);
+        when(dataExtractor.getEndTime()).thenReturn(1000L);
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+
+        createDatafeedJob(1000, 500, -1, -1, false).runLookBack(0L, 1000L);
+
+        verify(auditor).warning(eq(jobId), argThat((String m) -> m.contains("reached its row limit of 5000 rows")));
+    }
+
     public void testEsqlTruncatedChunkWithFlushFailureShouldNotAudit() {
         when(dataExtractor.getEndTime()).thenReturn(1000L);
         when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));

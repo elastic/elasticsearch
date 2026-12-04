@@ -56,6 +56,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.AggregationData
 import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.RollupDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlRowLimit;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.junit.Before;
 
@@ -160,6 +161,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -184,6 +186,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -209,6 +212,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -234,6 +238,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -263,6 +268,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -293,6 +299,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -323,6 +330,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -369,6 +377,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -406,6 +415,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -446,6 +456,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
 
@@ -463,6 +474,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
 
@@ -484,6 +496,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
 
@@ -501,6 +514,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -538,6 +552,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -565,6 +580,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -609,6 +625,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -650,6 +667,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -691,6 +709,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
     }
@@ -722,6 +741,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
                 xContentRegistry(),
                 timingStatsReporter,
                 DatafeedSearchTelemetry.NOOP,
+                EsqlRowLimit.DEFAULT,
                 listener
             )
         );
@@ -748,6 +768,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
                 xContentRegistry(),
                 timingStatsReporter,
                 DatafeedSearchTelemetry.NOOP,
+                EsqlRowLimit.DEFAULT,
                 ActionTestUtils.assertNoFailureListener(created::set)
             )
         );
@@ -863,6 +884,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             xContentRegistry(),
             timingStatsReporter,
             DatafeedSearchTelemetry.NOOP,
+            EsqlRowLimit.DEFAULT,
             listener
         );
 

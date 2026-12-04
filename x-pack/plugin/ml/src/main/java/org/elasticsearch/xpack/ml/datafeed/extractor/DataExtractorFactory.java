@@ -61,34 +61,8 @@ public interface DataExtractorFactory {
      * When {@link DatafeedConfig#getEsqlQuery()} is set, routing uses {@link EsqlDataExtractorFactory}
      * before rollup index-cap lookup. That path adds {@code extraFilters} to the ES|QL request filter, does not record
      * {@link DatafeedSearchTelemetry}, and does not run the DSL rollup/scroll factory probes used at start. It runs one
-     * {@code DESCRIBE}.
+     * {@code DESCRIBE}. {@code rowLimit} gives the ES|QL row limit that the cluster settings allow.
      */
-    static void create(
-        Client client,
-        CloudCredentialManager cloudCredentialManager,
-        DatafeedConfig datafeed,
-        QueryBuilder extraFilters,
-        Job job,
-        NamedXContentRegistry xContentRegistry,
-        DatafeedTimingStatsReporter timingStatsReporter,
-        DatafeedSearchTelemetry searchTelemetry,
-        ActionListener<DataExtractorFactory> listener
-    ) {
-        create(
-            client,
-            cloudCredentialManager,
-            datafeed,
-            extraFilters,
-            job,
-            xContentRegistry,
-            timingStatsReporter,
-            searchTelemetry,
-            EsqlRowLimit.DEFAULT,
-            listener
-        );
-    }
-
-    /** As above, with the ES|QL row limit that ES|QL datafeeds read from the cluster settings. */
     static void create(
         Client client,
         CloudCredentialManager cloudCredentialManager,

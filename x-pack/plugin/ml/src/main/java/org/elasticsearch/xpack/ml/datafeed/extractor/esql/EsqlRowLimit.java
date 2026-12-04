@@ -25,7 +25,12 @@ public final class EsqlRowLimit {
     static final int DEFAULT_RESULT_TRUNCATION_MAX_SIZE = 10_000;
     static final int DEFAULT_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE = 10_000_000;
 
-    private static final Pattern TIME_SERIES_SOURCE = Pattern.compile("(?:SET\\s[^;]*;\\s*)*(?:TS|PROMQL)\\b", Pattern.CASE_INSENSITIVE);
+    private static final String SKIPPED = "(?:\\s++|//[^\\n]*+|(?>/\\*.*?\\*/))*+";
+    private static final String QUOTED = "\"(?:[^\"\\\\]|\\\\.)*\"";
+    private static final Pattern TIME_SERIES_SOURCE = Pattern.compile(
+        SKIPPED + "(?:SET\\b(?:[^;\"]|" + QUOTED + ")*;" + SKIPPED + ")*(?:TS|PROMQL)\\b",
+        Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
 
     /** For contexts without cluster settings: the ES|QL defaults. */
     public static final EsqlRowLimit DEFAULT = new EsqlRowLimit(() -> Settings.EMPTY, () -> Settings.EMPTY);
@@ -42,9 +47,9 @@ public final class EsqlRowLimit {
         return new EsqlRowLimit(clusterService::getSettings, () -> clusterService.state().metadata().settings());
     }
 
-    /** True when the first command after any {@code SET} statements is {@code TS} or {@code PROMQL}. */
+    /** True when the first command after any comments and {@code SET} statements is {@code TS} or {@code PROMQL}. */
     public static boolean isTimeSeriesSource(String esqlQuery) {
-        return TIME_SERIES_SOURCE.matcher(esqlQuery.stripLeading()).lookingAt();
+        return TIME_SERIES_SOURCE.matcher(esqlQuery).lookingAt();
     }
 
     public long effective(long requested, boolean timeSeriesSource) {

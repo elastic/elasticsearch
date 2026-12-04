@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.action.util.QueryPage;
 import org.elasticsearch.xpack.core.ml.action.FlushJobAction;
 import org.elasticsearch.xpack.core.ml.action.GetBucketsAction;
+import org.elasticsearch.xpack.core.ml.action.GetJobsStatsAction;
 import org.elasticsearch.xpack.core.ml.action.PersistJobAction;
 import org.elasticsearch.xpack.core.ml.action.PostDataAction;
 import org.elasticsearch.xpack.core.ml.annotations.Annotation;
@@ -50,8 +51,10 @@ import org.elasticsearch.xpack.core.ml.annotations.AnnotationIndex;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
+import org.elasticsearch.xpack.core.ml.job.config.JobState;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.DataCounts;
+import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.TimingStats;
 import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.utils.ExceptionsHelper;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
@@ -62,6 +65,8 @@ import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorF
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlPayload;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlResult;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.utils.persistence.ResultsPersisterService;
@@ -1935,25 +1940,225 @@ public class DatafeedJobTests extends ESTestCase {
         assertThat(flushes(), equalTo(List.of("interim", "advance 660000")));
     }
 
-    public void testGapInsideOneChunkShouldNotSkip() throws Exception {
-        // Known limitation: only the gap before a chunk is checked, so a gap between records of one posted batch is written.
+    public void testChunkWhoseFirstRecordIsFarAfterItsStartShouldSkipBeforePostingIt() throws Exception {
+        // The chunk starts right after the last record, as a retry window after a failed lookback does. Only its first record
+        // shows the gap.
         DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
         when(dataExtractor.hasNext()).thenReturn(true, false);
-        when(dataExtractor.next()).thenReturn(
-            new DataExtractor.DataResult(
-                new SearchInterval(12 * MINUTE_MS, SPARSE_NOW),
-                Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
-                List.of()
-            )
-        );
-        when(dataExtractor.getEndTime()).thenReturn(SPARSE_NOW);
-        when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(SPARSE_NOW - 500)));
-        when(flushJobFuture.actionGet()).thenReturn(flushAck(11 * MINUTE_MS), flushAck(SPARSE_NOW));
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, SPARSE_NOW + 2 * MINUTE_MS, SPARSE_NOW));
+        when(dataExtractor.getEndTime()).thenReturn(SPARSE_NOW + 2 * MINUTE_MS);
+        List<String> events = recordEvents(SPARSE_NOW + 500);
 
-        currentTime = SPARSE_NOW;
+        currentTime = SPARSE_NOW + 2 * MINUTE_MS;
         datafeedJob.runRealtime();
 
-        assertThat(flushes().stream().noneMatch(f -> f.startsWith("skip")), equalTo(true));
+        assertThat(flushes(), equalTo(List.of("interim", "advance 660000", "skip 86400000000", "advance 86400120000")));
+        assertThat(events, equalTo(List.of("flush", "flush", "post", "flush")));
+    }
+
+    public void testGapBetweenBatchesOfOneResponseShouldSkipBetweenThePosts() throws Exception {
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        when(dataExtractor.hasNext()).thenReturn(true, false);
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, SPARSE_NOW + 2 * MINUTE_MS, 12 * MINUTE_MS + 1000, SPARSE_NOW));
+        when(dataExtractor.getEndTime()).thenReturn(SPARSE_NOW + 2 * MINUTE_MS);
+        List<String> events = recordEvents(12 * MINUTE_MS + 1000, SPARSE_NOW + 500);
+
+        currentTime = SPARSE_NOW + 2 * MINUTE_MS;
+        datafeedJob.runRealtime();
+
+        // Post of the first segment, then the preservation advance and the skip, then the second post, then the final advance.
+        assertThat(events, equalTo(List.of("post", "flush", "flush", "post", "flush")));
+        assertThat(flushes(), equalTo(List.of("interim", "advance 780000", "skip 86400000000", "advance 86400120000")));
+    }
+
+    public void testBatchesFarApartShouldFlushTwiceBetweenEachPairOfPosts() throws Exception {
+        int segments = 5;
+        long gapMs = (EmptyGapPolicy.MAX_EMPTY_BUCKETS_TO_MATERIALISE + 2) * MINUTE_MS;
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        long[] firstRecordMs = new long[segments];
+        long[] latestRecordMs = new long[segments];
+        for (int i = 0; i < segments; i++) {
+            firstRecordMs[i] = 12 * MINUTE_MS + i * gapMs;
+            latestRecordMs[i] = firstRecordMs[i] + 500;
+        }
+        when(dataExtractor.hasNext()).thenReturn(true, false);
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, firstRecordMs[segments - 1] + 2 * MINUTE_MS, firstRecordMs));
+        long end = firstRecordMs[segments - 1] + 2 * MINUTE_MS;
+        when(dataExtractor.getEndTime()).thenReturn(end);
+        List<String> events = recordEvents(Arrays.copyOf(latestRecordMs, segments));
+
+        currentTime = end;
+        datafeedJob.runRealtime();
+
+        // One post per segment. Each gap costs the preservation advance and the skip, and the cycle ends with one advance.
+        assertThat(events.stream().filter("post"::equals).count(), equalTo((long) segments));
+        assertThat(flushes().stream().filter(f -> f.startsWith("skip")).count(), equalTo((long) segments - 1));
+        assertThat(flushes().size(), equalTo(1 + 2 * (segments - 1) + 1));
+    }
+
+    public void testFailedPostOfFirstBatchShouldKeepLaterBatchesForTheNextSearch() throws Exception {
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        when(dataExtractor.hasNext()).thenReturn(true, false);
+        long end = SPARSE_NOW + 2 * MINUTE_MS;
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, end, 12 * MINUTE_MS + 1000, SPARSE_NOW));
+        when(dataExtractor.getEndTime()).thenReturn(end);
+        when(postDataFuture.actionGet()).thenThrow(new RuntimeException("post failed"));
+
+        currentTime = end;
+        expectThrows(DatafeedJob.AnalysisProblemException.class, datafeedJob::runRealtime);
+
+        // Only the lookback and the failed post were sent, and the unsent batch starts after the checkpoint.
+        verify(postDataFuture, times(2)).actionGet();
+        assertThat(datafeedJob.lastEndTimeMs(), equalTo(SPARSE_NOW - 1));
+        assertThat(flushes().stream().anyMatch(f -> f.startsWith("skip")), is(false));
+    }
+
+    public void testFailedPostOfLastBatchShouldCheckpointToTheEndOfTheSearch() throws Exception {
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        when(dataExtractor.hasNext()).thenReturn(true, false);
+        long end = SPARSE_NOW + 2 * MINUTE_MS;
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, end, 12 * MINUTE_MS + 1000, SPARSE_NOW));
+        when(dataExtractor.getEndTime()).thenReturn(end + HOUR_MS);
+        when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(12 * MINUTE_MS + 1000)))
+            .thenThrow(new RuntimeException("post failed"));
+
+        currentTime = end;
+        expectThrows(DatafeedJob.AnalysisProblemException.class, datafeedJob::runRealtime);
+
+        // The checkpoint is the end of this response's search, not the end of the whole extraction.
+        assertThat(datafeedJob.lastEndTimeMs(), equalTo(end - 1));
+    }
+
+    public void testStopDuringGapSkipShouldNotPostTheNextBatch() throws Exception {
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        when(dataExtractor.hasNext()).thenReturn(true, false);
+        long end = SPARSE_NOW + 2 * MINUTE_MS;
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, end, 12 * MINUTE_MS + 1000, SPARSE_NOW));
+        when(dataExtractor.getEndTime()).thenReturn(end);
+        when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(12 * MINUTE_MS + 1000)));
+        when(flushJobFuture.actionGet()).thenAnswer(invocation -> {
+            FlushJobAction.Request request = flushJobRequests.getAllValues().get(flushJobRequests.getAllValues().size() - 1);
+            if (request.getSkipTime() != null) {
+                datafeedJob.stop();
+            }
+            return flushAck(request.getSkipTime() != null ? Long.parseLong(request.getSkipTime()) : 12 * MINUTE_MS);
+        });
+
+        currentTime = end;
+        datafeedJob.runRealtime();
+
+        // The lookback and the first batch posted. The second batch waits for the next start.
+        verify(postDataFuture, times(2)).actionGet();
+        assertThat(datafeedJob.lastEndTimeMs(), equalTo(12 * MINUTE_MS + 1000));
+    }
+
+    public void testStopDuringPreservationAdvanceShouldNotPostBatch() throws Exception {
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        when(dataExtractor.hasNext()).thenReturn(true, false);
+        long end = SPARSE_NOW + 2 * MINUTE_MS;
+        when(dataExtractor.next()).thenReturn(esqlResult(12 * MINUTE_MS, end, SPARSE_NOW));
+        when(dataExtractor.getEndTime()).thenReturn(end);
+        when(flushJobFuture.actionGet()).thenAnswer(invocation -> {
+            FlushJobAction.Request request = flushJobRequests.getAllValues().get(flushJobRequests.getAllValues().size() - 1);
+            if (request.getAdvanceTime() != null) {
+                datafeedJob.stop();
+            }
+            return flushAck(11 * MINUTE_MS);
+        });
+
+        currentTime = end;
+        // Nothing is posted in the cycle, so it reports no data.
+        expectThrows(DatafeedJob.EmptyDataCountException.class, datafeedJob::runRealtime);
+
+        verify(postDataFuture, times(1)).actionGet();
+        assertThat(flushes().stream().anyMatch(f -> f.startsWith("skip")), is(false));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testGapSkipAfterFailedPostShouldUseTheNativeLatestRecord() throws Exception {
+        DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
+        long end = SPARSE_NOW + 2 * MINUTE_MS;
+        when(dataExtractor.hasNext()).thenReturn(true, false, true, false);
+        when(dataExtractor.next()).thenReturn(
+            esqlResult(12 * MINUTE_MS, end, 12 * MINUTE_MS + 1000),
+            esqlResult(12 * MINUTE_MS, end, SPARSE_NOW)
+        );
+        when(dataExtractor.getEndTime()).thenReturn(end);
+        when(postDataFuture.actionGet()).thenThrow(new RuntimeException("no answer"))
+            .thenReturn(new PostDataAction.Response(countsWithLatestRecord(SPARSE_NOW + 500)));
+        // The native process did receive the failed post, so its live counts hold a record the job never saw acknowledged.
+        ActionFuture<GetJobsStatsAction.Response> statsFuture = mock(ActionFuture.class);
+        when(client.execute(same(GetJobsStatsAction.INSTANCE), any())).thenReturn(statsFuture);
+        when(statsFuture.actionGet()).thenReturn(
+            new GetJobsStatsAction.Response(
+                new QueryPage<>(
+                    List.of(
+                        new GetJobsStatsAction.Response.JobStats(
+                            jobId,
+                            countsWithLatestRecord(12 * MINUTE_MS + 1000),
+                            null,
+                            null,
+                            JobState.OPENED,
+                            null,
+                            null,
+                            null,
+                            new TimingStats(jobId)
+                        )
+                    ),
+                    1,
+                    Job.RESULTS_FIELD
+                )
+            )
+        );
+        when(flushJobFuture.actionGet()).thenAnswer(invocation -> {
+            FlushJobAction.Request request = flushJobRequests.getAllValues().get(flushJobRequests.getAllValues().size() - 1);
+            String target = request.getSkipTime() != null ? request.getSkipTime() : request.getAdvanceTime();
+            return flushAck(target == null ? 11 * MINUTE_MS : Long.parseLong(target));
+        });
+
+        currentTime = end;
+        expectThrows(DatafeedJob.AnalysisProblemException.class, datafeedJob::runRealtime);
+        datafeedJob.runRealtime();
+
+        // The skip starts from the record that the failed post delivered, not from the older acknowledged one.
+        verify(client).execute(same(GetJobsStatsAction.INSTANCE), any());
+        assertThat(flushes().contains("advance 780000"), is(true));
+        assertThat(flushes().stream().anyMatch(f -> f.startsWith("skip")), is(true));
+    }
+
+    /** An ES|QL result with one row per post start. Each row is the text {@code content}, which the mocked post matches. */
+    private static EsqlResult esqlResult(long startMs, long endMs, long... startTimesMs) throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        List<EsqlPayload.PostStart> starts = new ArrayList<>();
+        for (int i = 0; i < startTimesMs.length; i++) {
+            starts.add(new EsqlPayload.PostStart(ndjson.length(), startTimesMs[i]));
+            ndjson.append("content");
+        }
+        BytesReference content = new BytesArray(ndjson.toString());
+        return new EsqlResult(
+            new SearchInterval(startMs, endMs),
+            Optional.of(content.streamInput()),
+            List.of(),
+            startTimesMs.length,
+            new EsqlPayload(content, starts)
+        );
+    }
+
+    /** Records "post" and "flush" in call order. Each post reports the next of {@code latestRecordsMs} as its latest record. */
+    private List<String> recordEvents(long... latestRecordsMs) {
+        List<String> events = new ArrayList<>();
+        int[] post = { 0 };
+        when(flushJobFuture.actionGet()).thenAnswer(invocation -> {
+            events.add("flush");
+            FlushJobAction.Request request = flushJobRequests.getAllValues().get(flushJobRequests.getAllValues().size() - 1);
+            String target = request.getSkipTime() != null ? request.getSkipTime() : request.getAdvanceTime();
+            return flushAck(target == null ? 0L : Long.parseLong(target));
+        });
+        when(postDataFuture.actionGet()).thenAnswer(invocation -> {
+            events.add("post");
+            return new PostDataAction.Response(countsWithLatestRecord(latestRecordsMs[Math.min(post[0]++, latestRecordsMs.length - 1)]));
+        });
+        return events;
     }
 
     private DatafeedJob jobAfterLookback(

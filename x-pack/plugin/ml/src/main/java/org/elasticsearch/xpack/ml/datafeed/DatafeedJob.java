@@ -13,6 +13,7 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ElasticsearchWrapperException;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentElasticsearchExtension;
@@ -25,6 +26,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.action.util.PageParams;
 import org.elasticsearch.xpack.core.ml.action.FlushJobAction;
 import org.elasticsearch.xpack.core.ml.action.GetBucketsAction;
+import org.elasticsearch.xpack.core.ml.action.GetJobsStatsAction;
 import org.elasticsearch.xpack.core.ml.action.PersistJobAction;
 import org.elasticsearch.xpack.core.ml.action.PostDataAction;
 import org.elasticsearch.xpack.core.ml.annotations.Annotation;
@@ -45,12 +47,15 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DatafeedFieldConflictDiagno
 import org.elasticsearch.xpack.ml.datafeed.extractor.DatafeedFieldConflictTracker;
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlPayload;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlResult;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -71,9 +76,8 @@ class DatafeedJob {
     private static final int NEXT_TASK_DELAY_MS = 100;
     private static final long INCOMPLETE_CHUNK_AUDIT_INTERVAL_MS = TimeValue.timeValueHours(24).millis();
     private static final long NO_INCOMPLETE_CHUNK_AUDIT = -1L;
-    // Bounds the empty bucket results one advance flush writes into a single refresh window of the results index.
-    // A larger flood can exhaust the heap of the shard.
-    static final long MAX_EMPTY_BUCKETS_TO_MATERIALISE = 10_000;
+    private static final long NO_RESUME_CAP = -1L;
+    private static final long NO_NEXT_BATCH = -1L;
 
     private final AnomalyDetectionAuditor auditor;
     private final AnnotationPersister annotationPersister;
@@ -116,6 +120,8 @@ class DatafeedJob {
     @Nullable
     private volatile DataExtractor activeDataExtractor;
     private volatile long latestPostedRecordTimeMs;
+    // A post failed without an answer, so the native process may hold rows the job has not counted. Cleared by reconciliation.
+    private volatile boolean unconfirmedPost;
 
     DatafeedJob(
         String datafeedId,
@@ -311,33 +317,39 @@ class DatafeedJob {
     }
 
     /**
-     * For ES|QL datafeeds, moves the model clock over the empty gap between the last posted record and {@code timeMs} when the gap
-     * holds more than {@link #MAX_EMPTY_BUCKETS_TO_MATERIALISE} buckets, so autodetect does not write one empty bucket result per span.
-     * Known limitation: only the gap before a chunk is checked. A gap between two records of the same posted batch is not skipped.
+     * For ES|QL datafeeds, skips the model clock over an empty gap before {@code timeMs} that holds too many buckets to write.
+     *
+     * @return whether a flush was sent, so the caller knows the datafeed may have been stopped or isolated while it blocked
      */
-    private void skipLongEmptyGapBefore(long timeMs) {
+    private boolean skipLongEmptyGapBefore(long timeMs) {
+        if (skipLongEmptyGaps == false || isRunning() == false || isIsolated) {
+            return false;
+        }
+        boolean flushed = unconfirmedPost;
+        if (unconfirmedPost) {
+            reconcileUnconfirmedPost();
+        }
         long lastRecordMs = latestPostedRecordTimeMs;
         // Autodetect starts its clock at the first record, so a job without records has no gap to fill.
-        if (skipLongEmptyGaps == false || lastRecordMs < 0 || isRunning() == false || isIsolated) {
-            return;
+        if (lastRecordMs < 0) {
+            return flushed;
         }
-        long lastRecordBucketEndMs = Intervals.alignToCeil(lastRecordMs + 1, bucketSpanMs);
+        long lastRecordBucketEndMs = EmptyGapPolicy.bucketEndMs(lastRecordMs, bucketSpanMs);
+        long advanceTimeMs = lastRecordBucketEndMs + latencyMs;
         // The builder passes an inclusive end (bucket start + span - 1). Flush acknowledgements are exclusive and aligned.
         long finalizedEndMs = Intervals.alignToCeil(Math.max(latestFinalBucketEndTimeMs, 0), bucketSpanMs);
         // Autodetect finalizes the last record's bucket only after its end plus latency, so the gap starts there. With this start
         // a latency longer than the gap leaves no gap, and the advance flush below can never pass the skip time.
-        long advanceTimeMs = lastRecordBucketEndMs + latencyMs;
         long gapStartMs = Math.max(advanceTimeMs, finalizedEndMs);
         // The limit applies to the whole gap, so a delayed data window cannot hide a flood.
-        long gapBuckets = (Intervals.alignToFloor(timeMs, bucketSpanMs) - gapStartMs) / bucketSpanMs;
-        if (gapBuckets <= MAX_EMPTY_BUCKETS_TO_MATERIALISE) {
-            return;
+        if (EmptyGapPolicy.exceedsLimit(gapStartMs, timeMs, bucketSpanMs) == false) {
+            return flushed;
         }
         // Keep the delayed data check window written: that check compares source counts with finalized bucket results.
         // Autodetect rounds a skip time up to the next bucket, so floor it to keep the bucket that holds the target.
         long skipEndMs = Intervals.alignToFloor(timeMs - delayedDataDetector.getWindow(), bucketSpanMs);
         if (skipEndMs <= gapStartMs) {
-            return;
+            return flushed;
         }
         long skippedBuckets = (skipEndMs - gapStartMs) / bucketSpanMs;
         String gapStart = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(gapStartMs);
@@ -353,7 +365,7 @@ class DatafeedJob {
                 recordFinalizedBucketEnd(flushJob(advanceRequest));
             }
             if (isRunning() == false || isIsolated) {
-                return;
+                return true;
             }
             FlushJobAction.Request skipRequest = new FlushJobAction.Request(jobId);
             skipRequest.setSkipTime(String.valueOf(skipEndMs));
@@ -387,6 +399,33 @@ class DatafeedJob {
         );
         auditor.info(jobId, msg);
         LOGGER.info("[{}] {}", jobId, msg);
+        return true;
+    }
+
+    /**
+     * After a failed post the native process may hold some of the rows, so {@link #latestPostedRecordTimeMs} can be too old. A flush
+     * makes autodetect process what it received, and the job's live data counts then show the newest record it has.
+     */
+    private void reconcileUnconfirmedPost() {
+        FlushJobAction.Request drainRequest = new FlushJobAction.Request(jobId);
+        drainRequest.setWaitForNormalization(false);
+        drainRequest.setRefreshRequired(false);
+        recordFinalizedBucketEnd(flushJob(drainRequest));
+        try (ThreadContext.StoredContext ignore = client.threadPool().getThreadContext().stashWithOrigin(ML_ORIGIN)) {
+            GetJobsStatsAction.Response response = client.execute(GetJobsStatsAction.INSTANCE, new GetJobsStatsAction.Request(jobId))
+                .actionGet();
+            for (GetJobsStatsAction.Response.JobStats stats : response.getResponse().results()) {
+                if (stats.getDataCounts() != null && stats.getDataCounts().getLatestRecordTimeStamp() != null) {
+                    latestPostedRecordTimeMs = Math.max(
+                        latestPostedRecordTimeMs,
+                        stats.getDataCounts().getLatestRecordTimeStamp().getTime()
+                    );
+                }
+            }
+        } catch (Exception e) {
+            throw new AnalysisProblemException(nextRealtimeTimestamp(), isConflictException(e), e);
+        }
+        unconfirmedPost = false;
     }
 
     private void recordFinalizedBucketEnd(FlushJobAction.Response flushResponse) {
@@ -534,11 +573,13 @@ class DatafeedJob {
         RuntimeException error = null;
 
         long recordCount = 0;
+        // Set when a post of an ES|QL response failed: the last time that may be marked as read, which spares the unsent batches.
+        long resumeCapMs = NO_RESUME_CAP;
         List<LinkedClusterState> linkedClusterStates = List.of();
         DataExtractor dataExtractor = dataExtractorFactory.newExtractor(start, end);
         activeDataExtractor = dataExtractor;
         try {
-            while (dataExtractor.hasNext()) {
+            extraction: while (dataExtractor.hasNext()) {
                 if ((isIsolated || isRunning() == false) && dataExtractor.isCancelled() == false) {
                     dataExtractor.cancel();
                 }
@@ -546,10 +587,9 @@ class DatafeedJob {
                     return;
                 }
 
-                Optional<InputStream> extractedData;
+                DataExtractor.Result result;
                 try {
-                    DataExtractor.Result result = dataExtractor.next();
-                    extractedData = result.data();
+                    result = dataExtractor.next();
                     searchInterval = result.searchInterval();
                     if (result.linkedClusterStates().isEmpty() == false) {
                         linkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(
@@ -615,57 +655,81 @@ class DatafeedJob {
                 if (isIsolated) {
                     return;
                 }
-                if (extractedData.isPresent()) {
-                    // A chunk after a long empty stretch makes autodetect write the stretch's empty buckets, so skip before posting.
-                    skipLongEmptyGapBefore(searchInterval.startMs());
-                    // The skip flushes block, so the datafeed may have been isolated meanwhile.
-                    if (isIsolated) {
-                        return;
-                    }
-                    DataCounts counts;
-                    try (InputStream in = extractedData.get()) {
-                        counts = postData(in, XContentType.JSON);
-                        LOGGER.trace(
-                            () -> format(
-                                "[%s] Processed another %s records with latest timestamp [%s]",
-                                jobId,
-                                counts.getProcessedRecordCount(),
-                                counts.getLatestRecordTimeStamp()
-                            )
-                        );
-                        timingStatsReporter.reportDataCounts(counts);
-                    } catch (Exception e) {
-                        if (e instanceof InterruptedException) {
-                            Thread.currentThread().interrupt();
-                        }
+                if (result.data().isPresent()) {
+                    List<PostBatch> batches = postBatches(result);
+                    for (int i = 0; i < batches.size(); i++) {
+                        PostBatch batch = batches.get(i);
                         if (isIsolated) {
                             return;
                         }
-                        LOGGER.error(() -> "[" + jobId + "] error while posting data", e);
+                        // The posts and flushes of an earlier batch block, so a stop can arrive between two batches.
+                        if (i > 0 && isRunning() == false) {
+                            break extraction;
+                        }
+                        // A batch after a long empty stretch makes autodetect write the stretch's empty buckets, so skip before posting.
+                        boolean flushed = skipLongEmptyGapBefore(batch.gapCheckTimeMs());
+                        // The skip flushes block, so the datafeed may have been isolated or stopped meanwhile.
+                        if (isIsolated) {
+                            return;
+                        }
+                        if (flushed && isRunning() == false) {
+                            break extraction;
+                        }
+                        DataCounts counts;
+                        try {
+                            counts = postBatch(batch, result.data().get());
+                            LOGGER.trace(
+                                () -> format(
+                                    "[%s] Processed another %s records with latest timestamp [%s]",
+                                    jobId,
+                                    counts.getProcessedRecordCount(),
+                                    counts.getLatestRecordTimeStamp()
+                                )
+                            );
+                            timingStatsReporter.reportDataCounts(counts);
+                        } catch (Exception e) {
+                            if (e instanceof InterruptedException) {
+                                Thread.currentThread().interrupt();
+                            }
+                            if (isIsolated) {
+                                return;
+                            }
+                            LOGGER.error(() -> "[" + jobId + "] error while posting data", e);
 
-                        // a conflict exception means the job state is not open any more.
-                        // we should therefore stop the datafeed.
-                        boolean shouldStop = isConflictException(e);
+                            // a conflict exception means the job state is not open any more.
+                            // we should therefore stop the datafeed.
+                            boolean shouldStop = isConflictException(e);
 
-                        // When an analysis problem occurs, it means something catastrophic has
-                        // happened to the c++ process. We sent a batch of data to the c++ process
-                        // yet we do not know how many of those were processed. It is better to
-                        // advance time in order to avoid importing duplicate data.
-                        error = new AnalysisProblemException(nextRealtimeTimestamp(), shouldStop, e);
-                        break;
-                    }
-                    recordCount += counts.getProcessedRecordCount();
-                    haveEverSeenData |= (recordCount > 0);
-                    if (counts.getLatestRecordTimeStamp() != null) {
-                        long latestRecordMs = counts.getLatestRecordTimeStamp().getTime();
-                        lastEndTimeMs = lastEndTimeForRecord.applyAsLong(latestRecordMs);
-                        latestPostedRecordTimeMs = Math.max(latestPostedRecordTimeMs, latestRecordMs);
+                            // When an analysis problem occurs, it means something catastrophic has
+                            // happened to the c++ process. We sent a batch of data to the c++ process
+                            // yet we do not know how many of those were processed. It is better to
+                            // advance time in order to avoid importing duplicate data.
+                            error = new AnalysisProblemException(nextRealtimeTimestamp(), shouldStop, e);
+                            if (result instanceof EsqlResult esqlResult && esqlResult.payload() != null) {
+                                // Only this batch is given up. The batches after it were never sent and the next search must reach them.
+                                resumeCapMs = batch.nextBatchStartMs() != NO_NEXT_BATCH
+                                    ? batch.nextBatchStartMs() - 1
+                                    : result.searchInterval().endMs() - 1;
+                                // The failed post may have reached autodetect, so the next gap skip must not trust older progress.
+                                unconfirmedPost = skipLongEmptyGaps;
+                            }
+                            break extraction;
+                        }
+                        unconfirmedPost = false;
+                        recordCount += counts.getProcessedRecordCount();
+                        haveEverSeenData |= (recordCount > 0);
+                        if (counts.getLatestRecordTimeStamp() != null) {
+                            long latestRecordMs = counts.getLatestRecordTimeStamp().getTime();
+                            lastEndTimeMs = lastEndTimeForRecord.applyAsLong(latestRecordMs);
+                            latestPostedRecordTimeMs = Math.max(latestPostedRecordTimeMs, latestRecordMs);
+                        }
                     }
                 }
             }
 
             if (isRunning() && isIsolated == false && dataExtractor.isCancelled() == false) {
-                lastEndTimeMs = Math.max(lastEndTimeMs == null ? 0 : lastEndTimeMs, dataExtractor.getEndTime() - 1);
+                long readUntilMs = resumeCapMs != NO_RESUME_CAP ? resumeCapMs : dataExtractor.getEndTime() - 1;
+                lastEndTimeMs = Math.max(lastEndTimeMs == null ? 0 : lastEndTimeMs, readUntilMs);
             }
             LOGGER.debug(
                 "[{}] Complete iterating data extractor [{}], [{}], [{}], [{}], [{}]",
@@ -938,10 +1002,49 @@ class DatafeedJob {
         }
     }
 
-    private DataCounts postData(InputStream inputStream, XContentType xContentType) throws IOException {
+    /** One post: a slice of an ES|QL response (no copy), or the whole stream of any other extractor. */
+    private record PostBatch(@Nullable BytesReference slice, long gapCheckTimeMs, long nextBatchStartMs) {}
+
+    /**
+     * Cuts an extraction result into the batches that are posted one by one. An ES|QL response is cut before each row that follows a gap
+     * the datafeed skips, so the skip runs between two posts. The gap check time is that row's time, not the search start, which can
+     * be long before it. Other results are one batch checked at the search start.
+     */
+    private static List<PostBatch> postBatches(DataExtractor.Result result) {
+        EsqlPayload payload = result instanceof EsqlResult esqlResult ? esqlResult.payload() : null;
+        if (payload == null) {
+            return List.of(new PostBatch(null, result.searchInterval().startMs(), NO_NEXT_BATCH));
+        }
+        List<EsqlPayload.PostStart> starts = payload.starts();
+        List<PostBatch> batches = new ArrayList<>(starts.size());
+        for (int i = 0; i < starts.size(); i++) {
+            int from = starts.get(i).byteOffset();
+            boolean last = i == starts.size() - 1;
+            int to = last ? payload.ndjson().length() : starts.get(i + 1).byteOffset();
+            batches.add(
+                new PostBatch(
+                    payload.ndjson().slice(from, to - from),
+                    starts.get(i).recordTimeMs(),
+                    last ? NO_NEXT_BATCH : starts.get(i + 1).recordTimeMs()
+                )
+            );
+        }
+        return batches;
+    }
+
+    private DataCounts postBatch(PostBatch batch, InputStream data) throws IOException {
+        if (batch.slice() != null) {
+            return postData(batch.slice(), XContentType.JSON);
+        }
+        try (data) {
+            return postData(Streams.readFully(data), XContentType.JSON);
+        }
+    }
+
+    private DataCounts postData(BytesReference content, XContentType xContentType) {
         PostDataAction.Request request = new PostDataAction.Request(jobId);
         request.setDataDescription(dataDescription);
-        request.setContent(Streams.readFully(inputStream), xContentType);
+        request.setContent(content, xContentType);
         try (ThreadContext.StoredContext ignore = client.threadPool().getThreadContext().stashWithOrigin(ML_ORIGIN)) {
             PostDataAction.Response response = client.execute(PostDataAction.INSTANCE, request).actionGet();
             return response.getDataCounts();

@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.esql.action.internal.SharedSecrets;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
+import org.elasticsearch.xpack.ml.datafeed.EmptyGapPolicy;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.junit.After;
@@ -357,7 +358,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         RecordingSyncQuery extractor = createExtractor(0L, 10000L, DEFAULT_QUERY, TIME_FIELD, SUMMARY_COUNT_FIELD);
         extractor.enqueueRow(List.of(column(TIME_FIELD, DATE), column(SUMMARY_COUNT_FIELD, LONG)), isoAtEpochMillis(100L), 5L);
 
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
 
         String ndjson = asString(result.data().get());
         assertThat(ndjson, containsString("\"" + SUMMARY_COUNT_FIELD + "\":5"));
@@ -367,7 +368,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         RecordingSyncQuery extractor = createExtractor(0L, 10000L, DEFAULT_QUERY, TIME_FIELD);
         extractor.enqueueRows(List.of(column(TIME_FIELD, DATE)), List.of());
 
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
 
         assertThat(result.searchInterval(), equalTo(new SearchInterval(0L, 10000L)));
         assertThat(result.data().isPresent(), is(false));
@@ -557,7 +558,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         assertThat(extractor.isCancelled(), is(true));
 
         assertThat(extractor.hasNext(), is(true));
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
         assertThat(result.data().isPresent(), is(false));
         assertThat(extractor.capturedOrderedQuery, equalTo(null));
         verify(timingStatsReporter, never()).reportSearchDuration(any());
@@ -569,7 +570,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         extractor.destroy();
         assertThat(extractor.isCancelled(), is(true));
 
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
         assertThat(result.data().isPresent(), is(false));
         assertThat(extractor.capturedOrderedQuery, equalTo(null));
         verify(timingStatsReporter, never()).reportSearchDuration(any());
@@ -782,7 +783,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
             )
         );
 
-        DataExtractor.Result result = extractor.next();
+        EsqlResult result = extractor.next();
 
         assertThat(
             result.linkedClusterStates(),
@@ -814,16 +815,165 @@ public class EsqlDataExtractorTests extends ESTestCase {
         );
     }
 
+    private static final long BUCKET_SPAN_MS = 60_000L;
+    private static final long LONG_GAP_MS = (EmptyGapPolicy.MAX_EMPTY_BUCKETS_TO_MATERIALISE + 2) * BUCKET_SPAN_MS;
+
+    public void testGapAboveLimitInsideResponseShouldRecordAPostStartAfterIt() throws IOException {
+        long first = 5 * BUCKET_SPAN_MS;
+        long second = first + LONG_GAP_MS;
+        RecordingSyncQuery extractor = createSplittingExtractor(0L, second + BUCKET_SPAN_MS, 0L);
+        extractor.enqueueRows(
+            List.of(column(TIME_FIELD, DATE)),
+            List.of(List.of(isoAtEpochMillis(first)), List.of(isoAtEpochMillis(second)))
+        );
+
+        EsqlResult result = extractor.next();
+
+        assertThat(extractor.hasNext(), is(false));
+        assertThat(result.rowCount(), equalTo(2L));
+        EsqlPayload payload = result.payload();
+        assertThat(payload.starts().size(), equalTo(2));
+        assertThat(payload.starts().get(0), equalTo(new EsqlPayload.PostStart(0, first)));
+        assertThat(payload.starts().get(1).recordTimeMs(), equalTo(second));
+        // The whole response stays in the stream, which the preview and the chunk wrapper read once.
+        String all = asString(result.data().get());
+        assertThat(all.lines().count(), equalTo(2L));
+        String firstLine = all.lines().findFirst().get();
+        assertThat(payload.starts().get(1).byteOffset(), equalTo((firstLine + "\n").length()));
+        assertThat(extractor.capturedQueries.size(), equalTo(1));
+    }
+
+    public void testGapAtLimitInsideResponseShouldNotRecordASecondPostStart() throws IOException {
+        long first = 5 * BUCKET_SPAN_MS;
+        long second = first + (EmptyGapPolicy.MAX_EMPTY_BUCKETS_TO_MATERIALISE + 1) * BUCKET_SPAN_MS;
+        RecordingSyncQuery extractor = createSplittingExtractor(0L, second + BUCKET_SPAN_MS, 0L);
+        extractor.enqueueRows(
+            List.of(column(TIME_FIELD, DATE)),
+            List.of(List.of(isoAtEpochMillis(first)), List.of(isoAtEpochMillis(second)))
+        );
+
+        EsqlResult result = extractor.next();
+
+        assertThat(asString(result.data().get()).lines().count(), equalTo(2L));
+        assertThat(result.payload().starts(), equalTo(List.of(new EsqlPayload.PostStart(0, first))));
+    }
+
+    public void testLatencyCoveringTheGapShouldNotRecordASecondPostStart() throws IOException {
+        long first = 5 * BUCKET_SPAN_MS;
+        long second = first + LONG_GAP_MS;
+        // The last record's bucket finalizes only after the latency, so the gap that is left is below the limit.
+        RecordingSyncQuery extractor = createSplittingExtractor(0L, second + BUCKET_SPAN_MS, LONG_GAP_MS / 2);
+        extractor.enqueueRows(
+            List.of(column(TIME_FIELD, DATE)),
+            List.of(List.of(isoAtEpochMillis(first)), List.of(isoAtEpochMillis(second)))
+        );
+
+        EsqlResult result = extractor.next();
+
+        assertThat(result.payload().starts().size(), equalTo(1));
+    }
+
+    public void testContextWithoutBucketSpanShouldRecordOnlyTheFirstPostStart() throws IOException {
+        long first = 5 * BUCKET_SPAN_MS;
+        long second = first + LONG_GAP_MS;
+        RecordingSyncQuery extractor = createExtractor(0L, second + BUCKET_SPAN_MS, DEFAULT_QUERY, TIME_FIELD);
+        extractor.enqueueRows(
+            List.of(column(TIME_FIELD, DATE)),
+            List.of(List.of(isoAtEpochMillis(first)), List.of(isoAtEpochMillis(second)))
+        );
+
+        EsqlResult result = extractor.next();
+
+        assertThat(asString(result.data().get()).lines().count(), equalTo(2L));
+        assertThat(result.payload().starts().size(), equalTo(1));
+    }
+
+    public void testOneRowPerGapShouldRecordOnePostStartPerRow() throws IOException {
+        int rows = 5;
+        long[] times = new long[rows];
+        List<List<Object>> responseRows = new ArrayList<>();
+        for (int i = 0; i < rows; i++) {
+            times[i] = BUCKET_SPAN_MS + i * LONG_GAP_MS;
+            responseRows.add(List.of(isoAtEpochMillis(times[i])));
+        }
+        RecordingSyncQuery extractor = createSplittingExtractor(0L, times[rows - 1] + BUCKET_SPAN_MS, 0L);
+        extractor.enqueueRows(List.of(column(TIME_FIELD, DATE)), responseRows);
+
+        EsqlResult result = extractor.next();
+
+        assertThat(extractor.hasNext(), is(false));
+        assertThat(result.rowCount(), equalTo((long) rows));
+        List<EsqlPayload.PostStart> starts = result.payload().starts();
+        assertThat(starts.size(), equalTo(rows));
+        for (int i = 0; i < rows; i++) {
+            assertThat(starts.get(i).recordTimeMs(), equalTo(times[i]));
+        }
+        assertThat(extractor.capturedQueries.size(), equalTo(1));
+    }
+
+    public void testEmptyResponseShouldHaveNoPayload() throws IOException {
+        RecordingSyncQuery extractor = createSplittingExtractor(0L, 10 * BUCKET_SPAN_MS, 0L);
+        extractor.enqueueRows(List.of(column(TIME_FIELD, DATE)), List.of());
+
+        EsqlResult result = extractor.next();
+
+        assertThat(result.data().isPresent(), is(false));
+        assertThat(result.payload() == null, is(true));
+    }
+
+    private RecordingSyncQuery createSplittingExtractor(long start, long end, long latencyMs) {
+        EsqlDataExtractorContext context = new EsqlDataExtractorContext(
+            JOB_ID,
+            DEFAULT_QUERY,
+            TIME_FIELD,
+            start,
+            end,
+            Collections.emptyMap(),
+            null,
+            null,
+            null,
+            BUCKET_SPAN_MS,
+            latencyMs
+        );
+        return new RecordingSyncQuery(client, context, timingStatsReporter);
+    }
+
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField) {
         return createExtractor(start, end, esqlQuery, timeField, null);
     }
 
     private static EsqlDataExtractorContext context(long start, long end) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null, null);
+        return context(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null);
+    }
+
+    /** A context with no bucket span, so a response is never split at an empty gap. */
+    private static EsqlDataExtractorContext context(
+        String jobId,
+        String esqlQuery,
+        String timeField,
+        long start,
+        long end,
+        Map<String, String> headers,
+        String requiredSummaryCountField,
+        QueryBuilder extraFilters
+    ) {
+        return new EsqlDataExtractorContext(
+            jobId,
+            esqlQuery,
+            timeField,
+            start,
+            end,
+            headers,
+            requiredSummaryCountField,
+            null,
+            extraFilters,
+            0L,
+            0L
+        );
     }
 
     private static EsqlDataExtractorContext contextWithHeaders(long start, long end, Map<String, String> headers) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null, null);
+        return context(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null);
     }
 
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField, String requiredSummaryCountField) {
@@ -838,7 +988,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         String requiredSummaryCountField,
         QueryBuilder extraFilters
     ) {
-        EsqlDataExtractorContext context = new EsqlDataExtractorContext(
+        EsqlDataExtractorContext context = context(
             JOB_ID,
             esqlQuery,
             timeField,
@@ -846,7 +996,6 @@ public class EsqlDataExtractorTests extends ESTestCase {
             end,
             Collections.emptyMap(),
             requiredSummaryCountField,
-            null,
             extraFilters
         );
         return new RecordingSyncQuery(client, context, timingStatsReporter);

@@ -60,7 +60,16 @@ class EsqlToJsonProcessor implements Releasable {
      */
     void process(Iterable<Object> row, Object timeValue) throws IOException {
         // Check before starting the object, so a failing row leaves no partial document behind.
-        long time = checkedTime(timeValue);
+        process(row, validatedTime(timeValue));
+    }
+
+    /** Checks the time of a row against the window and returns it, so the caller can decide where the row goes before writing it. */
+    long validatedTime(Object timeValue) {
+        return checkedTime(timeValue);
+    }
+
+    /** Writes {@code row}, whose time {@link #validatedTime} already returned. */
+    void process(Iterable<Object> row, long time) throws IOException {
         jsonBuilder.startObject();
         int columnIndex = 0;
         for (Object value : row) {

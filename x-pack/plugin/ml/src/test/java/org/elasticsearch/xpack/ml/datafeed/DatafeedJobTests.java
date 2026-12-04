@@ -61,6 +61,7 @@ import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.utils.persistence.ResultsPersisterService;
@@ -174,7 +175,7 @@ public class DatafeedJobTests extends ESTestCase {
         byte[] contentBytes = "content".getBytes(StandardCharsets.UTF_8);
         InputStream inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
+            new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
         );
         DataCounts dataCounts = new DataCounts(
             jobId,
@@ -236,7 +237,7 @@ public class DatafeedJobTests extends ESTestCase {
     public void testStopAfterExtractionShouldRetainCursorForNextWindow() throws Exception {
         DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
         doAnswer(invocation -> {
-            DataExtractor.Result result = new DataExtractor.Result(new SearchInterval(0L, 1000L), Optional.empty(), List.of());
+            DataExtractor.Result result = new DataExtractor.DataResult(new SearchInterval(0L, 1000L), Optional.empty(), List.of());
             datafeedJob.stop();
             return result;
         }).when(dataExtractor).next();
@@ -259,7 +260,7 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
         doAnswer(invocation -> {
             datafeedJob.isolate();
-            return new DataExtractor.Result(new SearchInterval(0L, 1000L), Optional.empty(), List.of());
+            return new DataExtractor.DataResult(new SearchInterval(0L, 1000L), Optional.empty(), List.of());
         }).when(dataExtractor).next();
 
         assertNull(datafeedJob.runLookBack(0L, 1000L));
@@ -410,7 +411,7 @@ public class DatafeedJobTests extends ESTestCase {
         InputStream inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
+            new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
         );
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
@@ -421,7 +422,7 @@ public class DatafeedJobTests extends ESTestCase {
         inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
+            new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
         );
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
@@ -472,7 +473,7 @@ public class DatafeedJobTests extends ESTestCase {
         inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
+            new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
         );
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
@@ -516,7 +517,7 @@ public class DatafeedJobTests extends ESTestCase {
         inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
+            new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
         );
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
@@ -648,7 +649,7 @@ public class DatafeedJobTests extends ESTestCase {
         InputStream inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.hasNext()).thenReturn(true, true, false, true);
         doThrow(extractionFailure).doAnswer(
-            invocation -> new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
+            invocation -> new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), List.of())
         ).doThrow(extractionFailure).when(dataExtractor).next();
 
         DatafeedJob datafeedJob = createDatafeedJob(
@@ -890,11 +891,14 @@ public class DatafeedJobTests extends ESTestCase {
             mockLog.assertAllExpectationsMatched();
         }
 
-        String expectedMessage =
-            "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk reached its row limit. "
-                + "Rows beyond the limit were not retrieved and will not be extracted again. "
-                + "Use a smaller grouping interval in esql_query. "
-                + "Aggregate the data or add a filter to reduce the number of rows per chunk.";
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
+            + "reached its row limit of "
+            + EsqlDataExtractor.INJECTED_ROW_LIMIT
+            + " rows. The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
+            + "To avoid this in later windows, recreate the datafeed with a different query. "
+            + "Add a WHERE filter to reduce the rows per chunk. "
+            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
+            + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }
@@ -977,7 +981,7 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
         doAnswer(invocation -> {
             datafeedJob.isolate();
-            return new DataExtractor.Result(new SearchInterval(0L, 1000L), Optional.empty(), List.of());
+            return new DataExtractor.DataResult(new SearchInterval(0L, 1000L), Optional.empty(), List.of());
         }).when(dataExtractor).next();
 
         assertNull(datafeedJob.runLookBack(0L, 1000L));
@@ -1508,7 +1512,7 @@ public class DatafeedJobTests extends ESTestCase {
         byte[] contentBytes = "content".getBytes(StandardCharsets.UTF_8);
         InputStream inputStream = new ByteArrayInputStream(contentBytes);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(new SearchInterval(1000L, 2000L), Optional.of(inputStream), linkedClusterStates)
+            new DataExtractor.DataResult(new SearchInterval(1000L, 2000L), Optional.of(inputStream), linkedClusterStates)
         );
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
 
@@ -1751,7 +1755,7 @@ public class DatafeedJobTests extends ESTestCase {
         // The lookback posted once. Real-time has a batch ready on each cycle.
         when(dataExtractor.hasNext()).thenReturn(true, false, true, false);
         when(dataExtractor.next()).thenAnswer(
-            invocation -> new DataExtractor.Result(
+            invocation -> new DataExtractor.DataResult(
                 new SearchInterval(SPARSE_NOW, SPARSE_NOW + 1000L),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()
@@ -1836,12 +1840,12 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractor.getEndTime()).thenReturn(SPARSE_NOW + HOUR_MS);
         when(dataExtractor.hasNext()).thenReturn(true, true, false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(
+            new DataExtractor.DataResult(
                 new SearchInterval(0L, 11 * MINUTE_MS),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()
             ),
-            new DataExtractor.Result(
+            new DataExtractor.DataResult(
                 new SearchInterval(SPARSE_NOW, SPARSE_NOW + MINUTE_MS),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()
@@ -1861,7 +1865,7 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
         when(dataExtractor.hasNext()).thenReturn(true, false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(
+            new DataExtractor.DataResult(
                 new SearchInterval(SPARSE_NOW, SPARSE_NOW + 1000L),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()
@@ -1892,7 +1896,7 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
         when(dataExtractor.hasNext()).thenReturn(true, false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(
+            new DataExtractor.DataResult(
                 new SearchInterval(SPARSE_NOW, SPARSE_NOW + 1000L),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()
@@ -1936,7 +1940,7 @@ public class DatafeedJobTests extends ESTestCase {
         DatafeedJob datafeedJob = jobAfterLookback(12 * MINUTE_MS, 0, -1, -1, 10 * MINUTE_MS + 30_000, 10 * MINUTE_MS);
         when(dataExtractor.hasNext()).thenReturn(true, false);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(
+            new DataExtractor.DataResult(
                 new SearchInterval(12 * MINUTE_MS, SPARSE_NOW),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()
@@ -2057,7 +2061,7 @@ public class DatafeedJobTests extends ESTestCase {
         when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(latestRecordMs)));
         when(dataExtractor.hasNext()).thenReturn(true);
         when(dataExtractor.next()).thenReturn(
-            new DataExtractor.Result(
+            new DataExtractor.DataResult(
                 new SearchInterval(1000L, 2000L),
                 Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
                 List.of()

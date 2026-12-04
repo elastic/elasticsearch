@@ -22,6 +22,8 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.simdjson.JsonParsingException;
 import org.elasticsearch.simdjson.SimdJsonParserPool;
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
 import org.elasticsearch.sourcebatch.LeafSink;
@@ -42,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -303,6 +306,87 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
+    public void testSinkReceivesStringValuesThroughTheUnreadOverload() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        String json = """
+            {"k":"v","u":"skipped","o":{"e":"a\\nb","f":"skipped"},"n":1}""";
+        RecordingSink sink = new RecordingSink("k", "o.e");
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            assertNoFallback(() -> encoder.parseToScratch(new BytesArray(json), XContentType.JSON, sink));
+            encoder.commitScratchTo(0);
+            try (EscfBatch batch = encoder.buildPartition(0)) {
+                assertEquals(asMap(json), reconstruct(batch, 0));
+            }
+        }
+        assertEquals(List.of("k=v", "o.e=a\nb"), sink.received);
+    }
+
+    public void testMalformedStringTheSinkDoesNotReadIsFoundOnCommit() throws IOException {
+        assumeTrue("only the simdjson path stages strings unread", EscfEncoder.isSimdEnabled());
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            encoder.parseToScratch(new BytesArray("""
+                {"u":"bad\\qescape","k":"v"}"""), XContentType.JSON, new RecordingSink("k"));
+            expectThrows(JsonParsingException.class, () -> encoder.commitScratchTo(0));
+        }
+    }
+
+    public void testMalformedStringTheSinkReadsFailsTheParse() throws IOException {
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            expectThrows(Exception.class, () -> encoder.parseToScratch(new BytesArray("""
+                {"k":"bad\\qescape"}"""), XContentType.JSON, new RecordingSink("k")));
+        }
+    }
+
+    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
+    public void testDefaultUnreadOverloadPassesTheReadValue() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        List<String> received = new ArrayList<>();
+        LeafSink sink = new LeafSink() {
+            @Override
+            public boolean passRawText() {
+                return false;
+            }
+
+            @Override
+            public void onTextPrimitive(int columnIndex, String dottedPath, byte type, XContentString.UTF8Bytes textBytes) {
+                received.add(dottedPath + "=" + utf8(textBytes.bytes(), textBytes.offset(), textBytes.length()));
+            }
+        };
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            assertNoFallback(() -> encoder.parseToScratch(new BytesArray("""
+                {"k":"v","o":{"e":"a\\nb"}}"""), XContentType.JSON, sink));
+        }
+        assertEquals(List.of("k=v", "o.e=a\nb"), received);
+    }
+
+    /** A sink that reads only the string leaves at the given paths, and records them. */
+    private static final class RecordingSink implements LeafSink {
+        private final Set<String> wanted;
+        private final List<String> received = new ArrayList<>();
+
+        RecordingSink(String... wanted) {
+            this.wanted = Set.of(wanted);
+        }
+
+        @Override
+        public boolean passRawText() {
+            return false;
+        }
+
+        @Override
+        public void onTextPrimitive(int columnIndex, String dottedPath, byte type, Utf8Value value) {
+            if (wanted.contains(dottedPath)) {
+                byte[] bytes = new byte[value.maxLength() + SimdJsonSupport.DESTINATION_PADDING];
+                received.add(dottedPath + "=" + utf8(bytes, 0, value.copyTo(bytes, 0)));
+            }
+        }
+    }
+
+    private static String utf8(byte[] bytes, int offset, int length) {
+        return new String(bytes, offset, length, StandardCharsets.UTF_8);
     }
 
     /**

@@ -21,6 +21,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.aggregations.Aggregation;
 import org.elasticsearch.search.aggregations.bucket.composite.InternalComposite;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.execution.assembler.Executable;
 import org.elasticsearch.xpack.eql.execution.assembler.SampleCriterion;
 import org.elasticsearch.xpack.eql.execution.assembler.SampleQueryRequest;
@@ -48,6 +49,7 @@ import static org.elasticsearch.common.Strings.EMPTY_ARRAY;
 import static org.elasticsearch.xpack.eql.execution.assembler.SampleQueryRequest.COMPOSITE_AGG_NAME;
 import static org.elasticsearch.xpack.eql.execution.search.RuntimeUtils.prepareRequest;
 import static org.elasticsearch.xpack.eql.util.SearchHitUtils.addShardFailures;
+import static org.elasticsearch.xpack.eql.util.SearchHitUtils.mergeShardFailures;
 
 public class SampleIterator implements Executable {
 
@@ -157,7 +159,7 @@ public class SampleIterator implements Executable {
 
     private void queryForCompositeAggPage(ActionListener<Payload> listener, final SampleQueryRequest request) {
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
-            addShardFailures(shardFailures, r);
+            addShardFailures(shardFailures, client.searchFailures(r));
             // either the fields values or the fields themselves are missing
             // or the filter applied on the eql query matches no documents
             if (r.hasAggregations() == false) {
@@ -228,7 +230,7 @@ public class SampleIterator implements Executable {
         int initialSize = samples.size();
         client.multiQuery(searches, listener.delegateFailureAndWrap((delegate, r) -> {
             for (MultiSearchResponse.Item item : r) {
-                addShardFailures(shardFailures, item.getResponse());
+                addShardFailures(shardFailures, client.searchFailures(item.getResponse()));
             }
             List<List<SearchHit>> sample = new ArrayList<>(maxCriteria);
             MultiSearchResponse.Item[] response = r.getResponses();
@@ -294,7 +296,15 @@ public class SampleIterator implements Executable {
         log.trace("Sending payload for [{}] samples", samples.size());
 
         if (samples.isEmpty()) {
-            listener.onResponse(new EmptyPayload(Type.SAMPLE, timeTook(), List.copyOf(shardFailures.values())));
+            List<ShardSearchFailure> failures = mergeShardFailures(shardFailures, client.fetchedShardFailures());
+            listener.onResponse(
+                new EmptyPayload(
+                    Type.SAMPLE,
+                    timeTook(),
+                    failures,
+                    EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+                )
+            );
             return;
         }
 
@@ -306,7 +316,18 @@ public class SampleIterator implements Executable {
         List<Sample> kept = new ArrayList<>();
         List<List<SearchHit>> keptHits = new ArrayList<>();
         List<ShardSearchFailure> drops = FetchedHits.dropIncomplete(samples, Sample::hits, listOfHits, kept, keptHits);
-        return new SamplePayload(kept, keptHits, false, timeTook(), FetchedHits.reportDrops(shardFailures.values(), drops));
+        List<ShardSearchFailure> failures = FetchedHits.reportDrops(
+            mergeShardFailures(shardFailures, client.fetchedShardFailures()),
+            drops
+        );
+        return new SamplePayload(
+            kept,
+            keptHits,
+            false,
+            timeTook(),
+            failures,
+            EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+        );
     }
 
     Iterable<List<HitReference>> hits(List<Sample> samples) {
@@ -348,7 +369,7 @@ public class SampleIterator implements Executable {
      */
     static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey) {
         if (hits.size() < hitsCount) {
-            return null;
+            return List.of();
         }
         List<List<SearchHit>> result = new ArrayList<>(maxSamplesPerKey);
         match(0, hits, result, new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey);

@@ -38,7 +38,6 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.xpack.aggregatemetric.AggregateMetricMapperPlugin;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
@@ -104,8 +103,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             IngestCommonPlugin.class,
             MockTransportService.TestPlugin.class,
             FailingFieldPlugin.class,
-            DataStreamsPlugin.class,
-            AggregateMetricMapperPlugin.class
+            DataStreamsPlugin.class
         );
     }
 
@@ -506,27 +504,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 MockTransportService.getInstance(node).clearAllRules();
             }
         }
-    }
-
-    public void testIncompatibleColumnIsRejectedBeforeWriting() {
-        String metrics = "dest-into-metrics";
-        assertAcked(indicesAdmin().prepareCreate(metrics).setMapping("""
-            {
-              "dynamic": "strict",
-              "properties": {
-                "k": { "type": "keyword" },
-                "m": { "type": "aggregate_metric_double", "metrics": ["max"], "default_metric": "max" }
-              }
-            }"""));
-        expectThrows(
-            VerificationException.class,
-            containsString(
-                "INTO cannot write column [m] of type [long] to field [m] of type [aggregate_metric_double] in [" + metrics + "]"
-            ),
-            () -> run("ROW k = [\"a\", \"b\"], m = TO_LONG(1) | MV_EXPAND k | INTO " + metrics).close()
-        );
-        refresh(metrics);
-        assertResponse(prepareSearch(metrics).setSize(0), r -> assertThat(r.getHits().getTotalHits().value(), equalTo(0L)));
     }
 
     public void testUnknownColumnUnderFalseDynamicIsWrittenWithAWarning() throws Exception {

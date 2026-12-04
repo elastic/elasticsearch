@@ -35,35 +35,11 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * not apply to them.
  * <p>
  * Only what is certain without knowing how a mapper parses its values is checked: a column that a {@code dynamic: strict}
- * mapping does not map, a column that is not an object written to an object or to a field that only parses objects, and the
- * timestamp of a data stream. Whether a value fits its field is left to the destination.
+ * mapping does not map, a column that is not an object written to an object, and the timestamp of a data stream. Whether a
+ * value fits its field is left to the destination.
  */
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
-
-    /** Mapping types that parse an object and nothing else, so no scalar column can be written to them. */
-    private static final Set<String> OBJECT_VALUED_TYPES = Set.of(
-        "aggregate_metric_double",
-        "histogram",
-        "exponential_histogram",
-        "tdigest",
-        "date_range",
-        "long_range",
-        "integer_range",
-        "float_range",
-        "double_range",
-        "sparse_vector",
-        "rank_features",
-        "percolator"
-    );
-
-    /** The mapping types among {@link #OBJECT_VALUED_TYPES} with an {@code ignore_malformed} parameter, which drops a scalar. */
-    private static final Set<String> IGNORING_OBJECT_VALUED_TYPES = Set.of(
-        "aggregate_metric_double",
-        "histogram",
-        "exponential_histogram",
-        "tdigest"
-    );
 
     private static final Set<String> DROPPED_METADATA_COLUMNS = Stream.concat(
         IndicesModule.getBuiltInMetadataFields().stream(),
@@ -138,20 +114,10 @@ public final class IntoMappingCheck {
         if (mapping.isInDisabledObject(name)) {
             return;
         }
-        if (column.dataType() != DataType.SOURCE) {
+        if (column.dataType() != DataType.SOURCE && mapping.isObject(name)) {
             Attribute at = column.withLocation(into.source());
-            String fieldType = mapping.fieldType(name);
-            if (mapping.isObject(name)) {
-                failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));
-                return;
-            }
-            // Such a field that ignores malformed values drops the scalar instead of refusing it
-            boolean objectValued = fieldType != null && OBJECT_VALUED_TYPES.contains(fieldType);
-            boolean ignores = objectValued && IGNORING_OBJECT_VALUED_TYPES.contains(fieldType) && mapping.ignoresMalformed(name);
-            if (objectValued && ignores == false) {
-                failures.add(fail(at, CANNOT_WRITE_TO_FIELD, name, column.dataType().typeName(), name, fieldType, into.destination()));
-                return;
-            }
+            failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));
+            return;
         }
         if (mapping.isMapped(name)) {
             return;
@@ -170,7 +136,6 @@ public final class IntoMappingCheck {
         }
     }
 
-    private static final String CANNOT_WRITE_TO_FIELD = "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}]";
     private static final String CANNOT_WRITE_TO_OBJECT = "INTO cannot write column [{}] of type [{}] to object field [{}] in [{}]";
     private static final String STRICT_UNMAPPED =
         "INTO cannot write column [{}]: [{}] does not map it and its mapping is [dynamic: strict]";

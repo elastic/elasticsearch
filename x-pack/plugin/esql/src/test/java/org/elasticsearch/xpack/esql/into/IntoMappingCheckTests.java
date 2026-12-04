@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
@@ -61,29 +60,6 @@ public class IntoMappingCheckTests extends ESTestCase {
             {"dynamic": "strict", "subobjects": false, "runtime": {"rt": {"type": "composite", "script": "emit(1)",
               "fields": {"value": {"type": "long"}}}}}""");
         assertThat(failures(mapping, column("rt.value", LONG)), empty());
-    }
-
-    public void testScalarIntoAFieldThatIgnoresMalformedValuesIsLeftToTheDestination() {
-        IntoDestinationMapping field = mapping("""
-            {"properties": {"m": {"type": "aggregate_metric_double", "ignore_malformed": true}}}""");
-        assertThat(failures(field, column("m", LONG)), empty());
-        IntoDestinationMapping index = mapping(
-            "{\"properties\": {\"m\": {\"type\": \"aggregate_metric_double\"}}}",
-            Settings.builder().put("index.mapping.ignore_malformed", true).build()
-        );
-        assertThat(failures(index, column("m", LONG)), empty());
-    }
-
-    // Only some of these types have the parameter, so the setting of the index does not reach the others
-    public void testIndexSettingToIgnoreMalformedValuesDoesNotReachATypeWithoutIt() {
-        IntoDestinationMapping mapping = mapping(
-            "{\"properties\": {\"r\": {\"type\": \"rank_features\"}}}",
-            Settings.builder().put("index.mapping.ignore_malformed", true).build()
-        );
-        assertThat(
-            failures(mapping, column("r", LONG)),
-            contains("INTO cannot write column [r] of type [long] to field [r] of type [rank_features] in [dest]")
-        );
     }
 
     public void testScalarIntoAnObjectIsRejected() {
@@ -238,15 +214,6 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(mapping, column("b", IP), column("l", DOUBLE)), empty());
     }
 
-    public void testScalarIntoAFieldThatOnlyParsesObjectsIsRejected() {
-        IntoDestinationMapping mapping = mapping("{\"properties\": {\"m\": {\"type\": \"aggregate_metric_double\"}}}");
-        assertThat(
-            failures(mapping, column("m", LONG)),
-            contains("INTO cannot write column [m] of type [long] to field [m] of type [aggregate_metric_double] in [dest]")
-        );
-        assertThat(failures(mapping, column("m", SOURCE)), empty());
-    }
-
     public void testDataStreamNeedsATimestampColumn() {
         IntoDestinationMapping dataStream = dataStreamMapping("{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}");
         assertThat(
@@ -294,12 +261,8 @@ public class IntoMappingCheckTests extends ESTestCase {
     }
 
     private static IntoDestinationMapping mapping(String json) {
-        return mapping(json, Settings.EMPTY);
-    }
-
-    private static IntoDestinationMapping mapping(String json, Settings indexSettings) {
         IndexMetadata.Builder index = IndexMetadata.builder("dest")
-            .settings(settings(IndexVersion.current()).put(indexSettings))
+            .settings(settings(IndexVersion.current()))
             .numberOfShards(1)
             .numberOfReplicas(0)
             .putMapping(json);

@@ -379,6 +379,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
             coalescedJoinTimeoutMs,
             externalIoThreads,
             null,
+            null,
             null
         );
     }
@@ -391,6 +392,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
      *
      * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
      * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
+     * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
+     *                          {@code null} for every predicate column. An empty set fetches none.
      */
     static PreloadedRowGroupMetadata preload(
         ParquetFileReader reader,
@@ -405,7 +408,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
         long coalescedJoinTimeoutMs,
         int externalIoThreads,
         @Nullable boolean[] dictUseful,
-        @Nullable boolean[] bloomUseful
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns
     ) {
         List<BlockMetaData> rowGroups = reader.getRowGroups();
         if (rowGroups.isEmpty()) {
@@ -428,7 +432,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     coalescedJoinTimeoutMs,
                     externalIoThreads,
                     dictUseful,
-                    bloomUseful
+                    bloomUseful,
+                    dictionaryColumns
                 );
             } catch (ElasticsearchTimeoutException e) {
                 throw e;
@@ -482,7 +487,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
         long coalescedJoinTimeoutMs,
         int externalIoThreads,
         @Nullable boolean[] dictUseful,
-        @Nullable boolean[] bloomUseful
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns
     ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         List<RangeMeta> rangeMetas = new ArrayList<>();
@@ -504,8 +510,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 IndexReference oiRef = col.getOffsetIndexReference();
                 // Omitted dictionary_page_offset needs OffsetIndex[0] as the data-page bound.
                 // Include that index in the first batch even when the column is predicate-only.
+                boolean dictForColumn = dictForRg && dictionaryColumnSelected(dictionaryColumns, rgIdx, path);
                 boolean needOiForOmittedDict = fetchPreWarm
-                    && dictForRg
+                    && dictForColumn
                     && predicateColumnPaths.contains(path)
                     && col.hasDictionaryPage()
                     && col.getDictionaryPageOffset() <= 0;
@@ -516,7 +523,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     addRange(ranges, rangeMetas, oiRef.getOffset(), oiRef.getLength(), rgIdx, col, RangeKind.OFFSET_INDEX);
                 }
                 if (fetchPreWarm && predicateColumnPaths.contains(path)) {
-                    if (dictForRg) {
+                    if (dictForColumn) {
                         addDictionaryRange(ranges, rangeMetas, rgIdx, col);
                     }
                     if (bloomForRg) {
@@ -697,6 +704,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     rowGroups,
                     predicateColumnPaths,
                     dictUseful,
+                    dictionaryColumns,
                     offsetIndexes,
                     preWarmedChunks,
                     storageObject,
@@ -773,6 +781,15 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return mask == null || mask[rgIdx];
     }
 
+    /** {@code null} selects every column. An empty set selects none. */
+    private static boolean dictionaryColumnSelected(@Nullable List<Set<String>> dictionaryColumns, int rgIdx, String path) {
+        if (dictionaryColumns == null) {
+            return true;
+        }
+        Set<String> columns = dictionaryColumns.get(rgIdx);
+        return columns != null && columns.contains(path);
+    }
+
     /**
      * Dictionary ranges for predicate columns whose {@code dictionary_page_offset} was omitted.
      * Uses OffsetIndex page 0 as the first data-page bound. Empty when every dictionary was
@@ -794,13 +811,25 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Map<String, OffsetIndex> offsetIndexes,
         Set<Long> alreadyCoveredOffsets
     ) {
+        return omittedDictionaryRanges(rowGroups, predicateColumnPaths, dictUseful, null, offsetIndexes, alreadyCoveredOffsets);
+    }
+
+    static List<CoalescedRangeReader.ByteRange> omittedDictionaryRanges(
+        List<BlockMetaData> rowGroups,
+        Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        Map<String, OffsetIndex> offsetIndexes,
+        Set<Long> alreadyCoveredOffsets
+    ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
             if (maskAllows(dictUseful, rgIdx) == false) {
                 continue;
             }
             for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
-                if (predicateColumnPaths.contains(col.getPath().toDotString()) == false) {
+                String path = col.getPath().toDotString();
+                if (predicateColumnPaths.contains(path) == false || dictionaryColumnSelected(dictionaryColumns, rgIdx, path) == false) {
                     continue;
                 }
                 if (col.getDictionaryPageOffset() > 0) {
@@ -829,6 +858,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         List<BlockMetaData> rowGroups,
         Set<String> predicateColumnPaths,
         @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
         Map<String, OffsetIndex> offsetIndexes,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         StorageObject storageObject,
@@ -841,6 +871,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
             rowGroups,
             predicateColumnPaths,
             dictUseful,
+            dictionaryColumns,
             offsetIndexes,
             preWarmedChunks.keySet()
         );

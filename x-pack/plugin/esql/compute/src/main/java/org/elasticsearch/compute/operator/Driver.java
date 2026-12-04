@@ -87,6 +87,8 @@ public class Driver implements Releasable, Describable {
     private final long startNanos;
     private final DriverContext driverContext;
     private final Supplier<String> description;
+    @Nullable
+    private final SourceOperator discardTrackingSource;
     protected List<Operator> activeOperators;
     private final List<OperatorStatus> statusOfCompletedOperators = new ArrayList<>();
     /**
@@ -224,6 +226,7 @@ public class Driver implements Releasable, Describable {
         this.activeOperators.add(source);
         this.activeOperators.addAll(intermediateOperators);
         this.activeOperators.add(sink);
+        this.discardTrackingSource = source.tracksDiscardedOutput() ? source : null;
         this.statusNanos = statusInterval.nanos();
         this.releasable = releasable;
         this.status = new AtomicReference<>(
@@ -466,7 +469,13 @@ public class Driver implements Releasable, Describable {
                     try {
                         driverContext.checkForEarlyTermination();
                     } catch (DriverEarlyTerminationException | TaskCancelledException e) {
-                        page.releaseBlocks();
+                        try {
+                            if (discardTrackingSource != null) {
+                                notifySourceOfDiscard(page);
+                            }
+                        } finally {
+                            page.releaseBlocks();
+                        }
                         throw e;
                     }
                     nextOp.addInput(page);
@@ -633,9 +642,21 @@ public class Driver implements Releasable, Describable {
         if (driver.activeOperators.isEmpty() == false) {
             if (driver.activeOperators.getLast() instanceof ExchangeSinkOperator sinkOperator) {
                 sinkOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
+                if (driver.discardTrackingSource != null) {
+                    sinkOperator.setOnPageDiscarded(driver::notifySourceOfDiscard);
+                }
             } else if (driver.activeOperators.getLast() instanceof StreamingPageOperator streamingOperator) {
                 streamingOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
             }
+        }
+    }
+
+    // The exchange releases the remaining pages only if this returns normally, so a failing hook must not escape.
+    private void notifySourceOfDiscard(Page page) {
+        try {
+            discardTrackingSource.outputDiscarded(page);
+        } catch (Exception e) {
+            LOGGER.debug("source of driver [{}] failed to handle a discarded page", shortDescription, e);
         }
     }
 

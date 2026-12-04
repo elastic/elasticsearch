@@ -84,6 +84,7 @@ public abstract class EscfColumn implements SliceableColumn {
                 col.data(),
                 col.lexicalForms() == null ? null : (EscfStringColumn) from(col.lexicalForms())
             );
+            case EscfColumnKind.FLOAT -> new EscfFloatColumn(docCount, validity, col.data());
             case EscfColumnKind.BOOL -> new EscfBoolColumn(docCount, validity, windowBitSet(col.values(), 0, docCount));
             case EscfColumnKind.STRING -> new EscfStringColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
             case EscfColumnKind.BINARY -> new EscfBinaryColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
@@ -131,6 +132,11 @@ public abstract class EscfColumn implements SliceableColumn {
     /** Returns {@code true} if every document in this column is present (no validity bitset). */
     public final boolean isDense() {
         return validity == null;
+    }
+
+    /** Returns {@code true} if at least one document in this column is present. */
+    public final boolean hasPresentDoc() {
+        return docCount > 0 && (validity == null || validity.nextSetBit(0) != DocIdSetIterator.NO_MORE_DOCS);
     }
 
     /**
@@ -273,10 +279,10 @@ public abstract class EscfColumn implements SliceableColumn {
 
     /**
      * The number elements of the array at {@code row} narrowed to floats, read in bulk, or {@code null} when this column does not
-     * keep that array as a run of numbers, as only an {@link EscfColumnKind#ARRAY} column of a {@code LONG} or {@code DOUBLE}
-     * element kind does, or when the array does not have exactly {@code length} elements. Callers that get {@code null} read the
-     * array element by element with {@link #getArrayValue}, which can stop at the first element past what they expect, so an
-     * overlong array is never decoded, or allocated for, in full.
+     * keep that array as a run of numbers, as only an {@link EscfColumnKind#ARRAY} column of a {@code LONG}, {@code DOUBLE} or
+     * {@code FLOAT} element kind does, or when the array does not have exactly {@code length} elements. Callers that get
+     * {@code null} read the array element by element with {@link #getArrayValue}, which can stop at the first element past what
+     * they expect, so an overlong array is never decoded, or allocated for, in full.
      *
      * <p>A double element narrows with a cast, as {@code (float) getArrayValue(row).doubleValue()} would: exact for the elements
      * an encoder parsed as floats, and otherwise rounded a second time (see {@link org.elasticsearch.sourcebatch.FloatNarrowing}).

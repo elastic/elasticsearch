@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -35,6 +36,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -62,6 +64,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -805,55 +808,101 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * Matching on {@code __name__} stays rejected with the label container functions wherever an operand may carry a metric
-     * name: its labels stay packed in a label container, which holds the name wherever the source stores it, or one of its
-     * nodes names {@code __name__}. An aggregate grouping {@code by (__name__)} names it also where the source maps no such
-     * label, as here, and so does whatever passes its labels on. Without the functions operands name their labels and
-     * match on those columns, which plans as it did before them.
+     * Matching on {@code __name__} compares the name the series carry in Prometheus. Where the metric is a field the source
+     * stores no name, so the label container join writes the metric of each operand's selector into the labels it compares,
+     * wherever the operand keeps the name: a selector, an aggregate grouping {@code by (__name__)}, a filter comparison or a
+     * {@code topk} over one, but not a function that drops it, as {@code abs}. An operand that drops it, as an aggregate
+     * grouping by other labels, compares none. Where the source stores the name the labels hold it already. Without the label
+     * container functions operands name their labels and match on those columns, as they did before them, and raw operands
+     * stay rejected.
      */
-    public void testMatchingOnMetricNameIsRejectedWhereAnOperandMayCarryOne() {
+    public void testMatchingOnMetricNameComparesTheNameTheSeriesCarry() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        List<String> named = List.of(
+        String tx = "network.eth0.tx";
+        String rx = "network.eth0.rx";
+        Map<String, List<List<String>>> named = Map.of(
             "sum by (__name__, cluster) (network.eth0.tx) / on (__name__, cluster) sum by (__name__, cluster) (network.eth0.rx)",
-            "sum by (__name__, cluster) (network.eth0.tx) / on (__name__, cluster) sum by (__name__, cluster) (network.eth0.tx)",
+            List.of(List.of(tx), List.of(rx)),
+            "sum by (__name__) (network.eth0.tx) / on (__name__) sum by (__name__) (network.eth0.tx)",
+            List.of(List.of(tx), List.of(tx)),
             "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) sum by (__name__, cluster) (network.eth0.rx)",
-            "sum by (cluster, pod) (network.eth0.tx) * on (cluster) group_left (__name__) sum by (__name__, cluster) (network.eth0.rx)"
+            List.of(List.of(), List.of(rx))
         );
         if (containerFunctions() == false) {
-            for (String query : named) {
+            for (String query : named.keySet()) {
                 assertThat(query, planPromql("PROMQL index=k8s step=5m result=(" + query + ")").collect(HashJoin.class), hasSize(1));
+            }
+            for (String query : List.of(
+                "network.eth0.tx / on (__name__) network.eth0.tx",
+                "network.eth0.tx / on (__name__) network.eth0.rx"
+            )) {
+                VerificationException e = assertThrows(
+                    query,
+                    VerificationException.class,
+                    () -> planPromql("PROMQL index=k8s step=5m result=(" + query + ")")
+                );
+                assertThat(query, e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
             }
             return;
         }
-        List<String> queries = new ArrayList<>(named);
-        queries.addAll(
-            List.of(
-                "network.eth0.tx * on (__name__, cluster, pod, region) network.eth0.tx",
+        Map<String, List<List<String>>> queries = new HashMap<>(named);
+        queries.putAll(
+            Map.of(
+                "network.eth0.tx / on (__name__) network.eth0.tx",
+                List.of(List.of(tx), List.of(tx)),
+                "network.eth0.tx / on (__name__) network.eth0.rx",
+                List.of(List.of(tx), List.of(rx)),
                 "network.eth0.tx == on (__name__, cluster, pod, region) network.eth0.tx",
-                "network.eth0.tx * on (cluster, pod, region) group_left (__name__) network.eth0.rx",
+                List.of(List.of(tx), List.of(tx)),
                 "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) network.eth0.rx",
+                List.of(List.of(), List.of(rx)),
                 "sum without (pod, region) (network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)",
+                List.of(List.of(), List.of()),
                 "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) "
                     + "topk by (cluster) (1, sum by (__name__, cluster) (network.eth0.rx))",
-                "count_values by (cluster) (\"__name__\", network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)"
+                List.of(List.of(), List.of(rx)),
+                "topk by (cluster) (1, network.eth0.tx) / on (__name__, cluster, pod, region) abs(network.eth0.rx)",
+                List.of(List.of(tx), List.of())
             )
         );
-        for (String query : queries) {
-            VerificationException e = assertThrows(
-                query,
-                VerificationException.class,
-                () -> planPromql("PROMQL index=k8s step=5m result=(" + query + ")")
-            );
-            assertThat(query, e.getMessage(), containsString("matching on __name__ is not supported at this time"));
+        for (var query : queries.entrySet()) {
+            HashJoin join = translatedJoin(query.getKey());
+            assertThat(query.getKey(), writtenMetricNames(join.left()), equalTo(query.getValue().get(0)));
+            assertThat(query.getKey(), writtenMetricNames(join.right()), equalTo(query.getValue().get(1)));
         }
+        // A group modifier copying __name__ compares no name: the on list does not hold it.
+        for (String query : List.of(
+            "network.eth0.tx * on (cluster, pod, region) group_left (__name__) network.eth0.rx",
+            "count_values by (cluster) (\"__name__\", network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)"
+        )) {
+            HashJoin join = translatedJoin(query);
+            assertThat(query, writtenMetricNames(join.left()), equalTo(List.of()));
+            assertThat(query, writtenMetricNames(join.right()), equalTo(List.of()));
+        }
+        // The source stores the name: the labels hold it.
         for (String promql : List.of(
             "node_memory_MemAvailable_bytes / on (__name__, instance, job) node_memory_MemTotal_bytes",
             "sum by (__name__, instance) (node_memory_MemTotal_bytes) / on (__name__, instance) "
                 + "sum by (__name__, instance) (node_memory_MemTotal_bytes)"
         )) {
-            VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
-            assertThat(promql, e.getMessage(), containsString("matching on __name__ is not supported at this time"));
+            LogicalPlan plan = planPrometheusLayout(promql);
+            assertThat(promql, plan.collect(HashJoin.class), hasSize(1));
+            assertThat(promql, writtenMetricNames(plan), equalTo(List.of()));
         }
+    }
+
+    /** The metric names {@code plan} writes into a label container as {@code __name__}. */
+    private static List<String> writtenMetricNames(LogicalPlan plan) {
+        List<String> names = new ArrayList<>();
+        plan.forEachExpressionDown(TimeSeriesMetadataSet.class, set -> {
+            if (set.key() instanceof Literal key
+                && LabelMatcher.NAME.equals(BytesRefs.toString(key.value()))
+                && set.value() instanceof Literal value
+                && value.value() != null) {
+                names.add(BytesRefs.toString(value.value()));
+            }
+        });
+        return names;
     }
 
     /**

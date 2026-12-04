@@ -1033,6 +1033,34 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(searchService.queryScheduler().queries(), equalTo(0));
     }
 
+    /**
+     * The coordination part closes before the caller listener runs. A failure before any shard task then leaves the
+     * query untracked while that listener is still on the stack, which is when a multi-search starts its next item.
+     */
+    public void testCoordinationClosesBeforeTheCallerListener() {
+        createIndex("close-before-listener");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        client().prepareSearch("close-before-listener").setQuery(QueryBuilders.wrapperQuery("{")).execute(ActionListener.wrap(response -> {
+            failure.set(new AssertionError("rewrite failure expected"));
+            done.countDown();
+        }, e -> {
+            try {
+                assertThat(searchService.queryScheduler().queries(), equalTo(0));
+                assertThat(e, instanceOf(XContentParseException.class));
+            } catch (AssertionError assertion) {
+                failure.set(assertion);
+            } finally {
+                done.countDown();
+            }
+        }));
+        safeAwait(done);
+        if (failure.get() instanceof Error error) {
+            throw error;
+        }
+    }
+
     public void testMissingIndexReleasesCoordination() {
         SearchService searchService = getInstanceFromNode(SearchService.class);
         expectThrows(IndexNotFoundException.class, () -> client().prepareSearch("no-such-index").get());

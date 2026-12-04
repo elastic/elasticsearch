@@ -43,8 +43,8 @@ import java.util.function.BooleanSupplier;
 
 /**
  * Merges adjacent byte ranges and fetches them via {@link StorageObject#readBytesAsync} or
- * {@link StorageObject#readBytes}. After all merged ranges complete, individual sub-ranges are
- * sliced from the coalesced buffers.
+ * {@link StorageObject#readBytes}. After all merged ranges complete, their buffers are retained
+ * directly and individual sub-ranges are sliced lazily when requested.
  *
  * <p>This is the I/O coalescing layer for the optimized Parquet reader. It reduces the number of
  * remote requests (e.g., S3 GETs) by merging nearby byte ranges and issuing them concurrently.
@@ -97,18 +97,82 @@ final class CoalescedRangeReader {
     private CoalescedRangeReader() {}
 
     /**
-     * Result of a coalesced read: the slices delivered to each original {@link ByteRange}, plus a
-     * {@link Releasable} that owns the underlying buffers. The caller must close
-     * {@link #release()} when the slices are no longer needed (typically at row-group rollover) so
-     * the breaker-accounted bytes are released eagerly instead of waiting for GC. The {@code release}
-     * closes every {@link DirectReadBuffer} allocated for the coalesced read.
+     * Result of a coalesced read. Merged buffers are retained directly; slices for the original
+     * ranges are materialized lazily only for callers that need them. The caller must close
+     * {@link #release()} when the data is no longer needed (typically at row-group rollover).
      */
-    record CoalescedRangeResult(Map<ByteRange, ByteBuffer> ranges, Releasable release) {}
+    static final class CoalescedRangeResult {
+        private final List<MergedBuffer> mergedRanges;
+        private final Releasable release;
+        private volatile Map<ByteRange, ByteBuffer> ranges;
+
+        private CoalescedRangeResult(Map<MergedRange, ByteBuffer> mergedRanges, Releasable release) {
+            List<MergedBuffer> sorted = new ArrayList<>(mergedRanges.size());
+            mergedRanges.forEach((range, data) -> sorted.add(new MergedBuffer(range, data)));
+            sorted.sort(
+                Comparator.comparingLong((MergedBuffer buffer) -> buffer.range().offset())
+                    .thenComparingLong(buffer -> buffer.range().length())
+            );
+            this.mergedRanges = List.copyOf(sorted);
+            this.release = release;
+        }
+
+        private static CoalescedRangeResult create(Map<MergedRange, ByteBuffer> mergedRanges, Releasable release) {
+            try {
+                return new CoalescedRangeResult(mergedRanges, release);
+            } catch (Throwable t) {
+                try {
+                    release.close();
+                } catch (Throwable releaseFailure) {
+                    t.addSuppressed(releaseFailure);
+                }
+                if (t instanceof Error error) {
+                    throw error;
+                }
+                if (t instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                throw new ElasticsearchException(t);
+            }
+        }
+
+        static CoalescedRangeResult empty() {
+            return new CoalescedRangeResult(Map.of(), () -> {});
+        }
+
+        List<MergedBuffer> mergedRanges() {
+            return mergedRanges;
+        }
+
+        Map<ByteRange, ByteBuffer> ranges() {
+            Map<ByteRange, ByteBuffer> result = ranges;
+            if (result == null) {
+                synchronized (this) {
+                    result = ranges;
+                    if (result == null) {
+                        Map<ByteRange, ByteBuffer> slices = new HashMap<>();
+                        for (MergedBuffer merged : mergedRanges) {
+                            sliceConstituents(merged.data(), merged.range(), slices);
+                        }
+                        result = Collections.unmodifiableMap(slices);
+                        ranges = result;
+                    }
+                }
+            }
+            return result;
+        }
+
+        Releasable release() {
+            return release;
+        }
+    }
+
+    record MergedBuffer(MergedRange range, ByteBuffer data) {}
 
     /**
      * Merges adjacent/overlapping ranges whose gap is below {@code maxCoalesceGap}, then fetches
-     * each merged range in parallel via {@link StorageObject#readBytesAsync}. On completion, slices
-     * individual requested ranges from the coalesced buffers and delivers them to the listener.
+     * each merged range in parallel via {@link StorageObject#readBytesAsync}. On completion,
+     * delivers the merged buffers to the listener; constituent slices remain lazy.
      *
      * <p>The {@link DirectReadBuffer}s returned by each underlying read are surfaced as a single
      * composite {@link Releasable} on {@link CoalescedRangeResult#release()}; the caller owns them
@@ -119,7 +183,7 @@ final class CoalescedRangeReader {
      * @param maxCoalesceGap maximum gap in bytes between two ranges to merge them
      * @param breaker circuit breaker charged for each merged-range buffer
      * @param executor executor for async dispatch
-     * @param listener receives the per-range slices plus the composite {@link Releasable}
+     * @param listener receives the merged buffers plus the composite {@link Releasable}
      * @return a handle that cancels in-flight range GETs; no-op after the reads complete
      */
     static Releasable readCoalesced(
@@ -266,13 +330,13 @@ final class CoalescedRangeReader {
         ActionListener<CoalescedRangeResult> listener
     ) {
         if (ranges.isEmpty()) {
-            listener.onResponse(new CoalescedRangeResult(Map.of(), () -> {}));
+            listener.onResponse(CoalescedRangeResult.empty());
             return () -> {};
         }
 
         List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap, boundWasteToUseful);
 
-        Map<ByteRange, ByteBuffer> results = new HashMap<>(ranges.size());
+        Map<MergedRange, ByteBuffer> results = new HashMap<>(merged.size());
         // One DirectReadBuffer per successful merged-range read. Mutated only under the same
         // lock as {@code results}. On overall success the entire list is surfaced as the
         // CoalescedRangeResult's release; on overall failure each successful buffer is closed
@@ -324,7 +388,7 @@ final class CoalescedRangeReader {
                                 buffers.add(copied);
                                 DirectReadBuffer owned = copied;
                                 copied = null;
-                                sliceConstituents(owned.buffer(), mr, results);
+                                retainMergedRange(owned.buffer(), mr, results);
                             }
                         } finally {
                             if (copied != null) {
@@ -455,7 +519,7 @@ final class CoalescedRangeReader {
         boolean boundWasteToUseful
     ) throws IOException {
         if (ranges.isEmpty()) {
-            return new CoalescedRangeResult(Map.of(), () -> {});
+            return CoalescedRangeResult.empty();
         }
 
         List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap, boundWasteToUseful);
@@ -465,7 +529,7 @@ final class CoalescedRangeReader {
             }
         }
 
-        Map<ByteRange, ByteBuffer> results = new HashMap<>(ranges.size());
+        Map<MergedRange, ByteBuffer> results = new HashMap<>(merged.size());
         List<Releasable> buffers = new ArrayList<>(merged.size());
         DirectBufferFactory cacheFactory = DirectBufferFactory.forBreaker(breaker);
         StorageIoAffinity.Scope scope = StorageIoAffinity.current();
@@ -501,7 +565,7 @@ final class CoalescedRangeReader {
             for (int i = 0; i < hitRanges.size(); i++) {
                 DirectReadBuffer copied = copyFooterCacheHit(hits.get(i), cacheFactory);
                 buffers.add(copied);
-                sliceConstituents(copied.buffer(), hitRanges.get(i), results);
+                retainMergedRange(copied.buffer(), hitRanges.get(i), results);
             }
             for (MergedRange mr : misses) {
                 int length = (int) mr.length();
@@ -526,7 +590,7 @@ final class CoalescedRangeReader {
                     read += currentRead;
                 }
                 buffer.position(0).limit(read);
-                sliceConstituents(buffer, mr, results);
+                retainMergedRange(buffer, mr, results);
             }
         } catch (Throwable t) {
             try {
@@ -540,7 +604,7 @@ final class CoalescedRangeReader {
                 unitHold.drop();
             }
         }
-        return new CoalescedRangeResult(results, () -> Releasables.close(buffers));
+        return CoalescedRangeResult.create(results, () -> Releasables.close(buffers));
     }
 
     private static RowGroupIo requireLease(StorageIoAffinity.Scope scope) {
@@ -614,7 +678,7 @@ final class CoalescedRangeReader {
         CircuitBreaker breaker,
         ParquetIoWatermark ioWatermark,
         Executor executor,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         List<Releasable> buffers,
         List<Releasable> inflight,
         AtomicInteger remaining,
@@ -709,7 +773,7 @@ final class CoalescedRangeReader {
         AtomicInteger remaining,
         AtomicReference<Exception> firstFailure,
         List<Releasable> buffers,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         ActionListener<CoalescedRangeResult> listener,
         AtomicReference<ParquetIoWatermark.AdmitHold> unitHold,
         @Nullable StorageIoAffinity.Scope scope,
@@ -731,7 +795,7 @@ final class CoalescedRangeReader {
         List<MergedRange> gets,
         DirectBufferFactory factory,
         Executor executor,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         List<Releasable> buffers,
         List<Releasable> inflight,
         AtomicInteger remaining,
@@ -754,11 +818,10 @@ final class CoalescedRangeReader {
                     public void onResponse(DirectReadBuffer result) {
                         try {
                             synchronized (results) {
-                                // Track the buffer before slicing so a short-read (or any slice) failure
-                                // still hands ownership to the terminal complete(), which closes it
-                                // along with its siblings.
+                                // Track the buffer before validating it so a short read still hands
+                                // ownership to terminal complete(), which closes it with its siblings.
                                 buffers.add(result);
-                                sliceConstituents(result.buffer(), mr, results);
+                                retainMergedRange(result.buffer(), mr, results);
                             }
                         } catch (Throwable t) {
                             // Do not rethrow. {@code result} is already in {@code buffers}, so the terminal
@@ -812,18 +875,27 @@ final class CoalescedRangeReader {
      * the failure into the coalesced read.
      */
     static void sliceConstituents(ByteBuffer buffer, MergedRange mr, Map<ByteRange, ByteBuffer> results) {
-        int delivered = buffer.remaining();
-        if (delivered < mr.length()) {
-            throw new IllegalArgumentException(
-                "Short read: received [" + delivered + "] bytes but merged range requires [" + mr.length() + "]"
-            );
-        }
+        requireFullRange(buffer, mr);
         for (ByteRange original : mr.constituents()) {
             int relativeOffset = (int) (original.offset() - mr.offset());
             ByteBuffer slice = buffer.duplicate();
             slice.position(relativeOffset);
             slice.limit(relativeOffset + (int) original.length());
             results.put(original, slice.slice());
+        }
+    }
+
+    private static void retainMergedRange(ByteBuffer buffer, MergedRange mr, Map<MergedRange, ByteBuffer> results) {
+        requireFullRange(buffer, mr);
+        results.put(mr, buffer.slice());
+    }
+
+    private static void requireFullRange(ByteBuffer buffer, MergedRange mr) {
+        int delivered = buffer.remaining();
+        if (delivered < mr.length()) {
+            throw new IllegalArgumentException(
+                "Short read: received [" + delivered + "] bytes but merged range requires [" + mr.length() + "]"
+            );
         }
     }
 
@@ -863,7 +935,7 @@ final class CoalescedRangeReader {
         AtomicInteger remaining,
         AtomicReference<Exception> firstFailure,
         List<Releasable> buffers,
-        Map<ByteRange, ByteBuffer> results,
+        Map<MergedRange, ByteBuffer> results,
         ActionListener<CoalescedRangeResult> listener,
         AtomicReference<ParquetIoWatermark.AdmitHold> unitHold
     ) {
@@ -877,7 +949,14 @@ final class CoalescedRangeReader {
                 Releasables.close(buffers);
                 listener.onFailure(failure);
             } else {
-                listener.onResponse(new CoalescedRangeResult(results, () -> Releasables.close(buffers)));
+                CoalescedRangeResult result;
+                try {
+                    result = CoalescedRangeResult.create(results, () -> Releasables.close(buffers));
+                } catch (Throwable t) {
+                    listener.onFailure(t instanceof Exception e ? e : new ElasticsearchException(t));
+                    return;
+                }
+                listener.onResponse(result);
             }
         }
     }
@@ -985,7 +1064,7 @@ final class CoalescedRangeReader {
             long wasteBytes = (groupEnd - groupStart) - usefulBytes;
             long remainingWaste = Math.max(0L, usefulBytes - wasteBytes);
             long allowedGap = boundWasteToUseful ? Math.min(maxCoalesceGap, remainingWaste) : maxCoalesceGap;
-            if (gap <= allowedGap && mergedEnd - groupStart <= MAX_MERGED_RANGE_BYTES) {
+            if (gap <= allowedGap && (mergedEnd - groupStart <= MAX_MERGED_RANGE_BYTES || current.offset == groupStart)) {
                 groupEnd = mergedEnd;
                 // Overlaps must not inflate usefulBytes: two [0,100)+[50,150) cover 150, not 200.
                 usefulBytes += gap < 0 ? Math.max(0L, current.end() - prevEnd) : current.length;

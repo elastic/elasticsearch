@@ -1559,14 +1559,15 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
-     * A sub-source that can only be built with grouping, because it has too many combinations to expand without, keeps
-     * its siblings grouped too, wherever it is among them.
+     * A sub-source that can only be built with grouping, because it has too many combinations to expand without, does
+     * not keep its siblings grouped, wherever it is among them: equal siblings still need separate occurrences.
      */
     public void testEqualSubSourcesNextToUnexpandableSubSource() throws IOException {
         IntervalsSourceProvider abOrCd = new IntervalsSourceProvider.Disjunction(List.of(phrase("a b"), phrase("c d")), null);
         IntervalsSourceProvider efOrGh = new IntervalsSourceProvider.Disjunction(List.of(phrase("e f"), phrase("g h")), null);
         IntervalsSourceProvider unexpandable = new IntervalsSourceProvider.Combine(List.of(abOrCd, efOrGh), true, 0, null);
         IntervalsSourceProvider x = phrase("x");
+        IntervalsSource unorderedSource;
         int maxClauseCount = IndexSearcher.getMaxClauseCount();
         IndexSearcher.setMaxClauseCount(3);
         try {
@@ -1577,9 +1578,25 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                 IntervalsSourceProvider combined = new IntervalsSourceProvider.Combine(clauses, false, randomIntBetween(-1, 5), null);
                 assertNotNull(combined.getSource(context, fieldType));
             }
+            // equal without grouping, as in testEqualSubSourcesAreNotGrouped
+            IntervalsSourceProvider phrases = new IntervalsSourceProvider.Disjunction(
+                List.of(phrase("red pear red"), phrase("green apple red")),
+                null
+            );
+            IntervalsSourceProvider prefixes = new IntervalsSourceProvider.Disjunction(
+                List.of(phrase("red pear"), phrase("green apple")),
+                null
+            );
+            IntervalsSourceProvider prefixesThenRed = new IntervalsSourceProvider.Combine(List.of(prefixes, phrase("red")), true, 0, null);
+            List<IntervalsSourceProvider> clauses = new ArrayList<>(List.of(phrases, prefixesThenRed, unexpandable));
+            Collections.shuffle(clauses, random());
+            unorderedSource = new IntervalsSourceProvider.Combine(clauses, false, -1, null).getSource(context, fieldType);
         } finally {
             IndexSearcher.setMaxClauseCount(maxClauseCount);
         }
+        // searching visits more terms than the limit used to build the source
+        assertMatches(unorderedSource, "green apple red a b e f", 0);
+        assertMatches(unorderedSource, "green apple red x red pear red a b e f", 1);
     }
 
     private static IntervalsSourceProvider phrase(String text) {
@@ -1592,14 +1609,17 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
 
     private void assertMatches(IntervalsSourceProvider provider, String text, int expected) throws IOException {
         SearchExecutionContext context = createSearchExecutionContext();
-        IntervalsSource source = provider.getSource(context, textFieldType(context));
+        assertMatches(provider.getSource(context, textFieldType(context)), text, expected);
+    }
+
+    private void assertMatches(IntervalsSource source, String text, int expected) throws IOException {
         try (Directory directory = newDirectory()) {
             try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))) {
                 Document doc = new Document();
                 doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
                 iw.addDocument(doc);
                 try (IndexReader reader = iw.getReader()) {
-                    assertEquals(provider.toString(), expected, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
+                    assertEquals(source.toString(), expected, newSearcher(reader).count(new IntervalQuery(TEXT_FIELD_NAME, source)));
                 }
             }
         }

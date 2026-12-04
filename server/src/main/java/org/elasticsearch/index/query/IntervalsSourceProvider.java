@@ -639,7 +639,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * the same decision about this one, which only reports fixed-width pieces if it is a block.
          * <p>
          * An ordered or unordered combination also builds its sub-sources without grouping if any of them are equal
-         * without grouping, see {@link #hasEqualUngroupedSubSources}. Lucene 11 groups in all of these cases.
+         * without grouping, see {@link #equalUngroupedSubSources}. Lucene 11 groups in all of these cases.
          */
         @Override
         SizedSource getSizedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
@@ -655,12 +655,21 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return SizedSource.variable(filter.filter(source, ctx, fieldType));
             }
             boolean isBlock = sized.size() == 1 || (ordered && maxGaps == 0);
-            if (sized.size() > 1 && (fixedPieces == false || (isBlock == false && hasEqualUngroupedSubSources(sized)))) {
-                fixedPieces = false;
-                for (int i = 0; i < sized.size(); i++) {
-                    SizedSource sub = sized.get(i);
-                    if (sub.grouped()) {
-                        sized.set(i, new SizedSource(sub.ungrouped(), sub.width(), sub.fixedPieces(), null));
+            if (sized.size() > 1) {
+                List<IntervalsSource> ungroupedSubSources = null;
+                if (fixedPieces == false) {
+                    ungroupedSubSources = SizedSource.ungrouped(sized);
+                } else if (isBlock == false) {
+                    ungroupedSubSources = equalUngroupedSubSources(sized);
+                }
+                if (ungroupedSubSources != null) {
+                    fixedPieces = false;
+                    for (int i = 0; i < sized.size(); i++) {
+                        SizedSource sub = sized.get(i);
+                        IntervalsSource ungroupedSub = ungroupedSubSources.get(i);
+                        if (sub.grouped() && ungroupedSub != null) {
+                            sized.set(i, new SizedSource(ungroupedSub, sub.width(), sub.fixedPieces(), null));
+                        }
                     }
                 }
             }
@@ -695,20 +704,31 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * {@code c}, so that a single occurrence matches both, or a single occurrence that used to follow the other.
          * Next to equal sub-sources, it can also hide an interval that {@code max_gaps} needs, as for a sub-source
          * with a variable width. A block does not replace equal sub-sources.
+         * <p>
+         * Returns the sub-sources built without grouping if any of them are equal, or {@code null} otherwise. A
+         * sub-source with too many disjunctions to expand without grouping can only be built with grouping, so it is
+         * {@code null} in the list and stays grouped, while its siblings are still compared, so that whether equal
+         * siblings need separate occurrences does not depend on the clause limit.
          */
-        private static boolean hasEqualUngroupedSubSources(List<SizedSource> sized) {
+        private static List<IntervalsSource> equalUngroupedSubSources(List<SizedSource> sized) {
             if (sized.stream().noneMatch(SizedSource::grouped)) {
-                return false;
+                return null;
             }
-            List<IntervalsSource> ungrouped;
-            try {
-                // build all of them before looking for equal ones, so that the outcome does not depend on their order
-                ungrouped = SizedSource.ungrouped(sized);
-            } catch (IllegalArgumentException e) {
-                // too many disjunctions to expand: this can only be built with grouping, so there is nothing to keep
-                return false;
+            List<IntervalsSource> ungrouped = new ArrayList<>(sized.size());
+            Set<IntervalsSource> seen = new HashSet<>();
+            boolean equal = false;
+            for (SizedSource sub : sized) {
+                IntervalsSource ungroupedSub;
+                try {
+                    ungroupedSub = sub.ungrouped();
+                } catch (IllegalArgumentException e) {
+                    // too many disjunctions to expand
+                    ungroupedSub = null;
+                }
+                ungrouped.add(ungroupedSub);
+                equal |= ungroupedSub != null && seen.add(ungroupedSub) == false;
             }
-            return new HashSet<>(ungrouped).size() < ungrouped.size();
+            return equal ? ungrouped : null;
         }
 
         @Override

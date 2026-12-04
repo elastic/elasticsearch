@@ -3,9 +3,6 @@ tests:
   tasks:
   - :x-pack:plugin:sql:test
   issue: https://github.com/elastic/elasticsearch/issues/120575
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  method: test {yaml=search/500_date_range/from, to, include_lower, include_upper deprecated}
-  issue: https://github.com/elastic/elasticsearch/pull/113286
 - class: org.elasticsearch.xpack.apmdata.APMYamlTestSuiteIT
   method: test {yaml=/10_apm/Test template reinstallation}
   issue: https://github.com/elastic/elasticsearch/issues/116445
@@ -24,45 +21,16 @@ tests:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
   method: testContinuousEvents
   issue: https://github.com/elastic/elasticsearch/issues/153782
-- class: org.elasticsearch.search.SearchWithRejectionsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testOpenContextsAfterRejections
-  issue: https://github.com/elastic/elasticsearch/issues/156244
-- class: org.elasticsearch.gradle.reaper.ReaperPluginFuncTest
-  method: can launch reaper
-  issue: https://github.com/elastic/elasticsearch/issues/156707
-- class: org.elasticsearch.test.rest.yaml.CcsCommonYamlTestSuiteIT
-  method: test {yaml=search.vectors/42_knn_search_int4_flat/Test bad parameters}
-  issue: https://github.com/elastic/elasticsearch/issues/156975
 - class: org.elasticsearch.xpack.ml.integration.PyTorchModelIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testFailedDeploymentStats
   issue: https://github.com/elastic/elasticsearch/issues/157341
-- class: org.elasticsearch.index.reindex.remote.ReindexFromRemote7xIT
-  tasks:
-  - :modules:reindex:javaRestTest
-  issue: https://github.com/elastic/elasticsearch/issues/157454
-- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testManyRequests
-  issue: https://github.com/elastic/elasticsearch/issues/151627
-- class: org.elasticsearch.search.fetch.subphase.highlight.HighlightBuilderTests
-  tasks:
-  - :server:test
-  method: testInvalidMaxAnalyzedOffset
-  issue: https://github.com/elastic/elasticsearch/issues/158105
 - class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
   tasks:
   - :x-pack:plugin:esql:compute:test
   method: testExchangeSourceContinueOnFailure
   issue: https://github.com/elastic/elasticsearch/issues/157535
-- class: org.elasticsearch.xpack.security.authc.jwt.JwtWithOidcAuthIT
-  tasks:
-  - :x-pack:qa:oidc-op-tests:javaRestTest
-  issue: https://github.com/elastic/elasticsearch/issues/158345
 - class: org.elasticsearch.xpack.ml.integration.PyTorchModelIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
@@ -76,37 +44,16 @@ tests:
   - :client:rest:test
   method: testRequestResetAndAbort
   issue: https://github.com/elastic/elasticsearch/issues/156177
-- class: org.elasticsearch.upgrades.UpgradeClusterClientYamlTestSuiteIT
-  method: test {yaml=mixed_cluster/90_ml_data_frame_analytics_crud/Start and stop old outlier_detection job}
-  issue: https://github.com/elastic/elasticsearch/issues/157942
 - class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testCancelTailRequest
   issue: https://github.com/elastic/elasticsearch/issues/153203
-- class: org.elasticsearch.xpack.rank.linear.LinearRetrieverIT
-  tasks:
-  - :x-pack:plugin:rank-rrf:internalClusterTest
-  method: testLinearRetrieverPartialSearchErrorsFalse
-  issue: https://github.com/elastic/elasticsearch/issues/159724
-- class: org.elasticsearch.common.blobstore.url.http.URLHttpClientTests
-  tasks:
-  - :modules:repository-url:test
-  method: testInvalidErrorMessageCharsetIsIgnored
-  issue: https://github.com/elastic/elasticsearch/issues/159815
-- class: org.elasticsearch.upgrades.SecurityIndexRoleMappingCleanupIT
-  method: testCleanupDuplicateMappings
-  issue: https://github.com/elastic/elasticsearch/issues/159850
 - class: org.elasticsearch.xpack.ml.integration.ClassificationHousePricingIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testFeatureImportanceValues
   issue: https://github.com/elastic/elasticsearch/issues/155327
-- class: org.elasticsearch.client.RestClientMultipleHostsIntegTests
-  tasks:
-  - :client:rest:test
-  method: testNodeSelector
-  issue: https://github.com/elastic/elasticsearch/issues/160703
 - class: org.elasticsearch.indices.mapping.UpdateMappingIntegrationIT
   tasks:
   - :server:internalClusterTest
@@ -120,11 +67,6 @@ tests:
   issue: https://github.com/elastic/elasticsearch/issues/158357
 - class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
   issue: https://github.com/elastic/elasticsearch/issues/162100
-- class: org.elasticsearch.smoketest.MlWithSecurityIT
-  tasks:
-  - :x-pack:plugin:ml:qa:ml-with-security:yamlRestTest
-  method: test {yaml=ml/delete_expired_data/Test delete expired data with no body}
-  issue: https://github.com/elastic/elasticsearch/issues/162417
 - class: org.elasticsearch.xpack.downsample.DownsampleActionSingleNodeTests
   tasks:
   - :x-pack:plugin:downsample:test

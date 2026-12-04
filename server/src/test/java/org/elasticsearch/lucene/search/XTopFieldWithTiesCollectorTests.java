@@ -12,6 +12,7 @@ package org.elasticsearch.lucene.search;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.DoubleDocValuesField;
 import org.apache.lucene.document.DoublePoint;
+import org.apache.lucene.document.Field;
 import org.apache.lucene.document.IntPoint;
 import org.apache.lucene.document.LatLonDocValuesField;
 import org.apache.lucene.document.LatLonPoint;
@@ -20,6 +21,7 @@ import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.StringField;
 import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
@@ -30,7 +32,9 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldComparatorSource;
 import org.apache.lucene.search.FieldDoc;
@@ -41,10 +45,13 @@ import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopFieldCollectorManager;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.Weight;
@@ -107,6 +114,11 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
                 .map(LeafReaderContextPartition::createForEntireSegment)
                 .toArray(LeafReaderContextPartition[]::new);
             search(partitions, weight, collector);
+        }
+
+        /** The scorer that a segment gets from the query, or null if no document of the segment matches */
+        Scorer scorerOf(Query query, LeafReaderContext leaf) throws IOException {
+            return createWeight(rewrite(query), ScoreMode.TOP_DOCS, 1f).scorer(leaf);
         }
 
         int idOf(int doc) throws IOException {
@@ -402,7 +414,8 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
             try {
                 CollectSearcher searcher = new CollectSearcher(reader);
                 int numHits = randomIntBetween(1, 10);
-                Sort sort = new Sort(new SortField("l", new PerSegmentBottomComparatorSource(), reverse));
+                PerSegmentBottomComparatorSource source = new PerSegmentBottomComparatorSource();
+                Sort sort = new Sort(new SortField("l", source, reverse));
                 try (XTopFieldWithTiesCollector collector = new XTopFieldWithTiesCollector(sort, numHits, breaker())) {
                     searcher.collect(Queries.ALL_DOCS_INSTANCE, collector);
                     assertTopWithTies(
@@ -413,6 +426,7 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
                         numHits,
                         collector.topDocs()
                     );
+                    assertThat("the bottom comes after the scorer", source.comparator.bottomBeforeScorer, equalTo(0));
                 }
             } finally {
                 IOUtils.close(reader, directory);
@@ -500,6 +514,113 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
         } finally {
             IOUtils.close(reader, directory);
         }
+    }
+
+    /**
+     * A segment that comes after the one that filled the queue gets the bottom, as the contract of {@link LeafFieldComparator}
+     * wants, also when the documents are collected without giving the segment a scorer first.
+     */
+    public void testBottomIsSetWithoutAScorer() throws IOException {
+        for (int iteration = 0; iteration < 10; iteration++) {
+            int numDocs = randomIntBetween(50, 800);
+            Data data = new Data(numDocs, randomIntBetween(1, 20), false);
+            boolean reverse = randomBoolean();
+            Directory directory = index(data, null);
+            IndexReader reader = DirectoryReader.open(directory);
+            try {
+                CollectSearcher searcher = new CollectSearcher(reader);
+                int numHits = randomIntBetween(1, 10);
+                Sort sort = new Sort(new SortField("l", new PerSegmentBottomComparatorSource(), reverse));
+                try (XTopFieldWithTiesCollector collector = new XTopFieldWithTiesCollector(sort, numHits, breaker())) {
+                    for (LeafReaderContext leaf : reader.leaves()) {
+                        LeafCollector leafCollector = collector.getLeafCollector(leaf);
+                        for (int doc = 0; doc < leaf.reader().maxDoc(); doc++) {
+                            leafCollector.collect(doc);
+                        }
+                    }
+                    assertTopWithTies(
+                        searcher,
+                        data,
+                        List.of(new Key(KeyType.LONG, reverse)),
+                        matching(data, 9),
+                        numHits,
+                        collector.topDocs()
+                    );
+                }
+            } finally {
+                IOUtils.close(reader, directory);
+            }
+        }
+    }
+
+    /**
+     * The comparators of Elasticsearch decide whether a competitive iterator is worth building from the cost of the scorer
+     * of the segment, which they only know after {@link LeafCollector#setScorer}. A segment after the one that filled the
+     * queue must not get its bottom before that, or the comparators build the iterator blind, and enumerate all the
+     * points that are competitive though the query matches few documents and the range is not selective enough.
+     */
+    public void testPointsAreNotEnumeratedBeforeTheScorer() throws IOException {
+        int numHits = 10;
+        int competitive = 2000;
+        int numDocs = 5000;
+        Directory directory = newDirectory();
+        IndexWriterConfig config = new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+        try (IndexWriter writer = new IndexWriter(directory, config)) {
+            // The first segment fills the queue, its bottom is 9
+            for (int i = 0; i < 100; i++) {
+                writer.addDocument(documentWithPoint(i, i, "other"));
+            }
+            writer.commit();
+            // In the second segment 2000 documents are competitive, a share of the segment that is too big to enumerate
+            // for a query that matches 100 documents, and the others are worse
+            for (int i = 0; i < numDocs; i++) {
+                long value = i < competitive ? i % 10 : 1_000_000 + i;
+                writer.addDocument(documentWithPoint(100 + i, value, i % 50 == 0 ? "match" : "other"));
+            }
+            writer.commit();
+        }
+        IndexReader reader = DirectoryReader.open(directory);
+        try {
+            assertThat(reader.leaves().size(), equalTo(2));
+            CollectSearcher searcher = new CollectSearcher(reader);
+            Query matchesFew = new TermQuery(new Term("tag", "match"));
+            try (
+                XTopFieldWithTiesCollector collector = new XTopFieldWithTiesCollector(
+                    elasticsearchLongSort(true, false),
+                    numHits,
+                    breaker()
+                )
+            ) {
+                LeafReaderContext first = reader.leaves().get(0);
+                LeafCollector firstCollector = collector.getLeafCollector(first);
+                firstCollector.setScorer(searcher.scorerOf(Queries.ALL_DOCS_INSTANCE, first));
+                for (int doc = 0; doc < first.reader().maxDoc(); doc++) {
+                    firstCollector.collect(doc);
+                }
+
+                LeafReaderContext second = reader.leaves().get(1);
+                LeafCollector secondCollector = collector.getLeafCollector(second);
+                secondCollector.setScorer(searcher.scorerOf(matchesFew, second));
+                DocIdSetIterator iterator = secondCollector.competitiveIterator();
+                assertNotNull(iterator);
+                assertThat(
+                    "the competitive documents are not enumerated, the iterator still covers the segment",
+                    iterator.cost(),
+                    equalTo((long) numDocs)
+                );
+            }
+        } finally {
+            IOUtils.close(reader, directory);
+        }
+    }
+
+    private static Document documentWithPoint(int id, long value, String tag) {
+        Document document = new Document();
+        document.add(new StoredField("id", id));
+        document.add(new NumericDocValuesField("l", value));
+        document.add(new LongPoint("l", value));
+        document.add(new StringField("tag", tag, Field.Store.NO));
+        return document;
     }
 
     public void testGrowingTiesAfterCloseFails() throws IOException {
@@ -1062,15 +1183,20 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
      * one that does, so this is the simplest one that does.
      */
     private static final class PerSegmentBottomComparatorSource extends FieldComparatorSource {
+        private PerSegmentBottomComparator comparator;
+
         @Override
         public FieldComparator<?> newComparator(String fieldName, int numHits, Pruning pruning, boolean reversed) {
-            return new PerSegmentBottomComparator(fieldName, numHits);
+            comparator = new PerSegmentBottomComparator(fieldName, numHits);
+            return comparator;
         }
     }
 
     private static final class PerSegmentBottomComparator extends FieldComparator<Long> {
         private final String field;
         private final long[] values;
+        /** How many times a segment got its bottom before its scorer, which makes the comparators build their iterators blind */
+        private int bottomBeforeScorer;
 
         PerSegmentBottomComparator(String field, int numHits) {
             this.field = field;
@@ -1097,6 +1223,7 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
             NumericDocValues docValues = DocValues.getNumeric(context.reader(), field);
             return new LeafFieldComparator() {
                 private boolean bottomSet;
+                private boolean scorerSet;
                 private long bottom;
 
                 private long valueOf(int doc) throws IOException {
@@ -1105,6 +1232,9 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
 
                 @Override
                 public void setBottom(int slot) {
+                    if (scorerSet == false) {
+                        bottomBeforeScorer++;
+                    }
                     bottom = values[slot];
                     bottomSet = true;
                 }
@@ -1126,7 +1256,9 @@ public class XTopFieldWithTiesCollectorTests extends ESTestCase {
                 }
 
                 @Override
-                public void setScorer(Scorable scorer) {}
+                public void setScorer(Scorable scorer) {
+                    scorerSet = true;
+                }
             };
         }
     }

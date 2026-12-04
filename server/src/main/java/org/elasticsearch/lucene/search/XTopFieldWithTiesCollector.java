@@ -73,7 +73,10 @@ import java.util.Objects;
  * {@link CollectionTerminatedException} as {@code TopFieldCollector} does. Documents that tie are still collected. It is
  * decided for each segment, and it is not done for the segments that have document blocks: only the blocks are sorted
  * there, by the value of their parent, so a child, that has no value or an unrelated one, can come before a better
- * document (<a href="https://github.com/apache/lucene/issues/16887">apache/lucene#16887</a>).
+ * document (<a href="https://github.com/apache/lucene/issues/16887">apache/lucene#16887</a>). The first segment that is
+ * terminated early also turns off the skipping of the first comparator for the rest of the collection, as a comparator
+ * can't turn it on again, so a later segment that is not terminated early (it has document blocks, or another index sort)
+ * is collected without competitive iterators. This costs speed only, never results.
  *
  * <p>The sort must not rely on the scores and must not contain {@link SortField#FIELD_DOC}, that makes every document
  * unique, and paging with {@code searchAfter} is not supported.
@@ -202,7 +205,11 @@ public final class XTopFieldWithTiesCollector extends TopDocsCollector<Entry> im
         // order of the sort and a document after one that is worse than the bottom can still be better (apache/lucene#16887)
         boolean terminateEarly = indexSort != null && metaData.hasBlocks() == false && Lucene.canEarlyTerminate(sort, indexSort);
         if (terminateEarly) {
-            // The early termination does what the competitive iterators would do
+            // The early termination does what the competitive iterators would do. The comparator is shared by all the segments
+            // and can't enable skipping again, so the segments that come after this one don't skip either, even if they can't
+            // terminate early (they have document blocks, or a different index sort). It only costs them the iterator, they
+            // are collected completely as the other ones, and it is rare: the index sort of an index doesn't change, only the
+            // blocks differ between its segments.
             comparators[0].disableSkipping();
         }
         return new TiesLeafCollector(context, terminateEarly);
@@ -213,6 +220,11 @@ public final class XTopFieldWithTiesCollector extends TopDocsCollector<Entry> im
         private final LeafFieldComparator[] leafComparators;
         private final LeafFieldComparator firstComparator;
         private final boolean terminateEarly;
+        /**
+         * The queue was full when the segment started, so its comparators still need the bottom. It is given to them once
+         * they have the scorer, see {@link #setScorer}, or before the first document is compared if there is none.
+         */
+        private boolean bottomPending;
 
         TiesLeafCollector(LeafReaderContext context, boolean terminateEarly) throws IOException {
             this.docBase = context.docBase;
@@ -222,12 +234,10 @@ public final class XTopFieldWithTiesCollector extends TopDocsCollector<Entry> im
             }
             this.firstComparator = leafComparators[0];
             this.terminateEarly = terminateEarly;
-            if (queueFull) {
-                // The contract of LeafFieldComparator is that compareBottom is only called after setBottom. The comparators of
-                // Lucene keep the bottom in the comparator that all the segments share, or get it themselves when they are
-                // created, but one that keeps it per segment would be compared against nothing in a new segment otherwise.
-                setBottom(queue.top().slot);
-            }
+            // The contract of LeafFieldComparator is that compareBottom is only called after setBottom. The comparators of
+            // Lucene keep the bottom in the comparator that all the segments share, or get it themselves when they are
+            // created, but one that keeps it per segment would be compared against nothing in a new segment otherwise.
+            this.bottomPending = queueFull;
         }
 
         @Override
@@ -235,6 +245,17 @@ public final class XTopFieldWithTiesCollector extends TopDocsCollector<Entry> im
             for (LeafFieldComparator comparator : leafComparators) {
                 comparator.setScorer(scorer);
             }
+            // Not before: the comparators of Elasticsearch build their competitive iterator when they get the bottom, and use
+            // the cost of the scorer to decide if it is worth it. Without the scorer they enumerate all the points that are
+            // competitive, however many documents the query matches.
+            if (bottomPending) {
+                initBottom();
+            }
+        }
+
+        private void initBottom() throws IOException {
+            bottomPending = false;
+            setBottom(queue.top().slot);
         }
 
         @Override
@@ -248,6 +269,10 @@ public final class XTopFieldWithTiesCollector extends TopDocsCollector<Entry> im
             if (queueFull == false) {
                 addToQueue(doc);
                 return;
+            }
+            if (bottomPending) {
+                // Documents are collected without a scorer, which only happens outside of a search
+                initBottom();
             }
             int cmp = compareBottom(doc);
             if (cmp > 0) {

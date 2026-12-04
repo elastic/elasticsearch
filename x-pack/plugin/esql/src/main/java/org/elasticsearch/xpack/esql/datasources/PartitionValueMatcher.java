@@ -92,8 +92,11 @@ public final class PartitionValueMatcher {
     }
 
     /**
-     * Whether {@code raw} is a finite {@code double} with no rounding. An integral token above 2^53 is not: the
-     * cast collapses it onto a neighbour, which is the virtual column's value and not a file column's.
+     * Whether {@code raw} may stand in for a file column of the same number. An integral token the double rounds
+     * onto a neighbour may not: that neighbour is not the file long. A fractional token such as {@code 0.1} may:
+     * both sides already use that double. The double's exact value decides the integral case. Its shortest decimal
+     * form does not, because past 2^53 that form can name a different integer ({@code 36028797018963970} prints
+     * back as itself while the double is {@code 36028797018963968}).
      */
     static boolean doubleHolds(@Nullable String raw) {
         if (raw == null) {
@@ -107,12 +110,21 @@ public final class PartitionValueMatcher {
         }
         if (cast instanceof Double d && Double.isFinite(d)) {
             try {
-                return plainDecimal(raw.trim()).compareTo(new BigDecimal(d)) == 0;
+                BigDecimal text = plainDecimal(raw.trim());
+                if (text.compareTo(new BigDecimal(d)) == 0) {
+                    return true;
+                }
+                return integral(text) == false;
             } catch (NumberFormatException e) {
                 return false;
             }
         }
         return false;
+    }
+
+    /** Whether {@code value} is a whole number, so {@code 1.0} and {@code 1e1} are and {@code 0.1} is not. */
+    private static boolean integral(BigDecimal value) {
+        return value.stripTrailingZeros().scale() <= 0;
     }
 
     /** {@code raw} as an exact decimal, including a plain {@code e} exponent {@link BigDecimal} does not parse. */

@@ -458,6 +458,32 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         assertFalse(values.containsKey("account"));
     }
 
+    /** {@code 0.1} is that double's decimal value, so the identity copy still prunes on it. */
+    public void testAliasIdentityValuesCopiesAnOrdinaryDecimalDouble() {
+        PartitionSpec spec = PartitionSpec.parse("code=account");
+        Map<String, Object> values = new HashMap<>();
+        values.put("code", 0.1d);
+        spec.aliasIdentityValues(values, StoragePath.of("s3://bucket/code=0.1/a.parquet"), Map.of("code", DataType.DOUBLE));
+        assertEquals(0.1d, values.get("account"));
+    }
+
+    /**
+     * {@code Double.toString} of {@code 36028797018963968} is {@code 36028797018963970}. The folder token is a
+     * different long, so it must not be copied onto the file column.
+     */
+    public void testAliasIdentityValuesDoesNotCopyAnIntegerWhosePrintedDoubleMatches() {
+        PartitionSpec spec = PartitionSpec.parse("code=account");
+        Map<String, Object> values = new HashMap<>();
+        values.put("code", 36028797018963968.0);
+        spec.aliasIdentityValues(
+            values,
+            StoragePath.of("s3://bucket/code=36028797018963970/a.parquet"),
+            Map.of("code", DataType.DOUBLE)
+        );
+        assertEquals(36028797018963968.0, values.get("code"));
+        assertFalse(values.containsKey("account"));
+    }
+
     /** An exact double is the file column's value too, so the identity copy still prunes on it. */
     public void testAliasIdentityValuesCopiesAnExactDouble() {
         PartitionSpec spec = PartitionSpec.parse("code=account");

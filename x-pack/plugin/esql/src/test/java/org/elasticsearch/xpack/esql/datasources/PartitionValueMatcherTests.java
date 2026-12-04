@@ -104,6 +104,33 @@ public class PartitionValueMatcherTests extends ESTestCase {
         );
     }
 
+    /**
+     * {@code 0.1} is that double's decimal value, so an identity bind may prune on it. An integer the double
+     * rounds must stay unknown even when {@link Double#toString(double)} prints the original token:
+     * {@code 36028797018963970} collapses onto {@code 36028797018963968}, and the file long is still greater.
+     */
+    public void testIdentityBindPrunesOnAnOrdinaryDecimalDouble() {
+        List<PartitionFilterHint> decimal = List.of(PartitionFilterHint.identityBind("code", Operator.EQUALS, List.of(0.1d)));
+        assertArrayEquals(
+            new boolean[] { true, false },
+            PartitionValueMatcher.matchesFolders(List.of("0.1", "0.2"), decimal, DataType.DOUBLE)
+        );
+        assertTrue(PartitionValueMatcher.doubleHolds("0.1"));
+        assertTrue(PartitionValueMatcher.doubleHolds("1.5"));
+        assertTrue(PartitionValueMatcher.doubleHolds("1e1"));
+        assertTrue(PartitionValueMatcher.doubleHolds("36028797018963968"));
+        assertFalse(PartitionValueMatcher.doubleHolds("9007199254740993"));
+        assertFalse(PartitionValueMatcher.doubleHolds("36028797018963970"));
+        long rounded = 36028797018963968L;
+        assertTrue(
+            PartitionValueMatcher.keepsIsolated(
+                "36028797018963970",
+                List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(rounded))),
+                DataType.DOUBLE
+            )
+        );
+    }
+
     /** {@code partition_spec} projects plain integer INs on its keys: every declarable type either decides them right or keeps. */
     public void testDeclaredTypesAgainstPartitionSpecHints() {
         List<String> values = List.of("2024", "2023");

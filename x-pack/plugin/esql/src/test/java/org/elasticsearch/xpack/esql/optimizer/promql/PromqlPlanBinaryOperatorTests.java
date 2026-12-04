@@ -1270,6 +1270,10 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
                 VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
                 assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
+            } else if (promql.startsWith("sum(")) {
+                // TODO: Join an aggregate with a raw vector once operands are translated as independent pipelines.
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
+                assertThat(promql, e.getMessage(), containsString("binary operations between an aggregated and a raw vector"));
             } else {
                 // The operands join on their labels without __name__, as Prometheus' signatures do.
                 List<HashJoin> joins = planPrometheusLayout(promql).collect(HashJoin.class);

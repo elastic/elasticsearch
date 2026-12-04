@@ -1478,7 +1478,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     private static final int DEFAULT_MAX_COMMAND_COUNT = EsqlFlags.ESQL_MAX_COMMAND_COUNT.getDefault(Settings.EMPTY);
 
     public void testDeepSubqueryFailsMaxCommandCount() {
-        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String pipes = " | where a > 0".repeat(DEFAULT_MAX_COMMAND_COUNT);
         query("from foo, (from bar" + pipes + ")");
         expectThrows(

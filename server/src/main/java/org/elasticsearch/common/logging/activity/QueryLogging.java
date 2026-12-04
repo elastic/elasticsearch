@@ -84,6 +84,10 @@ public interface QueryLogging {
      * The time the query waited to run, in nanoseconds, see {@link SearchLoadMetrics}.
      */
     String QUERY_FIELD_RESOURCES_WAIT = QUERY_FIELD_RESOURCES + "wait_ns";
+    /**
+     * The highest memory the query held at once on one node, in bytes.
+     */
+    String QUERY_FIELD_RESOURCES_PEAK_MEMORY = QUERY_FIELD_RESOURCES + "peak_memory_bytes";
 
     /**
      * Adds the search load of a query to its log message.

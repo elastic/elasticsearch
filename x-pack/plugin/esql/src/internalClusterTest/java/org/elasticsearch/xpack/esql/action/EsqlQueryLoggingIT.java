@@ -68,6 +68,7 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
@@ -238,7 +239,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         );
         assertThat(e.getMessage(), equalTo("Accessing failing field"));
         var message = getMessageData(appender.getLastEventAndReset());
-        String peak = message.get(EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes");
+        String peak = message.get(QUERY_FIELD_RESOURCES_PEAK_MEMORY);
         assertNotNull("the failed query logs the peak memory of the data node", peak);
         assertThat(Long.parseLong(peak), greaterThanOrEqualTo(800_000L));
     }
@@ -296,7 +297,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             searchService.setOnCreateSearchContext(context -> {});
         }
         var message = getMessageData(appender.getLastEventAndReset());
-        String peak = message.get(EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes");
+        String peak = message.get(QUERY_FIELD_RESOURCES_PEAK_MEMORY);
         assertNotNull("the failed query logs the peak memory of the data node", peak);
         assertThat(Long.parseLong(peak), greaterThanOrEqualTo(bytes));
     }
@@ -542,12 +543,15 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 "read_nanos",
                 "read_cpu_nanos",
                 "cpu_nanos",
-                "driver_nanos",
-                "search_peak_memory_bytes" }) {
+                "driver_nanos" }) {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
             }
-            for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+            for (String key : new String[] {
+                QUERY_FIELD_RESOURCES_LOAD,
+                QUERY_FIELD_RESOURCES_CPU,
+                QUERY_FIELD_RESOURCES_WAIT,
+                QUERY_FIELD_RESOURCES_PEAK_MEMORY }) {
                 assertTrue("Expected resource field present: " + key, message.containsKey(key));
             }
             assertPlanningAndSplitDiscoveryLogged(message);
@@ -555,7 +559,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 // the drivers that read the shards charged them
                 assertThat(Long.parseLong(message.get(QUERY_FIELD_RESOURCES_LOAD)), greaterThan(0L));
                 // and allocated their pages through the query's breaker
-                assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes")), greaterThan(0L));
+                assertThat(Long.parseLong(message.get(QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThan(0L));
             }
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo(Long.toString(hits)));
             if (filter != null) {
@@ -762,12 +766,15 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             "bytes_read",
             "read_nanos",
             "cpu_nanos",
-            "driver_nanos",
-            "search_peak_memory_bytes" }) {
+            "driver_nanos" }) {
             String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
             assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
         }
-        for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+        for (String key : new String[] {
+            QUERY_FIELD_RESOURCES_LOAD,
+            QUERY_FIELD_RESOURCES_CPU,
+            QUERY_FIELD_RESOURCES_WAIT,
+            QUERY_FIELD_RESOURCES_PEAK_MEMORY }) {
             assertTrue("Expected resource field present: " + key, message.containsKey(key));
         }
         assertPlanningAndSplitDiscoveryLogged(message);

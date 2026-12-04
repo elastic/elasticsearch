@@ -14,7 +14,6 @@ import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.index.ActionLoggingFields;
-import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.Arrays;
@@ -28,7 +27,6 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
     public static final String QUERY_FIELD_HAS_AGGREGATIONS = ES_QUERY_FIELDS_PREFIX + "has_aggregations";
     public static final String QUERY_FIELD_SEARCH_HITS = ES_QUERY_FIELDS_PREFIX + "dsl.total_count";
     public static final String QUERY_FIELD_SEARCH_HITS_GTE = ES_QUERY_FIELDS_PREFIX + "dsl.total_count_partial";
-    public static final String QUERY_FIELD_SEARCH_PEAK_MEMORY = ES_QUERY_FIELDS_PREFIX + SearchMemoryMetrics.PEAK_BYTES_KEY;
 
     @Override
     public Optional<ESLogMessage> produce(
@@ -61,7 +59,7 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
         }
         var searchMemory = context.getSearchMemory();
         if (searchMemory != null) {
-            msg.field(QUERY_FIELD_SEARCH_PEAK_MEMORY, searchMemory.peakBytes());
+            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, searchMemory.peakBytes());
         }
 
         var clusters = context.getClusters();

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.tasks.Task;
@@ -24,7 +25,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQuery
 import static org.hamcrest.Matchers.equalTo;
 
 public class EsqlLogProducerTests extends ESTestCase {
-    private static final String PEAK_MEMORY_FIELD = EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes";
+    private static final String PEAK_MEMORY_FIELD = QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY;
 
     /**
      * A failed query logs the peak memory it held before it failed, which covers its coordinator.

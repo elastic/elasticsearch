@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.wildcard.mapper;
 
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
@@ -66,6 +68,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.lucene.search.SharedAutomaton;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.Fuzziness;
@@ -133,15 +136,45 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+/**
+ * Runs every test, including the randomized wildcard-field versus keyword-field equivalence tests, without an automaton cache,
+ * with one that is large enough for everything, and with one that is small enough to fill up and to skip entries as too large
+ * while the tests run.
+ */
 public class WildcardFieldMapperTests extends MapperTestCase {
 
+    @ParametersFactory(argumentFormatting = "cache=%s")
+    public static List<Object[]> parameters() {
+        return List.of(new Object[] { "off" }, new Object[] { "large" }, new Object[] { "small" });
+    }
+
+    private final String cacheSize;
+    private WildcardAutomatonCache automatonCache;
+
+    public WildcardFieldMapperTests(String cacheSize) {
+        this.cacheSize = cacheSize;
+    }
+
+    @SuppressWarnings("unchecked")
     static SearchExecutionContext createMockSearchExecutionContext(boolean allowExpensiveQueries, IndexVersion version) {
         SearchExecutionContext searchExecutionContext = mock(SearchExecutionContext.class);
         when(searchExecutionContext.allowExpensiveQueries()).thenReturn(allowExpensiveQueries);
         when(searchExecutionContext.indexVersionCreated()).thenReturn(version);
+        // keyword fields build the automata that fields share per request through the context when it has a circuit breaker
+        when(searchExecutionContext.computeAutomatonIfAbsent(any(), any())).thenAnswer(
+            invocation -> ((Supplier<SharedAutomaton>) invocation.getArgument(1)).get()
+        );
+        return searchExecutionContext;
+    }
+
+    /** Like the context of a search, which has a circuit breaker: only queries built under a breaker use the automaton cache. */
+    static SearchExecutionContext createMockSearchExecutionContextWithBreaker(boolean allowExpensiveQueries, IndexVersion version) {
+        SearchExecutionContext searchExecutionContext = createMockSearchExecutionContext(allowExpensiveQueries, version);
+        when(searchExecutionContext.getCircuitBreaker()).thenReturn(NoopCircuitBreaker.INSTANCE);
         return searchExecutionContext;
     }
 
@@ -168,11 +201,24 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
     @Before
     public void initWildcardFieldTypes() throws Exception {
-        Builder builder = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersion.current());
+        automatonCache = switch (cacheSize) {
+            case "large" -> WildcardAutomatonCacheTests.cache(64 << 20, 2 << 20);
+            case "small" -> WildcardAutomatonCacheTests.cache(between(16 << 10, 256 << 10), 2 << 20);
+            default -> WildcardAutomatonCache.NOOP;
+        };
+        // with the cache off, the queries are built without a breaker as before, so that both paths keep their coverage
+        when(MOCK_CONTEXT.getCircuitBreaker()).thenReturn(
+            automatonCache == WildcardAutomatonCache.NOOP ? null : NoopCircuitBreaker.INSTANCE
+        );
+        Builder builder = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersion.current()).automatonCache(
+            indexSettings -> automatonCache
+        );
         builder.ignoreAbove(MAX_FIELD_LENGTH);
         wildcardFieldType = builder.build(MapperBuilderContext.root(false, false));
 
-        Builder builder79 = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersions.V_7_9_0);
+        Builder builder79 = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersions.V_7_9_0).automatonCache(
+            indexSettings -> automatonCache
+        );
         wildcardFieldType79 = builder79.build(MapperBuilderContext.root(false, false));
 
         org.elasticsearch.index.mapper.KeywordFieldMapper.Builder kwBuilder = new KeywordFieldMapper.Builder(
@@ -1229,7 +1275,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             false,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            WildcardAutomatonCache.NOOP
         );
         Query ciQ = BinaryDvConfirmedQuery.fromWildcardQuery(
             Queries.ALL_DOCS_INSTANCE,
@@ -1237,7 +1284,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             true,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            WildcardAutomatonCache.NOOP
         );
         assertNotEquals(csQ, ciQ);
         assertNotEquals(csQ.hashCode(), ciQ.hashCode());
@@ -1249,7 +1297,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             false,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            WildcardAutomatonCache.NOOP
         );
         assertEquals(csQ, csQ2);
         assertEquals(csQ.hashCode(), csQ2.hashCode());
@@ -1261,7 +1310,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             false,
             true,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            WildcardAutomatonCache.NOOP
         );
         assertNotEquals(csQ, arrayOrderQ);
         assertNotEquals(csQ.hashCode(), arrayOrderQ.hashCode());

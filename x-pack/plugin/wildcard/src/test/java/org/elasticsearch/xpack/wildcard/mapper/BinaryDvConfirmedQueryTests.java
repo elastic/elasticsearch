@@ -62,7 +62,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
             "*",
             false,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            WildcardAutomatonCache.NOOP
         );
 
         assertThat(
@@ -87,7 +88,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                         "*",
                         false,
                         false,
-                        NoopCircuitBreaker.INSTANCE
+                        NoopCircuitBreaker.INSTANCE,
+                        WildcardAutomatonCache.NOOP
                     );
                     final Weight weight = query.createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
                     for (LeafReaderContext ctx : reader.leaves()) {
@@ -120,7 +122,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                         "héllo",
                         fuzzy,
                         false,
-                        NoopCircuitBreaker.INSTANCE
+                        NoopCircuitBreaker.INSTANCE,
+                        WildcardAutomatonCache.NOOP
                     );
                     // "world" is more than one edit away; the other three are within one edit of the search term
                     assertThat(searcher.count(query), equalTo(3));
@@ -143,7 +146,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                     TOO_COMPLEX_WILDCARD,
                     caseInsensitive,
                     false,
-                    NoopCircuitBreaker.INSTANCE
+                    NoopCircuitBreaker.INSTANCE,
+                    WildcardAutomatonCache.NOOP
                 )
             );
             assertTooComplex(e);
@@ -161,7 +165,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 0,
                 Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
                 false,
-                NoopCircuitBreaker.INSTANCE
+                NoopCircuitBreaker.INSTANCE,
+                WildcardAutomatonCache.NOOP
             )
         );
         assertTooComplex(e);
@@ -178,7 +183,15 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
 
     public void testCircuitBreakerConsultedForWildcardDuringQueryConstruction() {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
-        BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "field", COMPLEX_WILDCARD, randomBoolean(), false, breaker);
+        BinaryDvConfirmedQuery.fromWildcardQuery(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            COMPLEX_WILDCARD,
+            randomBoolean(),
+            false,
+            breaker,
+            WildcardAutomatonCache.NOOP
+        );
         assertTrue("circuit breaker should be consulted during wildcard automaton construction", breaker.wasCalled());
     }
 
@@ -196,7 +209,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 pattern,
                 caseInsensitive,
                 false,
-                breaker
+                breaker,
+                WildcardAutomatonCache.NOOP
             ),
             dfa
         );
@@ -217,7 +231,8 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 0,
                 Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
                 false,
-                breaker
+                breaker,
+                WildcardAutomatonCache.NOOP
             ),
             dfa
         );

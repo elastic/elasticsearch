@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 114392
+pr: 168241
+summary: Add an opt-in, per-index and dynamically sized cache for the automata that `wildcard` field queries compile
+type: enhancement

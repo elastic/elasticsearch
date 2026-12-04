@@ -120,6 +120,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.index.mapper.Mapper.IgnoreAbove.getIgnoreAboveDefaultValue;
@@ -254,9 +255,17 @@ public class WildcardFieldMapper extends FieldMapper {
         final IndexMode indexMode;
         final IndexVersion indexCreatedVersion;
         final boolean storeIgnoredFieldsInBinaryDocValues;
+        /** Returns the automaton cache of an index. It is called per query, not per mapping. */
+        private Function<IndexSettings, WildcardAutomatonCache> automatonCache = indexSettings -> WildcardAutomatonCache.NOOP;
 
         public Builder(final String name, IndexVersion indexVersionCreated) {
             this(name, getIgnoreAboveDefaultValue(IndexMode.STANDARD, indexVersionCreated), IndexMode.STANDARD, indexVersionCreated, true);
+        }
+
+        /** Sets the function that returns the automaton cache of an index; without it, queries use no cache. */
+        Builder automatonCache(Function<IndexSettings, WildcardAutomatonCache> automatonCache) {
+            this.automatonCache = automatonCache;
+            return this;
         }
 
         private Builder(String name, MappingParserContext mappingParserContext) {
@@ -320,7 +329,10 @@ public class WildcardFieldMapper extends FieldMapper {
         }
     }
 
-    public static final TypeParser PARSER = createTypeParserWithLegacySupport(Builder::new);
+    /** The type parser; {@code automatonCache} returns the automaton cache of an index. */
+    public static TypeParser parser(Function<IndexSettings, WildcardAutomatonCache> automatonCache) {
+        return createTypeParserWithLegacySupport((name, context) -> new Builder(name, context).automatonCache(automatonCache));
+    }
 
     public static final char TOKEN_START_OR_END_CHAR = 0;
     public static final String TOKEN_START_STRING = Character.toString(TOKEN_START_OR_END_CHAR);
@@ -335,6 +347,7 @@ public class WildcardFieldMapper extends FieldMapper {
         private final IgnoreAbove ignoreAbove;
         private final IndexVersion indexVersion;
         private final boolean arrayOrderBinaryDocValues;
+        private final Function<IndexSettings, WildcardAutomatonCache> automatonCache;
         private final QueryNgrams caseSensitiveNgrams = new CaseSensitiveNgrams();
 
         private WildcardFieldType(
@@ -354,6 +367,18 @@ public class WildcardFieldMapper extends FieldMapper {
             this.nullValue = builder.nullValue.getValue();
             this.ignoreAbove = new IgnoreAbove(builder.ignoreAbove.getValue(), builder.indexMode, builder.indexCreatedVersion);
             this.arrayOrderBinaryDocValues = arrayOrderBinaryDocValues;
+            this.automatonCache = builder.automatonCache;
+        }
+
+        /**
+         * The cache of the context's index. There is none for queries built without a context or a circuit breaker (such as the
+         * queries that the percolator builds when it indexes a stored query), which skip the construction limits of a search.
+         */
+        private WildcardAutomatonCache cache(@Nullable SearchExecutionContext context) {
+            if (breakerOf(context) == null) {
+                return WildcardAutomatonCache.NOOP;
+            }
+            return automatonCache.apply(context.getIndexSettings());
         }
 
         /**
@@ -422,7 +447,8 @@ public class WildcardFieldMapper extends FieldMapper {
                     wildcardPattern,
                     caseInsensitive,
                     arrayOrderBinaryDocValues,
-                    breakerOf(context)
+                    breakerOf(context),
+                    cache(context)
                 );
             } else {
                 return BinaryDvConfirmedQuery.fromWildcardQuery(
@@ -431,7 +457,8 @@ public class WildcardFieldMapper extends FieldMapper {
                     wildcardPattern,
                     caseInsensitive,
                     arrayOrderBinaryDocValues,
-                    breakerOf(context)
+                    breakerOf(context),
+                    cache(context)
                 );
             }
         }
@@ -544,14 +571,19 @@ public class WildcardFieldMapper extends FieldMapper {
             }
 
             // Check for simple "match all expressions e.g. .*
-            Automaton a = AutomatonQueries.toRegexpAutomaton(
-                new Term(name(), value),
-                syntaxFlags,
-                matchFlags,
-                maxDeterminizedStates,
-                breakerOf(context)
+            boolean matchesAll = cache(context).computeIfAbsent(
+                new WildcardAutomatonCache.RegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates),
+                () -> Operations.isTotal(
+                    AutomatonQueries.toRegexpAutomaton(
+                        new Term(name(), value),
+                        syntaxFlags,
+                        matchFlags,
+                        maxDeterminizedStates,
+                        breakerOf(context)
+                    )
+                )
             );
-            if (Operations.isTotal(a)) { // Will match all
+            if (matchesAll) { // Will match all
                 return existsQuery(context);
             }
 
@@ -572,7 +604,8 @@ public class WildcardFieldMapper extends FieldMapper {
                 matchFlags,
                 maxDeterminizedStates,
                 arrayOrderBinaryDocValues,
-                breakerOf(context)
+                breakerOf(context),
+                cache(context)
             );
         }
 
@@ -1232,10 +1265,19 @@ public class WildcardFieldMapper extends FieldMapper {
                         searchTerm,
                         fq,
                         arrayOrderBinaryDocValues,
-                        breakerOf(context)
+                        breakerOf(context),
+                        cache(context)
                     );
                 }
-                return BinaryDvConfirmedQuery.fromFuzzyQuery(ngramQ, name(), searchTerm, fq, arrayOrderBinaryDocValues, breakerOf(context));
+                return BinaryDvConfirmedQuery.fromFuzzyQuery(
+                    ngramQ,
+                    name(),
+                    searchTerm,
+                    fq,
+                    arrayOrderBinaryDocValues,
+                    breakerOf(context),
+                    cache(context)
+                );
             } catch (IOException ioe) {
                 throw new ElasticsearchParseException("Error parsing wildcard field fuzzy string [" + searchTerm + "]");
             }

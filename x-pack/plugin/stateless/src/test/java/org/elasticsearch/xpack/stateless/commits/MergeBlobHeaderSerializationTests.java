@@ -297,6 +297,25 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
         }
     }
 
+    public void testRejectsFractionalReplicatedRangeValues() throws IOException {
+        final var header = headerWithOneFile(List.of());
+
+        assertRejected(
+            withChange(
+                header,
+                xContent -> xContent.put("internal_files_replicated_ranges", List.of(Map.of("position", -0.5, "length", 10)))
+            ),
+            "-0.5"
+        );
+        assertRejected(
+            withChange(
+                header,
+                xContent -> xContent.put("internal_files_replicated_ranges", List.of(Map.of("position", 0, "length", 10.5)))
+            ),
+            "10.5"
+        );
+    }
+
     public void testReplicatedRangesAreMandatory() throws IOException {
         final var header = headerWithOneFile(List.of());
         assertThat(read(withChange(header, xContent -> {})), equalTo(header));

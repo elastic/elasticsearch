@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
+import org.elasticsearch.xcontent.ObjectParser.ValueType;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
@@ -112,8 +113,8 @@ public record InternalFilesReplicatedRanges(List<InternalFileReplicatedRange> re
         );
 
         static {
-            PARSER.declareLong(constructorArg(), new ParseField("position"));
-            PARSER.declareInt(constructorArg(), new ParseField("length"));
+            PARSER.declareField(constructorArg(), p -> p.longValue(false), new ParseField("position"), ValueType.LONG);
+            PARSER.declareField(constructorArg(), p -> p.intValue(false), new ParseField("length"), ValueType.INT);
         }
 
         public InternalFileReplicatedRange {

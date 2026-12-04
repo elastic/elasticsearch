@@ -53,8 +53,8 @@ public abstract class QueryRewriteAsyncAction<T, U extends QueryRewriteAsyncActi
     protected abstract void execute(Client client, ActionListener<T> listener);
 
     /**
-     * Whether this action fetches a document. The actions of a rewrite that do run one after the other instead of all at once, see
-     * {@link QueryRewriteContext#executeAsyncActions(ActionListener)}.
+     * Whether this action fetches a document. A rewrite runs the actions that fetch a document one after the other, and the rest all at
+     * once, see {@link QueryRewriteContext#executeAsyncActions(ActionListener)}.
      */
     protected boolean fetchesDocument() {
         return false;

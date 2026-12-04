@@ -13,6 +13,7 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
+import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
@@ -31,6 +32,7 @@ import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.TopFieldCollector;
 import org.apache.lucene.search.TopFieldCollectorManager;
 import org.apache.lucene.store.Directory;
@@ -232,6 +234,63 @@ public class SkipperPruningTests extends ESTestCase {
                     assertThat(((FieldDoc) hits[i]).fields[0], equalTo(1_000_000L + i));
                 }
                 assertThat(collectedPerLeaf[0], lessThanOrEqualTo(numHits + 1));
+            }
+        }
+    }
+
+    /**
+     * The index is sorted by a numeric {@code host.name} and then by descending {@code @timestamp}, so the segment holds one group
+     * of documents per host. The smallest timestamps are at the end of the first group, not at the end of the segment. Only a
+     * {@code host.name} with one value in the whole segment keeps them at the end, and a numeric one is not a type that the check
+     * can read.
+     */
+    public void testNumericHostNameBeforeTimestamp() throws IOException {
+        int numHits = between(1, 5);
+        int perHost = numHits + between(2, 10);
+        try (Directory dir = newDirectory()) {
+            Sort indexSort = new Sort(
+                new SortedNumericSortField("host.name", SortField.Type.LONG, false),
+                new SortField("@timestamp", SortField.Type.LONG, true)
+            );
+            IndexWriterConfig iwc = new IndexWriterConfig(new MockAnalyzer(random())).setIndexSort(indexSort)
+                .setMergePolicy(NoMergePolicy.INSTANCE);
+            try (IndexWriter indexWriter = new IndexWriter(dir, iwc)) {
+                for (int host = 0; host < 2; host++) {
+                    for (int i = 0; i < perHost; i++) {
+                        Document doc = new Document();
+                        doc.add(new SortedNumericDocValuesField("host.name", host));
+                        // The first host has the smallest timestamps
+                        doc.add(NumericDocValuesField.indexedField("@timestamp", 1_000_000L * host + i));
+                        indexWriter.addDocument(doc);
+                    }
+                }
+                indexWriter.commit();
+            }
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                assertThat(reader.leaves().size(), equalTo(1));
+                SortedNumericIndexFieldData fd = new SortedNumericIndexFieldData(
+                    "@timestamp",
+                    IndexNumericFieldData.NumericType.LONG,
+                    CoreValuesSourceType.NUMERIC,
+                    null,
+                    IndexType.skippers()
+                );
+                LongValuesComparatorSource source = new LongValuesComparatorSource(
+                    fd,
+                    null,
+                    MultiValueMode.MIN,
+                    null,
+                    IndexNumericFieldData.NumericType.LONG
+                );
+                source.setMatchTailQuery();
+                Sort sort = new Sort(new SortField("@timestamp", source, false));
+                TopFieldCollector collector = new TopFieldCollectorManager(sort, numHits, null, between(0, 1)).newCollector();
+                searchAllDocs(new IndexSearcher(reader), collector, new int[1]);
+                ScoreDoc[] hits = collector.topDocs().scoreDocs;
+                assertThat(hits.length, equalTo(numHits));
+                for (int i = 0; i < numHits; i++) {
+                    assertThat(((FieldDoc) hits[i]).fields[0], equalTo((long) i));
+                }
             }
         }
     }

@@ -33,6 +33,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -150,6 +151,96 @@ public class ColumnarLongEsqlIT extends AbstractEsqlIntegTestCase {
             | STATS smn = SUM(mn), smx = SUM(mx) BY k
             | SORT k
             | LIMIT 100""");
+    }
+
+    /**
+     * {@code SORT @timestamp ASC | LIMIT n} on an index sorted by descending {@code @timestamp} reads only the end of each segment
+     * when it can. A {@code long} {@code @timestamp} in binary doc values must work the same as in {@code SORTED_NUMERIC}.
+     */
+    public void testAscSortOnDescIndexSort() {
+        // Not LOGSDB_COLUMNAR, which requires a date @timestamp, and only long fields use binary doc values
+        final IndexMode mode = IndexMode.COLUMNAR;
+        final boolean binary = randomBoolean();
+        assertAcked(
+            prepareCreate(WITH_CODEC).setSettings(
+                Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), mode.getName())
+                    .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), binary)
+                    .put("index.number_of_shards", between(1, 3))
+                    .put("index.number_of_replicas", 0)
+                    .put("index.sort.field", "@timestamp")
+                    .put("index.sort.order", "desc")
+            ).setMapping("@timestamp", "type=long", "id", "type=integer")
+        );
+
+        // A document with a second, larger value is before the end of the segment, but its smaller value can be a top row
+        final boolean multiValued = randomBoolean();
+        final int numDocs = between(50, 500);
+        final List<Long> timestamps = new ArrayList<>();
+        for (long t = 0; t < numDocs; t++) {
+            timestamps.add(1_000 + t * 10);
+        }
+        Collections.shuffle(timestamps, random());
+        final Map<Integer, Long> minById = new HashMap<>();
+        for (int from = 0; from < numDocs;) {
+            final int to = Math.min(numDocs, from + between(1, 200));
+            final BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            for (int id = from; id < to; id++) {
+                final long timestamp = timestamps.get(id);
+                final Object value = multiValued && rarely() ? List.of(timestamp, timestamp + 1_000_000) : timestamp;
+                bulk.add(prepareIndex(WITH_CODEC).setId(Integer.toString(id)).setSource(Map.of("@timestamp", value, "id", id)));
+                minById.put(id, timestamp);
+            }
+            assertNoFailures(bulk.get());
+            from = to;
+        }
+        if (randomBoolean()) {
+            indicesAdmin().prepareForceMerge(WITH_CODEC).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(WITH_CODEC).get();
+        }
+
+        final int limit = between(1, 20);
+        final List<List<Object>> expected = minById.entrySet()
+            .stream()
+            .sorted(Map.Entry.comparingByValue())
+            .limit(limit)
+            .map(e -> List.<Object>of(e.getKey()))
+            .toList();
+        assertEquals(expected, rows(WITH_CODEC, "| SORT @timestamp ASC | LIMIT " + limit + " | KEEP id"));
+    }
+
+    /**
+     * The descending index sort puts documents without a {@code @timestamp} last, with the key {@code Long.MIN_VALUE}. A document
+     * with the real value {@code Long.MIN_VALUE} ties with them and can be the last document, after the documents without a value.
+     * Then the end of the segment does not hold the smallest values.
+     */
+    public void testAscSortOnDescIndexSortWithMinValue() {
+        assertAcked(
+            prepareCreate(WITH_CODEC).setSettings(
+                Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                    .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), randomBoolean())
+                    .put("index.number_of_shards", 1)
+                    .put("index.number_of_replicas", 0)
+                    .put("index.sort.field", "@timestamp")
+                    .put("index.sort.order", "desc")
+            ).setMapping("@timestamp", "type=long", "id", "type=integer")
+        );
+        final BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int id = 0; id < 30; id++) {
+            bulk.add(prepareIndex(WITH_CODEC).setId(Integer.toString(id)).setSource(Map.of("@timestamp", 1_000L + id, "id", id)));
+        }
+        for (int id = 30; id < 60; id++) {
+            bulk.add(prepareIndex(WITH_CODEC).setId(Integer.toString(id)).setSource(Map.of("id", id)));
+        }
+        // Indexed last, so it is last of the documents with the same sort key
+        bulk.add(prepareIndex(WITH_CODEC).setId("60").setSource(Map.of("@timestamp", Long.MIN_VALUE, "id", 60)));
+        assertNoFailures(bulk.get());
+
+        assertEquals(
+            List.of(List.of(60), List.of(0), List.of(1), List.of(2), List.of(3)),
+            rows(WITH_CODEC, "| SORT @timestamp ASC | LIMIT 5 | KEEP id")
+        );
     }
 
     /** The column's skip index gives the field's exact bounds and whether it's single-valued. */

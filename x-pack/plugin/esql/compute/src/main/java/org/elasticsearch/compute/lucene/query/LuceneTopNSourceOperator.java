@@ -20,6 +20,7 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FilterLeafCollector;
 import org.apache.lucene.search.FilterScorable;
 import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
@@ -402,7 +403,10 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
             try {
                 if (perShardCollector == null || perShardCollector.shardContext.index() != scorer.shardContext().index()) {
-                    perShardCollector = perShardCollectorProvider.newPerShardCollector(scorer.shardContext());
+                    perShardCollector = perShardCollectorProvider.newPerShardCollector(
+                        scorer.shardContext(),
+                        LuceneSourceOperator.Factory.unwrapQuery(scorer.weight().getQuery()) instanceof MatchAllDocsQuery
+                    );
                     skipCurrentShard = cannotBeatBound(scorer.shardContext());
                 }
                 if (skipCurrentShard) {
@@ -814,7 +818,11 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         }
 
         PerShardCollector newPerShardCollector(ShardContext context) throws IOException {
-            Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts);
+            return newPerShardCollector(context, false);
+        }
+
+        PerShardCollector newPerShardCollector(ShardContext context, boolean matchesAllDocs) throws IOException {
+            Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts, matchesAllDocs);
             if (sortAndFormats.isEmpty()) {
                 throw new IllegalStateException("sorts must not be disabled in TopN");
             }

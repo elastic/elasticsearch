@@ -20,7 +20,6 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.action.ActionListener;
@@ -93,7 +92,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.LongSupplier;
@@ -871,9 +869,6 @@ final class DefaultSearchContext extends SearchContext {
         if (rewriteQuery instanceof MatchAllDocsQuery == false || this.searchAfter() != null || this.size == 0) {
             return;
         }
-        if (indexService.getIndexSettings().getIndexSortConfig().containsDescendingTimestampSort() == false) {
-            return;
-        }
         // The tail skips documents before the first hit. That is wrong if the collector filters or counts hits, or if a scroll
         // page only accepts documents after the last one it returned.
         if (parsedPostFilter() != null
@@ -894,18 +889,7 @@ final class DefaultSearchContext extends SearchContext {
         if (sort == null) {
             return;
         }
-        // Documents with the same timestamp come in any order, so a second sort key can prefer documents before the tail. A point
-        // in time search adds one, _shard_doc.
-        if (sort.sort.getSort().length != 1) {
-            return;
-        }
-        SortField primarySort = sort.sort.getSort()[0];
-        if (primarySort.getReverse() || Objects.equals(primarySort.getField(), "@timestamp") == false) {
-            return;
-        }
-        if (primarySort.getComparatorSource() instanceof LongValuesComparatorSource source) {
-            source.setMatchTailQuery();
-        }
+        LongValuesComparatorSource.maybeMarkAsMatchTail(indexService.getIndexSettings().getIndexSortConfig(), sort.sort);
     }
 
     @Override

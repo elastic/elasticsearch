@@ -7,6 +7,18 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.FilterNumericDocValues;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.SortedNumericDocValues;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -14,9 +26,18 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
+import org.elasticsearch.compute.lucene.query.DataPartitioning;
+import org.elasticsearch.compute.lucene.query.LuceneOperator;
+import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
+import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
+import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -35,6 +56,7 @@ import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper.IgnoredSourceForm
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -58,6 +80,8 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -83,12 +107,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.stream.IntStream;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -643,6 +670,189 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             loaded,
             equalTo(List.of(new BytesRef("a"), new BytesRef("{\"third\":1}"), List.of(new BytesRef("b"), new BytesRef("c"))))
         );
+    }
+
+    /**
+     * {@code FROM idx | SORT @timestamp ASC | LIMIT n} on an index sorted by descending {@code @timestamp} reads only the end of the
+     * segment. That needs the query that ES|QL builds to match all documents, the shard context to mark the sort, and the
+     * comparator to read the tail. Without the tail every document is read: each one is smaller than the ones before, so each one
+     * is competitive.
+     */
+    public void testAscTimestampSortReadsOnlySegmentTail() throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
+            mapping(b -> b.startObject("@timestamp").field("type", "date").endObject())
+        );
+        // Also at least 2048 documents, where a dense match-all scorer can collect the whole segment in one call
+        int numDocs = between(1000, 5000);
+        int limit = between(1, 10);
+        DataPartitioning partitioning = randomFrom(DataPartitioning.SHARD, DataPartitioning.SEGMENT, DataPartitioning.DOC);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numDocs; i++) {
+                long timestamp = 1_000_000_000L + i * 1000L;
+                iw.addDocuments(mapperService.documentMapper().parse(source(b -> b.field("@timestamp", timestamp))).docs());
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            Set<Integer> docsRead = new HashSet<>();
+            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, docsRead));
+            assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, partitioning, 1, limit);
+            assertThat(result.rows(), equalTo(limit));
+            assertThat(partitioning + " with " + numDocs + " docs", docsRead.size(), lessThanOrEqualTo(limit + 1));
+        });
+    }
+
+    /**
+     * The same query on a segment that {@link DataPartitioning#DOC} splits into doc ranges, each read by its own collector. Only the
+     * range that holds the tail has anything to collect, and the rows are the oldest documents, which are at the end of the segment.
+     */
+    public void testAscTimestampSortReadsOnlySegmentTailOfSplitSegment() throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
+            mapping(b -> b.startObject("@timestamp").field("type", "date").endObject())
+        );
+        // The slices have at least MIN_DOCS_PER_SLICE documents, and a segment of less than about 1.5 slices stays whole
+        int taskConcurrency = 4;
+        int numDocs = between(4 * LuceneSliceQueue.MIN_DOCS_PER_SLICE, 6 * LuceneSliceQueue.MIN_DOCS_PER_SLICE);
+        int limit = between(1, 10);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numDocs; i++) {
+                // The fields that a date field writes, without the cost of parsing each document
+                long timestamp = 1_000_000_000L + i * 1000L;
+                Document doc = new Document();
+                doc.add(new LongPoint("@timestamp", timestamp));
+                doc.add(new SortedNumericDocValuesField("@timestamp", timestamp));
+                iw.addDocument(doc);
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            Set<Integer> docsRead = new HashSet<>();
+            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, docsRead));
+            assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, DataPartitioning.DOC, taskConcurrency, limit);
+            assertThat("the segment is split", result.totalSlices(), greaterThan(1));
+            // The index is sorted by descending timestamp, so the oldest documents are the last ones. One operator takes every
+            // slice, with one collector. If an earlier range collected the tail too, the collector would hold the tail twice, so
+            // the rows are compared without removing duplicates.
+            List<Integer> oldest = IntStream.range(numDocs - limit, numDocs).boxed().toList();
+            assertThat(result.rows(), equalTo(limit));
+            assertThat(result.docs().stream().sorted().toList(), equalTo(oldest));
+            assertThat(docsRead.size(), lessThanOrEqualTo(limit + 1));
+        });
+    }
+
+    private record TopNResult(int rows, List<Integer> docs, int totalSlices) {}
+
+    /** Runs the source that ES|QL plans for {@code SORT @timestamp ASC | LIMIT limit} with no filter, to the end. */
+    private TopNResult runAscTimestampTopN(
+        MapperService mapperService,
+        IndexSearcher searcher,
+        DataPartitioning partitioning,
+        int taskConcurrency,
+        int limit
+    ) throws IOException {
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            createSearchExecutionContext(mapperService, searcher),
+            AliasFilter.EMPTY
+        );
+        var provider = new EsPhysicalOperationProviders(
+            FoldContext.small(),
+            TEST_CFG,
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            null,
+            PlannerSettings.DEFAULTS,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+        var factory = new LuceneTopNSourceOperator.Factory(
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            // The query ES|QL builds when there is no filter
+            provider.querySupplier((QueryBuilder) null),
+            partitioning,
+            LuceneSourceOperator.Factory::autoStrategy,
+            taskConcurrency,
+            between(10, 100),
+            limit,
+            List.of(new FieldSortBuilder("@timestamp").order(SortOrder.ASC)),
+            16,
+            false,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        int rows = 0;
+        List<Integer> docs = new ArrayList<>();
+        int totalSlices;
+        try (SourceOperator operator = factory.get(driverContext)) {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    rows += page.getPositionCount();
+                    DocVector docVector = ((DocBlock) page.getBlock(0)).asVector();
+                    for (int i = 0; i < docVector.getPositionCount(); i++) {
+                        docs.add(docVector.docs().getInt(i));
+                    }
+                    page.releaseBlocks();
+                }
+            }
+            totalSlices = ((LuceneOperator.Status) operator.status()).totalSlices();
+        }
+        return new TopNResult(rows, docs, totalSlices);
+    }
+
+    /** Records each document whose {@code @timestamp} doc value is read. */
+    private static class TimestampReadCountingReader extends FilterDirectoryReader {
+        private final Set<Integer> docsRead;
+
+        TimestampReadCountingReader(DirectoryReader in, Set<Integer> docsRead) throws IOException {
+            super(in, new SubReaderWrapper() {
+                @Override
+                public LeafReader wrap(LeafReader reader) {
+                    return new FilterLeafReader(reader) {
+                        @Override
+                        public SortedNumericDocValues getSortedNumericDocValues(String field) throws IOException {
+                            SortedNumericDocValues values = super.getSortedNumericDocValues(field);
+                            NumericDocValues singleton = DocValues.unwrapSingleton(values);
+                            if ("@timestamp".equals(field) == false || singleton == null) {
+                                return values;
+                            }
+                            // Keep the singleton, because the tail needs single-valued doc values
+                            return DocValues.singleton(new FilterNumericDocValues(singleton) {
+                                @Override
+                                public boolean advanceExact(int target) throws IOException {
+                                    docsRead.add(target);
+                                    return super.advanceExact(target);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public CacheHelper getCoreCacheHelper() {
+                            return null;
+                        }
+
+                        @Override
+                        public CacheHelper getReaderCacheHelper() {
+                            return null;
+                        }
+                    };
+                }
+            });
+            this.docsRead = docsRead;
+        }
+
+        @Override
+        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
+            return new TimestampReadCountingReader(in, docsRead);
+        }
+
+        @Override
+        public CacheHelper getReaderCacheHelper() {
+            return null;
+        }
     }
 
     private static FieldAttribute maybeUnmapped(String name) {

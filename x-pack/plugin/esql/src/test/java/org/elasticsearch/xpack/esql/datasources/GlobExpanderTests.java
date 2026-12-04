@@ -5399,8 +5399,9 @@ public class GlobExpanderTests extends ESTestCase {
 
     /**
      * Single-day equality on a bare {@code **}, with three accounts so finishing the day is more LIST pages
-     * than one flat page of this small tree. Zero-padded {@code month=01}/{@code day=01} still match.
-     * A {@code _temporary} sibling is kept in the frontier and excluded, and the root is not listed.
+     * than one flat page of this small tree. That gap is within the {@code listChildren} calls already spent
+     * crossing account/service/region, so the day is still finished. Zero-padded {@code month=01}/{@code day=01}
+     * still match. A {@code _temporary} sibling is kept in the frontier and excluded, and the root is not listed.
      */
     public void testGlobstarSingleDayListsOnlyThatDay() throws Exception {
         assertGlobstarSingleDayListsOnlyThatDay(false);
@@ -5442,6 +5443,45 @@ public class GlobExpanderTests extends ESTestCase {
         );
         assertFalse(provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
         assertFalse(provider.enumeratedFiles.stream().anyMatch(p -> p.contains("day=02") || p.contains("year=2025")));
+    }
+
+    /**
+     * One pruned year out of ten, after account/service/region. Finishing the nine survivors costs more
+     * extra LIST pages than the {@code listChildren} calls already spent, so the probe still flat-lists
+     * the prefix instead of one recursive LIST per year.
+     */
+    public void testGlobstarWeakYearPruneAfterIdentityStillFlattens() throws Exception {
+        assertGlobstarWeakYearPruneAfterIdentityStillFlattens(false);
+    }
+
+    public void testGlobstarWeakYearPruneAfterIdentityStillFlattensAsync() throws Exception {
+        assertGlobstarWeakYearPruneAfterIdentityStillFlattens(true);
+    }
+
+    private void assertGlobstarWeakYearPruneAfterIdentityStillFlattens(boolean async) throws Exception {
+        List<StorageEntry> files = new ArrayList<>();
+        for (int year = 2016; year <= 2025; year++) {
+            files.add(
+                entry(
+                    "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/year=" + year + "/a.parquet",
+                    100
+                )
+            );
+        }
+        var hints = List.of(hint("year", PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL, 2017));
+        TreeStubProvider provider = new TreeStubProvider(files);
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(9, result.fileCount());
+        assertTrue("a weak prune still flat-lists the prefix", provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+        assertEquals(
+            "probe one survivor, then the prefix -- not one LIST per kept year",
+            1,
+            provider.listedPrefixes.stream().filter(p -> p.contains("year=")).count()
+        );
     }
 
     /** A hint that is not a folder key still flat-lists the root instead of walking every day. */

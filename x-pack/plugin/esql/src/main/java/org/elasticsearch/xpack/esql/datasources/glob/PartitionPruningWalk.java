@@ -77,9 +77,9 @@ import java.util.function.Supplier;
  * 154-prefix 1-day listing look cheaper than finishing. A uniformly sparse bucket uses measured {@code k} and
  * can still flatten. A 14-day or 30-day prefix of that same 1-day {@code S} still flattens. Finish applies
  * the folder-range predicate per file so grain-IN extras do not count toward {@code max_discovered_files}.
- * Otherwise the walk returns {@code null} and the caller flat-lists. A {@code **} walk that crossed an unhinted
- * identity level and then pruned finishes those survivors even when {@link #cheaperToFinish} would flatten:
- * flattening lists the original prefix, including the folders just pruned.
+ * Otherwise the walk returns {@code null} and the caller flat-lists. Exception: a {@code **} walk that crossed
+ * an unhinted identity level still finishes when {@link #finishPageGap} is positive but no larger than the
+ * {@code listChildren} calls already spent. A larger gap keeps the probe, and the walk flat-lists.
  *
  * <p><b>Trust boundary.</b> Pruning on {@code year} is sound only if {@code year} really is a partition column, and
  * the walk cannot see inside pruned folders. The caller must therefore verify that every {@link
@@ -209,8 +209,17 @@ final class PartitionPruningWalk {
      *                    true, {@code k' = max(k, MIN_FINISH_SAMPLE)}.
      */
     static boolean cheaperToFinish(int survivors, long objectsUnderFirst, double estimatedPrefixWidth, int pageSize, boolean floorPrefix) {
+        return finishPageGap(survivors, objectsUnderFirst, estimatedPrefixWidth, pageSize, floorPrefix) <= 0;
+    }
+
+    /**
+     * How many more LIST pages finishing costs than one flat listing of the prefix.
+     * Positive when finishing costs more, zero when the two are tied, negative when finishing is cheaper.
+     * Zero survivors return {@code -1}.
+     */
+    static double finishPageGap(int survivors, long objectsUnderFirst, double estimatedPrefixWidth, int pageSize, boolean floorPrefix) {
         if (survivors <= 0) {
-            return true;
+            return -1;
         }
         if (pageSize <= 0) {
             throw new IllegalArgumentException("pageSize must be positive: " + pageSize);
@@ -223,7 +232,7 @@ final class PartitionPruningWalk {
         long pagesPerDir = ceilDiv(k, pageSize);
         double remainingFinishPages = (double) (survivors - 1) * pagesPerDir;
         double flatPages = Math.ceil(estimatedPrefixWidth * kForPrefix / pageSize);
-        return remainingFinishPages <= flatPages;
+        return remainingFinishPages - flatPages;
     }
 
     /** Ceiling of {@code n / d} for non-negative {@code n}; 0 when {@code n} is 0. */
@@ -779,7 +788,9 @@ final class PartitionPruningWalk {
     /**
      * Ends a walk whose remaining subtrees no hint can narrow: one recursive listing per survivor, but only when
      * something was pruned and {@link #cheaperToFinish} says the remaining listings cost no more LIST pages than
-     * one flat listing of the prefix — otherwise {@code null} to signal a flat fallback.
+     * one flat listing of the prefix — otherwise {@code null} to signal a flat fallback. A bare {@code **} that
+     * crossed an unhinted identity level still finishes when the page gap is within the {@code listChildren}
+     * calls already spent.
      *
      * <p>The first partition-shaped survivor is listed before the decision so {@code k} is measured rather than
      * guessed. Junk dirs ({@code _temporary}) sort first in {@code dirs} and would understate {@code k}. A first
@@ -809,7 +820,8 @@ final class PartitionPruningWalk {
             prunedDirs,
             mode,
             false,
-            false
+            false,
+            0
         );
     }
 
@@ -824,7 +836,8 @@ final class PartitionPruningWalk {
         List<StoragePath> prunedDirs,
         FinishMode mode,
         boolean templateFrontier,
-        boolean forceFinish
+        boolean forceFinish,
+        int listingsSpent
     ) throws IOException {
         if (collector.truncated()) {
             return collector.result(prunedColumns, columnFullTypes, prunedDirs);
@@ -839,9 +852,7 @@ final class PartitionPruningWalk {
             return collector.result(prunedColumns, columnFullTypes, prunedDirs);
         }
         try (FinishProbe probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier)) {
-            // Flattening lists the original prefix, which puts pruned folders back. A ** walk that
-            // crossed an unhinted identity level to reach the hinted key must keep the survivors.
-            if (probe.flatten && forceFinish == false) {
+            if (flattenDespiteIdentityCrossing(probe, forceFinish, listingsSpent)) {
                 return null;
             }
             applyFinishProbe(collector, probe);
@@ -867,6 +878,7 @@ final class PartitionPruningWalk {
         FinishMode mode,
         boolean templateFrontier,
         boolean forceFinish,
+        int listingsSpent,
         int concurrency,
         Executor executor,
         BooleanSupplier cancelled,
@@ -886,7 +898,8 @@ final class PartitionPruningWalk {
                     prunedDirs,
                     mode,
                     templateFrontier,
-                    forceFinish
+                    forceFinish,
+                    listingsSpent
                 )
             );
             return;
@@ -911,7 +924,7 @@ final class PartitionPruningWalk {
                 return;
             }
             probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier);
-            if (probe.flatten && forceFinish == false) {
+            if (flattenDespiteIdentityCrossing(probe, forceFinish, listingsSpent)) {
                 once.onResponse(null);
                 return;
             }
@@ -981,9 +994,10 @@ final class PartitionPruningWalk {
                     }
                 }
             }
-            boolean flatten = mode == FinishMode.RULE
-                && cheaperToFinish(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, floorPrefix) == false;
-            return new FinishProbe(measure, second, firstBatch, secondSample, flatten);
+            double pageGap = mode == FinishMode.RULE
+                ? finishPageGap(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, floorPrefix)
+                : 0;
+            return new FinishProbe(measure, second, firstBatch, secondSample, pageGap > 0, pageGap);
         } catch (Exception e) {
             closeDirSample(secondSample);
             throw e;
@@ -1009,13 +1023,23 @@ final class PartitionPruningWalk {
         @Nullable
         DirSample secondSample;
         final boolean flatten;
+        /** Positive when finishing costs more LIST pages than flattening. Meaningful when {@link #flatten} is set. */
+        final double pageGap;
 
-        FinishProbe(int measure, int second, List<StorageEntry> firstBatch, @Nullable DirSample secondSample, boolean flatten) {
+        FinishProbe(
+            int measure,
+            int second,
+            List<StorageEntry> firstBatch,
+            @Nullable DirSample secondSample,
+            boolean flatten,
+            double pageGap
+        ) {
             this.measure = measure;
             this.second = second;
             this.firstBatch = firstBatch;
             this.secondSample = secondSample;
             this.flatten = flatten;
+            this.pageGap = pageGap;
         }
 
         @Override
@@ -1023,6 +1047,18 @@ final class PartitionPruningWalk {
             closeDirSample(secondSample);
             secondSample = null;
         }
+    }
+
+    /**
+     * Pages prefer a flat listing. A bare {@code **} that already crossed an unhinted identity level
+     * still finishes when that page gap is within the {@code listChildren} calls already issued, so a
+     * single day is not put back by flattening. A weak prune, whose gap exceeds that spend, still flattens.
+     */
+    private static boolean flattenDespiteIdentityCrossing(FinishProbe probe, boolean forceFinish, int listingsSpent) {
+        if (probe.flatten == false) {
+            return false;
+        }
+        return forceFinish == false || probe.pageGap > listingsSpent;
     }
 
     private static void closeDirSample(@Nullable DirSample sample) throws IOException {
@@ -1749,8 +1785,9 @@ final class PartitionPruningWalk {
         private @Nullable WalkDiagnostics.StopReason stopReason;
         private boolean anyLevelHinted;
         /**
-         * Set when a bare {@code **} crossed an unhinted identity level. Finishing must not fall back to
-         * a flat listing of the original prefix after a later prune.
+         * Set when a bare {@code **} crossed an unhinted identity level. A later prune may finish even when
+         * {@link #cheaperToFinish} would flatten, but only while the extra pages are within the listings
+         * already issued. A weak prune still flattens.
          */
         private boolean forceFinishPrunedFrontier;
         /**
@@ -2231,7 +2268,8 @@ final class PartitionPruningWalk {
                     prunedDirs,
                     finishMode,
                     templateLayout != null,
-                    forceFinishPrunedFrontier
+                    forceFinishPrunedFrontier,
+                    listings.get()
                 )
             );
         }
@@ -2249,6 +2287,7 @@ final class PartitionPruningWalk {
                 finishMode,
                 templateLayout != null,
                 forceFinishPrunedFrontier,
+                listings.get(),
                 concurrency,
                 executor,
                 cancelled,

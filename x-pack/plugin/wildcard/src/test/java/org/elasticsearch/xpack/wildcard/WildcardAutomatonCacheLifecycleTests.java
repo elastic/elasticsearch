@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.wildcard;
 
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.index.IndexService;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
@@ -46,9 +46,12 @@ public class WildcardAutomatonCacheLifecycleTests extends ESSingleNodeTestCase {
         return getInstanceFromNode(PluginsService.class).filterPlugins(Wildcard.class).findFirst().orElseThrow().automatonCaches();
     }
 
+    private IndexSettings indexSettingsOf(String index) {
+        return getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index)).getIndexSettings();
+    }
+
     private WildcardAutomatonCache cacheOf(String index) {
-        IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index));
-        return caches().forIndex(indexService.getIndexSettings());
+        return caches().forIndex(indexSettingsOf(index));
     }
 
     private void createIndexWithData(String name, String maxBytes) {
@@ -103,12 +106,14 @@ public class WildcardAutomatonCacheLifecycleTests extends ESSingleNodeTestCase {
         createIndexWithData("closed", "1mb");
         search("deleted");
         search("closed");
+        IndexSettings deleted = indexSettingsOf("deleted");
         WildcardAutomatonCache closedCache = cacheOf("closed");
-        assertThat(caches().size(), equalTo(2));
+        assertThat(caches().forIndex(deleted).size(), greaterThan(0));
+        assertThat(closedCache.size(), greaterThan(0));
 
         // the node frees the cache of an index once its shards have closed, which can be just after the request returns
         client().admin().indices().prepareDelete("deleted").get();
-        assertBusy(() -> assertThat(caches().size(), equalTo(1)));
+        assertBusy(() -> assertSame(WildcardAutomatonCache.NOOP, caches().forIndex(deleted)));
 
         // a closed index gets a new service on the node (without queries), so its cache is a new, empty one
         client().admin().indices().prepareClose("closed").get();

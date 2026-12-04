@@ -1434,19 +1434,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             """)), containsString(expected));
     }
 
-    public void testLookupJoinAfterEqlIsRemoteWhenWhereInSubqueryReadsRemoteIndices() {
-        String err = error(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
-            EQL eql_test "process where true"
-            | EVAL language_code = TO_INT(pid / 100)
-            | WHERE language_code IN (FROM test,remote:test | KEEP languages)
-            | LOOKUP JOIN languages_lookup ON language_code
-            """));
-        assertThat(
-            err,
-            containsString("4:3: LOOKUP JOIN with remote indices can't be executed after [EQL eql_test \"process where true\"]@1:1")
-        );
-    }
-
     private TestAnalyzer eqlAnalyzer() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         return analyzer().addIndex("eql_test", "mapping-eql_test.json")

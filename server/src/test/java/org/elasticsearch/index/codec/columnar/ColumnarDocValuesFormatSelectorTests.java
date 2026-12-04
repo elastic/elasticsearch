@@ -46,19 +46,30 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
     }
 
     public void testWriteVersionFollowsTheIndexVersionCreated() {
-        final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
-        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(justBefore));
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
-        assertEquals(
-            FormatVersion.CURRENT,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, IndexVersion.current())
-            )
-        );
+        final IndexVersion beforeSkip = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
+        final IndexVersion beforeFilter = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER);
+        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(beforeSkip));
         assertEquals(
             FormatVersion.BASELINE,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, beforeSkip)
+            )
+        );
+        assertEquals(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
+        );
+        assertEquals(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, beforeFilter)
+            )
+        );
+        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER));
+        assertEquals(
+            FormatVersion.CURRENT,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
             )
         );
     }

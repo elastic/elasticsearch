@@ -27,6 +27,7 @@ import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -55,6 +56,7 @@ import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
 import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
@@ -147,6 +149,27 @@ public class PerFieldMapperCodecTests extends ESTestCase {
                 },
                 "message": {
                     "type": "text"
+                }
+            }
+        }
+        """;
+
+    private static final String COLUMNAR_IP_MAPPING = """
+        {
+            "properties": {
+                "ip": {
+                    "type": "ip"
+                },
+                "ip_single": {
+                    "type": "ip",
+                    "multi_value": false
+                },
+                "ip_points": {
+                    "type": "ip",
+                    "index": true
+                },
+                "ip_keyword": {
+                    "type": "keyword"
                 }
             }
         }
@@ -791,6 +814,44 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertFalse(supplier.getDocValuesFormatForField("category") instanceof ColumNARDocValuesFormat);
     }
 
+    public void testColumnarUsedForIpInColumnarMode() throws IOException {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
+            final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version, COLUMNAR_IP_MAPPING);
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("ip"), instanceOf(ColumNARDocValuesFormat.class));
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("ip_single"), instanceOf(ColumNARDocValuesFormat.class));
+            assertEquals(StringColumnOptions.DEFAULT, supplier.columnarFields().stringOptionsOf("ip"));
+            assertEquals(StringColumnOptions.DEFAULT.withSingleValued(true), supplier.columnarFields().stringOptionsOf("ip_single"));
+        }
+    }
+
+    public void testColumnarUsedForIpWithPoints() throws IOException {
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), version, COLUMNAR_IP_MAPPING);
+        assertThat(supplier.getDocValuesFormatForField("ip_points"), instanceOf(ColumNARDocValuesFormat.class));
+        assertEquals(StringColumnOptions.DEFAULT, supplier.columnarFields().stringOptionsOf("ip_points"));
+    }
+
+    public void testColumnarNotUsedForIpBeforeColumnarIpFieldVersion() throws IOException {
+        final IndexVersion oldVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IP_FIELD)
+        );
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), oldVersion, COLUMNAR_IP_MAPPING);
+        assertFalse(supplier.getDocValuesFormatForField("ip") instanceof ColumNARDocValuesFormat);
+        assertFalse(supplier.getDocValuesFormatForField("ip_single") instanceof ColumNARDocValuesFormat);
+        assertThat(supplier.getDocValuesFormatForField("ip_keyword"), instanceOf(ColumNARDocValuesFormat.class));
+    }
+
+    public void testColumnarNotUsedForIpInNonColumnarMode() throws IOException {
+        final IndexMode nonColumnarMode = randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB);
+        final String mapping = """
+            {"properties": {"ip": {"type": "ip"}}}
+            """;
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(nonColumnarMode, IndexVersion.current(), mapping);
+        assertFalse("mode=" + nonColumnarMode, supplier.getDocValuesFormatForField("ip") instanceof ColumNARDocValuesFormat);
+    }
+
     public void testColumnarUsedForTextInColumnarMode() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, randomColumnarEligibleIndexVersion());
@@ -958,6 +1019,126 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         }
     }
 
+    public void testMembershipFilterOptionFollowsTheIndexSettingExceptOnThePrimarySortField() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final String mapping = """
+            {
+                "properties": {
+                    "host": { "type": "keyword" },
+                    "category": { "type": "keyword" },
+                    "body": { "type": "text" }
+                }
+            }
+            """;
+        // Absent from the settings, set on, and set off.
+        for (Boolean setting : new Boolean[] { null, true, false }) {
+            final int bits = between(4, 32);
+            final Settings.Builder settings = Settings.builder()
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR)
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                )
+                .putList(IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(), "host");
+            if (setting != null) {
+                settings.put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(), setting);
+            }
+            final boolean enabled = setting != Boolean.FALSE;
+            final int expectedBits = setting == Boolean.TRUE ? bits : 10;
+            if (setting == Boolean.TRUE) {
+                settings.put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING.getKey(), bits);
+            }
+            final MapperService mapperService = MapperTestUtils.newMapperService(
+                xContentRegistry(),
+                createTempDir(),
+                settings.build(),
+                "test"
+            );
+            mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
+            final PerFieldFormatSupplier supplier = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+            final StringColumnOptions primary = supplier.columnarFields().stringOptions("host", ColumnarFieldType.STRING);
+            assertEquals(0, primary.membershipBitsPerValue());
+            assertTrue(primary.enablePlainSkipIndex());
+            for (String field : List.of("category", "body")) {
+                final StringColumnOptions options = supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING);
+                assertEquals(field, enabled ? expectedBits : 0, options.membershipBitsPerValue());
+                assertFalse(field, options.enablePlainSkipIndex());
+            }
+        }
+    }
+
+    public void testMembershipFiltersAreOnByDefaultOnlyWhereTheyCanBeRead() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final IndexVersion filterVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+            IndexVersion.current()
+        );
+        final IndexVersion olderVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        assertEquals(10, bitsOf(IndexMode.COLUMNAR, filterVersion));
+        assertEquals("an index from before the filters", 0, bitsOf(IndexMode.COLUMNAR, olderVersion));
+        assertEquals("an index that is not columnar", 0, bitsOf(IndexMode.STANDARD, filterVersion));
+    }
+
+    private int bitsOf(IndexMode mode, IndexVersion version) {
+        final Settings.Builder settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), mode)
+            .put(IndexMetadata.SETTING_VERSION_CREATED, version)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0);
+        return IndexSettingsModule.newIndexSettings("test", settings.build()).columnarMembershipFilterBitsPerValue();
+    }
+
+    public void testMembershipFilterSettingsAreValidated() {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final String enabled = IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey();
+        final Settings.Builder valid = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), randomColumnarMode())
+            .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+            .put(enabled, true);
+        IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.validate(valid.build(), true);
+
+        final IllegalArgumentException mode = expectThrows(
+            IllegalArgumentException.class,
+            () -> IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.validate(
+                Settings.builder()
+                    .put(valid.build())
+                    .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB))
+                    .build(),
+                true
+            )
+        );
+        assertThat(mode.getMessage(), containsString(enabled));
+        final IllegalArgumentException version = expectThrows(
+            IllegalArgumentException.class,
+            () -> IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.validate(
+                Settings.builder()
+                    .put(valid.build())
+                    .put(
+                        IndexMetadata.SETTING_VERSION_CREATED,
+                        IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+                    )
+                    .build(),
+                true
+            )
+        );
+        assertThat(version.getMessage(), containsString(enabled));
+        for (int bits : new int[] { 3, 33 }) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.validate(
+                    Settings.builder()
+                        .put(valid.build())
+                        .put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING.getKey(), bits)
+                        .build(),
+                    true
+                )
+            );
+        }
+    }
+
     public void testStringColumnOptionsAreNotGuessedForAFieldWithoutThem() throws IOException {
         final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), randomColumnarEligibleIndexVersion());
         for (String field : List.of("unmapped", "size")) {
@@ -1091,11 +1272,16 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     }
 
     private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion) throws IOException {
+        return createColumnarFormatSupplier(mode, indexVersion, COLUMNAR_MAPPING);
+    }
+
+    private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion, final String mapping)
+        throws IOException {
         final Settings.Builder settings = Settings.builder();
         settings.put(IndexSettings.MODE.getKey(), mode);
         settings.put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion);
         final MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), settings.build(), "test");
-        mapperService.merge("type", new CompressedXContent(COLUMNAR_MAPPING), MapperService.MergeReason.MAPPING_UPDATE);
+        mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
         return new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
     }
 

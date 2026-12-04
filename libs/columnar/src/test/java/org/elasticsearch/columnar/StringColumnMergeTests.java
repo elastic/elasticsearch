@@ -31,21 +31,26 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnReader;
+import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Drives string columns through the real Lucene write path — {@link IndexWriter}, several segments, deletions,
@@ -656,6 +661,136 @@ public class StringColumnMergeTests extends ESTestCase {
                 assertRawValues(Arrays.asList(single), readBlobs(leaf, singleValuedField));
                 assertSlots(expected(payloads, new boolean[numDocs]), readBlobs(leaf, FIELD));
             }
+        }
+    }
+
+    public void testMembershipFiltersSurviveFlushAndMerge() throws IOException {
+        assertMembershipFiltersRoundTrip(DictionaryPolicy.NONE, FormatVersion.CURRENT, true);
+    }
+
+    public void testFiltersOfEscapedValuesSurviveFlushAndMerge() throws IOException {
+        assertMembershipFiltersRoundTrip(new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE), FormatVersion.CURRENT, true);
+    }
+
+    public void testAnOlderFormatVersionWritesNoFilters() throws IOException {
+        final DictionaryPolicy policy = randomBoolean() ? DictionaryPolicy.NONE : new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE);
+        assertMembershipFiltersRoundTrip(policy, randomFrom(FormatVersion.BASELINE, FormatVersion.VERSION_SKIP_INDEX_PLAIN), false);
+    }
+
+    private void assertMembershipFiltersRoundTrip(DictionaryPolicy dictionaryPolicy, FormatVersion writeVersion, boolean expectFilters)
+        throws IOException {
+        final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
+        final StringColumnOptions.Sizes sizes = new StringColumnOptions.Sizes(
+            defaults.valuesPerBlock(),
+            new ChunkBounds(between(512, 4096), between(32, 256)),
+            defaults.escapeChunks(),
+            defaults.packedOrdinalBlockSize(),
+            defaults.compressedOrdinalBlockSize(),
+            defaults.escapeRankBlockSize(),
+            defaults.slotCountsBlockSize(),
+            defaults.lengthBlockSize()
+        );
+        final StringColumnOptions options = StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy, SummaryPolicy.NONE)
+            .withSizes(sizes)
+            .withMembershipFilter(between(4, 32));
+        final Codec codec = columnarCodec(
+            new ColumNARDocValuesFormat(
+                (fieldName, type) -> NumericPipeline::defaultPipeline,
+                field -> ColumnarFieldType.STRING,
+                ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+                (fieldName, type) -> options,
+                writeVersion
+            )
+        );
+        final int numDocs = between(500, 3000);
+        final String[][] values = new String[numDocs][];
+        for (int d = 0; d < numDocs; d++) {
+            values[d] = switch (between(0, 4)) {
+                case 0 -> new String[] { "v" + randomIntBetween(0, 50), "w" + d, null };
+                case 1 -> new String[] { "v" + randomIntBetween(0, 50) };
+                default -> new String[] { "u-" + d + "-" + randomAlphaOfLength(between(1, 12)) };
+            };
+        }
+        final boolean[] deleted = new boolean[numDocs];
+        final FieldType type = columnarBinaryFieldType();
+        try (Directory dir = newDirectory()) {
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(codec).setMergePolicy(new LogDocMergePolicy());
+            final int batch = Math.max(1, numDocs / between(2, 6));
+            try (IndexWriter writer = new IndexWriter(dir, iwc)) {
+                for (int d = 0; d < numDocs; d++) {
+                    final Document doc = new Document();
+                    doc.add(new StringField(ID, Integer.toString(d), Field.Store.NO));
+                    doc.add(new Field(FIELD, encode(values[d]), type));
+                    writer.addDocument(doc);
+                    if ((d + 1) % batch == 0) {
+                        writer.commit();
+                    }
+                }
+                try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                    int first = 0;
+                    for (LeafReaderContext leaf : reader.leaves()) {
+                        assertTermQueries(columnOf(leaf.reader()), values, new boolean[numDocs], first, leaf.reader().maxDoc());
+                        first += leaf.reader().maxDoc();
+                    }
+                }
+                if (randomBoolean()) {
+                    for (int d = 0; d < numDocs; d++) {
+                        if (random().nextInt(6) == 0) {
+                            writer.deleteDocuments(new Term(ID, Integer.toString(d)));
+                            deleted[d] = true;
+                        }
+                    }
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertEquals("force-merged to one segment", 1, reader.leaves().size());
+                final LeafReader leaf = reader.leaves().get(0).reader();
+                assertTermQueries(columnOf(leaf), values, deleted, 0, leaf.maxDoc());
+                long skipBytes = 0;
+                for (String file : dir.listAll()) {
+                    if (file.endsWith("." + ColumNARDocValuesFormat.SKIP_EXTENSION)) {
+                        skipBytes += dir.fileLength(file);
+                    }
+                }
+                // A header and a footer alone take well under a filter of 32 bytes and an entry header.
+                if (expectFilters) {
+                    assertThat("the merged column holds filters", skipBytes, greaterThan(100L));
+                } else {
+                    assertThat("a format that has none writes none", skipBytes, lessThan(100L));
+                }
+            }
+        }
+    }
+
+    /** Checks terms present and absent against the documents {@code [first, first + maxDoc)} that survived. */
+    private static void assertTermQueries(StringColumnReader column, String[][] values, boolean[] deleted, int first, int maxDoc)
+        throws IOException {
+        final List<Integer> survivors = new ArrayList<>();
+        for (int d = first; survivors.size() < maxDoc && d < values.length; d++) {
+            if (deleted[d] == false) {
+                survivors.add(d);
+            }
+        }
+        assertEquals(maxDoc, survivors.size());
+        final List<String> terms = new ArrayList<>(List.of("absent", "u-0-nothing", "v-1"));
+        for (int i = 0; i < 20; i++) {
+            final String[] slots = values[randomFrom(survivors)];
+            terms.add(randomFrom(Arrays.stream(slots).filter(Objects::nonNull).toList()));
+        }
+        for (String term : terms) {
+            final List<Integer> expected = new ArrayList<>();
+            for (int doc = 0; doc < survivors.size(); doc++) {
+                if (Arrays.asList(values[survivors.get(doc)]).contains(term)) {
+                    expected.add(doc);
+                }
+            }
+            final DocIdSetIterator matches = column.matchTerm(new BytesRef(term));
+            final List<Integer> actual = new ArrayList<>();
+            for (int doc = matches.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = matches.nextDoc()) {
+                actual.add(doc);
+            }
+            assertEquals("term [" + term + "]", expected, actual);
         }
     }
 

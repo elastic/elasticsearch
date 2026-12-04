@@ -49,7 +49,7 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    | `.cna` addressing | per document: presence, slot counts, numeric value addresses | on demand |
    | `.cnl` lengths | a plain column's per-slot length codes | on demand |
    | `.cnn` navigation | per block or per chunk: block offsets, the chunk index, slot bases, escape ranks, length-block starts | up front (index file) |
-   | `.cns` skip index | per-interval min/max | before the values |
+   | `.cns` skip index | per-interval min/max, a Bloom filter per plain chunk, or Bloom filters of a dictionary column's escapes | before the values |
 
    A structure goes where its read pattern puts it. Navigation is opened as an index file and fetched
    whole by a cache that warms metadata files, so it must stay coarse — per block or per chunk, never per

@@ -576,7 +576,10 @@ public abstract class OffsetDocValuesLoaderTestCase extends MapperServiceTestCas
 
             int numNulls = between(1, 5);
             String nulls = String.join(",", Collections.nCopies(numNulls, "null"));
-            assertEquals("{\"@timestamp\":\"" + TIMESTAMP + "\",\"field\":[" + nulls + "]}", syntheticSource(mapper, b -> {
+            String expected = keepsNullElementsInColumnarIndices()
+                ? "{\"@timestamp\":\"" + TIMESTAMP + "\",\"field\":[" + nulls + "]}"
+                : absent;
+            assertEquals(expected, syntheticSource(mapper, b -> {
                 b.field("@timestamp", TIMESTAMP).startArray("field");
                 for (int i = 0; i < numNulls; i++) {
                     b.nullValue();
@@ -584,6 +587,14 @@ public abstract class OffsetDocValuesLoaderTestCase extends MapperServiceTestCas
                 b.endArray();
             }));
         }
+    }
+
+    /**
+     * Whether a null inside the field's own array keeps its slot in a strictly columnar index. A field whose columnar payload keeps
+     * no null slots, as a numeric payload does, returns {@code false}: such an array is an absent field.
+     */
+    protected boolean keepsNullElementsInColumnarIndices() {
+        return true;
     }
 
     protected void minimalMapping(XContentBuilder b) throws IOException {

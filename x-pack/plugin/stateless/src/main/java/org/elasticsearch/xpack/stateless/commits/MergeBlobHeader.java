@@ -109,7 +109,8 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 ///
 /// @param shardId                   the shard that wrote the blob
 /// @param blob                      the blob that this is the header of, which gives the [BlobLocation]s of its files, see [#fileLocations]
-/// @param files                     the files stored in the content, in the order they appear in it. There is at least one
+/// @param files                     the files stored in the content, in the order they appear in it, which is sorted by length with the
+///                                  smallest first. There is at least one
 /// @param replicatedRanges          the ranges of the content that are copied after the header
 /// @param timestampFieldValueRange  the range of the values of the `@timestamp` field in the files, which is used to timestamp the cache
 ///                                  regions of the blob. It is `null` if there is no such field.
@@ -145,6 +146,7 @@ public record MergeBlobHeader(
         }
         final var names = new HashSet<String>();
         long contentLength = 0;
+        InternalFile previousFile = null;
         for (var file : files) {
             if (file.length() <= 0) {
                 throw new IllegalArgumentException("file [" + file.name() + "] has a length that is not positive [" + file.length() + ']');
@@ -152,6 +154,10 @@ public record MergeBlobHeader(
             if (names.add(file.name()) == false) {
                 throw new IllegalArgumentException("duplicate file [" + file.name() + ']');
             }
+            if (previousFile != null && previousFile.length() > file.length()) {
+                throw new IllegalArgumentException("files are not sorted by length: " + previousFile + " is followed by " + file);
+            }
+            previousFile = file;
             contentLength = Math.addExact(contentLength, file.length());
         }
         for (var range : replicatedRanges.replicatedRanges()) {

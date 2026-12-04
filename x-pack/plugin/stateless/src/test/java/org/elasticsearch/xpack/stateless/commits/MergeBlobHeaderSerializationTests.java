@@ -25,6 +25,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -67,8 +69,11 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
             case 2 -> new MergeBlobHeader(
                 instance.shardId(),
                 instance.blob(),
-                // one more file, which keeps the ranges in the content
-                Stream.concat(instance.files().stream(), Stream.of(new InternalFile("another-file", between(1, 100)))).toList(),
+                // one more file, which keeps the ranges in the content and the files sorted
+                Stream.concat(
+                    instance.files().stream(),
+                    Stream.of(new InternalFile("another-file", instance.files().getLast().length() + between(0, 100)))
+                ).toList(),
                 instance.replicatedRanges(),
                 instance.timestampFieldValueRange(),
                 instance.headerSizeInBytes()
@@ -118,6 +123,7 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
             files.add(new InternalFile("file-" + i, length));
             contentLength += length;
         }
+        files.sort(Comparator.comparingLong(InternalFile::length));
 
         final var ranges = new ArrayList<InternalFileReplicatedRange>();
         long position = 0;
@@ -327,6 +333,23 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
         }), "duplicate file");
     }
 
+    @SuppressWarnings("unchecked")
+    public void testRejectsFilesThatAreNotSortedByLengthWhenReading() throws IOException {
+        final var header = MergeBlobHeader.create(
+            randomShardId(),
+            MergeBlobTests.randomMergeBlob(),
+            List.of(new InternalFile("small", 10), new InternalFile("same", 10), new InternalFile("large", 20)),
+            InternalFilesReplicatedRanges.EMPTY,
+            null
+        );
+        assertThat(read(withChange(header, xContent -> {})), equalTo(header));
+
+        assertRejected(
+            withChange(header, xContent -> Collections.reverse((List<Map<String, Object>>) xContent.get("files"))),
+            "not sorted"
+        );
+    }
+
     public void testRejectsTruncatedAndUnsupportedHeaders() throws IOException {
         final var bytes = write(randomHeader());
         expectThrows(IOException.class, () -> read(Arrays.copyOf(bytes, between(0, bytes.length - 1))));
@@ -407,6 +430,11 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
             IllegalArgumentException.class,
             () -> MergeBlobHeader.create(shardId, blob, List.of(new InternalFile("file", -1)), noRanges, null)
         );
+        // files that are not sorted by length
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> MergeBlobHeader.create(shardId, blob, List.of(new InternalFile("a", 20), new InternalFile("b", 10)), noRanges, null)
+        );
         // the same file twice
         expectThrows(
             IllegalArgumentException.class,
@@ -418,7 +446,7 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
             () -> MergeBlobHeader.create(
                 shardId,
                 blob,
-                List.of(new InternalFile("a", Long.MAX_VALUE), new InternalFile("b", 1)),
+                List.of(new InternalFile("a", 1), new InternalFile("b", Long.MAX_VALUE)),
                 noRanges,
                 null
             )

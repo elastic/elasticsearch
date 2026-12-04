@@ -1140,6 +1140,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     timeProvider.absoluteStartMillis(),
                     false
                 );
+                // Avoid CB leak in local request
+                ccsLocalSearchRequest.setBufferSubSearchResponseForMultiSearch(false);
                 localSearchConsumer.accept(ccsLocalSearchRequest, ccsListener);
             }
         }

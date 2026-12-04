@@ -951,6 +951,51 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A {@code scalar()} over an aggregate is a table of its own: a filter over the vector's plan has no column of it to
+     * read, so the comparison joins it on the step, in a range and in an instant query, the scalar on either side.
+     */
+    public void testFilterComparisonAgainstScalarTableJoins() {
+        assumeTrue("comparisons against scalar() require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "network.eth0.tx > scalar(max(vector(500)))",
+            "scalar(max(vector(500))) < network.eth0.tx",
+            "sum(network.eth0.tx) > scalar(sum(vector(500)))",
+            "sum by (cluster) (network.eth0.tx) > scalar(sum(vector(500))) * 2",
+            "sum by (cluster) (network.eth0.tx > scalar(max(vector(500))))",
+            "vector(5) > scalar(max(vector(500)))"
+        )) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:10:00Z\"")) {
+                LogicalPlan plan = planPromql("PROMQL index=k8s " + time + " result=(" + query + ")");
+                assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+            }
+        }
+    }
+
+    /**
+     * A {@code scalar()} of a vector that reads no source and is no literal either, alone or filtered, plans under a
+     * comparison whichever way it translates: read in place where it is an expression of the step, joined where it is a
+     * table of its own.
+     */
+    public void testFilterComparisonAgainstScalarOfConstantVectorPlans() {
+        assumeTrue("comparisons against scalar() require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "network.eth0.tx < scalar(vector(time()))",
+            "scalar(vector(time())) > network.eth0.tx",
+            "sum(network.eth0.tx) < scalar(vector(time()))",
+            "sum by (cluster) (network.eth0.tx) < scalar(hour(vector(time()))) + 400",
+            "network.eth0.tx != scalar(hour(vector(time())) > 30)",
+            "count(network.eth0.tx < scalar(vector(time())))",
+            "network.eth0.tx < scalar(vector(time())) or network.cost",
+            "vector(time()) > scalar(vector(time())) - 1"
+        )) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:10:00Z\"")) {
+                LogicalPlan plan = planPromql("PROMQL index=k8s " + time + " result=(" + query + ")");
+                assertThat(query, plan.output().getFirst().name(), equalTo("result"));
+            }
+        }
+    }
+
     private static void assertInstantConstFolded(LogicalPlan plan, List<Long> expectedSteps) {
         Row row = plan.collect(Row.class).getFirst();
         assertThat(((Literal) row.fields().getLast().child()).value(), equalTo(expectedSteps));

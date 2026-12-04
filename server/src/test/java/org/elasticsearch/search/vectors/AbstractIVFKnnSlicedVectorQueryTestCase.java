@@ -68,6 +68,7 @@ import static org.hamcrest.Matchers.equalTo;
  * Abstract test case for IVF KNN sliced vector queries. Provides shared test infrastructure
  * for both float and byte vector sliced query implementations.
  */
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public abstract class AbstractIVFKnnSlicedVectorQueryTestCase extends LuceneTestCase {
 

@@ -11,6 +11,7 @@ package org.elasticsearch.foreign;
 
 import junit.framework.TestCase;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.junit.BeforeClass;
 
 import java.lang.foreign.FunctionDescriptor;
@@ -31,6 +32,7 @@ public class LinkerHelperTests extends TestCase {
 
     @BeforeClass
     @SuppressWarnings("restricted") // System.loadLibrary is a restricted method; needed to link kernel32 in the Windows test.
+    @SuppressForbidden(reason = "loads kernel32 so the LinkerHelper under test can resolve its symbols")
     public static void loadWindowsLibraries() {
         if (Platform.current() == Platform.WINDOWS_X64) {
             System.loadLibrary("kernel32");

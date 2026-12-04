@@ -26,6 +26,7 @@ public class EsqlStreamResultsIndexIT extends AbstractEsqlIntegTestCase {
             randomUUID(),
             new TaskId(randomIdentifier(), randomNonNegativeLong()),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
+            randomZone(),
             randomList(
                 1,
                 5,

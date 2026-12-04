@@ -63,6 +63,7 @@ public class LoaderHelper {
     }
 
     @SuppressWarnings("restricted") // System.load is a restricted native-access method; this loader exists to call it.
+    @SuppressForbidden(reason = "the binding framework's library loader")
     public static void loadLibrary(String libname) {
         String filename = System.mapLibraryName(libname);
         for (Path platformLibDir : platformLibDirs) {

@@ -13,7 +13,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
@@ -23,7 +22,6 @@ import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
-import org.junit.BeforeClass;
 
 import java.util.List;
 import java.util.Map;
@@ -38,15 +36,10 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * The reserved value of the {@code param_any_value} setting is the only setting the parser needs while it builds the statement:
- * it starts from the request's value or the default, and a {@code SET} in the statement overrides it. The feature is snapshot-only,
- * so the tests require its capability.
+ * it starts from the request's value or the default, and a {@code SET} in the statement overrides it. The tests require the
+ * capability of the feature.
  */
 public class ParamAnyValueParserTests extends ESTestCase {
-
-    @BeforeClass
-    public static void requireAnyParam() {
-        assumeTrue("requires the Any controls", EsqlCapabilities.Cap.PARAM_ANY_VALUE.isEnabled());
-    }
 
     /**
      * The value the statement builder ends with after visiting {@code query}, starting from {@code contextValue}. It runs the

@@ -357,20 +357,24 @@ public final class QuerySettings {
 
     /**
      * The reserved parameter value that stands for "Any": a parameter holding exactly this string, or a one-element list
-     * holding it, is not a value to compare with but a request to match everything. Snapshot-only for now: the default
-     * resolves on every build, so the parser decides whether to use it, see {@code EsqlParser}.
+     * holding it, is not a value to compare with but a request to match everything.
      */
     @Param(
         name = "param_any_value",
         type = { "keyword" },
+        since = "9.7+",
         description = "The value of a query parameter that stands for \"Any\", meaning that the parameter matches everything. "
+            + "It is only interpreted in the query: a parameter used as the value of a setting is always used as a plain value. "
+            + "A condition of a `WHERE` with such a parameter, like `emp_no == ?x`, "
+            + "is evaluated as true, alone or combined with others by `AND` and `OR`. "
+            + "Using it as a condition anywhere else, like in an `EVAL`, "
+            + "or negating it, like in `NOT emp_no == ?x` or `emp_no != ?x`, is an error. "
             + "Defaults to `__ANY__`."
     )
     public static final QuerySettingDef<String> PARAM_ANY_VALUE = QuerySettingDef.string("param_any_value")
         .withDefault(PARAM_ANY_VALUE_DEFAULT)
         .withValidator((value, ctx) -> value.isEmpty() ? "must not be empty" : null)
         .withRequestBody()
-        .withSnapshotOnly()
         .build();
 
     /**

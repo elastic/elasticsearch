@@ -331,8 +331,8 @@ public record MergeBlobHeader(
     /// Reads the codec header and the length of the XContent, and verifies the checksum that follows them.
     ///
     /// The length is what tells how many bytes the rest of the header has, so it is used before anything else of the header can be
-    /// verified: to allocate the bytes of the XContent, and to compute the size of the header in [#headerSizeFromPrefix]. The checksum is what
-    /// makes it safe to use, as otherwise a corrupted length would be a request for a huge allocation, or a huge read.
+    /// verified: to allocate the bytes of the XContent, and to compute the size of the header in [#headerSizeFromPrefix]. The checksum is
+    /// what makes it safe to use, as otherwise a corrupted length would be a request for a huge allocation, or a huge read.
     ///
     /// @return the length of the XContent. It can still be zero or negative if it was written like that, which the callers have to handle.
     private static int readXContentLength(BufferedChecksumStreamInput input) throws IOException {

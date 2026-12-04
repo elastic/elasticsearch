@@ -53,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static org.apache.lucene.codecs.KnnVectorsWriter.MergedVectorValues.hasVectorValues;
 import static org.apache.lucene.index.VectorSimilarityFunction.COSINE;
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 import static org.apache.lucene.util.RamUsageEstimator.shallowSizeOfInstance;
@@ -388,7 +389,7 @@ public class ES818BinaryQuantizedVectorsWriter extends FlatVectorsWriter {
         int totalVectorCount = 0;
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
             KnnVectorsReader knnVectorsReader = mergeState.knnVectorsReaders[i];
-            if (knnVectorsReader == null || knnVectorsReader.getFloatVectorValues(fieldInfo.name) == null) {
+            if (knnVectorsReader == null || hasVectorValues(mergeState.fieldInfos[i], fieldInfo.name) == false) {
                 continue;
             }
             float[] centroid = getCentroid(knnVectorsReader, fieldInfo.name);
@@ -427,7 +428,9 @@ public class ES818BinaryQuantizedVectorsWriter extends FlatVectorsWriter {
         int count = 0;
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
             KnnVectorsReader knnVectorsReader = mergeState.knnVectorsReaders[i];
-            if (knnVectorsReader == null) continue;
+            if (knnVectorsReader == null || hasVectorValues(mergeState.fieldInfos[i], fieldInfo.name) == false) {
+                continue;
+            }
             FloatVectorValues vectorValues = mergeState.knnVectorsReaders[i].getFloatVectorValues(fieldInfo.name);
             if (vectorValues == null) {
                 continue;

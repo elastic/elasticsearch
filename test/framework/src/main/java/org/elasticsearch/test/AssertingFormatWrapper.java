@@ -34,7 +34,7 @@ class AssertingFormatWrapper extends ElasticsearchCodec.FormatWrapper {
         return new AssertingDocValuesFormat(format);
     }
 
-    /*  knn is broken at the moment
+    /*  knn is broken at the moment - https://github.com/apache/lucene/pull/17120
     public KnnVectorsFormat wrap(KnnVectorsFormat format) {
         return new AssertingKnnVectorsFormat(format);
     }

@@ -85,8 +85,8 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 /// - The checksum 1 is the CRC32 of the codec header and the length, as an int. It is verified before the length is used, because it is
 ///   what tells how many bytes to allocate and read, and to compute the size of the header from its prefix, see [#sizeFromPrefix].
 /// - The XContent is a SMILE object, see below. The header is always XContent, whose parser ignores unknown fields so that fields can be
-///   added later, except in the shard and in the timestamp range, which are read like in the header of a compound commit. Unlike that
-///   header, there is no older encoding to read.
+///   added later, except in the shard and in the timestamp range, which are parsed the same way as in the header of a compound commit.
+///   Unlike that header, there is no older encoding to read.
 /// - The checksum 2 is the CRC32 of everything that precedes it: the codec header, the length, the checksum 1 and the XContent. It is
 ///   verified before parsing, so that a change in a value that would still parse is detected.
 ///

@@ -50,6 +50,12 @@ setup:
           known: "a"
           other: "b"
 
+  # Search must not hit a replica that is still recovering, for example in mixed clusters.
+  - do:
+      cluster.health:
+        index: test_columnar_beyond_limit
+        wait_for_no_initializing_shards: true
+
   - do:
       search:
         index: test_columnar_beyond_limit

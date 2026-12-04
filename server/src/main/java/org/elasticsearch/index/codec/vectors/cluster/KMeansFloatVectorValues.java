@@ -225,7 +225,7 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
 
         @Override
         public float[] vector(int ord) throws IOException {
-            if (reads++ % ClusteringVectorValues.ABORT_CHECK_INTERVAL == 0) {
+            if ((reads++ & (ClusteringVectorValues.ABORT_CHECK_INTERVAL - 1)) == 0) {
                 abortCheck.run();
             }
             return vectors.get(ord);
@@ -263,7 +263,7 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
 
         @Override
         public float[] vector(int ord) throws IOException {
-            if (reads++ % ClusteringVectorValues.ABORT_CHECK_INTERVAL == 0) {
+            if ((reads++ & (ClusteringVectorValues.ABORT_CHECK_INTERVAL - 1)) == 0) {
                 abortCheck.run();
             }
             vectors.seek(ord * vectorLength);

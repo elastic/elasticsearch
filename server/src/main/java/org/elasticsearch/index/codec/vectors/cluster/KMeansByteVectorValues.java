@@ -156,7 +156,7 @@ public final class KMeansByteVectorValues extends ClusteringByteVectorValues {
 
         @Override
         public byte[] vector(int ord) throws IOException {
-            if (reads++ % ClusteringVectorValues.ABORT_CHECK_INTERVAL == 0) {
+            if ((reads++ & (ClusteringVectorValues.ABORT_CHECK_INTERVAL - 1)) == 0) {
                 abortCheck.run();
             }
             vectors.seek((long) ord * dims);

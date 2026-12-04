@@ -27,7 +27,8 @@ import java.io.IOException;
 public interface ClusteringVectorValues<V> {
 
     /**
-     * How many off-heap vector reads happen between two polls of the abort check.
+     * How many vector reads happen between two polls of the abort check. A power of two, so poll sites can mask the
+     * read counter with {@code ABORT_CHECK_INTERVAL - 1} instead of dividing.
      */
     int ABORT_CHECK_INTERVAL = 1024;
 

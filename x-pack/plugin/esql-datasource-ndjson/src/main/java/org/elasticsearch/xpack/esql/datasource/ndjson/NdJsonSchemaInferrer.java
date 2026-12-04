@@ -323,13 +323,12 @@ public class NdJsonSchemaInferrer {
         private boolean skipLf;
         // One more than the limit, for the opening brace the decoder does not count.
         private final int maxLineBytes = (int) Math.min(maxRecordBytes + 1L, Integer.MAX_VALUE - 8L);
-        // Blanks after the record are buffered until the line ends, so they are bounded too, but they do not count
-        // towards the limit.
-        private final int maxBufferBytes = (int) Math.min(maxLineBytes + 64L * 1024, Integer.MAX_VALUE - 8L);
         private byte[] line = new byte[0];
         private int length;
         /** End of the record in {@link #line}: the blanks after it are buffered but not part of it. */
         private int contentEnd;
+        /** A run of blanks outgrew the limit, so nothing but the end of the line can follow it in a record. */
+        private boolean blankOverflow;
         private boolean tooLong;
 
         LineReader(InputStream in) {
@@ -356,6 +355,7 @@ public class NdJsonSchemaInferrer {
         boolean next() throws IOException {
             length = 0;
             contentEnd = 0;
+            blankOverflow = false;
             tooLong = false;
             if (skipLf) {
                 skipLf = false;
@@ -386,19 +386,31 @@ public class NdJsonSchemaInferrer {
             for (int i = from; i < from + count && tooLong == false; i++) {
                 byte b = chunk[i];
                 boolean blank = b == ' ' || b == '\t';
-                if (blank && length == 0) {
+                if (blank && (length == 0 || blankOverflow)) {
                     continue;
                 }
-                // The blanks after the record are buffered too, so one that is followed by more of the record is copied
-                // as it was: a raw tab inside a string must still be rejected by the parser.
-                if (length + 1L > (blank ? maxBufferBytes : maxLineBytes)) {
+                // Blanks are buffered as they were, so one that is followed by more of the record is copied as it was: a
+                // raw tab inside a string must still be rejected by the parser. A run that no longer leaves room for
+                // another byte of the record within the limit is not buffered: only the end of the line may follow it,
+                // and the blanks before that are not part of the record.
+                if (length + 1L > maxLineBytes) {
+                    if (blank) {
+                        blankOverflow = true;
+                    } else {
+                        tooLong = true;
+                        length = 0;
+                        contentEnd = 0;
+                    }
+                    continue;
+                }
+                if (blank == false && blankOverflow) {
                     tooLong = true;
                     length = 0;
                     contentEnd = 0;
-                    return;
+                    continue;
                 }
                 if (length + 1 > line.length) {
-                    int grown = (int) Math.min(Math.max(256L, line.length * 2L), maxBufferBytes);
+                    int grown = (int) Math.min(Math.max(256L, line.length * 2L), maxLineBytes);
                     charge(grown - line.length);
                     line = Arrays.copyOf(line, grown);
                 }

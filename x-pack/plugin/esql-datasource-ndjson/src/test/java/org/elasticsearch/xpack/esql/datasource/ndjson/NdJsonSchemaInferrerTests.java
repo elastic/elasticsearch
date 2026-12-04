@@ -368,6 +368,15 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         assertThat(schema.get(0).dataType(), equalTo(DataType.INTEGER));
     }
 
+    /** However long the blanks around a record are, they are not part of it, so they never make it oversized. */
+    public void testLongBlankRunsAroundARecordDoNotMakeItOversized() throws IOException {
+        String record = "{\"a\":1}";
+        String blanks = " ".repeat(100_000);
+        assertThat(sampleRowsWithLimit(record + blanks + "\n", record.length() - 1), equalTo(1));
+        assertThat(sampleRowsWithLimit(blanks + record + "\n", record.length() - 1), equalTo(1));
+        assertThat("a run inside the record does count", sampleRowsWithLimit("{\"a\":" + blanks + "1}\n", record.length() - 1), equalTo(0));
+    }
+
     private static int sampleRowsWithLimit(String ndjson, int maxRecordBytes) throws IOException {
         try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
             return NdJsonSchemaInferrer.inferSampledSchema(

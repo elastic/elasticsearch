@@ -518,7 +518,7 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
         );
         assertThat(e.getMessage(), containsString("parameter [multi_value] can only be used in columnar index modes"));
 
-        // Disabled _source fails in the columnar mode, so this mapping is valid in neither mode.
+        // Disabled _source fails in the columnar mode, so this mapping is valid in neither mode and both errors are returned.
         Template invalidTemplate = new Template(Settings.EMPTY, new CompressedXContent(Strings.format("""
             {"_source":{"enabled":false},"properties":{"%s":{"type":"keyword","multi_value":false}}}""", field)), null);
         e = expectThrows(
@@ -526,6 +526,15 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             () -> service.addComponentTemplate(finalProject, true, "invalid", new ComponentTemplate(invalidTemplate, null, null))
         );
         assertThat(e.getMessage(), containsString("parameter [multi_value] can only be used in columnar index modes"));
+        assertThat(e.getSuppressed().length, equalTo(1));
+        assertThat(e.getSuppressed()[0].getMessage(), containsString("_source can not be disabled in index using [columnar] index mode"));
+
+        // A field next to a dotted field under its name fails in the standard mode with an error that does not mention columnar, while
+        // the columnar mode keeps both as flat names. So the retry must not depend on what the standard mode error says.
+        Template flatTemplate = new Template(Settings.EMPTY, new CompressedXContent(Strings.format("""
+            {"properties":{"%s":{"type":"keyword"},"%s.%s":{"type":"keyword"}}}""", field, field, randomAlphaOfLength(8))), null);
+        project = service.addComponentTemplate(project, true, "flat", new ComponentTemplate(flatTemplate, null, null));
+        assertNotNull(project.componentTemplates().get("flat"));
     }
 
     public void testUpdateComponentTemplateWithIndexHiddenSetting() throws Exception {

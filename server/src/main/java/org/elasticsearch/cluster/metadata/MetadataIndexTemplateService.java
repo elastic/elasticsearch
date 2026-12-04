@@ -2072,7 +2072,8 @@ public class MetadataIndexTemplateService {
     /**
      * A component template is validated alone, but its index mode may come from another component it is composed with. So when it does
      * not set {@code index.mode} and fails in the standard mode, it is also tried in the {@link IndexMode#COLUMNAR} mode, which accepts
-     * the strict columnar only mapping parameters (e.g. {@code multi_value}). If both fail, the standard mode error is thrown. The
+     * the strict columnar only mapping parameters (e.g. {@code multi_value}). If both fail, the standard mode error is thrown with the
+     * columnar mode error attached as suppressed, since either may be the one the user needs. The
      * composed template is still validated with its resolved settings, so a component valid only in a columnar mode cannot reach an
      * index of another mode.
      */
@@ -2092,6 +2093,7 @@ public class MetadataIndexTemplateService {
             try {
                 validateTemplate(columnarSettings, template.mappings(), indicesService, name);
             } catch (Exception columnarFailure) {
+                e.addSuppressed(columnarFailure);
                 throw e;
             }
         }

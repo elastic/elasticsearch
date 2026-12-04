@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -22,6 +24,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.PromqlHistogra
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.histogram.ExtractHistogramComponent;
 import org.elasticsearch.xpack.esql.expression.function.scalar.histogram.HistogramPercentile;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
@@ -30,6 +33,8 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -243,6 +248,36 @@ public class PromqlHistogramQuantileTests extends AbstractPromqlPlanOptimizerTes
         assertThat(percentiles.getFirst().dataType(), equalTo(DataType.DOUBLE));
 
         assertThat(outputColumns(translated), equalTo(List.of("result", "step")));
+    }
+
+    /**
+     * With the label container functions a histogram function drops the metric name a source stores, as Prometheus does. The
+     * buckets of two metrics are two histograms, so they regroup by a {@code _timeseries} that holds the name, and the result
+     * leaves it out. Below a function that dropped the name already there is nothing to leave out. With a node that predates
+     * the functions the name stays, as before.
+     */
+    public void testHistogramQuantileDropsStoredMetricNameWithTheLabelContainerFunctions() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            boolean drops = PromqlCommand.enableTsMetaFunctions(version);
+            for (String buckets : List.of("request_duration_seconds_bucket", "last_over_time(request_duration_seconds_bucket[5m])")) {
+                LogicalPlan plan = planPrometheusBuckets("histogram_quantile(0.9, " + buckets + ")", version);
+                assertThat(buckets, leavesOutMetricName(plan), equalTo(false));
+                assertThat(buckets, leftOutOfLabelContainer(plan), equalTo(drops ? List.of(LabelMatcher.NAME) : List.of()));
+                assertThat(buckets, outputColumns(plan), equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES)));
+            }
+            LogicalPlan rate = planPrometheusBuckets("histogram_quantile(0.9, rate(request_duration_seconds_bucket[5m]))", version);
+            assertThat(leavesOutMetricName(rate), equalTo(drops));
+            assertThat(leftOutOfLabelContainer(rate), empty());
+            assertThat(outputColumns(rate), equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES)));
+            // a metric name the buckets hold as a label of their own
+            assertThat(
+                outputColumns(
+                    planPrometheusBuckets("histogram_quantile(0.9, sum by (__name__, job, le) (request_duration_seconds_bucket))", version)
+                ),
+                equalTo(drops ? List.of("result", "step", "job") : List.of("result", "step", "__name__", "job"))
+            );
+        }
     }
 
     private LogicalPlan planHistogramPromql(String query) {

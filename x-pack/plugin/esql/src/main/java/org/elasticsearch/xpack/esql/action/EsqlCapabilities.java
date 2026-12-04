@@ -4393,6 +4393,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
 
         /**
+         * PromQL {@code histogram_quantile} and {@code histogram_fraction} drop a {@code __name__} stored as a label from the
+         * result, as Prometheus does. Like the name drop of the other functions, only with the label container functions.
+         */
+        FIX_PROMQL_HISTOGRAM_DROPS_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
          * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
          * function derives.
          */

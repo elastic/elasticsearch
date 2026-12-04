@@ -8,17 +8,22 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -28,11 +33,13 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.hamcrest.Matcher;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
@@ -152,6 +159,58 @@ public abstract class AbstractPromqlPlanOptimizerTests extends AbstractLogicalPl
         );
         var analyzed = analyzer.addIndex(index).query("PROMQL index=metrics-node.prometheus-default step=1m result=(" + promql + ")");
         return logicalOptimizerWithLatestVersion.optimize(analyzed);
+    }
+
+    /**
+     * Plans against classic histogram buckets in the layout of {@code metrics-prometheus@template}, see
+     * {@link #planPrometheusLayout(String)}: {@code le} is a dimension beside {@code __name__}, {@code job} and
+     * {@code instance}, and every node is on {@code minimumVersion}.
+     */
+    protected LogicalPlan planPrometheusBuckets(String promql, TransportVersion minimumVersion) {
+        EsField name = dimension("__name__");
+        EsField instance = dimension("instance");
+        EsField job = dimension("job");
+        EsField le = dimension("le");
+        EsField buckets = metric("request_duration_seconds_bucket", DataType.COUNTER_DOUBLE);
+        Map<String, EsField> labels = Map.of(name.getName(), name, instance.getName(), instance, job.getName(), job, le.getName(), le);
+        Map<String, EsField> metrics = Map.of(buckets.getName(), buckets);
+        Map<String, EsField> mapping = new HashMap<>(labels);
+        mapping.putAll(metrics);
+        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+        mapping.put("labels", new EsField("labels", DataType.OBJECT, labels, false, EsField.TimeSeriesFieldType.NONE));
+        mapping.put("metrics", new EsField("metrics", DataType.OBJECT, metrics, false, EsField.TimeSeriesFieldType.NONE));
+        var index = new EsIndex(
+            "metrics-buckets.prometheus-default",
+            mapping,
+            Map.of("metrics-buckets.prometheus-default", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+            Map.of(),
+            Map.of()
+        );
+        var analyzed = tsAnalyzer().minimumTransportVersion(minimumVersion)
+            .addIndex(index)
+            .query("PROMQL index=metrics-buckets.prometheus-default step=1m result=(" + promql + ")");
+        return logicalOptimizerWithLatestVersion.optimize(analyzed);
+    }
+
+    /** Whether the {@code _timeseries} the plan loads leaves the metric name out. */
+    protected static boolean leavesOutMetricName(LogicalPlan plan) {
+        var found = new boolean[1];
+        plan.forEachExpressionDown(
+            TimeSeriesMetadataAttribute.class,
+            attribute -> found[0] |= attribute.excludedFields().stream().anyMatch(field -> field.endsWith(LabelMatcher.NAME))
+        );
+        return found[0];
+    }
+
+    /** The labels the plan leaves out of a label container where it derives one {@code _timeseries} from another. */
+    protected static List<String> leftOutOfLabelContainer(LogicalPlan plan) {
+        return plan.collect(Eval.class)
+            .stream()
+            .flatMap(eval -> eval.fields().stream())
+            .filter(field -> field.name().equals(MetadataAttribute.TIMESERIES) && field.child() instanceof TimeSeriesMetadataFilter)
+            .flatMap(field -> field.child().children().stream().skip(1))
+            .map(key -> BytesRefs.toString(key.fold(FoldContext.small())))
+            .toList();
     }
 
     protected static EsField dimension(String name) {

@@ -186,7 +186,7 @@ In line with the columnar premise of storing each field once using doc values, d
 Dynamic mapping behavior is controlled by the [`dynamic`](/reference/elasticsearch/mapping-reference/dynamic.md) configuration parameter, which can be set to:
 - `true` (default): Turns on the dynamic mapping behavior as described in the preceding paragraphs.
 - `strict`: Documents containing unmapped fields don't get indexed, raising indexing errors instead.
-- `false`: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` Columnar modes can't keep unmapped fields, so `false`, which would drop them, is ignored and returns a deprecation warning. The object inherits its parent's `dynamic` setting. In indices created before 9.7, unmapped fields are not mapped or stored, and their data is lost.
+- `false`: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` Columnar modes can't keep unmapped fields, so `false`, which would drop them, is ignored and returns a deprecation warning. The object inherits its parent's `dynamic` setting. In columnar indices created before 9.7, unmapped fields are not mapped or stored, and their data is lost.
 
 Note that the `runtime` option is not supported in columnar mode.
 

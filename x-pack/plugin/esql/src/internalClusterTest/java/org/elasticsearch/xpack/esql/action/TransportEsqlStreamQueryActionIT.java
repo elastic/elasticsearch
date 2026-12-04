@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.junit.After;
@@ -73,6 +74,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
@@ -326,6 +328,39 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             offset += ((Number) page.get(PAGE_SIZE_FIELD)).intValue();
         }
         assertThat("every row after the sent ones must be stored", offset, equalTo((long) docCount));
+    }
+
+    /**
+     * The pages sent to the client are not stored, so when the limit falls after the first page the stored pages do not start at the
+     * sequence number 0, while the number of pages in the metadata counts the sent ones too. A stream delete has to know this: it should
+     * not delete the sequence numbers that were never stored.
+     */
+    public void testStoreOverflowStartsAfterTheSentPages() throws Exception {
+        int docCount = indexDocs();
+        int pageSize = 10;
+        // more rows than the first page holds are sent, so the first page is sent and not stored
+        int maxRows = randomIntBetween(2 * pageSize, docCount - 1);
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build()));
+
+        List<String> lines = executeStream(
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            request,
+            new StreamOptions(StreamOptions.Store.OVERFLOW, maxRows, StreamOptions.NO_LIMIT)
+        );
+
+        String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+        assertNotNull("the first line must carry the stream id", streamId);
+        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        int pages = ((Number) getMetadataDocument(streamId).get(STREAM_TOTAL_PAGES)).intValue();
+
+        List<Map<String, Object>> stored = getPageDocuments(streamId);
+        assertThat(stored, not(empty()));
+        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
+        assertThat("the first page was sent and is not stored", firstSeq, greaterThan(0));
+        assertThat("the pages in the metadata count the sent pages too", stored.size(), lessThan(pages));
+        assertThat(firstSeq + stored.size(), equalTo(pages));
     }
 
     public void testStoreOverflowWhenResultFitsTheLimit() throws Exception {

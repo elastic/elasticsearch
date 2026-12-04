@@ -322,6 +322,11 @@ public record MergeBlobHeader(
         return CodecUtil.headerLength(CODEC) + 2 * Integer.BYTES;
     }
 
+    // codec header + XContent length + checksum + XContent + checksum
+    private static long headerSize(int xContentLength) {
+        return CodecUtil.headerLength(CODEC) + 3L * Integer.BYTES + xContentLength;
+    }
+
     /// Gives the size of a header from its prefix, so that the size does not have to be known before reading a header. The prefix has the
     /// length of the rest of the header, which is all that is needed to compute the size.
     ///
@@ -374,10 +379,5 @@ public record MergeBlobHeader(
         final int xContentLength = input.readInt();
         verifyChecksum(input);
         return xContentLength;
-    }
-
-    // codec header + XContent length + checksum + XContent + checksum
-    private static long headerSize(int xContentLength) {
-        return CodecUtil.headerLength(CODEC) + 3L * Integer.BYTES + xContentLength;
     }
 }

@@ -441,6 +441,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         result.completionInfo(),
                         QueryMetricsListener.Outcome.CANCELLED
                     );
+                    executionInfo.addFailedWork(result.completionInfo());
                     throw cancelled;
                 }
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);
@@ -532,7 +533,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * Otherwise it is what the computes that failed and the sub-plans that completed before them did, see
      * {@link EsqlExecutionInfo#addFailedWork}.
      */
-    static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
+    public static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
         return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
     }
 

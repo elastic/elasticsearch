@@ -43,6 +43,7 @@ import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -123,7 +124,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             streamId,
             StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, 0, 0)
         );
-        assertFalse(client().prepareGet(INDEX, streamId + "_1").setRouting(streamId).get().isExists());
+        assertFalse(client().prepareGet(INDEX, pageId(streamId, 1)).setRouting(streamId).get().isExists());
     }
 
     public void testFinalStatusIsWrittenWithoutWaitingForCapacity() throws Exception {

@@ -167,6 +167,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -2625,6 +2626,7 @@ public class LocalExecutionPlanner {
 
         FileList fileList = externalSource.fileList();
         int splitCount = externalSource.splits().size();
+        ListingContinuation listingContinuation = externalSource.listingContinuation();
         ExternalSliceQueue sliceQueue = null;
         int instanceCount = 1;
 
@@ -2636,13 +2638,18 @@ public class LocalExecutionPlanner {
          * multi-file read when splits are assigned would re-read the entire glob behind the assigned splits,
          * double-counting the rows the slice-queue instances also read. The multi-file read path is therefore
          * only for the no-splits case, where this instance owns the whole resolved FileList.
+         * <p>
+         * A paged-listing continuation keeps the slice-queue path open even when the first page produced
+         * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
          */
-        boolean useSliceQueue = splitCount > 0;
+        boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
         if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits());
+            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation);
         }
         if (splitCount > 1) {
             instanceCount = limitDriverCount(pushedLimit, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
+        } else if (listingContinuation != null) {
+            instanceCount = Math.max(1, instanceCount);
         }
         // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
         // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does

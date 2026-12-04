@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Streaming;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
@@ -597,6 +598,41 @@ public final class SplitDiscoveryPhase {
         Executor executor,
         ActionListener<Result> listener
     ) {
+        resolveExternalSplitsWithStatsAsync(
+            plan,
+            sourceFactories,
+            maxRecordBytes,
+            isCancelled,
+            seedFilters,
+            seedRowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            false,
+            executor,
+            listener
+        );
+    }
+
+    /**
+     * As above, and {@code pagedListing} requests one LIST page with a resume rather than an eager drain.
+     */
+    public static void resolveExternalSplitsWithStatsAsync(
+        PhysicalPlan plan,
+        Map<String, ExternalSourceFactory> sourceFactories,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        List<Expression> seedFilters,
+        int seedRowLimit,
+        PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit,
+        boolean pagedListing,
+        Executor executor,
+        ActionListener<Result> listener
+    ) {
         ActionListener.run(listener, l -> {
             ScanStats stats = new ScanStats();
             ExternalPlanningIo planningIo = ExternalPlanningIo.current();
@@ -612,7 +648,8 @@ public final class SplitDiscoveryPhase {
                     listingMemory,
                     taskConcurrency,
                     minTransportVersion,
-                    filteredLimit
+                    filteredLimit,
+                    pagedListing
                 ),
                 wrapPlanningIo(executor, planningIo),
                 l.map(
@@ -659,8 +696,32 @@ public final class SplitDiscoveryPhase {
         PlanningMemory listingMemory,
         int taskConcurrency,
         TransportVersion minTransportVersion,
-        boolean filteredLimit
-    ) {}
+        boolean filteredLimit,
+        boolean pagedListing
+    ) {
+        Traversal(
+            Map<String, ExternalSourceFactory> sourceFactories,
+            int maxRecordBytes,
+            ScanStats stats,
+            BooleanSupplier isCancelled,
+            PlanningMemory listingMemory,
+            int taskConcurrency,
+            TransportVersion minTransportVersion,
+            boolean filteredLimit
+        ) {
+            this(
+                sourceFactories,
+                maxRecordBytes,
+                stats,
+                isCancelled,
+                listingMemory,
+                taskConcurrency,
+                minTransportVersion,
+                filteredLimit,
+                false
+            );
+        }
+    }
 
     private static void resolveRecursiveAsync(
         PhysicalPlan plan,
@@ -672,6 +733,20 @@ public final class SplitDiscoveryPhase {
     ) {
         if (plan instanceof ExternalSourceExec exec) {
             resolveExternalSourceAsync(exec, ancestorFilters, rowLimit, traversal, executor, listener);
+            return;
+        }
+        if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
+            int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
+            // Limit is not row-preserving: a FilterExec above it must not prune the source.
+            List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
+            resolveRecursiveAsync(
+                limit.child(),
+                filtersForChildren,
+                childLimit,
+                traversal,
+                executor,
+                listener.map(resolved -> resolved == limit.child() ? plan : limit.replaceChild(resolved))
+            );
             return;
         }
 
@@ -749,6 +824,12 @@ public final class SplitDiscoveryPhase {
     private static PhysicalPlan resolveRecursive(PhysicalPlan plan, List<Expression> ancestorFilters, int rowLimit, Traversal traversal) {
         if (plan instanceof ExternalSourceExec exec) {
             return resolveExternalSource(exec, ancestorFilters, rowLimit, traversal);
+        }
+        if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
+            int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
+            List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
+            PhysicalPlan resolved = resolveRecursive(limit.child(), filtersForChildren, childLimit, traversal);
+            return resolved == limit.child() ? plan : limit.replaceChild(resolved);
         }
 
         List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
@@ -836,7 +917,7 @@ public final class SplitDiscoveryPhase {
             traversal.taskConcurrency(),
             traversal.minTransportVersion(),
             traversal.filteredLimit()
-        );
+        ).withPagedListing(traversal.pagedListing());
 
         SplitDiscoveryResult result;
         try {
@@ -844,7 +925,7 @@ public final class SplitDiscoveryPhase {
         } catch (Exception e) {
             throw wrapDiscoveryFailure(exec, e);
         }
-        return applyDiscoveryResult(exec, result, traversal.stats(), fileList);
+        return applyDiscoveryResult(exec, result, traversal.stats(), fileList, context);
     }
 
     private static void resolveExternalSourceAsync(
@@ -893,11 +974,11 @@ public final class SplitDiscoveryPhase {
             traversal.taskConcurrency(),
             traversal.minTransportVersion(),
             traversal.filteredLimit()
-        );
+        ).withPagedListing(traversal.pagedListing());
 
         splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
             try {
-                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), fileList));
+                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), fileList, context));
             } catch (Exception e) {
                 listener.onFailure(wrapDiscoveryFailure(exec, e));
             }
@@ -907,15 +988,24 @@ public final class SplitDiscoveryPhase {
     /**
      * No {@link ExternalFailures#classify} runs between split discovery and the REST response, so this is where a
      * discovery failure is detached from storage-client causes, whose messages name the bucket and key.
+     * Package-visible so a paged refill uses the same wrapping.
      */
+    static RuntimeException wrapDiscoveryFailure(Exception e) {
+        return wrapDiscoveryFailure("external source", "file", e);
+    }
+
     private static RuntimeException wrapDiscoveryFailure(ExternalSourceExec exec, Exception e) {
+        return wrapDiscoveryFailure(sourceLabel(exec), exec.sourceType(), e);
+    }
+
+    private static RuntimeException wrapDiscoveryFailure(String sourceLabel, String sourceType, Exception e) {
         if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
             return ExternalFailures.detach(cancelled);
         }
         if (e instanceof ElasticsearchException ee) {
             return ExternalFailures.detach(ee);
         }
-        String context = "failed to discover splits for external source [" + sourceLabel(exec) + "] of type [" + exec.sourceType() + "]";
+        String context = "failed to discover splits for external source [" + sourceLabel + "] of type [" + sourceType + "]";
         if (e instanceof IllegalArgumentException) {
             String forwardable = ExternalFailures.forwardableDetail(e);
             ExternalFailures.logClientFailure(e);
@@ -939,7 +1029,8 @@ public final class SplitDiscoveryPhase {
         ExternalSourceExec exec,
         SplitDiscoveryResult result,
         ScanStats stats,
-        FileList fileList
+        FileList fileList,
+        SplitDiscoveryContext context
     ) {
         // A provider that discovered its own files says so here. Until this is applied the plan still holds the
         // listing resolution had - a prefix - and the fall-through below reads it as though it were the dataset.
@@ -950,12 +1041,22 @@ public final class SplitDiscoveryPhase {
                 exec = exec.withSchemaMap(result.schemaMap());
             }
         }
+        if (result.resume() != null) {
+            // Seed must list the next page without the copied fileList (dropCopiedListingState clears it).
+            SplitDiscoveryContext seed = context.withScanFileSet(FileList.EMPTY).withPagedListing(true);
+            exec = exec.withListingContinuation(new ListingContinuation(seed, result.resume()));
+        }
         // Before the branches, because what discovery warns about does not depend on whether it produced splits.
         // A partition value the dataset's own type cannot hold reads null in the answer, and that is as true of a
         // relation that was pruned or fell through as of one that was read - collecting these only where splits
         // exist dropped the warning on exactly the queries with nothing else to signal with.
         stats.warnings.addAll(result.warnings());
         List<ExternalSplit> splits = result.splits();
+        if (splits.isEmpty() && result.resume() != null) {
+            // Empty first page with more keys to list: keep the slice-queue path open. Do not fall through
+            // to a whole FileList read.
+            return exec;
+        }
         if (splits.isEmpty()) {
             // No splits because every file was eliminated by a row-count-preserving filter contradiction (see
             // SplitDiscoveryResult#exhaustivelyPruned). Swap in FileList.EMPTY so the read path scans nothing, and

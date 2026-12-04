@@ -40,7 +40,10 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
@@ -56,6 +59,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FrameIndex;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader.SplitRange;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
@@ -593,6 +597,10 @@ public class FileSplitProvider implements SplitProvider {
      */
     private SplitDiscoveryContext overTheQuerysFileSet(SplitDiscoveryContext handed, ListingExtents extents, boolean forceRelist)
         throws Exception {
+        if (handed.pagedListing() || handed.resume() != null) {
+            // The page is already the file set. Do not re-list, and do not take the complete-listing shortcut.
+            return handed;
+        }
         if (forceRelist == false) {
             if (handed.fileList().isInferenceAnchor()) {
                 // The leftover file is a schema stash. A re-list with the same hints is another anchor (cache hit);
@@ -953,6 +961,9 @@ public class FileSplitProvider implements SplitProvider {
         if (handedContext.fileList() == null || handedContext.fileList().isResolved() == false) {
             return SplitDiscoveryResult.EMPTY;
         }
+        if (handedContext.pagedListing() || handedContext.resume() != null) {
+            return discoverPagedSplits(handedContext);
+        }
         try {
             return discoverSplitsOnce(handedContext, false);
         } catch (RuntimeException e) {
@@ -967,6 +978,194 @@ public class FileSplitProvider implements SplitProvider {
             );
             invalidateListingsFor(handedContext);
             return discoverSplitsOnce(handedContext, true);
+        }
+    }
+
+    /**
+     * One LIST page of split discovery. Falls back to the eager path when the listing shape is ineligible
+     * or the provider has no {@code listObjectsPage}. A refill ({@code resume != null}) never relists
+     * and never takes the complete-listing short-circuit.
+     */
+    private SplitDiscoveryResult discoverPagedSplits(SplitDiscoveryContext handedContext) {
+        boolean refill = handedContext.resume() != null;
+        if (refill == false && listingShapeAllowsPaging(handedContext) == false) {
+            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+        }
+        try {
+            return listAndPlanOnePage(handedContext);
+        } catch (RuntimeException e) {
+            if (refill || shouldRelistStaleObject(handedContext, e) == false) {
+                throw e;
+            }
+            LOGGER.debug(
+                () -> Strings.format(
+                    "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
+                    handedContext.metadata() == null ? "?" : handedContext.metadata().location()
+                )
+            );
+            invalidateListingsFor(handedContext);
+            return discoverSplitsOnce(handedContext.withPagedListing(false), true);
+        } catch (Exception e) {
+            throw ExceptionsHelper.convertToRuntime(e);
+        }
+    }
+
+    /**
+     * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
+     * class. A DEBUG line names the rule that declined.
+     */
+    boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
+        Map<String, Object> config = context.config();
+        if (FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT) == false) {
+            LOGGER.debug("paged listing declined: file order is not list/asc");
+            return false;
+        }
+        boolean declared = context.declaredReadSpec() != null && context.declaredReadSpec().provenance() == SchemaProvenance.DECLARED;
+        boolean ffw = ExternalSourceResolver.effectiveSchemaResolution(config) == FormatReader.SchemaResolution.FIRST_FILE_WINS;
+        if (declared == false && ffw == false) {
+            LOGGER.debug("paged listing declined: not first_file_wins and not a declared schema");
+            return false;
+        }
+        String pattern = context.metadata() == null ? null : context.metadata().location();
+        if (pattern == null) {
+            LOGGER.debug("paged listing declined: no location");
+            return false;
+        }
+        StoragePath storagePath = StoragePath.of(pattern);
+        if (storagePath.isPattern() == false) {
+            LOGGER.debug("paged listing declined: not a glob");
+            return false;
+        }
+        String glob = storagePath.globPart();
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+            context.filterHints(),
+            context.metadataColumnNames(),
+            context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(config)
+        );
+        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints.isEmpty() ? null : hints, partitionConfig)) {
+            LOGGER.debug("paged listing declined: would walk or fan out");
+            return false;
+        }
+        String formatName = FormatNameResolver.resolve(config, pattern);
+        String extension = FormatNameResolver.extractCleanExtension(pattern);
+        String sourceType = context.metadata() == null ? null : context.metadata().sourceType();
+        if (isRangeAwareFormat(formatName) || isRangeAwareFormat(extension) || isRangeAwareFormat(sourceType)) {
+            LOGGER.debug("paged listing declined: range-aware format [{}/{}/{}]", formatName, extension, sourceType);
+            return false;
+        }
+        if (rangeAwareReader(context) instanceof RangeAwareFormatReader) {
+            LOGGER.debug("paged listing declined: range-aware reader");
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isRangeAwareFormat(String name) {
+        return "parquet".equals(name) || "orc".equals(name);
+    }
+
+    /**
+     * The format reader this glob would use, resolved from the first listed file or the pattern
+     * itself. Empty {@code fileList} is the first-file-wins case: the schema listing is a prefix
+     * (or already swapped to empty), so paging must still see parquet/ORC and stay eager.
+     */
+    @Nullable
+    private FormatReader rangeAwareReader(SplitDiscoveryContext context) {
+        StoragePath path = null;
+        if (context.fileList() != null && context.fileList().fileCount() > 0) {
+            path = context.fileList().path(0);
+        } else if (context.metadata() != null && context.metadata().location() != null) {
+            path = StoragePath.of(context.metadata().location());
+        }
+        if (path == null) {
+            return null;
+        }
+        return resolveConfiguredReader(path, context.config());
+    }
+
+    private SplitDiscoveryResult listAndPlanOnePage(SplitDiscoveryContext handedContext) throws Exception {
+        String pattern = handedContext.metadata().location();
+        Map<String, Object> config = handedContext.config();
+        StorageProvider provider = null;
+        if (pattern != null && storageRegistry != null) {
+            Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
+                StoragePath.of(pattern).scheme(),
+                settings,
+                config
+            );
+            provider = resolved.value();
+        }
+        if (provider == null) {
+            if (handedContext.resume() != null) {
+                throw new IllegalStateException("cannot page-list [" + pattern + "]: no storage provider");
+            }
+            LOGGER.debug("paged listing declined: no storage provider, using eager listing");
+            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+        }
+        StoragePath storagePath = StoragePath.of(pattern);
+        StoragePath prefix = storagePath.patternPrefix();
+        String glob = storagePath.globPart();
+        String namePrefix = storagePath.literalNamePrefix();
+        boolean recursive = GlobExpander.needsRecursiveListing(glob);
+        ListingResume resume = handedContext.resume();
+        String token = resume == null ? null : resume.token();
+        long listedSoFar = resume == null ? 0L : resume.listedSoFar();
+        long keptSoFar = resume == null ? 0L : resume.keptSoFar();
+        try {
+            StorageProvider.ListingPage page = provider.listObjectsPage(prefix, namePrefix, recursive, token);
+            if (page == null) {
+                if (resume != null) {
+                    throw new IllegalStateException("paged refill of [" + pattern + "] got a null listObjectsPage");
+                }
+                LOGGER.debug("paged listing declined: listObjectsPage returned null, using eager listing");
+                return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+            }
+            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+                handedContext.filterHints(),
+                handedContext.metadataColumnNames(),
+                handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
+                PartitionSpec.fromConfig(config)
+            );
+            ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+            GlobExpander.FilteredListing filtered = GlobExpander.filterListingPage(
+                page,
+                prefix,
+                glob,
+                hints.isEmpty() ? null : hints,
+                partitionConfig,
+                nameFilter,
+                scanMemory(handedContext),
+                handedContext.isCancelled(),
+                ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
+                ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
+                listedSoFar,
+                keptSoFar
+            );
+            FileList pageFiles = filtered.nextToken() == null
+                ? GlobExpander.fileListOf(filtered.kept(), pattern)
+                : GlobExpander.truncatedFileListOf(filtered.kept(), pattern);
+            SplitDiscoveryContext pageContext = handedContext.withScanFileSet(pageFiles).withPagedListing(true);
+            Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
+            SplitDiscoveryResult result = attempt.result();
+            if (filtered.nextToken() != null) {
+                result = result.withResume(new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount()));
+            }
+            LOGGER.debug(
+                () -> Strings.format(
+                    "paged listing of [%s]: %d kept this page, listed=%d kept=%d resume=%s",
+                    pattern,
+                    filtered.kept().size(),
+                    filtered.listed(),
+                    filtered.keptCount(),
+                    filtered.nextToken() != null
+                )
+            );
+            return result;
+        } finally {
+            StorageProviderCache.closeLease(provider);
         }
     }
 
@@ -1071,7 +1270,7 @@ public class FileSplitProvider implements SplitProvider {
             RowBudget budget = RowBudget.of(context, reader);
             int planWave = filteredLimitPlanWave(context, survivorCount, reader);
             try {
-                if (executor != null && survivorCount > 1) {
+                if (executor != null && survivorCount > 1 && context.pagedListing() == false) {
                     planResults = BoundedParallelGather.gather(slotList(survivorCount), slot -> {
                         long cpuStart = ThreadCpuTimer.currentNanos();
                         try {
@@ -1166,19 +1365,24 @@ public class FileSplitProvider implements SplitProvider {
             listener.onResponse(SplitDiscoveryResult.EMPTY);
             return;
         }
-        discoverSplitsAsyncOnce(handedContext, requestedExecutor, false, ActionListener.wrap(listener::onResponse, e -> {
-            if (shouldRelistStaleObject(handedContext, e) == false) {
+        if (handedContext.resume() != null || (handedContext.pagedListing() && listingShapeAllowsPaging(handedContext))) {
+            requestedExecutor.execute(ActionRunnable.wrap(listener, l -> l.onResponse(discoverPagedSplits(handedContext))));
+            return;
+        }
+        SplitDiscoveryContext eager = handedContext.withPagedListing(false);
+        discoverSplitsAsyncOnce(eager, requestedExecutor, false, ActionListener.wrap(listener::onResponse, e -> {
+            if (shouldRelistStaleObject(eager, e) == false) {
                 listener.onFailure(e);
                 return;
             }
             LOGGER.debug(
                 () -> Strings.format(
                     "an external object was missing or rewritten during split discovery of [%s]; listing again",
-                    handedContext.metadata() == null ? "?" : handedContext.metadata().location()
+                    eager.metadata() == null ? "?" : eager.metadata().location()
                 )
             );
-            invalidateListingsFor(handedContext);
-            discoverSplitsAsyncOnce(handedContext, requestedExecutor, true, listener);
+            invalidateListingsFor(eager);
+            discoverSplitsAsyncOnce(eager, requestedExecutor, true, listener);
         }));
     }
 

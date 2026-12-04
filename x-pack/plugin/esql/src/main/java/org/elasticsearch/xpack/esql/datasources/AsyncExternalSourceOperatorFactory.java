@@ -2046,6 +2046,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          * start a second {@code advanceToNextUnit}.
          */
         final AtomicBoolean opening = new AtomicBoolean();
+        /** Set when {@link ExternalSliceQueue#nextSplit()} is null but a listing page may still arrive. */
+        @Nullable
+        SubscribableListener<Void> refillSignal;
 
         ProducerState(
             @Nullable ExternalSliceQueue queue,
@@ -2134,15 +2137,33 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     // open probes (length()/computeSegments/reader open) so a parked storage retry/throttle backoff on
                     // the runtime read path aborts on cancel instead of sleeping out its budget. Mirrors the scope the
                     // coordinator installs in ExternalSourceResolver for discovery/resolution footer reads.
-                    boolean opened = StorageRetryCancellation.callWithCancellation(
-                        state.buffer::readCancelled,
-                        () -> advanceToNextUnit(state)
-                    );
-                    if (opened == false) {
-                        state.buffer.commitInFlightBytes();
-                        snapshotFormatReaderStatus(state);
-                        completeProducer(state, completionListener);
-                        return;
+                    boolean opened;
+                    while (true) {
+                        opened = StorageRetryCancellation.callWithCancellation(state.buffer::readCancelled, () -> advanceToNextUnit(state));
+                        if (opened) {
+                            break;
+                        }
+                        SubscribableListener<Void> refill = state.refillSignal;
+                        state.refillSignal = null;
+                        if (refill == null || noFurtherCandidates() || state.buffer.noMoreInputs()) {
+                            state.buffer.commitInFlightBytes();
+                            snapshotFormatReaderStatus(state);
+                            completeProducer(state, completionListener);
+                            return;
+                        }
+                        if (refill.isDone() == false) {
+                            state.opening.set(false);
+                            handedOff = true;
+                            parkUntilReady(refill, state, completionListener);
+                            return;
+                        }
+                        Holder<Exception> failure = new Holder<>();
+                        refill.addListener(ActionListener.wrap(v -> {}, failure::set));
+                        if (failure.get() != null) {
+                            abortProducer(state, completionListener, failure.get());
+                            return;
+                        }
+                        state.buffer.setSplitsTotal(state.queue.totalSlices());
                     }
                     if (state.producerFinished.get()) {
                         // Duplicate signal already failed the query; this thread owns the iterator.
@@ -2682,8 +2703,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
             ExternalSplit split = state.queue.nextSplit();
             if (split == null) {
+                if (state.queue.needsRefill() && noFurtherCandidates() == false && state.buffer.noMoreInputs() == false) {
+                    state.refillSignal = state.queue.refill(state.buffer::readCancelled);
+                    state.buffer.setSplitsTotal(state.queue.totalSlices());
+                }
                 return false;
             }
+            state.buffer.setSplitsTotal(state.queue.totalSlices());
             state.leaves = flattenToLeaves(split);
             state.leafIndex = 0;
             state.currentSplitIndex++;
@@ -2961,6 +2987,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         int remaining = state.queue.remaining();
         if (remaining == 0) {
+            if (state.queue.needsRefill() && noFurtherCandidates() == false && state.buffer.noMoreInputs() == false) {
+                state.refillSignal = state.queue.refill(state.buffer::readCancelled);
+                state.buffer.setSplitsTotal(state.queue.totalSlices());
+            }
             return false;
         }
         int claimSize = Math.max(1, Math.ceilDiv(remaining, parallelism * 2));

@@ -62,6 +62,16 @@ public class PromqlBuiltinFunctionDefinitions {
             + "ordering there too. On a range query the ordering is discarded in both, but {{prom}} returns the series ordered by their "
             + "labels, where {{es}} returns them in input order.";
 
+    /**
+     * Closing "Differences from Prometheus" paragraph of {@code topk}, {@code bottomk} and {@code limitk}: the {@code k}
+     * that is translated without its {@code TopNBy}, see {@code AcrossSeriesReduction#translate}. Earlier versions plan
+     * a {@code TopNBy} for every {@code k}, so the paragraph carries the version that changes it.
+     */
+    private static final String K_ABOVE_RESULT_SET_SIZE_LIMIT =
+        "\n\n{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A `k` above the result set size limit of time series "
+            + "queries (`esql.query.timeseries_result_truncation_max_size`, 10,000,000 by default) keeps every series and "
+            + "emits a warning, even where more than `k` series match.";
+
     public static final PromqlFunctionDefinition TOPK = PromqlFunctionDefinition.def()
         .acrossSeriesBinaryReduceSortDesc(PromqlFunctionDefinition.K)
         .description(
@@ -73,12 +83,13 @@ public class PromqlBuiltinFunctionDefinitions {
         .stdDivergence(
             "`without(...)`, such as `topk without (instance) (1, x)`, and a `k` that isn't a number literal, such as "
                 + "`topk(scalar(a), b)`, aren't supported yet. "
-                + "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
-                + "buffer sized to `k`, not to the number of matching series), whereas {{prom}} has no equivalent limit. "
+                + "A large `k` can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k` for "
+                + "every step and group, not to the number of matching series), whereas {{prom}} has no equivalent limit. "
                 + "A `NaN` value ranks above `+Inf` rather than last, so a series whose value is `NaN` wins a slot ahead "
                 + "of a series with a comparable value. {{prom}} ranks `NaN` farthest from the top and returns the "
                 + "comparable series instead. `bottomk` is unaffected, because its ascending ranking already places "
                 + "`NaN` last."
+                + K_ABOVE_RESULT_SET_SIZE_LIMIT
         )
         .name("topk");
 
@@ -96,8 +107,9 @@ public class PromqlBuiltinFunctionDefinitions {
         .stack(PromqlFunctionDefinition.STACK_GA_9_6)
         .stdDivergence(
             "`without(...)`, such as `bottomk without (instance) (1, x)`, isn't supported yet. "
-                + "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
-                + "buffer sized to `k`, not to the number of matching series), whereas {{prom}} has no equivalent limit."
+                + "A large `k` can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k` for "
+                + "every step and group, not to the number of matching series), whereas {{prom}} has no equivalent limit."
+                + K_ABOVE_RESULT_SET_SIZE_LIMIT
         )
         .name("bottomk");
 
@@ -118,8 +130,9 @@ public class PromqlBuiltinFunctionDefinitions {
                 + "Within a shard, elements follow storage order (first-k) rather than truly arbitrary order. "
                 + "Across shards the merge keeps k of those partials with no global tsid sort, so the subset is not "
                 + "stable. "
-                + "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
-                + "buffer sized to `k`, not to the number of matching series), whereas {{prom}} has no equivalent limit."
+                + "A large `k` can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k` for "
+                + "every step and group, not to the number of matching series), whereas {{prom}} has no equivalent limit."
+                + K_ABOVE_RESULT_SET_SIZE_LIMIT
         )
         .name("limitk");
 

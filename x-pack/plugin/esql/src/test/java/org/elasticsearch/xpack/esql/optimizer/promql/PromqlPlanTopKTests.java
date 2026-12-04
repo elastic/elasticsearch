@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -28,18 +30,22 @@ import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -86,6 +92,159 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
                 var topNBy = as(plan.collect(TopNBy.class).get(0), TopNBy.class);
                 assertThat(promql, ((Number) topNBy.limitPerGroup().fold(FoldContext.small())).intValue(), equalTo(kAndLimit.getValue()));
             }
+        }
+    }
+
+    /** A k below one keeps no series however far below: the limit is zero, also where an integer cast of k overflows. */
+    public void testKBelowOneKeepsNothing() {
+        for (String k : List.of("0", "-0.5", "-1", "-9999999999", "-1e19", "-Inf")) {
+            for (String function : List.of("topk", "bottomk", "limitk")) {
+                String promql = function + "(" + k + ", network.bytes_in)";
+                var plan = logicalOptimizerWithLatestVersion.optimize(
+                    planPromql("PROMQL index=k8s step=1h result=(" + promql + ")", false)
+                );
+                var topNBy = as(plan.collect(TopNBy.class).get(0), TopNBy.class);
+                assertThat(promql, topNBy.limitPerGroup().fold(FoldContext.small()), equalTo(0));
+            }
+        }
+    }
+
+    /**
+     * Prometheus keeps every series when k exceeds their number, such as {@code bottomk(9999999999, v)}. {@link TopNBy}
+     * reserves memory for its limit in every step and partition, so a k above the result set size limit of time series
+     * queries is translated without the {@link TopNBy} and with a warning: every series is kept. That covers a k above
+     * the integer range, which the limit of the {@link TopNBy} cannot hold.
+     */
+    public void testKAboveResultSetSizeLimitKeepsEverySeries() {
+        int limit = EsqlTestUtils.TEST_CFG.resultTruncationMaxSize(true);
+        for (String function : List.of("topk", "bottomk", "limitk")) {
+            for (String k : List.of(Integer.toString(limit + 1), "2147483647", "2147483648", "9999999999", "1e15", "9223372036854773760")) {
+                for (String grouping : List.of("", " by (pod)", " by (does_not_exist)")) {
+                    String promql = function + "(" + k + ", network.bytes_in)" + grouping;
+                    var plan = logicalOptimizerWithLatestVersion.optimize(
+                        planPromql("PROMQL index=k8s step=1h result=(" + promql + ")", false)
+                    );
+                    assertWarnings(kAboveLimitWarning(function, k));
+                    assertThat(promql, plan.collect(TopNBy.class), empty());
+                    assertThat(promql, plan.output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
+                }
+            }
+            // The largest k that is still a limit.
+            String promql = function + "(" + limit + ", network.bytes_in)";
+            var plan = logicalOptimizerWithLatestVersion.optimize(planPromql("PROMQL index=k8s step=1h result=(" + promql + ")", false));
+            var topNBy = as(plan.collect(TopNBy.class).get(0), TopNBy.class);
+            assertThat(promql, topNBy.limitPerGroup().fold(FoldContext.small()), equalTo(limit));
+        }
+    }
+
+    /**
+     * Without its {@link TopNBy}, a k above the limit has the output of a smaller k, also under an aggregation and with a
+     * partition that leaves with the ranking: a {@code by} label that no series has, or the packing of a {@code without}.
+     */
+    public void testKAboveResultSetSizeLimitKeepsOutputOfSmallerK() {
+        var queries = new ArrayList<>(
+            List.of(
+                "%s(%s, network.bytes_in)",
+                "%s(%s, network.bytes_in) by (pod)",
+                "%s(%s, network.bytes_in) by (does_not_exist)",
+                "%s(%s, sum by (pod) (network.bytes_in))",
+                "count(%s(%s, network.bytes_in))",
+                "sum by (cluster) (%s(%s, network.bytes_in) by (pod))"
+            )
+        );
+        if (containerFunctions()) {
+            queries.add("%s without (pod) (%s, network.bytes_in)");
+            queries.add("%s without (pod) (%s, sum by (cluster, pod) (network.bytes_in))");
+            queries.add("%s without (pod) (%s, sum without (region) (network.bytes_in))");
+            queries.add("count(%s without (pod) (%s, network.bytes_in))");
+        }
+        for (String promql : queries) {
+            for (String function : List.of("topk", "bottomk", "limitk")) {
+                var ranked = planPromql("PROMQL index=k8s step=1h result=(" + Strings.format(promql, function, "2") + ")");
+                var kept = planPromql("PROMQL index=k8s step=1h result=(" + Strings.format(promql, function, "9999999999") + ")");
+                assertWarnings(kAboveLimitWarning(function, "9999999999"));
+                assertThat(promql, ranked.collect(TopNBy.class), hasSize(1));
+                assertThat(promql, kept.collect(TopNBy.class), empty());
+                assertThat(
+                    promql,
+                    kept.output().stream().map(a -> a.name() + ":" + a.dataType()).toList(),
+                    equalTo(ranked.output().stream().map(a -> a.name() + ":" + a.dataType()).toList())
+                );
+            }
+        }
+    }
+
+    /** The partition of a {@code without} is a key defined only to rank by: without the {@link TopNBy} it is not planned. */
+    public void testKAboveResultSetSizeLimitPlansNoWithoutPartition() {
+        assumeTrue("topk without requires the label container functions", containerFunctions());
+        for (String function : List.of("topk", "bottomk", "limitk")) {
+            String query = "PROMQL index=k8s step=1h result=(" + function + " without (pod) (%s, network.bytes_in))";
+            assertThat(function, partitionLeavesOut(planPromql(Strings.format(query, "2"), false)), equalTo(List.of("pod")));
+            LogicalPlan kept = planPromql(Strings.format(query, "9999999999"), false);
+            assertWarnings(kAboveLimitWarning(function, "9999999999"));
+            assertThat(function, kept.collect(TopNBy.class), empty());
+            var evaluated = kept.collect(Eval.class).stream().flatMap(eval -> eval.fields().stream()).map(Alias::name).toList();
+            assertThat(function, evaluated, not(hasItem(TranslationContext.SIGNATURE)));
+            assertThat(function, kept.output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
+        }
+    }
+
+    /** The limit of k is the result set size limit that the query runs with, not a constant. */
+    public void testKAboveConfiguredResultSetSizeLimit() {
+        var configuration = new ConfigurationBuilder(EsqlTestUtils.TEST_CFG).resultTruncationMaxSizeTimeseries(100).build();
+        for (String function : List.of("topk", "bottomk", "limitk")) {
+            var kept = tsAnalyzer().configuration(configuration)
+                .query("PROMQL index=k8s step=1h result=(" + function + "(101, network.bytes_in))");
+            assertWarnings(function + ": k [101] is above the result set size limit [100]; every series is kept");
+            assertThat(function, kept.collect(TopNBy.class), empty());
+            var ranked = tsAnalyzer().configuration(configuration)
+                .query("PROMQL index=k8s step=1h result=(" + function + "(100, network.bytes_in))");
+            var topNBy = as(ranked.collect(TopNBy.class).get(0), TopNBy.class);
+            assertThat(function, topNBy.limitPerGroup().fold(FoldContext.small()), equalTo(100));
+        }
+    }
+
+    private static String kAboveLimitWarning(String function, String k) {
+        int limit = EsqlTestUtils.TEST_CFG.resultTruncationMaxSize(true);
+        return function + ": k [" + k + "] is above the result set size limit [" + limit + "]; every series is kept";
+    }
+
+    /** Like Prometheus, a NaN k fails the query whatever the input: {@code Parameter value is NaN}. */
+    public void testNaNKRejected() {
+        for (String function : List.of("topk", "bottomk", "limitk")) {
+            for (String vector : List.of("network.bytes_in", "non_existent")) {
+                var e = expectThrows(
+                    VerificationException.class,
+                    () -> planPromql("PROMQL index=k8s step=1h result=(" + function + "(NaN, " + vector + "))", true)
+                );
+                assertThat(e.getMessage(), containsString("k in call to function [" + function + "] must not be NaN"));
+            }
+        }
+    }
+
+    /**
+     * Like Prometheus, a k that overflows its integer cast fails the query: {@code Scalar value 1e+19 overflows int64}.
+     * The smallest such k is the largest double below {@code 2^63}; the double below that one keeps every series.
+     */
+    public void testKOverflowingInt64Rejected() {
+        for (String function : List.of("topk", "bottomk", "limitk")) {
+            for (String k : List.of("9223372036854774784", "9223372036854775807", "1e19", "Inf")) {
+                var e = expectThrows(
+                    VerificationException.class,
+                    () -> planPromql("PROMQL index=k8s step=1h result=(" + function + "(" + k + ", network.bytes_in))", true)
+                );
+                assertThat(e.getMessage(), containsString("k [" + k + "] in call to function [" + function + "] overflows int64"));
+            }
+        }
+    }
+
+    public void testStringKRejected() {
+        for (String function : List.of("topk", "bottomk", "limitk")) {
+            var e = expectThrows(
+                VerificationException.class,
+                () -> planPromql("PROMQL index=k8s step=1h result=(" + function + "(\"2\", network.bytes_in))", true)
+            );
+            assertThat(e.getMessage(), containsString("expected numeric k in call to function [" + function + "]"));
         }
     }
 

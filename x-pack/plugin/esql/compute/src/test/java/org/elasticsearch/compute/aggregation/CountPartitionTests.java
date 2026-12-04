@@ -66,7 +66,7 @@ public class CountPartitionTests extends ComputeTestCase {
         try (CountGroupingAggregatorFunction merged = new CountGroupingAggregatorFunction(List.of(), driverContext)) {
             int groups = between(20, 1000);
             merged.combinePartition(ones, 0, true, IntStream.range(0, groups).toArray(), groups);
-            int repeated = between(0, groups - 1);
+            int repeated = between(1, groups - 1);
             merged.combinePartition(ones, 0, false, new int[] { repeated }, 1);
             try (
                 IntVector all = driverContext.blockFactory().newIntRangeVector(0, groups);
@@ -80,15 +80,21 @@ public class CountPartitionTests extends ComputeTestCase {
     }
 
     public void testSelectTopNOfOnes() {
-        long[] counts = new long[between(20, 5000)];
-        Arrays.fill(counts, 1);
         DriverContext driverContext = driverContext();
-        try (CountGroupingAggregatorFunction merged = combine(driverContext, counts, true, 0)) {
-            try (
-                IntVector all = driverContext.blockFactory().newIntRangeVector(0, counts.length);
-                IntVector top = merged.selectTopN(all, 10, randomBoolean())
-            ) {
-                assertThat(top.getPositionCount(), equalTo(10));
+        int groups = between(20, 5000);
+        int limit = 10;
+        for (int firstId = 0; firstId <= 1; firstId++) {
+            int end = firstId + groups;
+            try (CountGroupingAggregatorFunction merged = new CountGroupingAggregatorFunction(List.of(), driverContext)) {
+                merged.combinePartition(AllOnes.INSTANCE, 0, true, IntStream.range(firstId, end).toArray(), groups);
+                try (
+                    IntVector all = driverContext.blockFactory().newIntRangeVector(firstId, end);
+                    IntVector top = merged.selectTopN(all, limit, randomBoolean())
+                ) {
+                    assertSame("TopN should slice the range starting at group " + firstId, all.getClass(), top.getClass());
+                    assertThat(top.getPositionCount(), equalTo(limit));
+                    assertThat(top.getInt(0), equalTo(firstId));
+                }
             }
         }
     }

@@ -677,6 +677,9 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
                             bits |= count;
                         }
                     }
+                    if (bits >>> Byte.SIZE > 0) {
+                        break;
+                    }
                 }
             }
             allOnes = bits == 1 && maybeZeros == false;
@@ -810,7 +813,9 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         }
         if (source instanceof AllOnes) {
             if (appendOnly && intPages != null) {
-                allOnesUpTo = allOnesUpTo == dstIds[0] ? allOnesUpTo + length : -1;
+                if (allOnesUpTo != -1) {
+                    allOnesUpTo = dstIds[0] + length;
+                }
                 appendOnes(dstIds[0], length);
                 return;
             }

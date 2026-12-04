@@ -174,7 +174,7 @@ $$$time-series-poll-interval$$$
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [time unit value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) How often {{es}} advances the [`index.time_series.end_time`](/reference/elasticsearch/index-settings/time-series.md#index-time-series-end-time) of the write index of each time series data stream (TSDS). Accepts values from `1m` (one minute) to `10m` (ten minutes).
 
    Default value:
-   * {applies_to}`stack: ga 9.7+` 1 minutes
+   * {applies_to}`stack: ga 9.7+` 1 minute
    * {applies_to}`stack: ga =9.6` 3 minutes
    * {applies_to}`stack: ga 9.0-9.5` 5 minutes
 

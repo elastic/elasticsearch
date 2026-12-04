@@ -41,12 +41,12 @@ $$$index-time-series-temporality-field$$$
 $$$index-look-ahead-time$$$
 
 `index.look_ahead_time`
-:   (Static, [time units](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Interval used to calculate the `index.time_series.end_time` for a TSDS’s write index. Accepts `1m` (one minute) to `2h` (two hours). Only indices with an `index.mode` of `time_series` support this setting. For more information, refer to [Look-ahead time](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#tsds-look-ahead-time). Additionally, this setting can not be less than the [`time_series.poll_interval`](/reference/elasticsearch/configuration-reference/miscellaneous-cluster-settings.md#time-series-poll-interval) cluster setting.
+:   (Static, [time units](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Interval used to calculate the `index.time_series.end_time` for a TSDS’s write index. Accepts `1m` (one minute) to `2h` (two hours). The value can't be less than the [`time_series.poll_interval`](/reference/elasticsearch/configuration-reference/miscellaneous-cluster-settings.md#time-series-poll-interval) cluster setting. Only indices with an `index.mode` of `time_series` support this setting. For more information, refer to [Look-ahead time](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#tsds-look-ahead-time).
 
-   Default value:
-   * {applies_to}`stack: ga 9.7+` 4 minutes
-   * {applies_to}`stack: ga =9.6` 9 minutes
-   * {applies_to}`stack: ga 9.0-9.5` 30 minutes
+    Default value:
+    * {applies_to}`stack: ga 9.7+` 4 minutes
+    * {applies_to}`stack: ga =9.6` 9 minutes
+    * {applies_to}`stack: ga 9.0-9.5` 30 minutes
 
 ::::{note}
 The write index of a time series data stream accepts documents with timestamps up to about 4 to 5 minutes ahead of the cluster clock. This window is the default `index.look_ahead_time` plus the default `time_series.poll_interval`. It can be larger if a data stream rolls over shortly after it is created.

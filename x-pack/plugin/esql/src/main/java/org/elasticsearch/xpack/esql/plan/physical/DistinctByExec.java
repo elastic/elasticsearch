@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.compute.operator.DistinctByOperator;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -22,11 +23,18 @@ public class DistinctByExec extends UnaryExec {
 
     private final Attribute key;
     private final boolean failOnDuplicate;
+    private final String duplicateMessage;
 
     public DistinctByExec(Source source, PhysicalPlan child, Attribute key, boolean failOnDuplicate) {
+        this(source, child, key, failOnDuplicate, DistinctByOperator.DUPLICATE_MESSAGE);
+    }
+
+    /** With {@code failOnDuplicate} a repeated key fails the query with {@code duplicateMessage}. */
+    public DistinctByExec(Source source, PhysicalPlan child, Attribute key, boolean failOnDuplicate, String duplicateMessage) {
         super(source, child);
         this.key = key;
         this.failOnDuplicate = failOnDuplicate;
+        this.duplicateMessage = duplicateMessage;
     }
 
     @Override
@@ -47,14 +55,18 @@ public class DistinctByExec extends UnaryExec {
         return failOnDuplicate;
     }
 
+    public String duplicateMessage() {
+        return duplicateMessage;
+    }
+
     @Override
     public DistinctByExec replaceChild(PhysicalPlan newChild) {
-        return new DistinctByExec(source(), newChild, key, failOnDuplicate);
+        return new DistinctByExec(source(), newChild, key, failOnDuplicate, duplicateMessage);
     }
 
     @Override
     protected NodeInfo<? extends PhysicalPlan> info() {
-        return NodeInfo.create(this, DistinctByExec::new, child(), key, failOnDuplicate);
+        return NodeInfo.create(this, DistinctByExec::new, child(), key, failOnDuplicate, duplicateMessage);
     }
 
     @Override
@@ -69,11 +81,11 @@ public class DistinctByExec extends UnaryExec {
             return false;
         }
         DistinctByExec that = (DistinctByExec) o;
-        return failOnDuplicate == that.failOnDuplicate && key.equals(that.key);
+        return failOnDuplicate == that.failOnDuplicate && key.equals(that.key) && duplicateMessage.equals(that.duplicateMessage);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), key, failOnDuplicate);
+        return Objects.hash(super.hashCode(), key, failOnDuplicate, duplicateMessage);
     }
 }

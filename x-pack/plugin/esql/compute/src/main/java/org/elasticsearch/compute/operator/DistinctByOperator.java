@@ -31,11 +31,21 @@ import org.elasticsearch.core.Releasables;
  */
 public final class DistinctByOperator extends AbstractPageMappingOperator {
 
-    /** Builds a {@link DistinctByOperator} for a {@code BYTES_REF} key. */
-    public record BytesRefKeyFactory(int keyChannel, boolean failOnDuplicate) implements OperatorFactory {
+    /** The failure of a repeated key, unless the caller names one that says what the repeat means to it. */
+    public static final String DUPLICATE_MESSAGE = "input must not have duplicates when [failOnDuplicate] set to [true]";
+
+    /**
+     * Builds a {@link DistinctByOperator} for a {@code BYTES_REF} key. With {@code failOnDuplicate} a repeated key fails with
+     * {@code duplicateMessage}.
+     */
+    public record BytesRefKeyFactory(int keyChannel, boolean failOnDuplicate, String duplicateMessage) implements OperatorFactory {
 
         public BytesRefKeyFactory(int keyChannel) {
             this(keyChannel, false);
+        }
+
+        public BytesRefKeyFactory(int keyChannel, boolean failOnDuplicate) {
+            this(keyChannel, failOnDuplicate, DUPLICATE_MESSAGE);
         }
 
         @Override
@@ -43,7 +53,7 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
             return new DistinctByOperator(
                 keyChannel(),
                 failOnDuplicate()
-                    ? new BytesRefFailOnDuplicateProcessor(keyChannel(), driverContext)
+                    ? new BytesRefFailOnDuplicateProcessor(keyChannel(), duplicateMessage(), driverContext)
                     : new BytesRefProcessor(keyChannel(), driverContext)
             );
         }
@@ -147,7 +157,11 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
         Page process(Page page);
 
         static void throwOnDuplicate() {
-            throw new IllegalArgumentException("input must not have duplicates when [failOnDuplicate] set to [true]");
+            throwOnDuplicate(DUPLICATE_MESSAGE);
+        }
+
+        static void throwOnDuplicate(String message) {
+            throw new IllegalArgumentException(message);
         }
 
         static int[] selectPositionsBefore(int[] selectedPositions, int positionCount, int untilPosition) {
@@ -461,16 +475,18 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
 
     private static final class BytesRefFailOnDuplicateProcessor implements Processor {
         private final int keyChannel;
+        private final String duplicateMessage;
         private final BytesRefHashTable seenKeys;
         private final BytesRef scratch = new BytesRef();
         private final BitArray pageLocalSeenOrdinals;
 
-        BytesRefFailOnDuplicateProcessor(int keyChannel, DriverContext driverContext) {
-            this(keyChannel, driverContext.blockFactory());
+        BytesRefFailOnDuplicateProcessor(int keyChannel, String duplicateMessage, DriverContext driverContext) {
+            this(keyChannel, duplicateMessage, driverContext.blockFactory());
         }
 
-        BytesRefFailOnDuplicateProcessor(int keyChannel, BlockFactory blockFactory) {
+        BytesRefFailOnDuplicateProcessor(int keyChannel, String duplicateMessage, BlockFactory blockFactory) {
             this.keyChannel = keyChannel;
+            this.duplicateMessage = duplicateMessage;
             this.seenKeys = HashImplFactory.newBytesRefHash(blockFactory);
             boolean success = false;
             try {
@@ -494,7 +510,7 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
                     if (positionCount != 0) {
                         long groupId = seenKeys.add(vector.getBytesRef(0, scratch));
                         if (groupId < 0 || positionCount > 1) {
-                            Processor.throwOnDuplicate();
+                            Processor.throwOnDuplicate(duplicateMessage);
                         }
                     }
                     return Processor.finish(page);
@@ -520,7 +536,7 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
                         for (int valueIndex = first; valueIndex < end; valueIndex++) {
                             long groupId = seenKeys.add(keyBlock.getBytesRef(valueIndex, scratch));
                             if (groupId < 0) {
-                                Processor.throwOnDuplicate();
+                                Processor.throwOnDuplicate(duplicateMessage);
                             }
                         }
                     }
@@ -543,7 +559,7 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
                                     scratch
                                 );
                                 if (groupId < 0) {
-                                    Processor.throwOnDuplicate();
+                                    Processor.throwOnDuplicate(duplicateMessage);
                                 }
                             }
                         }
@@ -560,7 +576,7 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
             for (int p = 0; p < positionCount; p++) {
                 long groupId = seenKeys.add(vector.getBytesRef(p, scratch));
                 if (groupId < 0) {
-                    Processor.throwOnDuplicate();
+                    Processor.throwOnDuplicate(duplicateMessage);
                 }
             }
         }
@@ -574,7 +590,7 @@ public final class DistinctByOperator extends AbstractPageMappingOperator {
                 for (int p = 0; p < positionCount; p++) {
                     long groupId = Processor.addOrdinalKey(pageLocalSeenOrdinals, seenKeys, dictionary, ordinalVector.getInt(p), scratch);
                     if (groupId < 0) {
-                        Processor.throwOnDuplicate();
+                        Processor.throwOnDuplicate(duplicateMessage);
                     }
                 }
             } finally {

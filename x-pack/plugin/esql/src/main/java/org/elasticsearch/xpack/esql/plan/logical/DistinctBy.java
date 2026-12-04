@@ -17,17 +17,20 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Keeps the first row of each {@code key}; with {@code failOnDuplicate} a second row fails the query instead. PromQL asserts
- * with it what Prometheus checks while it evaluates, that a result holds one series per label set at a step.
+ * Keeps the first row of each {@code key}; with {@code failOnDuplicate} a second row fails the query instead, with
+ * {@code duplicateMessage}. PromQL asserts with it what Prometheus checks while it evaluates, that a result holds one series per
+ * label set at a step, and fails as Prometheus does.
  */
 public class DistinctBy extends UnaryPlan {
     private final Attribute key;
     private final boolean failOnDuplicate;
+    private final String duplicateMessage;
 
-    public DistinctBy(Source source, LogicalPlan child, Attribute key, boolean failOnDuplicate) {
+    public DistinctBy(Source source, LogicalPlan child, Attribute key, boolean failOnDuplicate, String duplicateMessage) {
         super(source, child);
         this.key = key;
         this.failOnDuplicate = failOnDuplicate;
+        this.duplicateMessage = duplicateMessage;
     }
 
     public Attribute key() {
@@ -36,6 +39,10 @@ public class DistinctBy extends UnaryPlan {
 
     public boolean failOnDuplicate() {
         return failOnDuplicate;
+    }
+
+    public String duplicateMessage() {
+        return duplicateMessage;
     }
 
     @Override
@@ -55,12 +62,12 @@ public class DistinctBy extends UnaryPlan {
 
     @Override
     public DistinctBy replaceChild(LogicalPlan newChild) {
-        return new DistinctBy(source(), newChild, key, failOnDuplicate);
+        return new DistinctBy(source(), newChild, key, failOnDuplicate, duplicateMessage);
     }
 
     @Override
     protected NodeInfo<DistinctBy> info() {
-        return NodeInfo.create(this, DistinctBy::new, child(), key, failOnDuplicate);
+        return NodeInfo.create(this, DistinctBy::new, child(), key, failOnDuplicate, duplicateMessage);
     }
 
     @Override
@@ -80,7 +87,7 @@ public class DistinctBy extends UnaryPlan {
 
     @Override
     public int hashCode() {
-        return Objects.hash(key, failOnDuplicate, child());
+        return Objects.hash(key, failOnDuplicate, duplicateMessage, child());
     }
 
     @Override
@@ -92,6 +99,9 @@ public class DistinctBy extends UnaryPlan {
             return false;
         }
         DistinctBy other = (DistinctBy) obj;
-        return Objects.equals(key, other.key) && failOnDuplicate == other.failOnDuplicate && Objects.equals(child(), other.child());
+        return Objects.equals(key, other.key)
+            && failOnDuplicate == other.failOnDuplicate
+            && Objects.equals(duplicateMessage, other.duplicateMessage)
+            && Objects.equals(child(), other.child());
     }
 }

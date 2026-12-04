@@ -288,7 +288,23 @@ public class DistinctByOperatorTests extends OperatorTestCase {
                 builder.appendBytesRef(new BytesRef("b"));
                 builder.appendBytesRef(new BytesRef("a")); // duplicate
                 op.addInput(new Page(builder.build()));
-                expectThrows(IllegalArgumentException.class, op::getOutput);
+                var e = expectThrows(IllegalArgumentException.class, op::getOutput);
+                assertThat(e.getMessage(), equalTo(DistinctByOperator.DUPLICATE_MESSAGE));
+            }
+        }
+    }
+
+    /** A caller that names what a repeated key means fails with its own message. */
+    public void testDuplicateThrowsTheCallersMessage() {
+        BlockFactory blockFactory = driverContext().blockFactory();
+        var factory = new DistinctByOperator.BytesRefKeyFactory(0, true, "two series share a label set");
+        try (DistinctByOperator op = (DistinctByOperator) factory.get(driverContext())) {
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2)) {
+                builder.appendBytesRef(new BytesRef("a"));
+                builder.appendBytesRef(new BytesRef("a"));
+                op.addInput(new Page(builder.build()));
+                var e = expectThrows(IllegalArgumentException.class, op::getOutput);
+                assertThat(e.getMessage(), equalTo("two series share a label set"));
             }
         }
     }

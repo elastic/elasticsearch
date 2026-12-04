@@ -1731,7 +1731,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             "tx > on(cluster) group_left(host) (sum by (cluster) (tx) * 100)"
         )) {
             var error = expectThrows(Exception.class, () -> run(promqlQuery(index, expression)));
-            assertThat(error.getMessage(), containsString("input must not have duplicates"));
+            assertThat(error.getMessage(), containsString("multiple matches for labels: grouping labels must ensure unique matches"));
         }
         try (
             EsqlQueryResponse response = run(

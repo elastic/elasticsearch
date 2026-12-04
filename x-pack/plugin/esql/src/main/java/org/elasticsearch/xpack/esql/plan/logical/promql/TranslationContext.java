@@ -834,6 +834,9 @@ public record TranslationContext(
         );
     }
 
+    /** How Prometheus fails a group_left or group_right match that leaves two series with one label set. */
+    static final String DUPLICATE_SERIES = "multiple matches for labels: grouping labels must ensure unique matches";
+
     /**
      * {@code plan} failing the query where two of its series share a label set at a step, as Prometheus fails a result
      * vector holding one label set twice. {@code labels} are the columns the label set reads from.
@@ -847,7 +850,7 @@ public record TranslationContext(
         );
         var keys = new ArrayList<Attribute>(List.of(step));
         keys.addAll(labels);
-        return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true);
+        return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true, DUPLICATE_SERIES);
     }
 
     /**

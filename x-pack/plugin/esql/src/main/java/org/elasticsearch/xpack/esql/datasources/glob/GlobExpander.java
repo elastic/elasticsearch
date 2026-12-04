@@ -3677,6 +3677,16 @@ public final class GlobExpander {
         return hiveKeyedGlob(glob);
     }
 
+    /**
+     * Whether this pattern would try the partition walk. A file-set bound is applied after a successful
+     * walk rather than skipping it: a prefix drain of the dataset is the case the walk exists to avoid.
+     * A walk that withdraws still falls through to the bounded flat drain, which applies the value filter
+     * and keeps a subset.
+     * <p>
+     * It is the gate at the walk in {@link #doExpandGlob} and {@link #doExpandGlobAsync}, lifted out so the
+     * condition reads as one named question rather than a conjunction written inline. Async walk is
+     * independent of prefix fan-out eligibility.
+     */
     static boolean wouldWalk(String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig partitionConfig) {
         return wouldWalk(null, glob, hints, partitionConfig, null);
     }

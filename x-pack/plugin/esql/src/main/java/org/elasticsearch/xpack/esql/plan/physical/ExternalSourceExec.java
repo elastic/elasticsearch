@@ -1441,7 +1441,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && Objects.equals(datasetName, other.datasetName)
             && deferredExtraction == other.deferredExtraction
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
-            && Objects.equals(matchInitialPage, other.matchInitialPage);
+            && Objects.equals(matchInitialPage, other.matchInitialPage)
+            && listingContinuation == other.listingContinuation;
     }
 
     @Override

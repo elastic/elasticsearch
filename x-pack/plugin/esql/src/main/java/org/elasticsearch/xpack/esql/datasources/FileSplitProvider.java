@@ -1048,7 +1048,17 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: hive-style glob");
             return false;
         }
+        PartitionMetadata partitionInfo = context.partitionInfo();
+        if (partitionInfo != null && partitionInfo.isEmpty() == false) {
+            LOGGER.debug("paged listing declined: partition metadata is present");
+            return false;
+        }
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        if (partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE
+            || partitionConfig.strategy() == PartitionConfig.Strategy.HIVE) {
+            LOGGER.debug("paged listing declined: partition strategy [{}]", partitionConfig.strategy());
+            return false;
+        }
         List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
             context.filterHints(),
             context.metadataColumnNames(),
@@ -1181,7 +1191,9 @@ public class FileSplitProvider implements SplitProvider {
                     pageFiles.fileCount()
                 )
             );
-            discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
+            if (pageFiles.partitionMetadata() != null && pageFiles.partitionMetadata().isEmpty() == false) {
+                discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
+            }
             Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
             SplitDiscoveryResult result = attempt.result();
             if (filtered.nextToken() != null) {
@@ -1408,6 +1420,18 @@ public class FileSplitProvider implements SplitProvider {
                     l.onResponse(listAndPlanOnePage(handedContext));
                 } catch (PagedListingUnsupported e) {
                     discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
+                } catch (RuntimeException e) {
+                    if (handedContext.resume() != null || shouldRelistStaleObject(handedContext, e) == false) {
+                        throw e;
+                    }
+                    LOGGER.debug(
+                        () -> Strings.format(
+                            "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
+                            handedContext.metadata() == null ? "?" : handedContext.metadata().location()
+                        )
+                    );
+                    invalidateListingsFor(handedContext);
+                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, l);
                 }
             }));
             return;

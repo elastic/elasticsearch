@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,7 +49,7 @@ public final class ExternalSliceQueue {
     @Nullable
     private SubscribableListener<Void> inFlight;
     private int discovered;
-    private List<String> pageWarnings = List.of();
+    private final List<String> pageWarnings = new ArrayList<>();
 
     public ExternalSliceQueue(List<ExternalSplit> splits) {
         this(splits, null);
@@ -175,9 +176,7 @@ public final class ExternalSliceQueue {
             pending.add(split);
             discovered++;
         }
-        if (result.warnings().isEmpty() == false) {
-            pageWarnings = result.warnings();
-        }
+        pageWarnings.addAll(result.warnings());
         if (result.resume() == null) {
             continuation = null;
         } else {
@@ -186,16 +185,19 @@ public final class ExternalSliceQueue {
     }
 
     /**
-     * Warnings from the last appended page. Producer thread (SEARCH/handler) emits them so REST
-     * captures HeaderWarning. Empty after the take.
+     * Warnings accumulated from appended pages since the last take. The producer
+     * deposits them into {@link AsyncExternalSourceBuffer} so they reach the response.
      */
     public List<String> takePageWarnings() {
         if (lock == null) {
             return List.of();
         }
         synchronized (lock) {
-            List<String> warnings = pageWarnings;
-            pageWarnings = List.of();
+            if (pageWarnings.isEmpty()) {
+                return List.of();
+            }
+            List<String> warnings = List.copyOf(pageWarnings);
+            pageWarnings.clear();
             return warnings;
         }
     }

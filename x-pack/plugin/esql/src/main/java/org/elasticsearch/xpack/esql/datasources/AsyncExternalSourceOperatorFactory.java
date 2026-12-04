@@ -11,7 +11,6 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
@@ -2578,19 +2577,21 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * Later LIST pages run on the blob-store pool. REST captures HeaderWarning from the SEARCH
-     * / handler thread, so emit here after refill completes, not from the loader.
+     * Later LIST pages run on the blob-store pool. Deposit into the source buffer so
+     * {@code AsyncExternalSourceOperator#close} re-emits on the driver thread into
+     * {@link DriverContext}, which {@code DriverCompletionInfo} carries to the response.
      */
     private static void emitPageWarnings(ProducerState state) {
         if (state.queue == null) {
             return;
         }
         for (String warning : state.queue.takePageWarnings()) {
-            HeaderWarning.addWarning(warning);
+            state.buffer.recordInformationalWarning(warning);
         }
     }
 
     private static void completeProducer(ProducerState state, ActionListener<Void> listener) {
+        emitPageWarnings(state);
         if (state.producerFinished.compareAndSet(false, true) == false) {
             deliverProducerFailure(state, listener);
             return;

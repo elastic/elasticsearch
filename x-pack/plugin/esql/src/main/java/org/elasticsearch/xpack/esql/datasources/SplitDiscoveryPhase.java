@@ -737,6 +737,7 @@ public final class SplitDiscoveryPhase {
             return;
         }
         if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
+            // Eager LimitExec→source also takes this rowLimit (parquet footer budget). Not paged-only.
             int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
             // Limit is not row-preserving: a FilterExec above it must not prune the source.
             List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
@@ -827,6 +828,7 @@ public final class SplitDiscoveryPhase {
             return resolveExternalSource(exec, ancestorFilters, rowLimit, traversal);
         }
         if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
+            // Eager LimitExec→source also takes this rowLimit (parquet footer budget). Not paged-only.
             int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
             List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
             PhysicalPlan resolved = resolveRecursive(limit.child(), filtersForChildren, childLimit, traversal);

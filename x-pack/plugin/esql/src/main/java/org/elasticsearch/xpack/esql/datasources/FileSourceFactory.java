@@ -798,9 +798,6 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 protected void doRun() {
                     try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
                         SplitDiscoveryResult result = provider.discoverSplits(cont.refillContext(cancelled, cont.seed().listingMemory()));
-                        for (String warning : result.warnings()) {
-                            HeaderWarning.addWarning(warning);
-                        }
                         listener.onResponse(result);
                     }
                 }

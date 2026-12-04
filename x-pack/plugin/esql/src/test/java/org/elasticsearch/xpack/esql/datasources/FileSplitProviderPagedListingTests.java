@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingWalkHarness;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -106,6 +107,41 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         SourceMetadata hive = new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/logs/date=2024-01-0*/*.csv");
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(hive, FileList.EMPTY, FFW, PartitionMetadata.EMPTY, List.of())
             .withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(ctx));
+    }
+
+    public void testStarGlobWithPartitionInfoStaysEager() {
+        FileSplitProvider provider = new FileSplitProvider();
+        SourceMetadata star = new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/logs/*/*.csv");
+        PartitionMetadata parts = new PartitionMetadata(
+            Map.of("year", DataType.INTEGER),
+            Map.of(StoragePath.of("s3://bucket/logs/year=2024/a.csv"), Map.of("year", 2024))
+        );
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(star, FileList.EMPTY, FFW, parts, List.of()).withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(ctx));
+    }
+
+    public void testTemplatePartitioningStaysEager() {
+        FileSplitProvider provider = new FileSplitProvider();
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            metadata(),
+            FileList.EMPTY,
+            Map.of("schema_resolution", "first_file_wins", "partition_detection", "template", "partition_path", "year={year}"),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        assertFalse(provider.listingShapeAllowsPaging(ctx));
+    }
+
+    public void testHiveStrategyStaysEager() {
+        FileSplitProvider provider = new FileSplitProvider();
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            metadata(),
+            FileList.EMPTY,
+            Map.of("schema_resolution", "first_file_wins", "partition_detection", "hive"),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
         assertFalse(provider.listingShapeAllowsPaging(ctx));
     }
 

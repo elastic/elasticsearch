@@ -260,6 +260,21 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertTrue(failure.get() instanceof TaskCancelledException);
     }
 
+    public void testPageWarningsAccumulate() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        AtomicInteger pages = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            int n = pages.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/" + n + ".csv", n == 1 ? "tok-2" : null, "warn-" + n));
+        });
+        assertTrue(queue.refill(() -> false).isDone());
+        assertNotNull(queue.nextSplit());
+        assertTrue(queue.needsRefill());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals(List.of("warn-1", "warn-2"), queue.takePageWarnings());
+        assertEquals(List.of(), queue.takePageWarnings());
+    }
+
     public void testArrayCtorIgnoresRefill() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.parquet")));
         queue.setRefill((cont, cancelled, listener) -> fail("array queue must not refill"));
@@ -281,8 +296,12 @@ public class ExternalSliceQueueTests extends ESTestCase {
     }
 
     private static SplitDiscoveryResult pageOf(String path, String nextToken) {
+        return pageOf(path, nextToken, new String[0]);
+    }
+
+    private static SplitDiscoveryResult pageOf(String path, String nextToken, String... warnings) {
         FileSplit split = fileSplit(path);
-        SplitDiscoveryResult result = new SplitDiscoveryResult(List.of(split), 1, false, 0L);
+        SplitDiscoveryResult result = new SplitDiscoveryResult(List.of(split), 1, false, 0L, null, null, List.of(warnings));
         return nextToken == null ? result : result.withResume(new ListingResume(nextToken, 1, 1));
     }
 

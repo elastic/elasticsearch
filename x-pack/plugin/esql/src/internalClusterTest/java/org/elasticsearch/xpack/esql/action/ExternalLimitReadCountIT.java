@@ -9,13 +9,16 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskInfo;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.async.AsyncStopRequest;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
@@ -28,7 +31,10 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.deleteAsyncId;
@@ -36,6 +42,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.startAsyncQ
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
@@ -210,6 +217,44 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         assertThat("each listing page is fetched once", CountingStorageProvider.listingPages(), equalTo(3L));
     }
 
+    /**
+     * A star glob over {@code year=} folders is a hive layout without {@code key=} in the glob.
+     * Schema listing fills partition metadata, so LIMIT 10 stays eager.
+     */
+    public void testHiveStarGlobStaysEager() throws Exception {
+        String dataset = registerHiveStarCsv("hive_star_page", 2, 3);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | KEEP year | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(6));
+            for (List<Object> row : rows) {
+                assertThat(row.get(0), notNullValue());
+            }
+        }
+        assertThat("hive layout under a star glob must not page", CountingStorageProvider.listingPages(), equalTo(0L));
+    }
+
+    /**
+     * A skippable parse error on a later LIST page must still reach the response Warning headers.
+     * This is the reader skip path, not listing-discovery {@code SplitDiscoveryResult.warnings}.
+     */
+    public void testLaterPageSkipWarningReachesTheClient() throws Exception {
+        String dataset = registerCsvWithShortLaterFile("page2_skip", 4, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<String> warnings = warningsOf(coordinator, "FROM " + dataset + " | LIMIT 100", 6);
+        assertThat(CountingStorageProvider.listingPages(), equalTo(2L));
+        assertThat(warnings, hasItem(containsString("missing trailing fields")));
+        assertThat(warnings, hasItem(containsString("cannot be read; skipping them")));
+    }
+
     public void testLimitStatsHasNoPagedListing() throws Exception {
         String dataset = registerCsvDataset("limit_stats", 6, 2);
         String coordinator = internalCluster().getNodeNames()[0];
@@ -358,5 +403,73 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
         String glob = CountingStorageProvider.location(dir) + "/*.csv";
         return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerHiveStarCsv(String name, int years, int filesPerYear) throws IOException {
+        Path dir = createTempDir();
+        for (int y = 0; y < years; y++) {
+            int year = 2024 + y;
+            Path folder = dir.resolve("year=" + year);
+            Files.createDirectories(folder);
+            for (int f = 0; f < filesPerYear; f++) {
+                StringBuilder sb = new StringBuilder("id,name\n");
+                for (int r = 0; r < 1; r++) {
+                    int id = y * filesPerYear + f;
+                    sb.append(id).append(",row_").append(id).append('\n');
+                }
+                Files.writeString(folder.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+            }
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerCsvWithShortLaterFile(String name, int fileCount, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            StringBuilder sb = new StringBuilder("id,name\n");
+            if (f == 2) {
+                sb.append("10\n");
+            } else {
+                for (int r = 0; r < rowsPerFile; r++) {
+                    int id = f * rowsPerFile + r;
+                    sb.append(id).append(",row_").append(id).append('\n');
+                }
+            }
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(
+            name,
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "error_mode", "skip_row", "max_errors", 10)
+        );
+    }
+
+    private List<String> warningsOf(String coordinator, String query, int expectedRows) throws Exception {
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        AtomicReference<Integer> rows = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query), ActionListener.wrap(response -> {
+            try {
+                rows.set(getValuesList(response).size());
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator)
+                    .getThreadPool()
+                    .getThreadContext();
+                warnings.addAll(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            } finally {
+                latch.countDown();
+            }
+        }, e -> {
+            failure.set(e);
+            latch.countDown();
+        }));
+        assertTrue("query did not complete within timeout", latch.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw new AssertionError("the query must succeed so its warnings can reach the client", failure.get());
+        }
+        assertThat("rows returned", rows.get(), equalTo(expectedRows));
+        return warnings;
     }
 }

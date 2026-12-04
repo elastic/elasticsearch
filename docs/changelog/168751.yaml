@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 164484
+pr: 168751
+summary: Drop post-drain `isExhausted` assert
+type: enhancement

@@ -279,6 +279,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return parsedFooters.get(key);
     }
 
+    /** Seeds the parsed-footer cache as the sync loader would. Test setup only. */
+    void seedParsedFooterForTests(FooterByteCache.Key key, ParquetMetadata footer) {
+        parsedFooters.put(key, footer);
+    }
+
     /** The footer byte cache shared by this reader and all readers derived from it. */
     FooterByteCache footerBytes() {
         return footerBytes;
@@ -2400,6 +2405,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return List.of();
         }
         MessageType parquetSchema = footer.getFileMetaData().getSchema();
+        // Same refusal as metadata(): a covering aggregate can be answered from these stats without opening a page,
+        // so a bad codec or a required column reporting nulls must fail here. The sync loader caches unvalidated.
+        validateFooterIntegrity(parquetSchema, rowGroups);
         Map<String, DataType> fileColumnTypes = fileColumnTypes(parquetSchema);
         if (rowGroups.size() == 1) {
             BlockMetaData block = rowGroups.getFirst();

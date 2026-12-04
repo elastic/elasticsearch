@@ -171,8 +171,11 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate, 
 
     /**
      * Query-time notices for {@code partition_types}: why a value is unusable, or which declared names are not among
-     * the {@code detected} partition columns ({@code null} when nothing was listed). Either way the declaration does
+     * the {@code detected} partition columns ({@code null} when nothing was listed). An unusable value declares
      * nothing and the column, if any, is inferred, which must not happen quietly.
+     * <p>
+     * An explicit {@code hive} dataset that names a column the listing did not detect fails the query. The name
+     * cannot be checked when the dataset is stored, and a typo would otherwise leave the real column inferred.
      */
     public static void emitTypesNotices(@Nullable Map<String, Object> config, @Nullable Set<String> detected, Consumer<String> sink) {
         Object value = config == null ? null : config.get(CONFIG_PARTITION_TYPES);
@@ -189,10 +192,40 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate, 
         if (detected == null) {
             return;
         }
-        for (String name : declared.keySet()) {
-            if (detected.contains(name) == false) {
-                sink.accept("[" + CONFIG_PARTITION_TYPES + "] declares [" + name + "], which is not a partition column; ignored");
+        boolean explicitHive = false;
+        Object detection = config.get(CONFIG_PARTITIONING_DETECTION);
+        if (detection != null) {
+            try {
+                explicitHive = Strategy.parse(detection.toString()) == Strategy.HIVE;
+            } catch (IllegalArgumentException e) {
+                explicitHive = false;
             }
+        }
+        int unknown = 0;
+        StringBuilder names = new StringBuilder();
+        for (String name : declared.keySet()) {
+            if (detected.contains(name)) {
+                continue;
+            }
+            if (explicitHive == false) {
+                sink.accept("[" + CONFIG_PARTITION_TYPES + "] declares [" + name + "], which is not a partition column; ignored");
+                continue;
+            }
+            if (unknown > 0) {
+                names.append(", ");
+            }
+            names.append('[').append(name).append(']');
+            unknown++;
+        }
+        if (unknown > 0) {
+            throw new IllegalArgumentException(
+                "["
+                    + CONFIG_PARTITION_TYPES
+                    + "] declares "
+                    + names
+                    + ", which "
+                    + (unknown == 1 ? "is not a partition column" : "are not partition columns")
+            );
         }
     }
 

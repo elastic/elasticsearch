@@ -436,6 +436,16 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         assertEquals("us", values.get("region"));
     }
 
+    /** A failed cast leaves the path key null. That null must not be certified onto the bound file column. */
+    public void testAliasIdentityValuesDoesNotCopyANullPathValue() {
+        PartitionSpec spec = PartitionSpec.parse("code=account");
+        Map<String, Object> values = new HashMap<>();
+        values.put("code", null);
+        spec.aliasIdentityValues(values);
+        assertNull(values.get("code"));
+        assertFalse(values.containsKey("account"));
+    }
+
     public void testIdentityOnTimestampWarns() {
         PartitionSpec spec = PartitionSpec.parse("dt=@timestamp");
         List<String> notices = new ArrayList<>();

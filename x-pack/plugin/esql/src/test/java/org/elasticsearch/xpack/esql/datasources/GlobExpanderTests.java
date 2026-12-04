@@ -3459,6 +3459,27 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
+     * A declared keyword is the decoded value, not one folder spelling. {@code code=%30123} decodes to
+     * {@code 0123}, so splicing {@code code=0123} would drop it. The decoded matcher keeps both.
+     */
+    public void testDeclaredKeywordDoesNotSplicePercentEncodedSpelling() throws IOException {
+        var hints = List.of(hint("code", PartitionFilterHintExtractor.Operator.EQUALS, "0123"));
+        PartitionConfig config = new PartitionConfig(PartitionConfig.Strategy.HIVE, null, Map.of("code", DataType.KEYWORD));
+        String glob = "s3://bucket/code=*/*.csv";
+        assertEquals(glob, GlobExpander.rewriteGlobWithHints(glob, hints, config));
+
+        Map<String, Object> settings = configMapOf(config);
+        settings.put(PartitionConfig.CONFIG_PARTITION_TYPES, "code:keyword");
+        ListingWalkHarness provider = new ListingWalkHarness(
+            List.of(ListingWalkHarness.entry("s3://bucket/code=0123/a.csv"), ListingWalkHarness.entry("s3://bucket/code=%30123/b.csv"))
+        );
+        assertThat(
+            paths(GlobExpander.expand(glob, provider, hints, settings, MAX, MAX)),
+            containsInAnyOrder("s3://bucket/code=0123/a.csv", "s3://bucket/code=%30123/b.csv")
+        );
+    }
+
+    /**
      * A bound on the original glob (no splice) that hits a missing local directory is the storage's own error,
      * not a rewritten prefix we invented.
      */

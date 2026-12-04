@@ -1225,6 +1225,11 @@ public final class PartitionSpec {
      * {@code WHERE region == "eu"} matches Hive {@code aws-region=eu} at split
      * time. Listing already remaps the hint; the split matcher still sees the
      * original filter expression.
+     * <p>
+     * A null path value is not copied. A declared type that cannot hold the folder reads null, and that null is
+     * not the file column: {@code code:integer} on {@code code=2147483648} with {@code code=account} must not
+     * certify {@code account} null and drop the file for {@code IS NOT NULL}. The failed cast and a real null
+     * share one cell, so neither is copied; the file column stays absent and the bind is unknown for pruning.
      */
     public void aliasIdentityValues(Map<String, Object> partitionValues) {
         if (isEmpty() || partitionValues == null || partitionValues.isEmpty()) {
@@ -1234,8 +1239,12 @@ public final class PartitionSpec {
             if (field.transform() != Transform.IDENTITY || field.key().equals(field.column())) {
                 continue;
             }
-            if (partitionValues.containsKey(field.key()) && partitionValues.containsKey(field.column()) == false) {
-                partitionValues.put(field.column(), partitionValues.get(field.key()));
+            if (partitionValues.containsKey(field.key()) == false || partitionValues.containsKey(field.column())) {
+                continue;
+            }
+            Object value = partitionValues.get(field.key());
+            if (value != null) {
+                partitionValues.put(field.column(), value);
             }
         }
     }

@@ -382,6 +382,30 @@ public class PartitionConfigTests extends ESTestCase {
         PartitionConfig.emitTypesNotices(Map.of(), Set.of(), WarningSinks.FAILING);
     }
 
+    /** Hive keys are known only from the listing, so a name that was not detected fails the query instead of inferring. */
+    public void testExplicitHiveDeclaredNameThatIsNotDetectedFailsTheQuery() {
+        Map<String, Object> config = Map.of(
+            CONFIG_PARTITIONING_DETECTION,
+            "hive",
+            CONFIG_PARTITION_TYPES,
+            "year:integer, yaer:keyword, moth:integer"
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.emitTypesNotices(config, Set.of("year"), WarningSinks.FAILING)
+        );
+        assertThat(e.getMessage(), containsString("[yaer]"));
+        assertThat(e.getMessage(), containsString("[moth]"));
+        assertThat(e.getMessage(), not(containsString("[year]")));
+        // A detected name, and a listing that saw nothing, do not fail.
+        PartitionConfig.emitTypesNotices(
+            Map.of(CONFIG_PARTITIONING_DETECTION, "hive", CONFIG_PARTITION_TYPES, "year:integer"),
+            Set.of("year"),
+            WarningSinks.FAILING
+        );
+        PartitionConfig.emitTypesNotices(config, null, WarningSinks.FAILING);
+    }
+
     private static Map<String, Object> withTypes(Map<String, Object> config, String types) {
         Map<String, Object> withTypes = new HashMap<>(config);
         withTypes.put(CONFIG_PARTITION_TYPES, types);

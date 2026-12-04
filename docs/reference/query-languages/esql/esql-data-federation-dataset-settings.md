@@ -120,7 +120,7 @@ $$$partition-types$$$
     A column name that contains a comma can't be declared.
 
     :::{dropdown} Behavior at query time
-    A directory name that the declared type can't hold reads as null for that column, and the query returns a warning.<br><br>A declared column that isn't detected in the folder paths is ignored, and the query returns a warning.<br><br>The year, month, day, and hour keys that `partition_spec` binds are compared as numbers. Declaring one of them as `keyword` stops the filters derived for it from skipping folders.
+    A directory name that the declared type can't hold reads as null for that column, and the query returns a warning.<br><br>A declared column that isn't detected in the folder paths is ignored, and the query returns a warning. When `partition_detection` is `hive`, the query fails instead.<br><br>The year, month, day, and hour keys that `partition_spec` binds are compared as numbers. Declaring one of them as `keyword` stops the list of those numbers from skipping folders. A time range on the bound column can still skip a folder: it reads the folder name as a number, whichever type the column is declared.
 
     :::
 

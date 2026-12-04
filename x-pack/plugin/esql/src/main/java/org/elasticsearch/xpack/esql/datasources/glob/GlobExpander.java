@@ -4624,10 +4624,11 @@ public final class GlobExpander {
     public static String rewriteGlobWithHints(String pattern, List<PartitionFilterHint> hints, @Nullable PartitionConfig partitionConfig) {
         Map<String, PartitionFilterHint> rewritableHints = indexRewritableHints(hints);
         if (partitionConfig != null) {
-            // A column declared other than keyword compares typed, so a string literal ("true") is one spelling of
-            // several ("TRUE"): leave its folders to PartitionValueMatcher.
-            Map<String, DataType> declared = partitionConfig.declaredTypes();
-            rewritableHints.keySet().removeIf(key -> declared.getOrDefault(key, DataType.KEYWORD) != DataType.KEYWORD);
+            // A declared column is not one on-disk spelling. Non-keyword compares typed ("6" and "06", "true" and
+            // "TRUE"). Keyword is the decoded folder value, and detection percent-decodes, so "0123" is also the
+            // folder code=%30123. Splicing either lists one spelling and, because that listing is non-empty, never
+            // falls back to the other. PartitionValueMatcher keeps every decoded match.
+            rewritableHints.keySet().removeIf(partitionConfig.declaredTypes()::containsKey);
         }
         if (rewritableHints.isEmpty()) {
             return pattern;

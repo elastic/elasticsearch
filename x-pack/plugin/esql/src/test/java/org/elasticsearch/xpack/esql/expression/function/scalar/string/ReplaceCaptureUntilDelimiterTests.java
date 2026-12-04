@@ -694,7 +694,8 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
     public void testMultiRowPagesAgreeWithRegexEngine() {
         final Pattern pattern = Pattern.compile(URL_REGEX);
         for (int iter = 0; iter < 30; iter++) {
-            int rows = randomIntBetween(1, 400);
+            // At least two rows: a single row builds a constant vector, for which the proof is deliberately never given.
+            int rows = randomIntBetween(2, 400);
             int oddRow = randomIntBetween(0, rows - 1);
             // A real terminator, a lookalike lead byte (em-dash: E2 80 94), or nothing.
             String odd = randomFrom("", "\n", "\r", "\u0085", "\u2028", "\u2029", "\u2014", "\u00ab");

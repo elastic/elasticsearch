@@ -87,8 +87,11 @@ public class ReplaceHostBenchmark {
     public enum Regex {
         /** Matches the {@code ReplaceCaptureUntilDelimiter} byte-scan idiom. */
         IDIOM("^https?://(?:www\\.)?([^/]+)/.*$"),
-        /** Same semantics on the rows we care about, but ".+" defeats idiom detection: measures the real regex engine. */
-        ENGINE("^https?://(?:www\\.)?([^/]+)/.+$");
+        /**
+         * Exactly the same semantics (including a root URL such as {@code https://host/}, whose tail is empty), but the
+         * non-capturing group around {@code .*} defeats idiom detection: measures the real regex engine.
+         */
+        ENGINE("^https?://(?:www\\.)?([^/]+)/(?:.*)$");
 
         final String regex;
 
@@ -109,25 +112,34 @@ public class ReplaceHostBenchmark {
     public Order order;
 
     private ExpressionEvaluator evaluator;
-    private Page page;
+    private Page[] pages;
+    /** Rotates across invocations so every page is visited equally often even if the page count doesn't divide 64. */
+    private int nextPage;
     private long totalBytes;
 
     @Setup
     public void setup() throws IOException {
         List<byte[]> corpus = loadCorpus();
-        List<byte[]> rows = new ArrayList<>(BLOCK_LENGTH);
-        for (int i = 0; i < BLOCK_LENGTH; i++) {
+        // Enough pages to cover the whole corpus (the last page wraps around to fill it), so that a large corpus is
+        // sampled in full rather than truncated to its first page.
+        int pageCount = Math.max(1, (corpus.size() + BLOCK_LENGTH - 1) / BLOCK_LENGTH);
+        int totalRows = pageCount * BLOCK_LENGTH;
+        List<byte[]> rows = new ArrayList<>(totalRows);
+        for (int i = 0; i < totalRows; i++) {
             rows.add(corpus.get(i % corpus.size()));
         }
         if (order == Order.SHUFFLED) {
             Collections.shuffle(rows, new Random(42));
         }
-        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(BLOCK_LENGTH)) {
-            for (byte[] r : rows) {
-                builder.appendBytesRef(new BytesRef(r));
-                totalBytes += r.length;
+        pages = new Page[pageCount];
+        for (int p = 0; p < pageCount; p++) {
+            try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(BLOCK_LENGTH)) {
+                for (byte[] r : rows.subList(p * BLOCK_LENGTH, (p + 1) * BLOCK_LENGTH)) {
+                    builder.appendBytesRef(new BytesRef(r));
+                    totalBytes += r.length;
+                }
+                pages[p] = new Page(builder.build().asBlock());
             }
-            page = new Page(builder.build().asBlock());
         }
         FieldAttribute field = new FieldAttribute(
             Source.EMPTY,
@@ -147,24 +159,27 @@ public class ReplaceHostBenchmark {
             lb.build()
         ).get(driverContext);
         System.err.printf(
-            "rows=%d avgLen=%.1f evaluator=%s%n",
-            BLOCK_LENGTH,
-            (double) totalBytes / BLOCK_LENGTH,
-            evaluator.getClass().getSimpleName()
+            "pages=%d rows=%d avgLen=%.1f evaluator=%s%n",
+            pageCount,
+            totalRows,
+            (double) totalBytes / totalRows,
+            evaluator.toString()
         );
     }
 
     @TearDown
     public void tearDown() {
         evaluator.close();
-        page.releaseBlocks();
+        for (Page page : pages) {
+            page.releaseBlocks();
+        }
     }
 
     @Benchmark
     @OperationsPerInvocation(PAGES_PER_INVOCATION * BLOCK_LENGTH)
     public void eval(Blackhole bh) {
         for (int i = 0; i < PAGES_PER_INVOCATION; i++) {
-            try (Block b = evaluator.eval(page)) {
+            try (Block b = evaluator.eval(pages[nextPage++ % pages.length])) {
                 bh.consume(b);
             }
         }

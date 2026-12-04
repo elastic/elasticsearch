@@ -738,3 +738,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
   issue: https://github.com/elastic/elasticsearch/issues/168737
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleDisruptionIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
+  issue: https://github.com/elastic/elasticsearch/issues/168818

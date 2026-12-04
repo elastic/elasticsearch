@@ -12,9 +12,8 @@ package org.elasticsearch.entitlement.qa;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
 import org.junit.ClassRule;
-
-import java.util.List;
 
 /**
  * Tests the system property actions with only the entitlement to write all system properties.
@@ -29,19 +28,13 @@ public class EntitlementsWriteAllSystemPropertiesIT extends AbstractEntitlements
         (builder, tempDir) -> builder.value("write_all_system_properties")
     );
 
-    public EntitlementsWriteAllSystemPropertiesIT(@Name("actionName") String actionName, @Name("expectAllowed") boolean expectAllowed) {
-        super(actionName, expectAllowed);
+    public EntitlementsWriteAllSystemPropertiesIT(@Name("actionName") String actionName) {
+        super(actionName, true);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return List.of(
-            new Object[] { "setSystemProperty", true },
-            new Object[] { "clearSystemProperty", true },
-            new Object[] { "setUnlistedSystemProperty", true },
-            new Object[] { "writeThroughSystemProperties", true },
-            new Object[] { "writeThroughSystemPropertiesCollections", true }
-        );
+        return RestEntitlementsCheckAction.getSystemPropertiesCheckActions().stream().map(action -> new Object[] { action }).toList();
     }
 
     @Override

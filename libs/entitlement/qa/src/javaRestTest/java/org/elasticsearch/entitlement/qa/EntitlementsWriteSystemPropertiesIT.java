@@ -12,15 +12,17 @@ package org.elasticsearch.entitlement.qa;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
 import org.junit.ClassRule;
 
 import java.util.List;
 import java.util.Map;
 
 /**
- * Tests the system property actions with only the entitlement that lists the properties that may be written.
- * Writing a listed property must work. Every other write must be ignored, including a write to a listed
- * property through the object from {@link System#getProperties()}.
+ * Tests the system property actions that need the entitlement to write all system properties,
+ * with only the entitlement that lists the properties that may be written.
+ * Every one of these writes must be ignored, including a write to a listed property
+ * through the object from {@link System#getProperties()}.
  */
 public class EntitlementsWriteSystemPropertiesIT extends AbstractEntitlementsIT {
 
@@ -28,33 +30,20 @@ public class EntitlementsWriteSystemPropertiesIT extends AbstractEntitlementsIT 
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(
         true,
         (builder, tempDir) -> builder.value(
-            Map.of(
-                "write_system_properties",
-                Map.of(
-                    "properties",
-                    List.of(
-                        "es.entitlements.checkSetSystemProperty",
-                        "es.entitlements.checkClearSystemProperty",
-                        "es.entitlements.checkWriteThroughSystemProperties"
-                    )
-                )
-            )
+            Map.of("write_system_properties", Map.of("properties", List.of("es.entitlements.checkWriteThroughSystemProperties")))
         )
     );
 
-    public EntitlementsWriteSystemPropertiesIT(@Name("actionName") String actionName, @Name("expectAllowed") boolean expectAllowed) {
-        super(actionName, expectAllowed);
+    public EntitlementsWriteSystemPropertiesIT(@Name("actionName") String actionName) {
+        super(actionName, false);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return List.of(
-            new Object[] { "setSystemProperty", true },
-            new Object[] { "clearSystemProperty", true },
-            new Object[] { "setUnlistedSystemProperty", false },
-            new Object[] { "writeThroughSystemProperties", false },
-            new Object[] { "writeThroughSystemPropertiesCollections", false }
-        );
+        return RestEntitlementsCheckAction.getSystemPropertiesCheckActionsAllowedInModulesOnly()
+            .stream()
+            .map(action -> new Object[] { action })
+            .toList();
     }
 
     @Override

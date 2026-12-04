@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
 import static java.util.Map.entry;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ALWAYS_ALLOWED;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ALWAYS_DENIED;
+import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ES_MODULES_ONLY;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.PLUGINS;
 import static org.elasticsearch.rest.RestRequest.Method.GET;
 
@@ -70,6 +71,7 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         PathActions.class,
         SpiActions.class,
         SystemActions.class,
+        SystemPropertiesActions.class,
         URLConnectionFileActions.class,
         URLConnectionNetworkActions.class
     );
@@ -217,6 +219,25 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         return checkActions.entrySet()
             .stream()
             .filter(kv -> kv.getValue().expectedAccess().equals(ALWAYS_ALLOWED) == false)
+            .map(Map.Entry::getKey)
+            .collect(Collectors.toSet());
+    }
+
+    /**
+     * The actions that read and write single system properties.
+     * Code that may write all system properties is allowed to do every one of them.
+     */
+    public static Set<String> getSystemPropertiesCheckActions() {
+        return collectTests(SystemPropertiesActions.class).keySet();
+    }
+
+    /**
+     * The system property actions that only the entitlement to write all system properties allows.
+     */
+    public static Set<String> getSystemPropertiesCheckActionsAllowedInModulesOnly() {
+        return collectTests(SystemPropertiesActions.class).entrySet()
+            .stream()
+            .filter(kv -> kv.getValue().expectedAccess().equals(ES_MODULES_ONLY))
             .map(Map.Entry::getKey)
             .collect(Collectors.toSet());
     }

@@ -460,7 +460,11 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         }
         final Map<IndexVersion, Long> bytes = new LinkedHashMap<>();
         final Map<IndexVersion, Integer> formatVersions = new LinkedHashMap<>();
-        for (IndexVersion created : List.of(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)) {
+        for (IndexVersion created : List.of(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
+            IndexVersions.COLUMNAR_VALUES_LENGTH
+        )) {
             final String index = INDEX + "-created-" + created.id();
             final Settings.Builder settings = Settings.builder()
                 .put(columnarSettings(IndexMode.COLUMNAR, true))
@@ -491,13 +495,14 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             formatVersions.put(created, columnarFormatVersion(index));
         }
         final String both = INDEX + "-created-*";
-        assertHitCount(client().prepareSearch(both).setSize(0), 2L * values.size());
+        assertHitCount(client().prepareSearch(both).setSize(0), 3L * values.size());
         assertHitCount(
             client().prepareSearch(both).setQuery(QueryBuilders.termQuery("kw", values.get(Integer.toString(between(0, 2999))))),
-            2
+            3
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
-        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
+        assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
+        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),

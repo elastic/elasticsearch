@@ -2091,6 +2091,33 @@ result:double | step:datetime            | cluster:keyword
 1.232181      | 2024-05-10T00:20:00.000Z | staging
 ;
 
+// A relabel to another label leaves an aggregate without a metric name, so group_left (__name__) beside it copies nothing
+// and the result keeps the labels of the relabeled operand. The rows are Prometheus' own: every aggregate is a max, which
+// the two values of region in prod do not change.
+group_left_metric_name_beside_relabeled_aggregate
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_label_functions_anywhere
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(label_replace(max by (cluster, pod) (last_over_time(network.eth0.tx[5m])), "site", "$1", "cluster", "(.*)") * on (cluster) group_left (__name__) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod, site
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword | site:keyword
+179960.0      | prod            | one         | prod
+158840.0      | prod            | three       | prod
+131120.0      | prod            | two         | prod
+413908.0      | qa              | one         | qa
+409000.0      | qa              | three       | qa
+742744.0      | qa              | two         | qa
+208638.0      | staging         | one         | staging
+270144.0      | staging         | three       | staging
+284616.0      | staging         | two         | staging
+;
+
 // A one-to-one on(...) names every label of its result, so it carries no label container: a without over it regroups the
 // labels that remain as columns. The rows are Prometheus' own: the sum is over the pods and keeps region, so prod, whose
 // series hold region as two values here and are two series each in Prometheus, has this value there once per region.

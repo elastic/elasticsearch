@@ -299,13 +299,13 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
 
     public void testSinkReceivesStringValuesThroughTheUnreadOverload() throws IOException {
         assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
-        TestRecordingSink sink = new TestRecordingSink("k", "o.e");
+        TestRecordingSink sink = new TestRecordingSink("k", "u", "o.e", "o.f");
         try (TestWalker walker = new TestWalker()) {
             walker.add("""
-                {"k":"v","u":"skipped","o":{"e":"a\\nb","f":"skipped"},"n":1}""", sink);
+                {"k":"v","u":"w","o":{"e":"a\\nb","f":"c"},"n":1}""", sink);
             walker.assertMatchesJackson();
         }
-        assertEquals(List.of("k=v", "o.e=a\nb"), sink.received);
+        assertEquals(List.of("k=v", "u=w", "o.e=a\nb", "o.f=c"), sink.received);
     }
 
     public void testMalformedStringTheSinkDoesNotReadIsFoundOnCommit() throws IOException {
@@ -318,10 +318,8 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     }
 
     public void testMalformedStringTheSinkReadsFailsTheParse() {
-        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
-            expectThrows(Exception.class, () -> encoder.parseToScratch(new BytesArray("""
-                {"k":"bad\\qescape"}"""), XContentType.JSON, new TestRecordingSink("k")));
-        }
+        assertRejectedAsByJackson("""
+            {"k":"bad\\qescape"}""", new TestRecordingSink("k"));
     }
 
     public void testDefaultUnreadOverloadPassesTheReadValue() throws IOException {
@@ -702,12 +700,24 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
      * so a malformed one makes the walker throw, and the encoder falls back to Jackson, which rejects the document too.
      */
     private void assertMalformedStringFailsTheParse(String json) {
+        assertRejectedAsByJackson(json, LeafSink.NO_OP);
+    }
+
+    /** The encoder rejects {@code json} with the exception the Jackson-only encoder rejects it with. */
+    private static void assertRejectedAsByJackson(String json, LeafSink sink) {
         try (
             EscfEncoder simdEncoder = new EscfEncoder(newRecycler(), true);
             EscfEncoder jacksonEncoder = new EscfEncoder(newRecycler(), false)
         ) {
-            expectThrows(Exception.class, () -> simdEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP));
-            expectThrows(Exception.class, () -> jacksonEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP));
+            Exception expected = expectThrows(
+                Exception.class,
+                () -> jacksonEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, sink)
+            );
+            Exception actual = expectThrows(
+                Exception.class,
+                () -> simdEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, sink)
+            );
+            assertEquals(actual.toString(), expected.getClass(), actual.getClass());
         }
     }
 
@@ -736,6 +746,19 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
      * Enough long string array elements, some escaped, that the elements of later rows do not fit in the page they start in.
      * Each document stays below the size above which the encoder falls back to Jackson.
      */
+    /** An escaped string array element is copied at every offset near the end of its column's page, fitting it or not. */
+    public void testEscapedStringArrayElementAtEveryOffsetBeforeAPageEnd() throws IOException {
+        String escaped = "{\"t\":[\"" + "y".repeat(100) + "\\n\"]}";
+        for (int left = 0; left <= 256; left++) {
+            int filled = PageCacheRecycler.BYTE_PAGE_SIZE - left;
+            assertSameOutput(stringArrayDocument(filled / 2), stringArrayDocument(filled - filled / 2), escaped);
+        }
+    }
+
+    private static String stringArrayDocument(int elementLength) {
+        return "{\"t\":[\"" + "x".repeat(elementLength) + "\"]}";
+    }
+
     public void testStringArrayElementsAcrossPages() throws IOException {
         List<String> docs = new ArrayList<>();
         int totalBytes = 0;

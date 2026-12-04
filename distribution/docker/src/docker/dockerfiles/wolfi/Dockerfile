@@ -104,7 +104,7 @@ RUN sed -i -e 's/ES_DISTRIBUTION_TYPE=tar/ES_DISTRIBUTION_TYPE=docker/' bin/elas
 # Add entrypoint
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base:latest@sha256:caf6781da643292764567eb73ea300bcbf592cb3a36fac113f8b532657c17f83
+FROM docker.elastic.co/wolfi/chainguard-base:latest@sha256:a96cb5d712365ca0a72e15e496cdd2715f22a23444576fb40cf013c8e8a421e3
 
 RUN <%= retry.loop(package_manager,
           "export DEBIAN_FRONTEND=noninteractive && \n" +

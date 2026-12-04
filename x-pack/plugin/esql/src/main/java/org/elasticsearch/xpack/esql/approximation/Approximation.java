@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Result;
 
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 /**
  * Generates subplans to obtain a good sample probability for approximation
@@ -167,12 +168,12 @@ public class Approximation implements ApproximationDriver {
     }
 
     @Override
-    public LogicalPlan newMainPlan(LogicalPlan mainPlan, Result result) {
+    public UnaryOperator<LogicalPlan> processResult(Result result) {
         Double p = processResult(rowCount(result));
         if (p == null) {
-            return mainPlan;
+            return UnaryOperator.identity();
         }
-        return ApproximationPlan.substituteSampleProbability(mainPlan, p);
+        return plan -> ApproximationPlan.substituteSampleProbability(plan, p);
     }
 
     /**

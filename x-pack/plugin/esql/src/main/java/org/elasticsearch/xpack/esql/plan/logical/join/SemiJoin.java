@@ -55,4 +55,9 @@ public class SemiJoin extends AbstractInSubqueryJoin {
     protected boolean filterPathNarrowsSourceScan() {
         return true;
     }
+
+    @Override
+    public String subPlanKind() {
+        return "semi_join";
+    }
 }

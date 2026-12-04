@@ -161,7 +161,8 @@ public record MergeBlobHeader(
         }
     }
 
-    /// Creates the header of a blob that has the given files, computing the size of the header.
+    /// Creates the header of a blob that has the given files, computing the size of the header. The size is the length of the framed
+    /// XContent, so this materializes the whole XContent of the header in memory to get it.
     public static MergeBlobHeader create(
         ShardId shardId,
         MergeBlob blob,

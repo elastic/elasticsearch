@@ -1,0 +1,12 @@
+{
+  "index": {
+    "mode": "time_series",
+    "number_of_shards": 2,
+    "translog.flush_threshold_size": "1mb",
+    "routing_path": ["host", "group"],
+    "time_series": {
+      "start_time": "2024-05-10T00:00:00Z",
+      "end_time": "2024-05-20T00:00:00Z"
+    }
+  }
+}

@@ -432,6 +432,36 @@ The following parameters are accepted by `wildcard` fields:
 :   Do not index any string longer than this value. Defaults to `2147483647` in standard indices so that all values would be accepted, and `8191` in logsdb indices to protect against Lucene's term byte-length limit of `32766`.
 
 
+### Automaton cache for wildcard fields [wildcard-automaton-cache]
+
+```{applies_to}
+stack: ga 9.7
+```
+
+`wildcard`, `prefix`, `regexp` and `fuzzy` queries on a `wildcard` field compile an automaton when the query is built. A workload that builds the same queries again and again, such as percolating documents against many stored queries, compiles the same patterns over and over. A node can keep the compiled automata in a cache. Each index has a cache of its own, which all `wildcard` fields of the index share on the node. Indices never share automata, so a busy index cannot evict those of another. The cache is off by default: to turn it on, set `wildcard.automaton_cache.max_bytes_limit` on the nodes, then `index.wildcard.automaton_cache.max_bytes` on the indices that should use it (or the node default `wildcard.automaton_cache.max_bytes`).
+
+Each index sets its cache with the following [dynamic](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings) index settings. You can change them on an open index, and the cache follows at once: it starts again empty with the new settings, and a `max_bytes` of `0` turns it off.
+
+`index.wildcard.automaton_cache.max_bytes`
+:   The memory the cache of the index can use on each node, as a byte size (for example `1gb`), at most `wildcard.automaton_cache.max_bytes_limit`. Defaults to the node setting `wildcard.automaton_cache.max_bytes`, which is `0` unless you set it, and that turns the cache off.
+
+`index.wildcard.automaton_cache.max_entry_bytes`
+:   Automata larger than this are not cached. Defaults to the node setting `wildcard.automaton_cache.max_entry_bytes`, which is `2mb`.
+
+`index.wildcard.automaton_cache.expire_after_access`
+:   Automata that were not used for this long are not used again, for example `1d`. Defaults to the node setting `wildcard.automaton_cache.expire_after_access`, which is `-1` and keeps them until the cache needs the space. `0` also turns the expiry off.
+
+The following [static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting) node settings set the defaults of the indices that do not set their own, and a limit. Changing them requires a node restart.
+
+`wildcard.automaton_cache.max_bytes`, `wildcard.automaton_cache.max_entry_bytes` and `wildcard.automaton_cache.expire_after_access`
+:   The defaults of the index settings above.
+
+`wildcard.automaton_cache.max_bytes_limit`
+:   The most that the cache of any one index can use, as a byte size, whatever its `index.wildcard.automaton_cache.max_bytes` is, so that the owner of an index cannot use up the heap of the node. Defaults to `0`, which allows no cache: an operator turns the feature on by setting it.
+
+Cached automata are not charged to a [circuit breaker](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md); queries are still charged for the automata they use. The cache of an index holds up to about its `max_bytes` of heap on each node, and the caches of all indices on a node add up. A full cache drops the automata that were used least recently. It works best when it can hold all the patterns that your queries use: a much smaller cache keeps evicting and rebuilding them. Set the `org.elasticsearch.xpack.wildcard.mapper.WildcardAutomatonCache` logger to `DEBUG` to log the statistics of each index's cache every minute.
+
+
 ### Limitations [_limitations]
 
 * `wildcard` fields are untokenized like keyword fields, so do not support queries that rely on word positions such as phrase queries.

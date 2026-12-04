@@ -46,3 +46,29 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.profile.properties.search_cpu_nanos: { type: long, index: false } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.profile.properties.search_waiting_nanos: { type: long, index: false } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.profile.properties.search_peak_memory_bytes: { type: long, index: false } }
+
+---
+"Datasets, data sources and views are mapped as keywords, like indices":
+  - do:
+      index:
+        index: logs-elasticsearch.querylog-default
+        op_type: create
+        refresh: true
+        body:
+          "@timestamp": "2026-12-02T00:00:00Z"
+          elasticsearch.querylog.indices: [ "idx" ]
+          elasticsearch.querylog.datasets: [ "ds" ]
+          elasticsearch.querylog.data_sources: [ "src" ]
+          elasticsearch.querylog.views: [ "v" ]
+
+  - do:
+      indices.get_data_stream:
+        name: logs-elasticsearch.querylog-default
+  - set: { data_streams.0.indices.0.index_name: idx }
+
+  - do:
+      indices.get_mapping:
+        index: logs-elasticsearch.querylog-default
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.datasets: { type: keyword, ignore_above: 2048 } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.data_sources: { type: keyword, ignore_above: 2048 } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.views: { type: keyword, ignore_above: 2048 } }

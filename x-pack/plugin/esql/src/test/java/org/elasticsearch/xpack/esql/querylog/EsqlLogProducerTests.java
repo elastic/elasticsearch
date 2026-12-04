@@ -27,7 +27,7 @@ public class EsqlLogProducerTests extends ESTestCase {
     private static final String PEAK_MEMORY_FIELD = EsqlLogProducer.PROFILE_PREFIX + "search_peak_memory_bytes";
 
     /**
-     * A failed query logs no rollup counters, but the peak memory it held before it failed.
+     * A failed query logs the peak memory it held before it failed, which covers its coordinator.
      */
     public void testFailedQueryLogsItsPeakMemory() {
         EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
@@ -37,7 +37,6 @@ public class EsqlLogProducerTests extends ESTestCase {
         ESLogMessage message = produce(failureContext(request));
 
         assertThat(message.get(PEAK_MEMORY_FIELD), equalTo(Long.toString(peakMemoryBytes)));
-        assertNull("a failed query has no rollup counters", message.get(EsqlLogProducer.PROFILE_PREFIX + "documents_found"));
     }
 
     /**
@@ -53,7 +52,7 @@ public class EsqlLogProducerTests extends ESTestCase {
         Task task = new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of());
         RuntimeException failure = new RuntimeException("query failed");
         if (randomBoolean()) {
-            return new EsqlCaptureContextBuilder(task, request).build(failure);
+            return new EsqlCaptureContextBuilder(task, request, null).build(failure);
         }
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         return new EsqlStreamCaptureContextBuilder(task, request, executionInfo, new PageStreamPublisher(), () -> null).build(failure);

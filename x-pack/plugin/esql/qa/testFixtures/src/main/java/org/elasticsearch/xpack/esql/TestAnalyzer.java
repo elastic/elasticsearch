@@ -585,9 +585,41 @@ public class TestAnalyzer {
         );
     }
 
+    /**
+     * As {@link #externalSourceUnresolved(ProjectMetadata, String, List)}, for a source that also holds collections of
+     * structures, by path and then by leaf name relative to the element.
+     */
+    public TestAnalyzer externalSourceUnresolved(
+        ProjectMetadata projectMetadata,
+        String resource,
+        List<Attribute> schema,
+        Map<String, Map<String, DataType>> nestedCollections
+    ) {
+        return externalSourceResolution(
+            EsqlTestUtils.externalResolutionFor(
+                projectMetadata,
+                Map.of(resource, source(resource, schema, FileList.UNRESOLVED, nestedCollections))
+            )
+        );
+    }
+
     /** A resolved source over {@code schema} and {@code fileSet}, reporting {@code path} as its location. */
     private static ExternalSourceResolution.ResolvedSource source(String path, List<Attribute> schema, FileList fileSet) {
+        return source(path, schema, fileSet, Map.of());
+    }
+
+    private static ExternalSourceResolution.ResolvedSource source(
+        String path,
+        List<Attribute> schema,
+        FileList fileSet,
+        Map<String, Map<String, DataType>> nestedCollections
+    ) {
         var metadata = new ExternalSourceMetadata() {
+            @Override
+            public Map<String, Map<String, DataType>> nestedCollections() {
+                return nestedCollections;
+            }
+
             @Override
             public String location() {
                 return path;

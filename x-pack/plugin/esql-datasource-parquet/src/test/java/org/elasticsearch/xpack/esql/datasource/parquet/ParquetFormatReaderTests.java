@@ -5320,10 +5320,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
             .stream()
             .collect(Collectors.toMap(Attribute::name, Attribute::dataType));
         assertEquals(DataType.INTEGER, types.get("repeated_primitive"));
-        assertEquals(DataType.UNSUPPORTED, types.get("multi_field"));
         assertEquals(DataType.UNSUPPORTED, types.get("repeated_child"));
-        assertEquals(DataType.UNSUPPORTED, types.get("named_array"));
-        assertEquals(DataType.UNSUPPORTED, types.get("named_tuple"));
+        assertFalse("a list of structures is a collection, not a column", types.containsKey("multi_field"));
+        assertFalse(types.containsKey("named_array"));
+        assertFalse(types.containsKey("named_tuple"));
         assertEquals(DataType.INTEGER, types.get("required_element"));
         assertEquals(DataType.INTEGER, types.get("optional_element"));
     }

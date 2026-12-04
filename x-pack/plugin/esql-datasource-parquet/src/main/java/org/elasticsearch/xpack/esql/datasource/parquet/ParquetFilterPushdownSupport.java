@@ -91,6 +91,11 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     @Override
     public PushdownResult pushFilters(List<Expression> filters) {
+        List<Expression> nested = filters.stream().filter(ParquetNestedFilter::isEvaluable).toList();
+        if (nested.isEmpty() == false) {
+            List<Expression> rest = filters.stream().filter(filter -> ParquetNestedFilter.isEvaluable(filter) == false).toList();
+            return new PushdownResult(new ParquetNestedFilter(nested), nested, rest);
+        }
         List<Expression> pushed = new ArrayList<>();
         // Only RECHECK conjuncts need to remain in FilterExec; YES conjuncts are guaranteed
         // TVL-correct by the late-mat evaluator and can be dropped from the plan entirely
@@ -127,6 +132,9 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     @Override
     public Pushability canPush(Expression expr) {
+        if (ParquetNestedFilter.isEvaluable(expr)) {
+            return Pushability.YES;
+        }
         return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr));
     }
 

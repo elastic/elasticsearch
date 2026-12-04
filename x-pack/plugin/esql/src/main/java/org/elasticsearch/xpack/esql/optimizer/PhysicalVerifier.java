@@ -12,10 +12,12 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -60,6 +62,12 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                             + "This usually means this command is incompatible with some of the preceding commands.",
                         p.nodeName()
                     )
+                );
+            }
+
+            if (p instanceof ExternalSourceExec == false && NestedPredicate.usedBy(p) && p.anyMatch(ExternalSourceExec.class::isInstance)) {
+                failures.add(
+                    fail(p, "NESTED_ANY over a dataset has to be evaluated by the reader, which did not accept it: [{}]", p.nodeString())
                 );
             }
 

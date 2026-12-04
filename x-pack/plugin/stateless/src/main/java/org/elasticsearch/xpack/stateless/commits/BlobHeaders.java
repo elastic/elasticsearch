@@ -66,7 +66,7 @@ final class BlobHeaders {
     static final ParseField SHARD_ID = new ParseField("shard_id");
 
     static void shardIdXContent(ShardId shardId, XContentBuilder b) throws IOException {
-        // Can't use Shard#toXContent because it loses index_uuid
+        // Can't use ShardId#toXContent because it loses index_uuid
         b.startObject(SHARD_ID.getPreferredName()).field("index", shardId.getIndex()).field("id", shardId.id()).endObject();
     }
 

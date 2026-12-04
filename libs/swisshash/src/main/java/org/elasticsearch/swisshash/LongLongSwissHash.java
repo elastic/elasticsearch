@@ -213,7 +213,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     /**
      * Returns the partition index using bits that do not overlap with the lower 32 hash-slot bits or the top 7 control bits.
      */
-    private static int partition(long hash64) {
+    static int partition(long hash64) {
         return (int) (hash64 >>> Integer.SIZE) & PARTITION_MASK;
     }
 
@@ -680,12 +680,12 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         /**
          * Returns {@code true} if every key was appended, allowing the caller to apply append-only optimizations.
          */
-        boolean mergeKeys(long[] keys, int[] ids, int len) {
+        boolean mergeKeys(long[] keys, int[] ids, int len, boolean distinct) {
             Objects.checkFromIndexSize(0, len, keys.length / 2);
             Objects.checkFromIndexSize(0, len, ids.length);
 
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && distinct) {
                 appendKeys(keys, ids, len);
                 return true;
             }
@@ -798,7 +798,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         return (long) id * KEY_SIZE;
     }
 
-    private static long hash(long key1, long key2) {
+    static long hash(long key1, long key2) {
         long h = key1 * 0x9E3779B97F4A7C15L ^ key2;
         h = (h ^ (h >>> 32)) * 0x4cd6944c5cc20b6dL;
         h = (h ^ (h >>> 29)) * 0xfc12c5b19d3259e9L;
@@ -817,6 +817,8 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     static final class LongLongPartitionedHashKeys implements PartitionedHashKeys {
         final int[] partitionCounts;
         final long[][] partitionKeys;
+        // the keys of a partition are distinct or not
+        boolean distinct = true;
 
         LongLongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount) {
             estimatePartitionCount = ArrayUtil.oversize(estimatePartitionCount, Long.BYTES * 2);
@@ -849,6 +851,25 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                     byte[] keyPage = keyPages[pageIndex];
                     sub[writeOffset] = (long) LONG_HANDLE.get(keyPage, indexInPage);
                     sub[writeOffset + 1] = (long) LONG_HANDLE.get(keyPage, indexInPage + Long.BYTES);
+                    writeOffset += 2;
+                }
+            }
+        }
+
+        void splitKeys(CircuitBreaker breaker, long[] keys, int idOffset, short[] positions, int[] fills) {
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int c = fills[p];
+                if (c == 0) {
+                    continue;
+                }
+                int writeOffset = partitionCounts[p] * 2;
+                ensureCapacity(breaker, p, writeOffset + c * 2);
+                var sub = partitionKeys[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < c; i++) {
+                    final int k = (idOffset + (positions[base + i] & 0xFFFF)) * 2;
+                    sub[writeOffset] = keys[k];
+                    sub[writeOffset + 1] = keys[k + 1];
                     writeOffset += 2;
                 }
             }
@@ -962,7 +983,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         if (smallCore != null) {
             return smallCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
         } else {
-            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
+            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition, subKeys.distinct);
         }
     }
 

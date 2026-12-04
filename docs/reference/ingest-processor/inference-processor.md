@@ -1,12 +1,15 @@
 ---
 navigation_title: "{{infer-cap}}"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/inference-processor.html
 ---
 
 # {{infer-cap}} processor [inference-processor]
 
-Uses a pre-trained {{dfanalytics}} model or a model deployed for natural language processing tasks to infer against the data that is being ingested in the pipeline.
+The {{infer}} processor runs inference on documents in an ingest pipeline. Set `model_id` to an inference endpoint or a trained model that supports the task you want to run.
 
 $$$inference-options$$$
 
@@ -674,7 +677,7 @@ In this case, {{feat-imp}} is exposed in the `my_field.foo.feature_importance` f
 
 ### {{infer-cap}} processor examples [inference-processor-examples]
 
-The following example uses an [{{infer}} endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-inference) in an {{infer}} processor named `query_helper_pipeline` to perform a chat completion task. The processor generates an {{es}} query from natural language input using a prompt designed for a completion task type. Refer to [this list](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put) for the {{infer}} service you use and check the corresponding examples of setting up an endpoint with the chat completion task type.
+The `query_helper_pipeline` uses the {{infer}} processor to generate an {{es}} query from a natural language prompt. Before running the example, [create an {{infer}} endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put) named `openai_chat_completions` with the `openai` service and the `completion` task type.
 
 ```console
 PUT _ingest/pipeline/query_helper_pipeline

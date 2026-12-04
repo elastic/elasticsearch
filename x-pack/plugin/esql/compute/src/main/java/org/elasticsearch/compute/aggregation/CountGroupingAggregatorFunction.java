@@ -800,6 +800,17 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     }
 
     @Override
+    public boolean reset(int groups) {
+        if (longPages != null) {
+            return false;
+        }
+        for (int from = 0, end = Math.min(groups, capacity); from < end; from += INTS_PER_PAGE) {
+            Arrays.fill(intPages[from >>> INT_PAGE_SHIFT], 0, Math.min(end - from, INTS_PER_PAGE), 0);
+        }
+        return true;
+    }
+
+    @Override
     public void maybeEnsureCapacity(int size) {
         ensureCapacity(size);
     }

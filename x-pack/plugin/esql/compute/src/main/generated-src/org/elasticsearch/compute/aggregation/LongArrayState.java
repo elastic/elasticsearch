@@ -62,6 +62,17 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
         }
     }
 
+    @Override
+    public boolean reset(int groups) {
+        if (trackingGroupIds()) {
+            return false;
+        }
+        for (int from = 0, end = Math.min(groups, capacity); from < end; from += PAGE_SIZE) {
+            Arrays.fill(pages[from >>> PAGE_SHIFT], 0, Math.min(end - from, PAGE_SIZE), init);
+        }
+        return true;
+    }
+
     long get(int groupId) {
         return pages[groupId >>> PAGE_SHIFT][groupId & PAGE_MASK];
     }

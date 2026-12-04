@@ -692,6 +692,8 @@ public class HashAggregationOperator implements Operator {
 
     void clearCurrentBatch() {
         rowsAddedInCurrentBatch = 0;
+        // hashes that keep id 0 for the null key hand out ids up to and including their number of keys
+        final int groups = blockHash.numKeys() + 1;
         final boolean leave = mostlyAppendOnly && switchMostlyAppendOnly;
         if (leave == false && blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
             partitionedBlockHash.clear();
@@ -707,7 +709,9 @@ public class HashAggregationOperator implements Operator {
         }
         switchMostlyAppendOnly = false;
         for (int i = 0; i < aggregators.size(); i++) {
-            Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
+            if (aggregators.get(i).aggregatorFunction().reset(groups) == false) {
+                Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
+            }
         }
     }
 

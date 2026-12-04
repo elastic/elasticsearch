@@ -318,6 +318,7 @@ public class GroupingAggregatorImplementer {
             builder.addMethod(supportPartitioning());
             builder.addMethod(createPartitioningSplitter());
             builder.addMethod(combinePartition());
+            builder.addMethod(reset());
         }
         builder.addMethod(toStringMethod());
         builder.addMethod(close());
@@ -933,6 +934,16 @@ public class GroupingAggregatorImplementer {
             .addParameter(AGGREGATOR_MODE, "mode")
             .returns(TypeName.BOOLEAN)
             .addStatement("return true")
+            .build();
+    }
+
+    private MethodSpec reset() {
+        return MethodSpec.methodBuilder("reset")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.BOOLEAN)
+            .addParameter(TypeName.INT, "groups")
+            .addStatement("return state.reset(groups)")
             .build();
     }
 

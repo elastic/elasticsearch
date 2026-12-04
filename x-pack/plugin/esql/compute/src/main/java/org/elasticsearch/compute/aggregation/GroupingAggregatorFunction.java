@@ -262,6 +262,16 @@ public interface GroupingAggregatorFunction extends Releasable {
     }
 
     /**
+     * Clears every group so this function can be used again as if it were new, keeping what it allocated.
+     *
+     * @param groups every group id used so far is below this
+     * @return false if this function can't, in which case nothing changed and the caller has to make a new one
+     */
+    default boolean reset(int groups) {
+        return false;
+    }
+
+    /**
      * Hints that the function is about to receive group IDs less than {@code size}. Implementations may resize upfront
      * to avoid repeated growth, or ignore the hint entirely; callers must not rely on the capacity having changed.
      */

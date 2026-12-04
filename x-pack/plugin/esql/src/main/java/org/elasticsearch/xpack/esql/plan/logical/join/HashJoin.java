@@ -231,6 +231,10 @@ public class HashJoin extends Join implements SortPreserving {
         };
     }
 
+    /** How a {@link #unique()} join fails on a probe key that repeats: as Prometheus fails a one-to-one match. */
+    public static final String REPEATED_PROBE_KEY = "multiple matches for labels: many-to-one matching must be explicit "
+        + "(group_left/group_right)";
+
     /**
      * Whether the build side may repeat a key. Without it, building the lookup table fails on a repeated key.
      */

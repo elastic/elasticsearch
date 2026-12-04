@@ -566,7 +566,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (match.grouping() != Joining.NONE) {
             // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels
             // over the many side's can leave two many side series with the same labels.
-            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, List.of(labelsAlias.toAttribute()));
+            plan = TranslationContext.uniqueSeries(
+                cmd.source(),
+                plan,
+                step,
+                List.of(labelsAlias.toAttribute()),
+                TranslationContext.DUPLICATE_MATCH
+            );
         }
         plan = new Eval(cmd.source(), plan, List.of(valueAlias, stepAlias));
         if (filter != null) {
@@ -800,7 +806,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 plan = new Eval(cmd.source(), plan, nullFills);
             }
             List<Attribute> labels = output.stream().map(NamedExpression::toAttribute).toList();
-            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels);
+            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels, TranslationContext.DUPLICATE_MATCH);
         } else {
             definitions.addAll(nullFills);
         }

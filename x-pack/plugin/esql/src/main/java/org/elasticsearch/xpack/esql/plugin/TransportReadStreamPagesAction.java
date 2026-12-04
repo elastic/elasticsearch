@@ -176,8 +176,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     }
 
     /**
-     * Reads the pages from {@code fromSeq} on, while they are stored and within {@code maxRows} and {@code maxBytes}. The first page
-     * is read whatever its size. A page that trips the breaker fails the read. The response tells whether the result ends with
+     * Reads the pages from {@code fromSeq} on, or from the first stored page if it is later, while they are stored and within
+     * {@code maxRows} and {@code maxBytes}. The first page is read whatever its size. A page that trips the breaker fails the read. The response tells whether the result ends with
      * the last page read, or before it if there is none.
      */
     @Override
@@ -197,7 +197,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             );
             PageDocumentReader reader = new PageDocumentReader(context);
             List<Run> runs = runs(searcher, context, request.streamId);
-            int fromSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
+            int requestedSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
+            int fromSeq = Math.max(requestedSeq, firstStoredSeq(reader, runs));
             List<PageDocumentLocation> locations = consecutive(findPages(reader, runs, fromSeq, fromSeq + request.maxRows - 1), fromSeq);
             if (locations.isEmpty()) {
                 return new Response(List.of(), endsBefore(searcher, context, reader, runs, fromSeq), () -> {});
@@ -375,24 +376,18 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     }
 
     /**
-     * The page that holds {@code row}, or the page that will hold it if it is not stored yet. Fails if the stored pages start
-     * after the row, as it will never be stored. A deleted copy of a page holds the same position as the live one, so liveness
-     * does not matter here.
+     * The page that holds {@code row}, or the page that will hold it if it is not stored yet, or 0 if the stored pages start after
+     * the row. A deleted copy of a page holds the same position as the live one, so liveness does not matter here.
      */
     private static int seqForRow(PageDocumentReader reader, List<Run> runs, long row) throws IOException {
         // the last page starting at or before the row
         long seq = -1;
         long offset = -1;
         long size = 0;
-        long firstStoredOffset = -1;
         for (Run run : runs) {
             int pagesFrom = firstAbove(reader.seq, run, run.from, METADATA_SEQ);
             int doc = firstAbove(reader.offset, run, pagesFrom, row) - 1;
             if (doc < pagesFrom) {
-                if (pagesFrom < run.to) {
-                    long firstOffset = value(reader.offset.load(run.leaf).getLongValues(), pagesFrom);
-                    firstStoredOffset = firstStoredOffset < 0 ? firstOffset : Math.min(firstStoredOffset, firstOffset);
-                }
                 continue;
             }
             long pageSeq = value(reader.seq.load(run.leaf).getLongValues(), doc);
@@ -403,12 +398,24 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             }
         }
         if (seq < 0) {
-            if (firstStoredOffset >= 0) {
-                throw new IllegalArgumentException("row [" + row + "] is not stored, the stored rows start at [" + firstStoredOffset + "]");
-            }
             return 0;
         }
         return row < offset + size ? (int) seq : (int) seq + 1;
+    }
+
+    /**
+     * The first stored page in all segments, or -1 if there is none. Pages before it are never stored.
+     */
+    private static int firstStoredSeq(PageDocumentReader reader, List<Run> runs) throws IOException {
+        int first = -1;
+        for (Run run : runs) {
+            int doc = firstAbove(reader.seq, run, run.from, METADATA_SEQ);
+            if (doc < run.to) {
+                int seq = (int) value(reader.seq.load(run.leaf).getLongValues(), doc);
+                first = first < 0 ? seq : Math.min(first, seq);
+            }
+        }
+        return first;
     }
 
     private static long value(SortedNumericLongValues values, int doc) throws IOException {

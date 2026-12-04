@@ -192,28 +192,60 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     }
 
     /**
-     * A row before the first stored page is never stored: its read fails and tells where the stored rows start in all segments.
+     * A row before the first stored page is never stored: its read starts at the first stored page in all segments.
      */
     public void testReadFromRowBeforeStoredPages() {
         String streamId = randomAlphaOfLength(12);
         writeMetadata(running(streamId));
         writePages(streamId, 3, randomBlobs(2));
         refreshPages();
-        expectThrows(
-            IllegalArgumentException.class,
-            equalTo("row [5] is not stored, the stored rows start at [30]"),
-            () -> read(Request.fromRow(streamId, 5))
-        );
+        assertThat(firstSeqFromRow(streamId, 5), equalTo(3));
 
         // the later pages in another segment
         writePages(streamId, 5, randomBlobs(2));
         refreshPages();
-        expectThrows(
-            IllegalArgumentException.class,
-            equalTo("row [29] is not stored, the stored rows start at [30]"),
-            () -> read(Request.fromRow(streamId, 29))
-        );
+        assertThat(firstSeqFromRow(streamId, 29), equalTo(3));
         assertThat(firstSeqFromRow(streamId, 30), equalTo(3));
+    }
+
+    public void testReadFromSeqBeforeStoredPages() {
+        String streamId = randomAlphaOfLength(12);
+        int firstStored = between(1, 2 * TransportReadStreamPagesAction.MAX_BATCH_ROWS);
+        int pages = firstStored + 2;
+        StreamMetadata started = running(streamId);
+        writeMetadata(started);
+        writePages(streamId, firstStored, randomBlobs(2));
+        writeMetadata(
+            randomFrom(
+                started.complete(false, 10, pages, pages * 10L),
+                started.failed(false, 10, new IllegalStateException("boom")),
+                started.canceled()
+            )
+        );
+        refreshPages();
+
+        {
+            Response response = client().execute(
+                TransportReadStreamPagesAction.TYPE,
+                Request.fromSeq(streamId, between(0, firstStored - 1))
+            ).actionGet(TEST_REQUEST_TIMEOUT);
+            try {
+                assertThat(response.pages().stream().map(PageDocument::seq).toList(), equalTo(seqs(firstStored, pages)));
+                assertThat(response.resultEnded(), equalTo(true));
+            } finally {
+                response.decRef();
+            }
+        }
+        {
+            Response response = client().execute(TransportReadStreamPagesAction.TYPE, Request.fromRow(streamId, 0))
+                .actionGet(TEST_REQUEST_TIMEOUT);
+            try {
+                assertThat(response.pages().stream().map(PageDocument::seq).toList(), equalTo(seqs(firstStored, pages)));
+                assertThat(response.resultEnded(), equalTo(true));
+            } finally {
+                response.decRef();
+            }
+        }
     }
 
     /**

@@ -158,7 +158,7 @@ public class BytesRefArrayTests extends ESTestCase {
      */
     public void testAnyBackingRunCoversExactlyTheValueBytes() {
         List<BytesRef> values = new ArrayList<>();
-        int target = between(0, PageCacheRecycler.PAGE_SIZE_IN_BYTES * 5);
+        int target = between(1, PageCacheRecycler.PAGE_SIZE_IN_BYTES * 5);
         int used = 0;
         while (used < target) {
             BytesRef v = new BytesRef(randomAlphaOfLengthBetween(0, 300));
@@ -179,11 +179,27 @@ public class BytesRefArrayTests extends ESTestCase {
             assertArrayEquals(expected.toByteArray(), seen.toByteArray());
 
             int[] calls = new int[1];
-            assertEquals(used > 0, array.anyBackingRun((bytes, offset, length) -> {
+            assertTrue(array.anyBackingRun((bytes, offset, length) -> {
                 calls[0]++;
                 return true;
             }));
-            assertThat(calls[0], equalTo(used > 0 ? 1 : 0));
+            assertThat(calls[0], equalTo(1));
+        }
+    }
+
+    /**
+     * With no bytes to look at there are no runs, so the predicate is never called and the answer is {@code false},
+     * whether the array has no values at all or only empty ones.
+     */
+    public void testAnyBackingRunWithNoBytesNeverCallsThePredicate() {
+        try (BytesRefArray array = new BytesRefArray(between(1, 100), mockBigArrays())) {
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> { throw new AssertionError("no runs expected"); }));
+            int emptyValues = between(1, 20);
+            for (int i = 0; i < emptyValues; i++) {
+                array.append(new BytesRef());
+            }
+            assertThat(array.size(), equalTo((long) emptyValues));
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> { throw new AssertionError("no runs expected"); }));
         }
     }
 

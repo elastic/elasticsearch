@@ -227,7 +227,7 @@ public final class CountValuesAggregate extends AcrossSeriesAggregate {
         labels.add(label);
         TranslationSchema schema = finite(labels);
         Expression one = new Case(source, new IsNull(source, ir.value()), List.of(Literal.NULL, new Literal(source, 1.0, DataType.DOUBLE)));
-        IntermediateResult counted = context.eval(ir.with(new Eval(source, ir.plan(), fields), schema, ir.value()), one);
+        IntermediateResult counted = context.materialize(ir.with(new Eval(source, ir.plan(), fields), schema, ir.value()), one);
         List<Attribute> projections = new ArrayList<>(List.of(counted.valueColumn(), counted.step()));
         for (String key : keys) {
             projections.add(counted.label(key));

@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDef
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry.PromqlContext;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.util.HashSet;
@@ -197,7 +198,7 @@ public sealed class AcrossSeriesAggregate extends PromqlFunctionCall permits Cou
         };
         TranslationContext childTranslation = context.withRequired(childRequired);
         IntermediateResult ir = childTranslation.translate(child());
-        if (ir.kind().constant) {
+        if (ir.kind() == Kind.EMPTY) {
             return ir;
         }
         TranslationSchema schema = switch (grouping()) {

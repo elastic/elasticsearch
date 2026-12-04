@@ -61,7 +61,8 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
         if (child.value().foldable()) {
             Expression value = new ToDouble(source(), child.value());
-            return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());
+            // A constant child keeps its kind: its relation has a row per step, which an aggregate must not sum.
+            return child.with(child.plan(), TranslationSchema.EMPTY, value);
         }
         var scalarExpr = new Scalar(source(), child.value());
         return child.kind().afterInitialAggregation

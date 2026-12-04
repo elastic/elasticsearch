@@ -186,7 +186,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         // The child must expose the labels the derivation reads, on top of whatever the enclosing translation requires.
         TranslationSchema childRequired = union(context.required(), finite(sourceLabels()));
         IntermediateResult child = context.withRequired(childRequired).translate(child());
-        if (child.kind().constant) {
+        if (child.kind() == Kind.EMPTY) {
             return child;
         }
 

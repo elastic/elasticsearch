@@ -61,6 +61,8 @@ import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryComparison;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryOperator;
@@ -387,6 +389,7 @@ public record TranslationContext(
         // The packings a branch derives from its _timeseries, which already keys the series. Named by its schema, not by the
         // name prefix: a label may be named like one, as count_values("_timeseries$bucket", ...) outputs.
         var packings = new HashSet<String>();
+        boolean emptyBranches = intermediateResults.stream().anyMatch(ir -> ir.kind() == Kind.EMPTY);
         for (int i = 0; i < intermediateResults.size(); i++) {
             // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
             var ir = intermediateResults.get(i);
@@ -395,7 +398,21 @@ public record TranslationContext(
                     packings.add(mapOpen(skip));
                 }
             }
+            if (ir.kind() == Kind.EMPTY) {
+                // A branch without series adds none: it leaves the union.
+                continue;
+            }
             LogicalPlan branchPlan = emitNullsFilter(source, emitTimeSeriesAlias(ir, new NameId()), ir.valueColumn());
+            if (emptyBranches) {
+                // A column the command outputs that no series of this branch holds, as only a branch left out held it, is null.
+                var absent = new ArrayList<Alias>();
+                for (Attribute attribute : cmd.output()) {
+                    if (find(branchPlan.output(), attribute.name()) == null) {
+                        absent.add(new Alias(source, attribute.name(), emitNullExpression(attribute).child()));
+                    }
+                }
+                branchPlan = absent.isEmpty() ? branchPlan : new Eval(source, branchPlan, absent);
+            }
             branchPlan = alignLabelColumnNames(branchPlan, columnNamesByLabel);
             var branchTagExpression = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
             LogicalPlan tagged = new Eval(source, branchPlan, List.of(branchTagExpression));
@@ -406,6 +423,9 @@ public record TranslationContext(
             branchPlans.add(new Project(source, tagged, tagged.output()));
         }
 
+        if (branchPlans.isEmpty()) {
+            return new LocalRelation(source, cmd.output(), EmptyLocalSupplier.EMPTY);
+        }
         // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,
         // so the groupings below remain valid. The command coda projects the synthetic branch tag away.
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
@@ -514,8 +534,13 @@ public record TranslationContext(
             plan = pushDownEvaluationTimestampFilter(plan, branch);
         }
 
-        Kind kind = ir.kind().constant ? Kind.CONSTANT : Kind.AFTER_INITIAL_AGGREGATE;
+        Kind kind = ir.kind().constant ? ir.kind() : Kind.AFTER_INITIAL_AGGREGATE;
         return new IntermediateResult(plan, ir.schema(), valueAlias.toAttribute(), ir.step(), null, kind);
+    }
+
+    /** Whether {@code value} reads no column but {@code step}. */
+    public static boolean readsOnlyStep(Expression value, Attribute step) {
+        return value.references().stream().allMatch(ref -> ref.semanticEquals(step));
     }
 
     /** Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. */
@@ -537,9 +562,15 @@ public record TranslationContext(
      * aggregated, the expression must materialize as the value column (an Eval) so parents reference it by attribute.
      */
     public IntermediateResult eval(IntermediateResult t, Expression value) {
-        if (t.kind().afterInitialAggregation == false) {
+        // A constant vector's value that reads nothing of its relation but the step stays an expression, which folds.
+        if (t.kind().afterInitialAggregation == false || t.kind() == Kind.CONSTANT && readsOnlyStep(value, t.step())) {
             return t.with(t.plan(), t.schema(), value);
         }
+        return materialize(t, value);
+    }
+
+    /** {@code value} as the value column of {@code t}, for a node that reads the value by attribute. */
+    public IntermediateResult materialize(IntermediateResult t, Expression value) {
         Alias alias = new Alias(value.source(), cmd.valueColumnName(), value);
         return t.with(new Eval(cmd.source(), t.plan(), List.of(alias)), t.schema(), alias.toAttribute());
     }
@@ -577,7 +608,9 @@ public record TranslationContext(
     }
 
     private static IntermediateResult table(LogicalPlan plan, IntermediateResult input, TranslationSchema schema, Alias value) {
-        return new IntermediateResult(plan, schema, value.toAttribute(), input.step(), input.pendingFilter(), Kind.AFTER_INITIAL_AGGREGATE);
+        // An aggregate over a constant vector stays on the constant's own relation, which shares no aggregate with a source.
+        Kind kind = input.kind() == Kind.CONSTANT ? Kind.CONSTANT : Kind.AFTER_INITIAL_AGGREGATE;
+        return new IntermediateResult(plan, schema, value.toAttribute(), input.step(), input.pendingFilter(), kind);
     }
 
     /**
@@ -978,7 +1011,10 @@ public record TranslationContext(
         public enum Kind {
             BEFORE_INITIAL_AGGREGATE(false, false),
             AFTER_INITIAL_AGGREGATE(true, false),
-            CONSTANT(true, true);
+            /** A constant vector: one series without labels, a row per step of a relation of its own. */
+            CONSTANT(true, true),
+            /** No series, as a selector over no index has: a node over it has none either and hands it on as it is. */
+            EMPTY(true, true);
 
             /** A local relation needs no source filtering or aggregation. */
             public final boolean constant;

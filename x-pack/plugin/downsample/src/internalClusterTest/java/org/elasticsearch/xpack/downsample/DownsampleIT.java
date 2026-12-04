@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.downsample;
 
-import org.apache.hc.core5.util.TimeValue;
 import org.elasticsearch.action.admin.cluster.node.capabilities.NodesCapabilitiesRequest;
 import org.elasticsearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.elasticsearch.action.admin.indices.delete.TransportDeleteIndexAction;
@@ -21,6 +20,7 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DataStreamAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
@@ -60,11 +60,12 @@ public class DownsampleIT extends DownsamplingIntegTestCase {
      * must start after that. The next backing index ends at the end of the first one plus the look ahead time and the poll interval.
      * We use +-1 to ensure that the documents will fall reliably within the index.
      */
-    private static final long NEXT_BACKING_INDEX_FROM = TimeValue.ofMinutes(LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT + 1)
-        .toMilliseconds();
-    private static final long NEXT_BACKING_INDEX_TO = TimeValue.ofMinutes(
-        2 * (LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT) - 1
-    ).toMilliseconds();
+    private static final long NEXT_BACKING_INDEX_FROM = TimeValue.timeValueMinutes(
+        LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT + 1
+    ).millis();
+    private static final long NEXT_BACKING_INDEX_TO = TimeValue.timeValueMinutes(
+        2 * LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT - 1
+    ).millis();
 
     public void testDownsamplingPassthroughDimensions() throws Exception {
         String dataStreamName = "metrics-foo";

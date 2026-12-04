@@ -315,6 +315,25 @@ public final class UnmappedFields {
     }
 
     /**
+     * Like {@link #skipped(String, String)} for a key of the walk. A scalar under a key without dots isn't looked up:
+     * {@code Extraction#value} already leaves it out if it's mapped.
+     */
+    private boolean skipped(String prefix, String key, String path, XContentParser.Token token) {
+        assert prefix.isEmpty() || prefix.endsWith(".") : prefix;
+        int firstDot = key.indexOf('.');
+        for (int dot = firstDot; dot > 0; dot = key.indexOf('.', dot + 1)) {
+            if (skipped(prefix + key.substring(0, dot))) {
+                return true;
+            }
+        }
+        // Any dot rules the fast path out, also a leading one that the loop above does not look at: such a key is checked as before.
+        if (token.isValue() && firstDot < 0) {
+            return false;
+        }
+        return skipped(path);
+    }
+
+    /**
      * Which of the unmapped fields of a document to read, by path.
      */
     public interface Filter {
@@ -425,7 +444,7 @@ public final class UnmappedFields {
                 XContentParser.Token token = parser.nextToken();
                 String path = prefix.isEmpty() ? key : prefix + key;
                 int reads = reads(token, path);
-                if (reads == 0 || skipped(prefix, key)) {
+                if (reads == 0 || skipped(prefix, key, path, token)) {
                     parser.skipChildren();
                     continue;
                 }

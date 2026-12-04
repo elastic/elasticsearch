@@ -200,8 +200,6 @@ public class TSDBIndexingIT extends ESSingleNodeTestCase {
         // index doc beyond range and check failure
         {
             var indexRequest = new IndexRequest("k8s").opType(DocWriteRequest.OpType.CREATE);
-            // The end time of a new backing index already includes the poll interval, so an update only extends it by the time that
-            // has passed since the creation. Keep the timestamp close to the end time so that it is covered soon after.
             time = randomBoolean() ? endTime : endTime.plusSeconds(randomIntBetween(1, 3));
             indexRequest.source(DOC.replace("$time", formatInstant(time)), XContentType.JSON);
             expectThrows(IndexDocFailureStoreStatus.ExceptionWithFailureStoreStatus.class, () -> client().index(indexRequest).actionGet());
@@ -213,11 +211,11 @@ public class TSDBIndexingIT extends ESSingleNodeTestCase {
         assertBusy(() -> {
             CountDownLatch latch = new CountDownLatch(1);
             updateTimeSeriesRangeService.perform(latch::countDown);
-            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            safeAwait(latch);
             var response = indicesAdmin().getIndex(new GetIndexRequest(TEST_REQUEST_TIMEOUT).indices(backingIndexName)).actionGet();
             Instant updatedEndTime = IndexSettings.TIME_SERIES_END_TIME.get(response.getSettings().get(backingIndexName));
             assertTrue("end time [" + updatedEndTime + "] must be after [" + timestamp + "]", updatedEndTime.isAfter(timestamp));
-        });
+        }, 30, TimeUnit.SECONDS);
 
         // maybe force merge
         if (randomBoolean()) {

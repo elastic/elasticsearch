@@ -154,7 +154,8 @@ public class TimeSeriesIndexSettingsProvider implements IndexSettingProvider {
             }
             start = IndexSettings.TIME_SERIES_END_TIME.get(currentLatestBackingIndex.getSettings());
             if (start.isAfter(resolvedAt)) {
-                end = DataStreamsPlugin.calculateTimeSeriesEndTime(start, lookAheadTime, currentPollInterval);
+                // Since the start time is already in the future we do not add the poll interval
+                end = DataStreamsPlugin.calculateTimeSeriesEndTime(start, lookAheadTime, TimeValue.ZERO);
             } else {
                 end = DataStreamsPlugin.calculateTimeSeriesEndTime(resolvedAt, lookAheadTime, currentPollInterval);
             }

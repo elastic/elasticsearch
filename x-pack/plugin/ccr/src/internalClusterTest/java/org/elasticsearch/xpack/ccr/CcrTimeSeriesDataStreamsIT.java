@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.ccr;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeAction;
@@ -61,6 +62,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
+// SyntheticIdTermsEnum breaks the strict TermsEnum spec
+// https://github.com/elastic/elasticsearch/issues/168777
+@LuceneTestCase.SuppressCodecs("*")
 public class CcrTimeSeriesDataStreamsIT extends CcrIntegTestCase {
 
     @Override

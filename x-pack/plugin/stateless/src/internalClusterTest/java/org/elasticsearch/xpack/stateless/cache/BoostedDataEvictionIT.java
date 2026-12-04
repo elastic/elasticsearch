@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.cache;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
@@ -72,6 +73,10 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+// spy(StatelessSharedBlobCacheService) records every invocation - with AssertingFormats,
+// it uses less efficient format search methods that result in the invocation record blowing the heap
+// https://github.com/elastic/elasticsearch/issues/168811
+@LuceneTestCase.SuppressCodecs("*")
 public class BoostedDataEvictionIT extends AbstractStatelessPluginIntegTestCase {
 
     private static final String TIMESTAMP_MAPPING = """

@@ -4,6 +4,10 @@ set -euo pipefail
 
 WORKFLOW="${DRA_WORKFLOW:-snapshot}"
 
+# TEST BRANCH: drop the Artifactory publish credential so native libraries are
+# only downloaded, never published (BuildNativeLibraryTask skips publish without it).
+unset ARTIFACTORY_API_KEY ARTIFACTORY_TOKEN
+
 # Resolved by dra-generate-steps.sh, which also passes them to the dra-prep
 # plugin, so the build and the DRA manifest use the same dependency builds.
 BEATS_BUILD_ID="${BEATS_BUILD_ID:?BEATS_BUILD_ID is required}"

@@ -227,7 +227,7 @@ public final class SliceIndexing {
      * Validates and normalizes a {@code _slice} value supplied inside the search {@code pit} object. A point-in-time search targets
      * no index, so it cannot carry the slice as a {@code /{index}/{_slice}/_search} path segment; instead the slice is provided as
      * the {@code _slice} field of the {@code pit} object. The value may be a single slice or a
-     * comma-separated list. Requires the slice feature flag to be enabled.
+     * comma-separated list.
      * <p>
      * Also used for the {@code _slice} in an {@code _msearch} metadata line, which is likewise a body-supplied value.
      */

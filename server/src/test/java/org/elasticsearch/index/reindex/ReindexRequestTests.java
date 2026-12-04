@@ -760,7 +760,7 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         }
     }
 
-    public void testDestSliceParsesWhenFeatureFlagEnabled() throws IOException {
+    public void testDestSliceParses() throws IOException {
         // A destination [_slice] is a plain slice value that every reindexed document is routed to.
         ReindexRequest request = parseRequestWithDestRoutingField(SliceIndexing.FIELD_NAME, "s1");
         assertEquals("s1", request.getDestination().routing());
@@ -779,7 +779,7 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         assertThat(e.getMessage(), containsString("[reindex] failed to parse field [dest]"));
     }
 
-    public void testSourceSliceParsesWhenFeatureFlagEnabled() throws IOException {
+    public void testSourceSliceParses() throws IOException {
         ReindexRequest request = parseRequestWithSourceSlice("tenant-a");
         assertEquals("tenant-a", request.getSearchRequest().searchSlice());
         assertTrue(request.getSearchRequest().isRoutingFromSlice());

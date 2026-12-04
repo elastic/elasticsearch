@@ -71,7 +71,7 @@ public class RestReindexActionTests extends RestActionTestCase {
         assertEquals("10m", request.getScrollTime().toString());
     }
 
-    public void testDestSliceParsedWhenFeatureFlagEnabled() throws IOException {
+    public void testDestSliceParsed() throws IOException {
         ReindexRequest request = action.buildRequest(buildRequestWithBody("""
             {
               "source": {
@@ -87,7 +87,7 @@ public class RestReindexActionTests extends RestActionTestCase {
         assertTrue(request.getDestination().isRoutingFromSlice());
     }
 
-    public void testSourceSliceParsedWhenFeatureFlagEnabled() throws IOException {
+    public void testSourceSliceParsed() throws IOException {
         ReindexRequest request = action.buildRequest(buildRequestWithBody("""
             {
               "source": {

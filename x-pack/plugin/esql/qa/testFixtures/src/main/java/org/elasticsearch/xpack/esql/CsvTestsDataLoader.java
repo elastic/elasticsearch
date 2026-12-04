@@ -1268,7 +1268,11 @@ public class CsvTestsDataLoader {
     }
 
     private static void load(RestClient client, TestDataset dataset, IndexCreator indexCreator) throws IOException {
-        logger.debug("Loading dataset [{}] into ES index [{}]", dataset.dataFileName, dataset.indexName);
+        logger.debug(
+            "Loading dataset [{}] into ES index [{}]",
+            dataset.dataGenerator != null ? "generated data" : dataset.dataFileName,
+            dataset.indexName
+        );
         if (dataset.dataStream()) {
             createDataStream(client, dataset);
         } else {

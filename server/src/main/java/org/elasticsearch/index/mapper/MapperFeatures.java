@@ -229,7 +229,8 @@ public class MapperFeatures implements FeatureSpecification {
             TSDB_TSID_PREFIXED_DIMENSIONS,
             DenseVectorAutoCalibrate.AUTO_CALIBRATE_PROFILES,
             COMBINE_DYNAMIC_MAPPING_UPDATES,
-            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE
+            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE,
+            ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE
         );
     }
 
@@ -308,7 +309,6 @@ public class MapperFeatures implements FeatureSpecification {
             ANALYZER_WRAPPER_RELOADABLE_SEARCH_ANALYZER,
             ROUTING_AS_DOC_VALUES,
             ID_FIELD_MODE_MAPPING_ATTRIBUTE,
-            ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE,
             ROUTING_AS_DOC_VALUES_BY_DEFAULT,
             STORE_NOT_ALLOWED_IN_COLUMNAR_INDEX_MODE,
             KEYWORD_DV_CASE_INSENSITIVE_REGEXP,

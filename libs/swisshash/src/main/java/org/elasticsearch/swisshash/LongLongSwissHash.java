@@ -98,10 +98,6 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     private final int bulkThreshold;
     private final List<Releasable> toClose = new ArrayList<>();
 
-    private static final int RECENT_MASK = 1023;
-    /** Non-null once {@link #mostlyAppendOnly()} was called: the id last assigned to a key, by the low bits of its hash. */
-    private int[] recentIds;
-
     LongLongSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker) {
         this(recycler, breaker, DEFAULT_BULK_THRESHOLD);
     }
@@ -150,9 +146,6 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     @Override
     public long add(final long key1, final long key2) {
         final long hash = hash(key1, key2);
-        if (recentIds != null) {
-            return addRecent(key1, key2, hash);
-        }
         if (smallCore != null) {
             if (size < nextGrowSize) {
                 return smallCore.add(key1, key2, hash);
@@ -164,69 +157,12 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     @Override
     public boolean supportBulkAdd() {
-        return bigCore != null && (nextGrowSize > bulkThreshold || recentIds != null);
-    }
-
-    /**
-     * Switches this table, which must be empty, to appending keys without looking them up in the whole table. A key is
-     * only compared with the key that last hashed to the same one of a few recent entries: repeats that are close
-     * together still get the same id, while a key seen further back gets a new one. That keeps adding keys in the CPU
-     * caches when most keys are new anyway. The table can only be {@link #splitPartition split} afterwards, and the
-     * tables combining the partitions resolve the keys that got more than one id.
-     */
-    public void mostlyAppendOnly() {
-        assert size == 0 : size;
-        if (recentIds == null) {
-            if (smallCore != null) {
-                smallCore.transitionToBigCore(nextGrowSize);
-            }
-            final long bytes = (long) (RECENT_MASK + 1) * Integer.BYTES;
-            breaker.addEstimateBytesAndMaybeBreak(bytes, "LongLongSwissHash-recentIds");
-            toClose.add(() -> breaker.addWithoutBreaking(-bytes));
-            recentIds = new int[RECENT_MASK + 1];
-        }
-    }
-
-    private int addRecent(final long key1, final long key2, final long hash) {
-        final int slot = (int) hash & RECENT_MASK;
-        final int recent = recentIds[slot];
-        // an id left from before a clear is fine: a matching key at that id is still the same key
-        if (recent < size) {
-            final long recentOffset = keyOffset(recent);
-            final byte[] recentPage = keyPages[(int) (recentOffset >> PAGE_SHIFT)];
-            final int inPage = (int) (recentOffset & PAGE_MASK);
-            if ((long) LONG_HANDLE.get(recentPage, inPage) == key1 && (long) LONG_HANDLE.get(recentPage, inPage + Long.BYTES) == key2) {
-                return -1 - recent;
-            }
-        }
-        final int id = size;
-        if (id >= MAX_SIZE) {
-            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
-        }
-        final long offset = keyOffset(id);
-        final int page = (int) (offset >> PAGE_SHIFT);
-        if (page >= keyPages.length) {
-            keyPages = Arrays.copyOf(keyPages, page + 1);
-            keyPages[page] = grabKeyPage();
-        }
-        final int inPage = (int) (offset & PAGE_MASK);
-        LONG_HANDLE.set(keyPages[page], inPage, key1);
-        LONG_HANDLE.set(keyPages[page], inPage + Long.BYTES, key2);
-        recentIds[slot] = id;
-        size = id + 1;
-        return id;
+        return bigCore != null && nextGrowSize > bulkThreshold;
     }
 
     @Override
     public void bulkAdd(long[] key1s, long[] key2s, int[] ids, int length) {
         assert bigCore != null : "must call supportBulkAdd before";
-        if (recentIds != null) {
-            for (int i = 0; i < length; i++) {
-                final int id = addRecent(key1s[i], key2s[i], hash(key1s[i], key2s[i]));
-                ids[i] = id >= 0 ? id : -1 - id;
-            }
-            return;
-        }
         final long needed = (long) size + length;
         if (nextGrowSize <= needed) {
             bigCore.grow(Math.toIntExact(needed + 1));
@@ -277,7 +213,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     /**
      * Returns the partition index using bits that do not overlap with the lower 32 hash-slot bits or the top 7 control bits.
      */
-    private static int partition(long hash64) {
+    static int partition(long hash64) {
         return (int) (hash64 >>> Integer.SIZE) & PARTITION_MASK;
     }
 
@@ -862,7 +798,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         return (long) id * KEY_SIZE;
     }
 
-    private static long hash(long key1, long key2) {
+    static long hash(long key1, long key2) {
         long h = key1 * 0x9E3779B97F4A7C15L ^ key2;
         h = (h ^ (h >>> 32)) * 0x4cd6944c5cc20b6dL;
         h = (h ^ (h >>> 29)) * 0xfc12c5b19d3259e9L;
@@ -881,7 +817,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     static final class LongLongPartitionedHashKeys implements PartitionedHashKeys {
         final int[] partitionCounts;
         final long[][] partitionKeys;
-        /** Whether no key appears twice; false for the keys of a {@link #mostlyAppendOnly} table. */
+        /** Whether no key appears twice; false for {@link LongLongRecentKeys}. */
         final boolean distinct;
 
         LongLongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount, boolean distinct) {
@@ -916,6 +852,25 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                     byte[] keyPage = keyPages[pageIndex];
                     sub[writeOffset] = (long) LONG_HANDLE.get(keyPage, indexInPage);
                     sub[writeOffset + 1] = (long) LONG_HANDLE.get(keyPage, indexInPage + Long.BYTES);
+                    writeOffset += 2;
+                }
+            }
+        }
+
+        void splitKeys(CircuitBreaker breaker, long[] keys, int idOffset, short[] positions, int[] fills) {
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int c = fills[p];
+                if (c == 0) {
+                    continue;
+                }
+                int writeOffset = partitionCounts[p] * 2;
+                ensureCapacity(breaker, p, writeOffset + c * 2);
+                final long[] sub = partitionKeys[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < c; i++) {
+                    final int k = (idOffset + (positions[base + i] & 0xFFFF)) * 2;
+                    sub[writeOffset] = keys[k];
+                    sub[writeOffset + 1] = keys[k + 1];
                     writeOffset += 2;
                 }
             }
@@ -966,7 +921,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         int pageIndex = 0;
         byte[] keyPage = keyPages[0];
         int indexInPage = 0;
-        var partitionedKeys = new LongLongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1), recentIds == null);
+        var partitionedKeys = new LongLongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1), true);
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;
         try {
@@ -1056,10 +1011,6 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     public void clear() {
         size = 0;
         growCount = 0;
-        if (recentIds != null) {
-            // nothing was added to the core
-            return;
-        }
         if (smallCore != null) {
             smallCore.clear();
         } else {

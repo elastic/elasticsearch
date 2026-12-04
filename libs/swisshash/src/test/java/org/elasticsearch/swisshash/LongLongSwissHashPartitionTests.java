@@ -13,6 +13,7 @@ import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LongLongHashTable;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.PartitionedHashTable;
@@ -27,7 +28,7 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
 
-    private static void addInput(LongLongSwissHash hash, SumAgg agg, long[] key1s, long[] key2s, int[] values) {
+    private static void addInput(LongLongHashTable hash, SumAgg agg, long[] key1s, long[] key2s, int[] values) {
         final int[] ids = new int[key1s.length];
         if (hash.supportBulkAdd() && randomBoolean()) {
             hash.bulkAdd(key1s, key2s, ids, ids.length);
@@ -50,7 +51,7 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
         final int partitionSize = randomIntBetween(128, 10 * 1024);
         var hash1 = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
         SumAgg agg1 = new SumAgg(breaker);
-        var hash2 = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
+        LongLongHashTable hash2 = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
         SumAgg agg2 = new SumAgg(breaker);
         var combined = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
         final boolean mostlyAppendOnly = randomBoolean();
@@ -76,16 +77,17 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
                 addInput(hash2, agg2, keys1, keys2, values);
 
                 if (hash2.size() >= partitionSize) {
-                    gens.add(partition(breaker, hash2, hash2.size, agg2));
+                    gens.add(partition(breaker, (PartitionedHashTable) hash2, Math.toIntExact(hash2.size()), agg2));
                     hash2.clear();
                     agg2.clear();
                     if (mostlyAppendOnly && randomBoolean()) {
-                        hash2.mostlyAppendOnly();
+                        hash2.close();
+                        hash2 = new LongLongRecentKeys(breaker);
                     }
                 }
             }
-            if (hash2.size > 0) {
-                gens.add(partition(breaker, hash2, hash2.size, agg2));
+            if (hash2.size() > 0) {
+                gens.add(partition(breaker, (PartitionedHashTable) hash2, Math.toIntExact(hash2.size()), agg2));
                 hash2.clear();
                 agg2.clear();
             }

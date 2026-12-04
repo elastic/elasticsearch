@@ -25,6 +25,7 @@ import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupeInt;
 import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupeLong;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.swisshash.LongLongRecentKeys;
 import org.elasticsearch.swisshash.LongLongSwissHash;
 
 import java.util.List;
@@ -37,7 +38,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     private final int intChannel;
     private final int emitBatchSize;
     private final boolean reverseOutput;
-    final LongLongHashTable hash;
+    LongLongHashTable hash;
 
     private final long batchUsedBytes;
     private final long[] batchKeys1;
@@ -599,17 +600,21 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public boolean mostlyAppendOnly() {
-        if (hash instanceof LongLongSwissHash swiss) {
-            swiss.mostlyAppendOnly();
-            return true;
+        if (hash instanceof LongLongSwissHash) {
+            final var recent = new LongLongRecentKeys(blockFactory.breaker());
+            hash.close();
+            hash = recent;
         }
-        return false;
+        return hash instanceof LongLongRecentKeys;
     }
 
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         if (hash instanceof LongLongSwissHash swiss) {
             return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
+        }
+        if (hash instanceof LongLongRecentKeys recent) {
+            return new PartitionedHashKeysWithSeenBlocks(recent.splitPartition(breaker, partitionSplitter), seenBlocks);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
     }

@@ -211,6 +211,7 @@ import org.elasticsearch.xpack.core.security.user.SystemUser;
 import org.elasticsearch.xpack.core.security.user.UsernamesField;
 import org.elasticsearch.xpack.core.textstructure.action.FindStructureAction;
 import org.elasticsearch.xpack.core.transform.action.DeleteTransformAction;
+import org.elasticsearch.xpack.core.transform.action.GetCheckpointAction;
 import org.elasticsearch.xpack.core.transform.action.GetTransformAction;
 import org.elasticsearch.xpack.core.transform.action.GetTransformStatsAction;
 import org.elasticsearch.xpack.core.transform.action.PreviewTransformAction;
@@ -4866,6 +4867,23 @@ public class ReservedRolesStoreTests extends ESTestCase {
                     hasItem("read_cross_cluster")
                 );
             });
+
+        // Of the Defend remote entries, only metrics-endpoint.metadata_current_* carries view_index_metadata, which the
+        // endpoint.metadata_united transform needs to checkpoint its cross-cluster source on the remote.
+        // The search assertions keep the checkpoint assertions from passing on names no pattern covers.
+        final Role role = Role.buildFromRoleDescriptor(roleDescriptor, new FieldPermissionsCache(Settings.EMPTY), RESTRICTED_INDICES);
+        assertRemoteAllowed(role, "metrics-endpoint.metadata_current_default", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "metrics-endpoint.metadata_current_default", GetCheckpointAction.NAME, true);
+        for (String index : List.of(
+            ".logs-endpoint.action.responses-default",
+            ".fleet-actions-results",
+            ".metrics-endpoint.metadata_united_default",
+            "metrics-endpoint.policy-default",
+            "logs-endpoint.events.process-default"
+        )) {
+            assertRemoteAllowed(role, index, TransportSearchAction.TYPE.name(), true);
+            assertRemoteAllowed(role, index, GetCheckpointAction.NAME, false);
+        }
     }
 
     public void testAlertZeroWorkerRoles() {

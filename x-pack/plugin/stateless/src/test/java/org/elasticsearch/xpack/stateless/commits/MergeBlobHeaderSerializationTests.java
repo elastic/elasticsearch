@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.codecs.CodecUtil;
-import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -59,7 +58,7 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
             );
             case 1 -> new MergeBlobHeader(
                 instance.shardId(),
-                randomValueOtherThan(instance.blob(), MergeBlobHeaderSerializationTests::randomBlob),
+                randomValueOtherThan(instance.blob(), MergeBlobTests::randomMergeBlob),
                 instance.files(),
                 instance.replicatedRanges(),
                 instance.timestampFieldValueRange(),
@@ -111,10 +110,6 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
         return new ShardId(randomAlphaOfLength(8), UUIDs.randomBase64UUID(random()), between(0, 5));
     }
 
-    private static MergeBlob randomBlob() {
-        return new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), randomLongBetween(1, 42));
-    }
-
     static MergeBlobHeader randomHeader() {
         final var files = new ArrayList<InternalFile>();
         long contentLength = 0;
@@ -138,13 +133,19 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
 
         final long minTimestamp = randomLongBetween(0, 1L << 40);
         final var timestampRange = randomBoolean() ? null : new TimestampFieldValueRange(minTimestamp, minTimestamp + between(0, 1 << 30));
-        return MergeBlobHeader.create(randomShardId(), randomBlob(), files, InternalFilesReplicatedRanges.from(ranges), timestampRange);
+        return MergeBlobHeader.create(
+            randomShardId(),
+            MergeBlobTests.randomMergeBlob(),
+            files,
+            InternalFilesReplicatedRanges.from(ranges),
+            timestampRange
+        );
     }
 
     private static MergeBlobHeader headerWithOneFile(List<InternalFileReplicatedRange> ranges) {
         return MergeBlobHeader.create(
             randomShardId(),
-            randomBlob(),
+            MergeBlobTests.randomMergeBlob(),
             List.of(new InternalFile("file", 100)),
             InternalFilesReplicatedRanges.from(ranges),
             null
@@ -393,7 +394,7 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
 
     public void testRejectsInvalidHeaders() {
         final var shardId = randomShardId();
-        final var blob = randomBlob();
+        final var blob = MergeBlobTests.randomMergeBlob();
         final var noRanges = InternalFilesReplicatedRanges.EMPTY;
 
         // no files, and files that are empty

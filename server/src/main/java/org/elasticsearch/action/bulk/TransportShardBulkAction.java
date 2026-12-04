@@ -636,7 +636,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                             // when it should have marked it as a no-op, so we log it for later inspection.
                             logger.warn(
                                 () -> format(
-                                    "%s timed out waiting for the mapping version to change after the master accepted a dynamic mapping update: %s",
+                                    "%s timed out waiting for the mapping version to change after the master accepted "
+                                        + "a dynamic mapping update: %s",
                                     primary.shardId(),
                                     mappingUpdate
                                 )

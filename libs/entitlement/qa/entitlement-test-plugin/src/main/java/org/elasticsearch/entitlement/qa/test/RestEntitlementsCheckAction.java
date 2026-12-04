@@ -51,7 +51,6 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         Class<?> expectedDefaultType,
         boolean isExpectedDefaultNull,
         boolean isExpectedNoOp,
-        boolean testedWithOwnPolicy,
         Integer fromJavaVersion
     ) {}
 
@@ -171,7 +170,6 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
                 expectedDefaultType,
                 isExpectedDefaultNull,
                 isExpectedNoOp,
-                testAnnotation.testedWithOwnPolicy(),
                 fromJavaVersion
             );
             if (filter.test(checkAction)) {
@@ -195,19 +193,6 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         return checkActions.entrySet()
             .stream()
             .filter(kv -> kv.getValue().expectedAccess().equals(PLUGINS) || kv.getValue().expectedAccess().equals(ALWAYS_ALLOWED))
-            // these are not allowed by the shared policy, each suite with its own policy runs them
-            .filter(kv -> kv.getValue().testedWithOwnPolicy() == false)
-            .map(Map.Entry::getKey)
-            .collect(Collectors.toSet());
-    }
-
-    /**
-     * The actions whose result depends on which of several entitlements is granted.
-     */
-    public static Set<String> getCheckActionsTestedWithOwnPolicy() {
-        return checkActions.entrySet()
-            .stream()
-            .filter(kv -> kv.getValue().testedWithOwnPolicy())
             .map(Map.Entry::getKey)
             .collect(Collectors.toSet());
     }

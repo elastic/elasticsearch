@@ -34,18 +34,16 @@ import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAcce
 @SuppressWarnings({ "unused" /* called via reflection */ })
 class JvmActions {
 
-    // The system property tests below are tested with their own policies, because two entitlements allow writes.
-    // One lists the properties that may be written, and the other allows writing all of them.
-
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true)
     static boolean setSystemProperty() {
         return setThenClearSystemProperty("es.entitlements.checkSetSystemProperty");
     }
 
     /**
-     * Sets a property that no test policy lists, so only the entitlement for all properties allows it.
+     * Sets a property that no test policy lists, so only the entitlement to write all system properties allows it.
+     * Only modules can have that entitlement.
      */
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
+    @EntitlementTest(expectedAccess = ES_MODULES_ONLY, isExpectedNoOp = true)
     static boolean setUnlistedSystemProperty() {
         return setThenClearSystemProperty("es.entitlements.checkSetUnlistedSystemProperty");
     }
@@ -62,7 +60,7 @@ class JvmActions {
         return changed;
     }
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true, testedWithOwnPolicy = true)
+    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true)
     static String clearSystemProperty() {
         EntitledPlugin.selfTest(); // TODO: find a better home
         return System.clearProperty("es.entitlements.checkClearSystemProperty");
@@ -76,7 +74,11 @@ class JvmActions {
         }
     }
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
+    /**
+     * Only the entitlement to write all system properties allows a write through {@link System#getProperties()}.
+     * Only modules can have that entitlement.
+     */
+    @EntitlementTest(expectedAccess = ES_MODULES_ONLY, isExpectedNoOp = true)
     static boolean writeThroughSystemProperties() {
         String name = "es.entitlements.checkWriteThroughSystemProperties";
         Properties properties = System.getProperties();
@@ -86,7 +88,7 @@ class JvmActions {
         return written;
     }
 
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedNoOp = true, testedWithOwnPolicy = true)
+    @EntitlementTest(expectedAccess = ES_MODULES_ONLY, isExpectedNoOp = true)
     static boolean writeThroughSystemPropertiesCollections() {
         // this must be a property that already exists, because code that is denied cannot add one
         String name = "java.vendor.url";

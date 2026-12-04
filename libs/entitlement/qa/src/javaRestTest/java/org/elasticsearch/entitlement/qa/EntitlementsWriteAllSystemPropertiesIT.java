@@ -14,7 +14,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.junit.ClassRule;
 
-import java.util.Map;
+import java.util.List;
 
 /**
  * Tests the system property actions with only the entitlement to write all system properties.
@@ -26,7 +26,7 @@ public class EntitlementsWriteAllSystemPropertiesIT extends AbstractEntitlements
     @ClassRule
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(
         true,
-        allowedTestEntitlementsWith((builder, tempDir) -> builder.value("write_all_system_properties"))
+        (builder, tempDir) -> builder.value("write_all_system_properties")
     );
 
     public EntitlementsWriteAllSystemPropertiesIT(@Name("actionName") String actionName, @Name("expectAllowed") boolean expectAllowed) {
@@ -35,19 +35,12 @@ public class EntitlementsWriteAllSystemPropertiesIT extends AbstractEntitlements
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return actionsTestedWithOwnPolicy(
-            Map.of(
-                "setSystemProperty",
-                true,
-                "clearSystemProperty",
-                true,
-                "setUnlistedSystemProperty",
-                true,
-                "writeThroughSystemProperties",
-                true,
-                "writeThroughSystemPropertiesCollections",
-                true
-            )
+        return List.of(
+            new Object[] { "setSystemProperty", true },
+            new Object[] { "clearSystemProperty", true },
+            new Object[] { "setUnlistedSystemProperty", true },
+            new Object[] { "writeThroughSystemProperties", true },
+            new Object[] { "writeThroughSystemPropertiesCollections", true }
         );
     }
 

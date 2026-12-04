@@ -27,17 +27,15 @@ public class EntitlementsWriteSystemPropertiesIT extends AbstractEntitlementsIT 
     @ClassRule
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(
         true,
-        allowedTestEntitlementsWith(
-            (builder, tempDir) -> builder.value(
+        (builder, tempDir) -> builder.value(
+            Map.of(
+                "write_system_properties",
                 Map.of(
-                    "write_system_properties",
-                    Map.of(
-                        "properties",
-                        List.of(
-                            "es.entitlements.checkSetSystemProperty",
-                            "es.entitlements.checkClearSystemProperty",
-                            "es.entitlements.checkWriteThroughSystemProperties"
-                        )
+                    "properties",
+                    List.of(
+                        "es.entitlements.checkSetSystemProperty",
+                        "es.entitlements.checkClearSystemProperty",
+                        "es.entitlements.checkWriteThroughSystemProperties"
                     )
                 )
             )
@@ -50,19 +48,12 @@ public class EntitlementsWriteSystemPropertiesIT extends AbstractEntitlementsIT 
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return actionsTestedWithOwnPolicy(
-            Map.of(
-                "setSystemProperty",
-                true,
-                "clearSystemProperty",
-                true,
-                "setUnlistedSystemProperty",
-                false,
-                "writeThroughSystemProperties",
-                false,
-                "writeThroughSystemPropertiesCollections",
-                false
-            )
+        return List.of(
+            new Object[] { "setSystemProperty", true },
+            new Object[] { "clearSystemProperty", true },
+            new Object[] { "setUnlistedSystemProperty", false },
+            new Object[] { "writeThroughSystemProperties", false },
+            new Object[] { "writeThroughSystemPropertiesCollections", false }
         );
     }
 

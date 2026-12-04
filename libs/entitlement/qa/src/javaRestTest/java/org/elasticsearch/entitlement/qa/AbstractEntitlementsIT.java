@@ -13,7 +13,6 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.entitlement.qa.EntitlementsTestRule.PolicyBuilder;
-import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
@@ -36,6 +35,12 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
         builder.value("manage_threads");
         builder.value(
             Map.of(
+                "write_system_properties",
+                Map.of("properties", List.of("es.entitlements.checkSetSystemProperty", "es.entitlements.checkClearSystemProperty"))
+            )
+        );
+        builder.value(
+            Map.of(
                 "files",
                 List.of(
                     Map.of("path", tempDir.resolve("read_dir"), "mode", "read"),
@@ -50,32 +55,6 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
             )
         );
     };
-
-    /**
-     * The shared allowed entitlements, plus the ones a suite adds for itself.
-     * A suite uses this when the shared policy cannot tell two entitlements apart.
-     */
-    static PolicyBuilder allowedTestEntitlementsWith(PolicyBuilder additionalEntitlements) {
-        return (builder, tempDir) -> {
-            ALLOWED_TEST_ENTITLEMENTS.build(builder, tempDir);
-            additionalEntitlements.build(builder, tempDir);
-        };
-    }
-
-    /**
-     * The test parameters for a suite with its own policy.
-     * The suite must say, for every action that is tested with its own policy, whether it expects it to be allowed.
-     *
-     * @param expectAllowedByAction for each action name, whether the policy of the suite allows it
-     */
-    static Iterable<Object[]> actionsTestedWithOwnPolicy(Map<String, Boolean> expectAllowedByAction) {
-        assertEquals(
-            "a suite with its own policy must cover every action that is tested with its own policy",
-            RestEntitlementsCheckAction.getCheckActionsTestedWithOwnPolicy(),
-            expectAllowedByAction.keySet()
-        );
-        return expectAllowedByAction.entrySet().stream().map(entry -> new Object[] { entry.getKey(), entry.getValue() }).toList();
-    }
 
     private final String actionName;
     private final boolean expectAllowed;

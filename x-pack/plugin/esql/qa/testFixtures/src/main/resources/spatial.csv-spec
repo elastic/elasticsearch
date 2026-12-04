@@ -764,6 +764,7 @@ stExtentGeoShapesWithXMax
 required_capability: st_extent_agg
 required_capability: st_extent_agg_docvalues
 required_capability: st_envelope
+required_capability: spatial_shape_doc_values_extraction
 
 FROM airport_city_boundaries
 | WHERE region == "City of New York"

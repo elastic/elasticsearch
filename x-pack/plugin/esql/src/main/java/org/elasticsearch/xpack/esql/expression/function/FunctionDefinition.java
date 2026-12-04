@@ -143,9 +143,11 @@ public class FunctionDefinition {
          * the function itself is released. Use it for function features that are still under development: gate the
          * new behavior on {@link org.elasticsearch.Build#isSnapshot()} and gate its tests on the capability. When
          * the feature is released, move the name to {@link #capabilities} and remove the behavior gate.
+         *
+         * <p>Like {@link #capabilities}, calling it more than once adds to the capabilities of the earlier calls.
          */
         public Builder<T> snapshotCapabilities(String... capabilities) {
-            this.snapshotCapabilities = List.of(capabilities);
+            this.snapshotCapabilities = Stream.concat(this.snapshotCapabilities.stream(), Arrays.stream(capabilities)).toList();
             return this;
         }
 

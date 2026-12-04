@@ -81,7 +81,7 @@ import java.util.Set;
 public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     UnaryExec,
     LocalPhysicalOptimizerContext> {
-    private static final Logger log = LogManager.getLogger(SpatialDocValuesExtraction.class);
+    private static final Logger logger = LogManager.getLogger(SpatialDocValuesExtraction.class);
 
     @Override
     protected PhysicalPlan rule(UnaryExec planNode, LocalPhysicalOptimizerContext ctx) {
@@ -89,7 +89,7 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
         if (foundAttributes.isEmpty()) {
             return planNode;
         }
-        log.debug("Updating plan to mark [{}] for doc-values field extraction", foundAttributes);
+        logger.debug("Updating plan to mark [{}] for doc-values field extraction", foundAttributes);
 
         return planNode.transformDown(UnaryExec.class, exec -> {
             if (exec instanceof AggregateExec agg) {
@@ -170,11 +170,11 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
         exec.forEachDown(AggregateExec.class, agg -> {
             for (NamedExpression aggExpr : agg.aggregates()) {
                 if (aggExpr instanceof Alias as && as.child() instanceof SpatialAggregateFunction af) {
-                    log.debug("Checking spatial aggregation [{}] for applicable attributes", af);
+                    logger.debug("Checking spatial aggregation [{}] for applicable attributes", af);
                     if (af.field() instanceof FieldAttribute fieldAttribute
                         && allowedForDocValues(fieldAttribute, ctx.searchStats(), agg, foundAttributes, false)) {
                         foundAttributes.add(fieldAttribute);
-                        log.debug(
+                        logger.debug(
                             "Found attribute [{}] in spatial aggregation [{}] for doc-values extraction consideration",
                             fieldAttribute,
                             af
@@ -188,12 +188,12 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
         exec.forEachDown(EvalExec.class, evalExec -> {
             for (Alias field : evalExec.fields()) {
                 field.forEachDown(SpatialDocValuesFunction.class, spatialFunction -> {
-                    log.debug("Checking spatial function [{}] for applicable attributes", spatialFunction);
+                    logger.debug("Checking spatial function [{}] for applicable attributes", spatialFunction);
                     if (spatialFunction.spatialField() instanceof FieldAttribute fieldAttribute
                         && spatialFunction.prefersDocValuesExtraction()
                         && allowedForDocValues(fieldAttribute, ctx.searchStats(), exec, foundAttributes, true)) {
                         foundAttributes.add(fieldAttribute);
-                        log.debug(
+                        logger.debug(
                             "Found attribute [{}] in spatial function [{}] for doc-values extraction consideration",
                             fieldAttribute,
                             spatialFunction
@@ -218,7 +218,7 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
                 // Any field that will be returned to the coordinator cannot be loaded from doc-values
                 if (foundAttributes.contains(fieldAttribute)) {
                     foundAttributes.remove(fieldAttribute);
-                    log.debug("Removed output table attribute [{}] from doc-values extraction consideration", fieldAttribute);
+                    logger.debug("Removed output table attribute [{}] from doc-values extraction consideration", fieldAttribute);
                 }
             }
         });
@@ -353,13 +353,13 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
         Set<FieldAttribute> foundAttributes,
         boolean allowShapes
     ) {
-        log.debug("Considering [{}]", fieldAttribute);
+        logger.debug("Considering [{}]", fieldAttribute);
         if (stats.hasDocValues(fieldAttribute.fieldName()) == false) {
             return false;
         }
         if (fieldAttribute.dataType() == DataType.GEO_SHAPE || fieldAttribute.dataType() == DataType.CARTESIAN_SHAPE) {
             if (allowShapes == false || stats.supportsGeometryDocValueReconstruction(fieldAttribute.fieldName()) == false) {
-                log.debug("Attribute [{}] does not support geometry reconstruction from doc-values", fieldAttribute);
+                logger.debug("Attribute [{}] does not support geometry reconstruction from doc-values", fieldAttribute);
                 return false;
             }
         }

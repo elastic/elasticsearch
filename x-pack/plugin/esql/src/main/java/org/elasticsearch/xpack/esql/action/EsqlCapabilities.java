@@ -5284,6 +5284,13 @@ public class EsqlCapabilities {
          */
         FORK_MERGE_KEEPS_METADATA_SCORE,
 
+        /**
+         * Spatial functions such as {@code ST_ENVELOPE}, {@code ST_XMAX} and {@code ST_SIMPLIFY} read {@code geo_shape} and
+         * {@code shape} fields from doc values, at index precision, when the field can be reconstructed from them and the
+         * original field is not returned.
+         */
+        SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

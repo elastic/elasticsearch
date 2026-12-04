@@ -1600,11 +1600,13 @@ public final class EscfColumnBuilder implements Releasable {
         @Override
         public UnionBuilder promote(Recycler<BytesRef> recycler) {
             byte[] typeVec = new byte[count];
+            // The bitset is only grown up to its last true, so rows past its end are all false.
+            int bits = values == null ? 0 : values.length();
             for (int i = 0; i < count; i++) {
                 if (isAbsentAt(i)) {
                     typeVec[i] = SourceValueType.ABSENT;
                 } else {
-                    typeVec[i] = (values != null && values.get(i)) ? SourceValueType.TRUE : SourceValueType.FALSE;
+                    typeVec[i] = (i < bits && values.get(i)) ? SourceValueType.TRUE : SourceValueType.FALSE;
                 }
             }
             return new UnionBuilder(newStream(recycler), typeVec, new int[count + 1], 0, count, validity);

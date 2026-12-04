@@ -1232,6 +1232,29 @@ public class EscfColumnBuilderTests extends ESTestCase {
         }
     }
 
+    /**
+     * The same short-bitset hazard as {@link #testRepeatLastRowBoolFalseTail()}, but on the promotion path:
+     * a {@code true} early on sizes the value bitset at 64 bits, a tail of present {@code false} rows carries
+     * the column past that, and then a value of another type promotes the column to a union. Walking the rows
+     * to build the type vector must not read past the end of the bitset.
+     */
+    public void testPromoteBoolWithFalseTailPastBitsetEnd() {
+        EscfColumnBuilder b = builder();
+        b.addBoolean(true);
+        for (int r = 1; r < 65; r++) {
+            b.addBoolean(false);
+        }
+        b.addNull();
+        EscfColumnData data = b.finish(66);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(SourceValueType.TRUE, col.getTypeByte(0));
+        for (int r = 1; r < 65; r++) {
+            assertEquals("row " + r, SourceValueType.FALSE, col.getTypeByte(r));
+        }
+        assertEquals(SourceValueType.NULL, col.getTypeByte(65));
+    }
+
     public void testRepeatLastRowArray() {
         EscfColumnBuilder b = builder();
         b.beginArray(0);

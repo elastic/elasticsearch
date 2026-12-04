@@ -16,6 +16,7 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefIterator;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestValidationException;
@@ -464,7 +465,22 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         }
 
         PageDocument detached() {
-            return new PageDocument(seq, offset, size, version, new BytesArray(BytesRef.deepCopyOf(bytes.toBytesRef())));
+            return new PageDocument(seq, offset, size, version, copy(bytes));
+        }
+
+        private static BytesReference copy(BytesReference source) {
+            byte[] copy = new byte[source.length()];
+            int copied = 0;
+            try {
+                BytesRefIterator slices = source.iterator();
+                for (BytesRef slice = slices.next(); slice != null; slice = slices.next()) {
+                    System.arraycopy(slice.bytes, slice.offset, copy, copied, slice.length);
+                    copied += slice.length;
+                }
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+            return new BytesArray(copy);
         }
 
         public Page asPage(BlockFactory blockFactory) throws IOException {

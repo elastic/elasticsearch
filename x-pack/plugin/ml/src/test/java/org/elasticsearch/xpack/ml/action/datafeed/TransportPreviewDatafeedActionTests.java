@@ -499,7 +499,9 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
 
     public void testPreviewDatafeed_GivenEmptyStream() throws IOException {
         when(dataExtractor.hasNext()).thenReturn(true);
-        when(dataExtractor.next()).thenReturn(new DataExtractor.Result(SearchIntervalTests.createRandom(), Optional.empty(), List.of()));
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.empty(), List.of())
+        );
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
 
@@ -512,7 +514,9 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         String streamAsString = "{\"a\":1, \"b\":2} {\"c\":3, \"d\":4}\n{\"e\":5, \"f\":6}";
         InputStream stream = new ByteArrayInputStream(streamAsString.getBytes(StandardCharsets.UTF_8));
         when(dataExtractor.hasNext()).thenReturn(true);
-        when(dataExtractor.next()).thenReturn(new DataExtractor.Result(SearchIntervalTests.createRandom(), Optional.of(stream), List.of()));
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.of(stream), List.of())
+        );
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
 
@@ -526,7 +530,9 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         String streamAsString = "{\"a\":1}\n {\"b\":2}\n {\"c\":3}\n";
         InputStream stream = new ByteArrayInputStream(streamAsString.getBytes(StandardCharsets.UTF_8));
         when(dataExtractor.hasNext()).thenReturn(true);
-        when(dataExtractor.next()).thenReturn(new DataExtractor.Result(SearchIntervalTests.createRandom(), Optional.of(stream), List.of()));
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.of(stream), List.of())
+        );
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
 
@@ -560,7 +566,9 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
     private void previewStream(String streamAsString) throws IOException {
         InputStream stream = new ByteArrayInputStream(streamAsString.getBytes(StandardCharsets.UTF_8));
         when(dataExtractor.hasNext()).thenReturn(true);
-        when(dataExtractor.next()).thenReturn(new DataExtractor.Result(SearchIntervalTests.createRandom(), Optional.of(stream), List.of()));
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.of(stream), List.of())
+        );
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
     }

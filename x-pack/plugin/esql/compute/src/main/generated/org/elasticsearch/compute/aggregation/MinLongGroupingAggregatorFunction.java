@@ -89,7 +89,7 @@ public final class MinLongGroupingAggregatorFunction implements GroupingAggregat
         }
       };
     }
-    return new GroupingAggregatorFunction.AddInput() {
+    var addInput = new GroupingAggregatorFunction.AddInput() {
       @Override
       public void add(int positionOffset, IntArrayBlock groupIds) {
         addRawInput(positionOffset, groupIds, vVector);
@@ -109,6 +109,7 @@ public final class MinLongGroupingAggregatorFunction implements GroupingAggregat
       public void close() {
       }
     };
+    return MinLongAggregator.wrapAddInput(addInput, state, vVector);
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, LongBlock vBlock) {

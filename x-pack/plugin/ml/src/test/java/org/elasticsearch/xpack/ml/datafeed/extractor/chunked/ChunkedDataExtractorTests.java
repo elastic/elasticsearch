@@ -1148,7 +1148,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         InputStream truncatedStream = mock(InputStream.class);
         InputStream completeStream = mock(InputStream.class);
         stubTruncatedChunk(0L, chunkEnd, EsqlDataExtractor.INJECTED_ROW_LIMIT, truncatedStream);
-        when(dataExtractorFactory.newExtractor(0L, shrunkEnd)).thenReturn(new StubSubExtractor(new SearchInterval(0L, shrunkEnd)));
+        when(dataExtractorFactory.newExtractor(0L, shrunkEnd)).thenReturn(new StubSubExtractor(new SearchInterval(0L, shrunkEnd), 0L));
         stubTruncatedChunk(shrunkEnd, chunkEnd, 500L, completeStream);
 
         assertThat(extractor.next().data().orElseThrow(), equalTo(completeStream));
@@ -1321,12 +1321,12 @@ public class ChunkedDataExtractorTests extends ESTestCase {
     }
 
     private void stubChunk(long start, long end, InputStream... streams) {
-        when(dataExtractorFactory.newExtractor(start, end)).thenReturn(new StubSubExtractor(new SearchInterval(start, end), streams));
+        when(dataExtractorFactory.newExtractor(start, end)).thenReturn(new StubSubExtractor(new SearchInterval(start, end), 0L, streams));
     }
 
     private void stubChunkWithSummary(long start, long end, DataSummary summary, InputStream... streams) {
         when(dataExtractorFactory.newExtractor(start, end)).thenReturn(
-            new StubSubExtractor(new SearchInterval(start, end), summary, streams)
+            new StubSubExtractor(new SearchInterval(start, end), summary, 0L, streams)
         );
     }
 
@@ -1534,7 +1534,10 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         public Result next() {
             if (streams.isEmpty()) {
                 hasNext = false;
-                return new DataResult(searchInterval, Optional.empty(), List.of());
+                // An exhausted ES|QL extractor reports zero rows. The stored count belongs to the data that was already returned.
+                return rowCount == ROW_COUNT_UNKNOWN
+                    ? new DataResult(searchInterval, Optional.empty(), List.of())
+                    : new EsqlResult(searchInterval, Optional.empty(), List.of(), 0L);
             }
             InputStream stream = streams.remove(0);
             return rowCount == ROW_COUNT_UNKNOWN

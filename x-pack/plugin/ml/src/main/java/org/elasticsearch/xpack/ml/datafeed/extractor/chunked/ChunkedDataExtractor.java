@@ -280,9 +280,10 @@ public class ChunkedDataExtractor implements DataExtractor {
         return true;
     }
 
-    /** The number of rows an ES|QL result reports, 0 for any other result. */
+    /** Rows reported by an ES|QL extraction result. */
     private static long rowCount(Result result) {
-        return result instanceof EsqlResult esqlResult ? esqlResult.rowCount() : 0L;
+        assert result instanceof EsqlResult : "ES|QL extraction returned " + result.getClass();
+        return ((EsqlResult) result).rowCount();
     }
 
     /** Installs a new delegate extractor for the current chunk window. */

@@ -34,7 +34,9 @@ CHANGE_POINT value [ON key] [AS type_name, pvalue_name] [BY grouping_expression1
 :   The column with the metric in which you want to detect a change point.
 
 `key`
-:   The column with the key to order the values by. If not specified, `@timestamp` is used.
+:   The column with the key to order the values by. `CHANGE_POINT` orders by this column, so a preceding `SORT` is optional.
+    If `ON` is omitted, `@timestamp` is used when that column is still in the table.
+    After `STATS`, `@timestamp` is gone unless the bucket was given that name, so name the bucket and pass that name to `ON`.
 
 `group` {applies_to}`stack: ga 9.5` {applies_to}`serverless: ga`
 :   The column to group values by. When specified, change point detection is performed independently for each group.
@@ -65,6 +67,23 @@ When a `BY` clause is provided, these rules apply per group. {applies_to}`stack:
 ::::
 
 ## Examples
+
+### Detect a change in indexed data
+
+After `STATS`, name the time bucket and pass that name to `ON`.
+The alias is `bucket = BUCKET(...)`. `BUCKET(...) AS bucket` is a syntax error.
+`ON @timestamp` fails with an unknown column when `STATS` did not keep `@timestamp`.
+
+The command adds `type` and `pvalue` unless `AS` renames them.
+`type` is `null` on rows that are not a change point.
+There must be at least 22 values.
+
+```esql
+FROM logs
+| STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 1 hour)
+| CHANGE_POINT c ON bucket
+| WHERE type IS NOT NULL
+```
 
 The following example detects a step change in a metric:
 

@@ -718,3 +718,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/167507
+- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testLeftoverEmptyPollDoesNotFlipExhausted
+  issue: https://github.com/elastic/elasticsearch/issues/168861

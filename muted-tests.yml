@@ -464,30 +464,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:unmapped-type-conflicts.typeConflictPartiallyUnmappedTextFieldNotLoadedWithDrop}
   issue: https://github.com/elastic/elasticsearch/issues/165306
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.1.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#javaRestTest
-  method: testMergeKeywordAndFlattenedKey {STORED}
-  issue: https://github.com/elastic/elasticsearch/issues/165487
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.1.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#javaRestTest
-  method: testMergeKeywordAndFlattenedKey {null}
-  issue: https://github.com/elastic/elasticsearch/issues/165489
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.0.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.1.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#javaRestTest
-  method: testMergeKeywordAndFlattenedKey {NONE}
-  issue: https://github.com/elastic/elasticsearch/issues/165491
 - class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
   tasks:
   - :x-pack:plugin:esql:compute:test
@@ -649,11 +625,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
-  issue: https://github.com/elastic/elasticsearch/issues/164484
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -742,3 +713,13 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testReadChargesRequestBreaker
   issue: https://github.com/elastic/elasticsearch/issues/168834
+- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/167507
+- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testLeftoverEmptyPollDoesNotFlipExhausted
+  issue: https://github.com/elastic/elasticsearch/issues/168861

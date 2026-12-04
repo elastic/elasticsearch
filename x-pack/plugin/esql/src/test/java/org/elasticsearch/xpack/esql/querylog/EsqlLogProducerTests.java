@@ -41,12 +41,32 @@ public class EsqlLogProducerTests extends ESTestCase {
     }
 
     /**
-     * A query that failed before anything was measured logs no peak memory.
+     * A query refused before it had an execution info measured nothing, so it logs no peak memory.
      */
-    public void testFailedQueryWithoutMeasuredMemoryLogsNoPeak() {
-        ESLogMessage message = produce(failureContext(syncEsqlQueryRequest("FROM test | LIMIT 1")));
+    public void testRefusedQueryLogsNoPeak() {
+        Task task = new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of());
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
+        ESLogMessage message = produce(new EsqlCaptureContextBuilder(task, request, null).build(new RuntimeException("refused")));
 
         assertNull(message.get(PEAK_MEMORY_FIELD));
+    }
+
+    /**
+     * A query that failed before anything was measured logs its work, all of it 0, peak memory included.
+     */
+    public void testFailedQueryWithoutMeasuredMemoryLogsAPeakOfZero() {
+        Task task = new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of());
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        EsqlCaptureContext context = randomBoolean()
+            ? new EsqlCaptureContextBuilder(task, request, executionInfo).build(new RuntimeException("query failed"))
+            : new EsqlStreamCaptureContextBuilder(task, request, executionInfo, new PageStreamPublisher(), () -> null).build(
+                new RuntimeException("query failed")
+            );
+        ESLogMessage message = produce(context);
+
+        assertThat(message.get(PEAK_MEMORY_FIELD), equalTo("0"));
+        assertThat(message.get(QueryLogging.QUERY_FIELD_RESOURCES_LOAD), equalTo("0"));
     }
 
     private EsqlCaptureContext failureContext(EsqlQueryRequest request) {

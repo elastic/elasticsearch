@@ -44,6 +44,12 @@ public final class Messages {
     public static final String DATAFEED_CONFIG_ESQL_INCOMPATIBLE_WITH_FIELD = "{0} cannot be used in combination with esql_query";
     public static final String DATAFEED_CONFIG_FIELD_REQUIRES_ESQL_QUERY = "{0} can only be set when esql_query is configured";
     /** Arg {0} of the ES|QL datafeed messages below: the subject without and with the datafeed id. */
+    public static final String DATAFEED_PROJECT_ROUTING_ACTION_FAILED = "Cannot {0} datafeed [{1}].";
+    public static final String DATAFEED_PROJECT_ROUTING_RUN_FAILED = "Datafeed [{0}] cannot search any project at run time.";
+    public static final String DATAFEED_PROJECT_ROUTING_NO_PROJECT_MATCHES = "No project matches the search scope ({0}).";
+    public static final String DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT =
+        "Link the missing project in Elastic Cloud project settings. Or correct the project name in the query or the indices.";
+    public static final String DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING = "Correct the project routing that the search uses.";
     public static final String DATAFEED_ESQL_SUBJECT = "ES|QL datafeed";
     public static final String DATAFEED_ESQL_SUBJECT_WITH_ID = "ES|QL datafeed [{0}]";
     public static final String DATAFEED_ESQL_TIME_COLUMN_NOT_DATE = "{0} time column [{1}] has type [{2}]. It must be date or date_nanos.";

@@ -871,10 +871,9 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
     }
 
     /**
-     * The driver closes this operator with batches still in flight when a downstream {@code LIMIT} finishes,
-     * which is expected and must not log the exchange client's incomplete-batches WARN.
+     * The driver closes this operator with batches still in flight when a downstream {@code LIMIT} finishes.
      */
-    public void testCloseWithBatchesInFlightDoesNotWarn() {
+    public void testCloseWithBatchesInFlightDoesNotWarn() throws Exception {
         // Only test with null operation (field-based join) or EQ to avoid timeout
         if (operation != null && operation.equals(EsqlBinaryComparison.BinaryComparisonOperation.EQ) == false) {
             return;
@@ -900,6 +899,10 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
                 safeAwait(operator.isBlocked().listener());
                 firstOutput = operator.getOutput();
             }
+            // Closing while a worker is still connecting or its server has not fetched its page cancels that worker's
+            // channel, which records a failure and skips the incomplete-batches check. Wait for every worker first.
+            operator.finish();
+            assertBusy(() -> assertFalse(driverContext.hasPendingAsyncActions()));
             MockLog.assertThatLogger(
                 operator::close,
                 BidirectionalBatchExchangeClient.class,

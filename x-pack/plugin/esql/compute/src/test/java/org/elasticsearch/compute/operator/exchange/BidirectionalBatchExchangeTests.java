@@ -496,15 +496,11 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
 
     /**
      * The driver closes the consumer with batches still in flight when a downstream {@code LIMIT} finishes.
-     * The consumer abandons those batches, which is expected and must not log the incomplete-batches WARN.
      */
     public void testAbandonedBatchesDoNotWarnOnClose() throws Exception {
         assertIncompleteBatchesWarnOnClose(true);
     }
 
-    /**
-     * Batches the consumer neither completed nor abandoned were lost track of, so close still warns about them.
-     */
     public void testUnaccountedBatchesWarnOnClose() throws Exception {
         assertIncompleteBatchesWarnOnClose(false);
     }

@@ -705,8 +705,8 @@ public class StreamingLookupFromIndexOperator implements Operator {
         closed = true;
 
         if (client != null) {
-            // The driver closes this operator early once a downstream operator such as LIMIT has finished,
-            // so batches still in flight here are expected rather than lost.
+            // Batches still active here are not needed any more: the driver closes this operator early once a
+            // downstream operator such as LIMIT has finished, or when it is cancelled or another operator failed.
             for (long batchId : activeBatches.keySet()) {
                 client.markBatchAbandoned(batchId);
             }

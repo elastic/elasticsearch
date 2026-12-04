@@ -64,6 +64,7 @@ import org.elasticsearch.index.mapper.SortedNumericDocValuesSyntheticFieldLoader
 import org.elasticsearch.index.mapper.SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.mapper.TimeSeriesParams.MetricType;
@@ -848,7 +849,7 @@ public class UnsignedLongFieldMapper extends FieldMapper {
         .fieldType();
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // Without doc values the row path also writes _field_names. A stored value is a string, which has no column counterpart.
         // ignore_malformed is not enforced by mapColumnBatch: a malformed value throws, and the chunk falls back to the row path.
         return docValuesParameters.enabled() && stored == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);

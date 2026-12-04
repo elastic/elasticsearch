@@ -12,6 +12,7 @@ import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.SetOnce;
+import org.apache.lucene.util.StringHelper;
 import org.apache.lucene.util.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -37,6 +38,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
@@ -71,7 +73,9 @@ import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
 import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
@@ -93,6 +97,7 @@ import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -104,6 +109,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -204,6 +210,102 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             buffer.flip();
             BytesReference bytesReference = BytesReference.fromByteBuffer(buffer);
             assertEquals(output.bytes(), bytesReference);
+        }
+    }
+
+    /// The bytes are derived from `seed` rather than kept on heap.
+    private static class SeededBlobUploadSource extends AbstractRefCounted implements BlobUploadSource {
+        private final ShardId shardId;
+        private final MergeBlob blob;
+        private final long seed;
+        private final int size;
+
+        SeededBlobUploadSource(ShardId shardId, long primaryTerm, long seed, int size) {
+            this.shardId = shardId;
+            this.blob = new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), primaryTerm);
+            this.seed = seed;
+            this.size = size;
+        }
+
+        byte[] bytes() {
+            final var bytes = new byte[size];
+            new Random(seed).nextBytes(bytes);
+            return bytes;
+        }
+
+        @Override
+        protected void closeInternal() {}
+
+        @Override
+        public ShardId shardId() {
+            return shardId;
+        }
+
+        @Override
+        public Blob blob() {
+            return blob;
+        }
+
+        @Override
+        public long length() {
+            return size;
+        }
+
+        @Override
+        public InputStream openStream() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean supportsRangedStreams() {
+            return false;
+        }
+
+        @Override
+        public InputStream openRangedStream(long offset, long length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void getBytesByRange(long offset, long length, OutputStream output) throws IOException {
+            output.write(bytes(), Math.toIntExact(offset), Math.toIntExact(length));
+        }
+    }
+
+    public void testUploadWarmingOfASourceThatIsNotACommit() throws IOException {
+        var primaryTerm = randomLongBetween(1, 42);
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            final var source = new SeededBlobUploadSource(
+                fakeNode.shardId,
+                primaryTerm,
+                randomLong(),
+                between(1, fakeNode.sharedCacheService.getRegionSize())
+            );
+
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            fakeNode.warmingService.warmCacheBeforeUpload(source, future);
+            safeGet(future);
+
+            SharedBlobCacheService<FileCacheKey>.CacheFile cacheFile = fakeNode.sharedCacheService.getCacheFile(
+                new FileCacheKey(fakeNode.shardId, primaryTerm, source.blob().blobName()),
+                source.length(),
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                randomRegionTimestampMillis()
+            );
+            ByteBuffer buffer = ByteBuffer.allocate(Math.toIntExact(source.length()));
+            assertTrue(cacheFile.tryRead(buffer, 0));
+            assertArrayEquals(source.bytes(), buffer.array());
+        }
+    }
+
+    public void testUploadWarmingOfAnEmptySourceDoesNothing() throws IOException {
+        var primaryTerm = randomLongBetween(1, 42);
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            final var source = new SeededBlobUploadSource(fakeNode.shardId, primaryTerm, randomLong(), 0);
+
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            fakeNode.warmingService.warmCacheBeforeUpload(source, future);
+            safeGet(future);
         }
     }
 

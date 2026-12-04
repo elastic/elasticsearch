@@ -677,18 +677,9 @@ final class ReplaceCaptureUntilDelimiter {
     private static final byte LT_E2 = (byte) 0xE2; // U+2028 / U+2029
 
     /**
-     * Whether it is proven that no value in {@code block} contains a line terminator, so that
-     * {@link #process(BytesRef, Idiom, boolean)} can skip its per-row check. A {@code false} result means
-     * "unknown", not "present".
-     * <p>
-     * Only {@link BytesRefArrayVector}s can be proven, because only they expose the pages that back all their
-     * values. Each page is swept once with {@link ESVectorUtil#indexOfLineTerminatorLeadByte}, and every
-     * candidate lead byte is confirmed with {@link #lineTerminatorLengthAt}, so unrelated {@code 0xC2}/{@code 0xE2}
-     * bytes (letters such as {@code Â}, or an em-dash) don't spoil the proof. That matters: in real web data
-     * a few rows in a thousand carry such a byte, which is enough to put several in every page of a few thousand rows.
-     * <p>
-     * A page boundary can split a multi-byte terminator, so a lead byte too close to the end of a page to be
-     * confirmed counts as "unknown" rather than as a miss.
+     * Whether {@code block} is proven to have no line terminator in any value, so {@link #process} can skip its
+     * per-row check. {@code false} means "unknown", not "present": only {@link BytesRefArrayVector}s can be
+     * proven, and a lead byte too close to a page end to be confirmed also counts as unknown.
      */
     static boolean provablyHasNoLineTerminators(BytesRefBlock block) {
         BytesRefVector vector = block.asVector();

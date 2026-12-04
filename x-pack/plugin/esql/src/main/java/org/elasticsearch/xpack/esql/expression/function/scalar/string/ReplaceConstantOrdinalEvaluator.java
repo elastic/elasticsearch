@@ -111,13 +111,14 @@ final class ReplaceConstantOrdinalEvaluator implements ExpressionEvaluator {
                 }
                 // Dictionary path bailed (an entry triggered an exception). Fall through to per-row.
             }
-            // One sweep over the page's bytes can clear every row of the (rare) line-terminator check; only worth
-            // doing if the fast path would otherwise run that check per row.
-            boolean noLineTerminators = idiom != null
-                && idiom.tailDotAll() == false
-                && ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(strBlock);
-            return evalPerRow(page.getPositionCount(), strBlock, noLineTerminators);
+            return evalPerRow(page.getPositionCount(), strBlock, hasNoLineTerminators(strBlock));
         }
+    }
+
+    // One sweep over the page's bytes can clear every row of the (rare) line-terminator check;
+    // only worth doing if the fast path would otherwise run that check per row.
+    private boolean hasNoLineTerminators(BytesRefBlock strBlock) {
+        return idiom != null && idiom.tailDotAll() == false && ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(strBlock);
     }
 
     /**

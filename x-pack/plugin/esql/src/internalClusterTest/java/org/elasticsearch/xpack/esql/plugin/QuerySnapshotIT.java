@@ -41,6 +41,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -137,6 +138,22 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * An open snapshot outlives its keep-alive, although nothing reads it.
+     */
+    public void testOutlivesItsKeepAlive() throws Exception {
+        Query query = startQuery(internalCluster().getRandomNodeName());
+        // renewed every 2.5s, so a renewal can be several seconds late
+        TimeValue keepAlive = TimeValue.timeValueSeconds(10);
+        QuerySnapshot snapshot = query.open(null, keepAlive);
+        long opened = System.nanoTime();
+        assertBusy(() -> assertThat(System.nanoTime() - opened, greaterThan(TimeValue.timeValueSeconds(12).nanos())), 30, TimeUnit.SECONDS);
+        assertThat(activeContexts(), equalTo(snapshot.shards().size()));
+        query.close(snapshot);
+        assertNothingHeld();
+        query.end();
+    }
+
+    /**
      * A cancelled query frees its readers at once.
      */
     public void testCancelledQueryFreesTheReaders() {
@@ -185,6 +202,7 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
             QuerySnapshots.open(
                 client(),
                 internalCluster().getInstance(NamedWriteableRegistry.class, node),
+                transportService.getTaskManager(),
                 transportService.getLocalNode().getId(),
                 task,
                 QuerySnapshots.openRequest(

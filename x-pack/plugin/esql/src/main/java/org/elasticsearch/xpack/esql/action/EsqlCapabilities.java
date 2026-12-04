@@ -4395,9 +4395,9 @@ public class EsqlCapabilities {
 
         /**
          * PromQL {@code label_join} whose result is empty, such as a join of no labels, removes the destination label as in
-         * Prometheus, rather than setting it to the empty string. Comes with translating PromQL over the label container.
+         * Prometheus, rather than setting it to the empty string.
          */
-        FIX_PROMQL_LABEL_JOIN_EMPTY_REMOVES_LABEL(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        FIX_PROMQL_LABEL_JOIN_EMPTY_REMOVES_LABEL(PROMQL_LABEL_FUNCTIONS.isEnabled()),
 
         /**
          * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},

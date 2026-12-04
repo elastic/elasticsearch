@@ -97,8 +97,11 @@ public class NdJsonSchemaInferrer {
     private final CircuitBreaker breaker;
     private long reservedBytes = 0;
 
-    private NdJsonSchemaInferrer(int maxFields, DateFormatter dateFormatter, CircuitBreaker breaker) {
+    private final int maxRecordBytes;
+
+    private NdJsonSchemaInferrer(int maxFields, DateFormatter dateFormatter, CircuitBreaker breaker, int maxRecordBytes) {
         this.maxFields = maxFields;
+        this.maxRecordBytes = maxRecordBytes;
         this.dateFormatter = dateFormatter != null ? dateFormatter : STRICT_DATE_OPTIONAL_TIME;
         this.breaker = breaker;
     }
@@ -174,7 +177,31 @@ public class NdJsonSchemaInferrer {
         CircuitBreaker breaker,
         List<Widening> widenings
     ) throws IOException {
-        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker);
+        return inferSampledSchema(
+            inputStream,
+            maxLines,
+            maxFields,
+            datetimeFormatter,
+            breaker,
+            widenings,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES
+        );
+    }
+
+    /**
+     * As above, with the record limit the read honours ({@code external_max_record_size}). A line over it is skipped, as
+     * the read skips or refuses it, and the lines after it are still sampled.
+     */
+    public static SampledSchema inferSampledSchema(
+        InputStream inputStream,
+        int maxLines,
+        int maxFields,
+        DateFormatter datetimeFormatter,
+        CircuitBreaker breaker,
+        List<Widening> widenings,
+        int maxRecordBytes
+    ) throws IOException {
+        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker, maxRecordBytes);
         try {
             List<Attribute> schema = inferrer.doInferSchema(inputStream, maxLines, widenings);
             return new SampledSchema(schema, inferrer.lineCount);
@@ -195,6 +222,10 @@ public class NdJsonSchemaInferrer {
         // One line is one record, parsed from its own first byte, as the decoder does after a failure. A line that
         // fails, or does not hold exactly one record, therefore cannot reach the line after it.
         while (lineCount < maxLines && lines.next()) {
+            if (lines.tooLong) {
+                logger.debug("NDJSON line over the record limit [{}] skipped at line {}", maxRecordBytes, lineCount);
+                continue;
+            }
             if (lines.isBlank()) {
                 continue;
             }
@@ -274,8 +305,8 @@ public class NdJsonSchemaInferrer {
 
     /**
      * Reads one line at a time. A line ends at {@code '\n'}, {@code '\r'} or {@code "\r\n"}, as it does for the splitter
-     * and the decoder. The line buffer is charged to the breaker as it grows, and a line over the record limit ends
-     * the sample, since the read cannot hold it either.
+     * and the decoder. The line buffer is charged to the breaker as it grows. A line over the record limit is not
+     * buffered: it is drained to its terminator and flagged {@link #tooLong}, so the lines after it are still read.
      */
     private final class LineReader {
         private final InputStream in;
@@ -284,8 +315,10 @@ public class NdJsonSchemaInferrer {
         private int limit;
         private boolean eof;
         private boolean skipLf;
+        private final int maxLineBytes = (int) Math.min(maxRecordBytes, Integer.MAX_VALUE - 8L);
         private byte[] line = new byte[0];
         private int length;
+        private boolean tooLong;
 
         LineReader(InputStream in) {
             this.in = in;
@@ -307,9 +340,10 @@ public class NdJsonSchemaInferrer {
             return true;
         }
 
-        /** Loads the next line into {@link #line}, or returns false when the input or the record limit is exhausted. */
+        /** Loads the next line into {@link #line}, or returns false when the input is exhausted. */
         boolean next() throws IOException {
             length = 0;
+            tooLong = false;
             if (skipLf) {
                 skipLf = false;
                 if (fill() && chunk[pos] == '\n') {
@@ -324,9 +358,7 @@ public class NdJsonSchemaInferrer {
                 while (pos < limit && chunk[pos] != '\n' && chunk[pos] != '\r') {
                     pos++;
                 }
-                if (append(start, pos - start) == false) {
-                    return false;
-                }
+                append(start, pos - start);
                 if (pos < limit) {
                     skipLf = chunk[pos++] == '\r';
                     return true;
@@ -335,18 +367,22 @@ public class NdJsonSchemaInferrer {
             return true;
         }
 
-        private boolean append(int from, int count) {
-            if (length + (long) count > SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES) {
-                return false;
+        private void append(int from, int count) {
+            if (tooLong) {
+                return;
+            }
+            if (length + (long) count > maxLineBytes) {
+                tooLong = true;
+                length = 0;
+                return;
             }
             if (length + count > line.length) {
-                int grown = Math.max(Math.max(256, line.length * 2), length + count);
+                int grown = (int) Math.min(Math.max(Math.max(256L, line.length * 2L), length + (long) count), maxLineBytes);
                 charge(grown - line.length);
                 line = Arrays.copyOf(line, grown);
             }
             System.arraycopy(chunk, from, line, length, count);
             length += count;
-            return true;
         }
 
         boolean isBlank() {

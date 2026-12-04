@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -310,6 +311,51 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         for (String stray : List.of("/ bad", "\u0001 bad")) {
             String ndjson = "{\"only_first\":1}\n" + stray + "\n{\"a\":3}\n";
             check(ndjson, field("only_first", DataType.INTEGER, true), field("a", DataType.INTEGER, true));
+        }
+    }
+
+    /**
+     * A line over the record limit is skipped, as the read skips or refuses it, and the lines after it are still
+     * sampled: a column that only appears after it must reach the schema.
+     */
+    public void testLineOverTheRecordLimitIsSkippedAndSamplingContinues() throws IOException {
+        int limit = between(64, 256);
+        String tooLong = "{\"a\":\"" + "x".repeat(limit) + "\"}";
+        String ndjson = "{\"a\":1}\n" + tooLong + "\n{\"a\":3,\"only_after\":1}\n";
+        try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
+            NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
+                in,
+                100,
+                ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
+                null,
+                NoopCircuitBreaker.INSTANCE,
+                new ArrayList<>(),
+                limit
+            );
+            assertThat(sampled.schema().stream().map(Attribute::name).toList(), equalTo(List.of("a", "only_after")));
+            assertThat("the over-limit line is not a sampled record", sampled.sampleRows(), equalTo(2));
+            assertThat(
+                "a is an integer: the over-limit line's keyword did not widen it",
+                sampled.schema().get(0).dataType(),
+                equalTo(DataType.INTEGER)
+            );
+        }
+    }
+
+    /** A line exactly at the record limit is still read. */
+    public void testLineAtTheRecordLimitIsSampled() throws IOException {
+        String line = "{\"a\":1}";
+        try (ByteArrayInputStream in = new ByteArrayInputStream((line + "\n").getBytes(StandardCharsets.UTF_8))) {
+            NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
+                in,
+                100,
+                ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
+                null,
+                NoopCircuitBreaker.INSTANCE,
+                new ArrayList<>(),
+                line.length()
+            );
+            assertThat(sampled.sampleRows(), equalTo(1));
         }
     }
 

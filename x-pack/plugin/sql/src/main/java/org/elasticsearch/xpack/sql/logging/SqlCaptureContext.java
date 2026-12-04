@@ -10,11 +10,13 @@ package org.elasticsearch.xpack.sql.logging;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.sql.action.SqlQueryRequest;
 import org.elasticsearch.xpack.sql.action.SqlQueryResponse;
 import org.elasticsearch.xpack.sql.action.SqlQueryTask;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -68,6 +70,22 @@ public class SqlCaptureContext extends QueryCaptureContext {
 
     public List<String> params() {
         return request.params().stream().map(p -> String.valueOf(p.value)).collect(Collectors.toList());
+    }
+
+    // CCS stuff
+
+    /**
+     * The remote clusters the query reads from, sorted: the cluster aliases its index expressions are qualified with. They are
+     * reported as written in the query, so an alias that is a pattern (e.g. {@code *:logs}) is reported as that pattern and not
+     * as the clusters it matches.
+     */
+    public List<String> remoteClusterAliases() {
+        return Arrays.stream(getIndices())
+            .filter(RemoteClusterAware::isRemoteIndexName)
+            .map(index -> RemoteClusterAware.splitIndexName(index).clusterAlias())
+            .distinct()
+            .sorted()
+            .toList();
     }
 
 }

@@ -27,6 +27,12 @@ public class SqlLogProducer implements ActivityLogProducer<SqlCaptureContext> {
         if (params.isEmpty() == false) {
             msg.field(QueryLogging.QUERY_FIELD_PARAMS, Map.of(QueryLogging.QUERY_FIELD_PARAM_POSITIONAL, params));
         }
+        var remotes = context.remoteClusterAliases();
+        if (remotes.isEmpty() == false) {
+            msg.field(QueryLogging.QUERY_FIELD_REMOTE_COUNT, remotes.size());
+            msg.field(QueryLogging.QUERY_FIELD_REMOTES, remotes);
+            // We do not know statuses & shards for SQL
+        }
         return Optional.of(
             msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams))
                 .field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount())

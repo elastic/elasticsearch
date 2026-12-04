@@ -13,6 +13,7 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
@@ -27,8 +28,10 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.QueryStringQueryBuilder;
 import org.elasticsearch.index.query.ZeroTermsQueryOption;
+import org.elasticsearch.lucene.search.FuzzyQueries;
 import org.elasticsearch.test.ESTestCase;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,6 +49,25 @@ public class RuntimeSearchExecutionContextTests extends ESTestCase {
 
     private static Query query(QueryBuilder builder) {
         return HighlightQueryBuilders.toLuceneQuery(builder, RuntimeSearchExecutionContext.create(TITLE_BODY));
+    }
+
+    /**
+     * The context has no request breaker to charge, so it records what building a query charges for its caller to
+     * account for.
+     */
+    public void testRecordsQueryConstructionMemory() throws IOException {
+        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.create(TITLE_BODY);
+        assertNull(context.getCircuitBreaker());
+        assertEquals(0, context.getQueryConstructionMemoryUsed());
+
+        FuzzyQuery fuzzy = asInstanceOf(
+            FuzzyQuery.class,
+            new MatchQueryBuilder("title", "brwon").fuzziness(Fuzziness.ONE).toQuery(context)
+        );
+        assertEquals(FuzzyQueries.estimateBytes(fuzzy), context.getQueryConstructionMemoryUsed());
+
+        context.releaseQueryConstructionMemory();
+        assertEquals(0, context.getQueryConstructionMemoryUsed());
     }
 
     public void testMatchBuildsTermsOnSyntheticField() {

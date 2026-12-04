@@ -23,6 +23,8 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -34,6 +36,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.List;
@@ -46,7 +49,6 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
@@ -82,21 +84,26 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         safeAwait(capacity);
 
         TestPage[] pages = new TestPage[randomIntBetween(16, 32)];
-        long rows = 0;
-        for (int i = 0; i < pages.length; i++) {
-            int positions = randomIntBetween(1, 5);
-            pages[i] = new TestPage(i + 1, rows, positions);
-            rows += positions;
-        }
-        var complete = new CountDownLatch(1);
-        appendPages(writer, pages, 0, rows, complete);
-        safeAwait(complete);
+        try {
+            long rows = 0;
+            for (int i = 0; i < pages.length; i++) {
+                int positions = randomIntBetween(1, 5);
+                pages[i] = new TestPage(i + 1, rows, positions);
+                rows += positions;
+            }
+            var complete = new CountDownLatch(1);
+            appendPages(writer, pages, 0, rows, complete);
+            safeAwait(complete);
 
-        assertMetadata(
-            streamId,
-            StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, pages.length, rows)
-        );
-        assertPages(streamId, pages, version);
+            assertMetadata(
+                streamId,
+                StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings)
+                    .complete(false, 10, pages.length, rows)
+            );
+            assertPages(streamId, pages, version);
+        } finally {
+            Releasables.close(pages);
+        }
     }
 
     public void testFinalStatusIsNotOverwritten() throws Exception {
@@ -247,14 +254,21 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         safeAwait(capacity);
     }
 
-    private record TestPage(int seq, long offset, int size) {}
+    private record TestPage(int seq, long offset, int size, Page page) implements Releasable {
+        private TestPage(int seq, long offset, int size) {
+            this(seq, offset, size, new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(seq, size)));
+        }
+
+        @Override
+        public void close() {
+            page.close();
+        }
+    }
 
     private static void appendPages(SystemIndexStreamWriter writer, TestPage[] pages, int index, long rows, CountDownLatch complete) {
         writer.onCapacity(() -> {
             var p = pages[index];
-            try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(p.seq(), p.size()))) {
-                writer.appendPage(p.seq(), p.offset(), page);
-            }
+            writer.appendPage(p.seq(), p.offset(), p.page);
             if (index + 1 < pages.length) {
                 appendPages(writer, pages, index + 1, rows, complete);
             } else {
@@ -264,7 +278,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         });
     }
 
-    private void assertPages(String streamId, TestPage[] specs, TransportVersion version) {
+    private void assertPages(String streamId, TestPage[] specs, TransportVersion version) throws IOException {
         Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
         systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
@@ -284,7 +298,9 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                 assertThat(page.offset(), equalTo(specs[i].offset()));
                 assertThat(page.size(), equalTo(specs[i].size()));
                 assertThat(page.version(), equalTo(version));
-                assertThat(page.bytes().length(), greaterThan(0));
+                try (var actual = page.asPage(TestBlockFactory.getNonBreakingInstance())) {
+                    assertThat(actual, equalTo(specs[i].page()));
+                }
             }
         } finally {
             response.decRef();

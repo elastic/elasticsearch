@@ -39,6 +39,9 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockStreamInput;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
@@ -462,6 +465,13 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
 
         PageDocument detached() {
             return new PageDocument(seq, offset, size, version, new BytesArray(BytesRef.deepCopyOf(bytes.toBytesRef())));
+        }
+
+        public Page asPage(BlockFactory blockFactory) throws IOException {
+            try (BlockStreamInput in = new BlockStreamInput(bytes.streamInput(), blockFactory)) {
+                in.setTransportVersion(version);
+                return new Page(in);
+            }
         }
 
         @Override

@@ -91,17 +91,14 @@ import org.elasticsearch.xpack.esql.plan.logical.Lookup;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
-import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
-import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopNPreFilter;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
-import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
@@ -167,11 +164,6 @@ import static org.hamcrest.Matchers.equalTo;
 public class ApproximationSupportTests extends ESTestCase {
 
     private static final Set<Class<? extends LogicalPlan>> UNSUPPORTED_COMMANDS = Set.of(
-        // Timeseries indices are not supported yet.
-        // They require chained stats commands.
-        TimeSeriesAggregate.class,
-        TimeSeriesCollapse.class,
-
         // HIGHLIGHT is not supported;
         Highlight.class,
 
@@ -198,6 +190,7 @@ public class ApproximationSupportTests extends ESTestCase {
         ScalarFunction.class,
         SortFunction.class,
         SortByLabelFunction.class,
+        TimeSeriesCollapse.class,
         ValueTransformationFunction.class,
         VectorBinarySet.class,
         VectorBinaryArithmetic.class,
@@ -257,8 +250,6 @@ public class ApproximationSupportTests extends ESTestCase {
 
         // internals
         Fetch.class,
-        PackDims.class,
-        UnpackDims.class,
         TopNPreFilter.class
     );
 

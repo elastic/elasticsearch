@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168478
+summary: "ESQL:DS: Parse unquoted CSV/TSV ISO dates without String or `java.time`"
+type: enhancement

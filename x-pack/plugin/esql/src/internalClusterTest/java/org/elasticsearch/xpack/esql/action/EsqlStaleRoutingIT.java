@@ -76,19 +76,46 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
 
     @TestLogging(value = SENDER_LOGGER + ":DEBUG", reason = "waits for the coordinator to start its routing wait before releasing it")
     public void testCoordinatorOnStaleRoutingWaitsForTheNewCopy() throws Exception {
-        boolean allowPartialResults = randomBoolean();
-        ParkedQuery parked = parkQueryOnStaleRouting(allowPartialResults);
+        ParkedQuery parked = parkQueryOnStaleRouting(randomBoolean(), Stall.OLD_NODE_ANSWERS_MISSING_SHARD);
         try {
-            parked.unblockCoordinator();
-            try (EsqlQueryResponse response = parked.query.actionGet(30, TimeUnit.SECONDS)) {
-                assertFalse(response.isPartial());
-                assertThat("every row exactly once", getValuesList(response), equalTo(List.of(List.of(parked.docs, parked.idSum))));
-            }
+            assertCompletesOnTheNewCopy(parked);
             assertThat("the node the shard left is asked once", parked.dataRequestsOnOldNode.get(), equalTo(1));
-            assertThat("the node the shard moved to is asked once", parked.dataRequestsOnNewNode.get(), equalTo(1));
         } finally {
             parked.unblockCoordinator();
         }
+    }
+
+    /** The same stall, caused by the old node going away with the open in flight: the coordinator sees a disconnect. */
+    @TestLogging(value = SENDER_LOGGER + ":DEBUG", reason = "waits for the coordinator to start its routing wait before releasing it")
+    public void testClosedNodeOnStaleRoutingWaitsForTheNewCopy() throws Exception {
+        ParkedQuery parked = parkQueryOnStaleRouting(randomBoolean(), Stall.OLD_NODE_STOPPED);
+        try {
+            assertCompletesOnTheNewCopy(parked);
+            assertThat(
+                "the open never completed, so the node the shard left got no data request",
+                parked.dataRequestsOnOldNode.get(),
+                equalTo(0)
+            );
+        } finally {
+            parked.unblockCoordinator();
+        }
+    }
+
+    private static void assertCompletesOnTheNewCopy(ParkedQuery parked) {
+        parked.unblockCoordinator();
+        try (EsqlQueryResponse response = parked.query.actionGet(30, TimeUnit.SECONDS)) {
+            assertFalse(response.isPartial());
+            assertThat("every row exactly once", getValuesList(response), equalTo(List.of(List.of(parked.docs, parked.idSum))));
+        }
+        assertThat("the node the shard moved to is asked once", parked.dataRequestsOnNewNode.get(), equalTo(1));
+    }
+
+    /** What makes the coordinator's only known copy fail while its routing is stale. */
+    private enum Stall {
+        /** The held open is released, the old node handles it and answers for a shard it no longer has. */
+        OLD_NODE_ANSWERS_MISSING_SHARD,
+        /** The old node is stopped with the open held, and the coordinator sees the connection drop. */
+        OLD_NODE_STOPPED
     }
 
     /**
@@ -137,12 +164,13 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
      * <li>The index has one shard and no replica, on the old node. The first open of an exchange on that node is held, without
      * blocking a thread. Once it is held the coordinator is past field caps and its first shard resolution, on current routing.</li>
      * <li>The coordinator stops applying cluster states, and the shard is moved to the new node. The old node drops its copy.</li>
-     * <li>The open is released. The coordinator sends the data node request to the old node, which answers for a shard it no
-     * longer has: the real answer, not a simulated one. The coordinator resolves again on its stale state, finds only the copy it
-     * has tried, and waits.</li>
+     * <li>The copy on the old node fails, as {@code stall} says. With {@link Stall#OLD_NODE_ANSWERS_MISSING_SHARD} the open is
+     * released: the coordinator sends the data node request to the old node, which answers for a shard it no longer has, the real
+     * answer and not a simulated one. With {@link Stall#OLD_NODE_STOPPED} the node is stopped. Either way the coordinator
+     * resolves again on its stale state, finds only the copy it has tried, and waits.</li>
      * </ol>
      */
-    private ParkedQuery parkQueryOnStaleRouting(boolean allowPartialResults) throws Exception {
+    private ParkedQuery parkQueryOnStaleRouting(boolean allowPartialResults, Stall stall) throws Exception {
         String master = internalCluster().startMasterOnlyNode();
         String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
         String oldNode = internalCluster().startDataOnlyNode();
@@ -234,7 +262,14 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
                         "waiting for newer shard routing for [1] shards for up to [*] from cluster state version [*]"
                     )
                 );
-                releaseOpen.onResponse(null);
+                switch (stall) {
+                    case OLD_NODE_ANSWERS_MISSING_SHARD -> releaseOpen.onResponse(null);
+                    case OLD_NODE_STOPPED -> {
+                        internalCluster().stopNode(oldNode);
+                        // the connection is gone; only now can the held request be let go of
+                        releaseOpen.onResponse(null);
+                    }
+                }
                 mockLog.awaitAllExpectationsMatched();
                 assertFalse("the query waits for the routing", query.isDone());
                 return parked;

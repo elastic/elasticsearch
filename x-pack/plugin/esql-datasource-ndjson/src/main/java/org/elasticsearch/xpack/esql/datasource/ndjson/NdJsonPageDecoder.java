@@ -116,8 +116,11 @@ public class NdJsonPageDecoder implements Closeable {
      */
     private int sourceEnd;
 
-    /** Default size of the line-aligned chunk the {@link InputStream} path hands the parser. */
-    static final int DEFAULT_CHUNK_SIZE = 256 * 1024;
+    /**
+     * Default size of the line-aligned chunk the {@link InputStream} path hands the parser. Kept small so a LIMIT that
+     * closes the read early has consumed little of the stream.
+     */
+    static final int DEFAULT_CHUNK_SIZE = 64 * 1024;
     /**
      * True when {@link #sourceBytes} is a rolling buffer refilled from {@link #input}, as opposed to a caller-supplied
      * array holding the whole input. The buffer always ends at a line terminator, so the parser never sees a partial

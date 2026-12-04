@@ -4774,6 +4774,13 @@ public class EsqlCapabilities {
          */
         FORK_MERGE_KEEPS_METADATA_SCORE,
 
+        /**
+         * Spatial functions that convert geometries to JTS, such as {@code ST_SIMPLIFY} and {@code ST_BUFFER}, split a geo
+         * {@code BBOX} that crosses the dateline there into two polygons, instead of treating it as the planar box that
+         * covers the rest of the world.
+         */
+        SPATIAL_DATELINE_BBOX_FIX,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

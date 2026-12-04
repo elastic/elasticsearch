@@ -1427,3 +1427,37 @@ ROW a = TO_GEOSHAPE("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"),
 result:geo_shape
 GEOMETRYCOLLECTION (POINT (3.0 3.0),POLYGON ((0.0 0.0, 0.0 2.0, 2.0 2.0, 2.0 0.0, 0.0 0.0)))
 ;
+
+stSimplifyDatelineBbox
+required_capability: spatial_dateline_bbox_fix
+// A geo BBOX with minX > maxX crosses the dateline, so it is split there, not read as the box between -170 and 170
+
+ROW bbox = TO_GEOSHAPE("BBOX (170, -170, 10, -10)")
+| EVAL result = ST_SIMPLIFY(bbox, 0.1)
+;
+
+bbox:geo_shape | result:geo_shape
+BBOX (170.0, -170.0, 10.0, -10.0) | MULTIPOLYGON (((170.0 -10.0, 180.0 -10.0, 180.0 10.0, 170.0 10.0, 170.0 -10.0)),((-180.0 -10.0, -170.0 -10.0, -170.0 10.0, -180.0 10.0, -180.0 -10.0)))
+;
+
+stSimplifyPreserveTopologyDatelineBbox
+required_capability: spatial_dateline_bbox_fix
+
+ROW bbox = TO_GEOSHAPE("BBOX (170, -170, 10, -10)")
+| EVAL result = ST_SIMPLIFYPRESERVETOPOLOGY(bbox, 0.1)
+;
+
+bbox:geo_shape | result:geo_shape
+BBOX (170.0, -170.0, 10.0, -10.0) | MULTIPOLYGON (((170.0 -10.0, 180.0 -10.0, 180.0 10.0, 170.0 10.0, 170.0 -10.0)),((-180.0 -10.0, -170.0 -10.0, -170.0 10.0, -180.0 10.0, -180.0 -10.0)))
+;
+
+stBufferDatelineBbox
+required_capability: spatial_dateline_bbox_fix
+
+ROW bbox = TO_GEOSHAPE("BBOX (170, -170, 10, -10)")
+| EVAL result = ST_BUFFER(bbox, -1)
+;
+
+bbox:geo_shape | result:geo_shape
+BBOX (170.0, -170.0, 10.0, -10.0) | MULTIPOLYGON (((171.0 -9.0, 171.0 9.0, 179.0 9.0, 179.0 -9.0, 171.0 -9.0)),((-179.0 -9.0, -179.0 9.0, -171.0 9.0, -171.0 -9.0, -179.0 -9.0)))
+;

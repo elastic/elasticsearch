@@ -303,6 +303,9 @@ class BulkPrimaryExecutionContext {
             // a possible cause:
             // maybe we added more dynamic mappers in DocumentParserContext.getDynamicMapper than possible according to the field limit
             // the additional fields are then ignored by the mapping merge and the process repeats
+            // this is only found while dynamic updates are validated in full, which is the case while the master is rejecting updates.
+            // Otherwise such an update is sent to the master, which acknowledges it without publishing a new mapping version, so the
+            // item waits for a mapping version change that never comes and fails with a timeout instead
             String message = "On retry, this indexing request resulted in another noop mapping update. "
                 + "Failing the indexing operation to prevent an infinite retry loop.";
             assert false : message;

@@ -3572,6 +3572,73 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
+     * {@code region=*-x/code=*} is Hive-keyed but not walkable, and a declared keyword no longer splices {@code code=a}.
+     * The flat filter must still drop other codes before they count toward {@code max_discovered_files}, and keep a
+     * percent-decoded twin ({@code code=%61} is {@code "a"}).
+     */
+    public void testDeclaredKeywordEqualityFiltersNonWalkableKeyedGlobUnderCap() throws IOException {
+        PrefixAwareStubProvider provider = new PrefixAwareStubProvider(
+            Map.of(
+                "s3://bucket/data/",
+                List.of(
+                    entry("s3://bucket/data/region=us-x/code=a/a.parquet", 100),
+                    entry("s3://bucket/data/region=eu-x/code=b/b.parquet", 100),
+                    entry("s3://bucket/data/region=ap-x/code=%61/c.parquet", 100)
+                )
+            )
+        );
+        var hints = List.of(hint("code", PartitionFilterHintExtractor.Operator.EQUALS, "a"));
+        String glob = "s3://bucket/data/region=*-x/code=*/*.parquet";
+        PartitionConfig config = new PartitionConfig(PartitionConfig.Strategy.HIVE, null, Map.of("code", DataType.KEYWORD));
+        assertEquals(glob, GlobExpander.rewriteGlobWithHints(glob, hints, config));
+
+        Map<String, Object> settings = configMapOf(config);
+        settings.put(PartitionConfig.CONFIG_PARTITION_TYPES, "code:keyword");
+        FileList result = GlobExpander.expand(glob, provider, hints, settings, 2, MAX);
+
+        assertThat(
+            paths(result),
+            containsInAnyOrder("s3://bucket/data/region=us-x/code=a/a.parquet", "s3://bucket/data/region=ap-x/code=%61/c.parquet")
+        );
+    }
+
+    /**
+     * A declared double rounds {@code 9007199254740993} onto the bound, so a filter on the virtual column excludes the
+     * folder. The same comparison projected from the file column must keep it: the file's long is still greater.
+     * {@code code=1} is exact and stays excluded.
+     */
+    public void testIdentityBindKeepsFolderADeclaredDoubleCannotHold() throws IOException {
+        long bound = 9007199254740992L;
+        var hints = List.of(
+            PartitionFilterHintExtractor.PartitionFilterHint.identityBind(
+                "code",
+                PartitionFilterHintExtractor.Operator.GREATER_THAN,
+                List.of(bound)
+            )
+        );
+        Map<String, Object> settings = new HashMap<>();
+        settings.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "hive");
+        settings.put(PartitionConfig.CONFIG_PARTITION_TYPES, "code:double");
+        ListingWalkHarness provider = new ListingWalkHarness(
+            List.of(
+                ListingWalkHarness.entry("s3://bucket/code=9007199254740993/a.parquet"),
+                ListingWalkHarness.entry("s3://bucket/code=1/b.parquet")
+            )
+        );
+
+        assertEquals(
+            List.of("s3://bucket/code=9007199254740993/a.parquet"),
+            paths(GlobExpander.expand("s3://bucket/code=*/*.parquet", provider, hints, settings, MAX, MAX))
+        );
+        var virtual = List.of(hint("code", PartitionFilterHintExtractor.Operator.GREATER_THAN, bound));
+        assertNotEquals(
+            "a virtual-column filter and an identity projection must not share a listing",
+            GlobExpander.listingCacheDiscriminator("s3://bucket/code=*/*.parquet", virtual, settings),
+            GlobExpander.listingCacheDiscriminator("s3://bucket/code=*/*.parquet", hints, settings)
+        );
+    }
+
+    /**
      * A bound on the original glob (no splice) that hits a missing local directory is the storage's own error,
      * not a rewritten prefix we invented.
      */

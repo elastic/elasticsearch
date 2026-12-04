@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Par
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.AutomataMatch;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -58,6 +59,11 @@ public final class PartitionValueMatcher {
      * {@link #matchesFolders(List, List)} for a column whose type the dataset may declare. A {@code declared} type is
      * the read layer's type whatever the siblings hold, so a folder is typed under it alone; a value it cannot hold
      * reads null and is kept, like the NULL partition.
+     * <p>
+     * An {@linkplain PartitionFilterHint#identityBind identity} hint compares the physical file column. A declared
+     * {@code double} that cannot hold the folder text governs the virtual column only: {@code 9007199254740993} rounds
+     * to {@code 9007199254740992.0}, and that must not exclude {@code account > 9007199254740992} when the file's
+     * long is still greater.
      */
     public static boolean[] matchesFolders(List<String> values, List<PartitionFilterHint> hints, @Nullable DataType declared) {
         DataType levelType = declared != null ? declared : HivePartitionDetector.inferType(values);
@@ -71,7 +77,11 @@ public final class PartitionValueMatcher {
             Object levelTyped = PartitionMetadata.under(raw, levelType);
             DataType aloneType = declared != null ? declared : HivePartitionDetector.inferType(List.of(raw));
             Object aloneTyped = aloneType == levelType ? levelTyped : HivePartitionDetector.castValue(raw, aloneType);
+            boolean lossyDouble = declared == DataType.DOUBLE && doubleHolds(raw) == false;
             for (PartitionFilterHint hint : hints) {
+                if (hint.identityBind() && lossyDouble) {
+                    continue;
+                }
                 if (excludes(levelTyped, hint) && (aloneType == levelType || excludes(aloneTyped, hint))) {
                     keep[i] = false;
                     break;
@@ -79,6 +89,42 @@ public final class PartitionValueMatcher {
             }
         }
         return keep;
+    }
+
+    /**
+     * Whether {@code raw} is a finite {@code double} with no rounding. An integral token above 2^53 is not: the
+     * cast collapses it onto a neighbour, which is the virtual column's value and not a file column's.
+     */
+    static boolean doubleHolds(@Nullable String raw) {
+        if (raw == null) {
+            return false;
+        }
+        Object cast;
+        try {
+            cast = HivePartitionDetector.castValue(raw, DataType.DOUBLE);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (cast instanceof Double d && Double.isFinite(d)) {
+            try {
+                return plainDecimal(raw.trim()).compareTo(new BigDecimal(d)) == 0;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** {@code raw} as an exact decimal, including a plain {@code e} exponent {@link BigDecimal} does not parse. */
+    private static BigDecimal plainDecimal(String text) {
+        int e = text.indexOf('e');
+        if (e < 0) {
+            e = text.indexOf('E');
+        }
+        if (e < 0) {
+            return new BigDecimal(text);
+        }
+        return new BigDecimal(text.substring(0, e)).scaleByPowerOfTen(Integer.parseInt(text.substring(e + 1).trim()));
     }
 
     /**

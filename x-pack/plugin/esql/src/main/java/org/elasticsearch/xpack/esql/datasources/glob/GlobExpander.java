@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.glob;
 
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.util.Maps;
@@ -871,7 +872,8 @@ public final class GlobExpander {
      * pattern, {@link PartitionValueMatcher} keeps those spellings and drops folders the typed comparison excludes;
      * where {@code PartitionValueFilter#forGlob} declines the pattern, the only partition hints re-applied are the
      * ones {@link #folderPostFilterHints} keeps: a closed integral range and an equality whose printed form is not
-     * the unique on-disk spelling (non-integral, integer, boolean). The equality an exact-string splice carried is
+     * the unique on-disk spelling (non-integral, integer, boolean, or a declared keyword). The equality an exact-string
+     * splice carried is
      * not one of them, and neither is a {@code NOT_EQUALS} or a range that is not a closed integral span, so the
      * retry lists a superset rather than a subset. The {@code _file.*} filters stay too — they are exact and can
      * hide nothing.
@@ -4684,6 +4686,8 @@ public final class GlobExpander {
                 appendLengthPrefixed(sb, value == null ? "\0null" : value.getClass().getName());
                 appendLengthPrefixed(sb, value == null ? "\0null" : value.toString());
             }
+            // An identity bind and a filter on the virtual column prune differently once a declared double rounds.
+            sb.append(hint.identityBind() ? '1' : '0');
             encoded.add(sb.toString());
         }
         Collections.sort(encoded);
@@ -4962,6 +4966,46 @@ public final class GlobExpander {
         return equality;
     }
 
+    /**
+     * {@code EQUALS} and {@code IN} on a column declared {@code keyword}. The rewrite will not splice one spelling:
+     * detection percent-decodes, so {@code code=a} is also {@code code=%61}. On a keyed glob the walk does not visit
+     * ({@code region=*-x/code=*}), this decoded comparison is what drops the other codes before
+     * {@code max_discovered_files} counts them. Only a column the glob names as {@code key=} is kept, so a data-column
+     * equality does not fragment the listing cache.
+     */
+    private static List<PartitionFilterHint> declaredKeywordEqualityHints(
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable String glob
+    ) {
+        if (hints == null || hints.isEmpty() || partitionConfig == null || glob == null || glob.isEmpty()) {
+            return List.of();
+        }
+        Map<String, DataType> declared = partitionConfig.declaredTypes();
+        if (declared.isEmpty()) {
+            return List.of();
+        }
+        boolean hive = walkableStrategy(partitionConfig);
+        boolean template = PartitionConfig.Strategy.TEMPLATE == partitionConfig.strategy()
+            && partitionConfig.pathTemplate() != null
+            && TemplatePartitionDetector.parseTemplateColumns(partitionConfig.pathTemplate()).isEmpty() == false;
+        if (hive == false && template == false) {
+            return List.of();
+        }
+        List<PartitionFilterHint> equality = new ArrayList<>();
+        for (PartitionFilterHint hint : hints) {
+            if (declared.get(hint.columnName()) != DataType.KEYWORD) {
+                continue;
+            }
+            if ((hint.operator() == Operator.EQUALS || hint.operator() == Operator.IN)
+                && textValues(hint.values())
+                && globNamesHiveColumn(glob, hint.columnName())) {
+                equality.add(hint);
+            }
+        }
+        return equality;
+    }
+
     /** A {@link Float} or {@link Double} hint value, whose printed form is not the only on-disk spelling. */
     private static boolean containsNonIntegralNumber(List<Object> values) {
         for (Object value : values) {
@@ -4979,6 +5023,19 @@ public final class GlobExpander {
             }
         }
         return false;
+    }
+
+    /** Every value is text, so a declared keyword comparison can decide it. */
+    private static boolean textValues(List<Object> values) {
+        if (values.isEmpty()) {
+            return false;
+        }
+        for (Object value : values) {
+            if ((value instanceof String || value instanceof BytesRef) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean rangeOperator(Operator operator) {
@@ -5044,7 +5101,8 @@ public final class GlobExpander {
      * Hints the flat listing applies after listObjects, without rewriting the glob. The listing-cache identity
      * keys the same set on a pattern that does not already key every partition hint: a filtered query must not
      * share an unfiltered entry. Integer and boolean equalities join the closed-range and non-integral-equality
-     * set: they no longer splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them.
+     * set: they no longer splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them. A declared
+     * keyword equality joins for the same reason: one spliced spelling would drop a percent-decoded twin.
      */
     private static List<PartitionFilterHint> folderPostFilterHints(
         @Nullable List<PartitionFilterHint> hints,
@@ -5055,6 +5113,7 @@ public final class GlobExpander {
         filterHints.addAll(closedRangeFilterHints(hints, partitionConfig));
         filterHints.addAll(nonIntegralEqualityHints(hints, partitionConfig));
         filterHints.addAll(integralOrBooleanEqualityHints(hints, partitionConfig, glob));
+        filterHints.addAll(declaredKeywordEqualityHints(hints, partitionConfig, glob));
         return filterHints;
     }
 

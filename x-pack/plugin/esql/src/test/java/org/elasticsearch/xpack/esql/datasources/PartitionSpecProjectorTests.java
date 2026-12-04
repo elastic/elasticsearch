@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Bou
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Operator;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.PartitionFilterHint;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -204,6 +205,7 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         assertEquals("aws-region", projected.get(0).columnName());
         assertEquals(Operator.EQUALS, projected.get(0).operator());
         assertEquals(List.of("eu"), projected.get(0).values());
+        assertTrue(projected.get(0).identityBind());
     }
 
     public void testIdentityAndTransformOnSameKeyStayAnd() {
@@ -444,6 +446,34 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         spec.aliasIdentityValues(values);
         assertNull(values.get("code"));
         assertFalse(values.containsKey("account"));
+    }
+
+    /** A declared double that rounds the folder text is the virtual column's value, not the file column's. */
+    public void testAliasIdentityValuesDoesNotCopyALossyDouble() {
+        PartitionSpec spec = PartitionSpec.parse("code=account");
+        Map<String, Object> values = new HashMap<>();
+        values.put("code", 9007199254740992.0);
+        spec.aliasIdentityValues(values, StoragePath.of("s3://bucket/code=9007199254740993/a.parquet"), Map.of("code", DataType.DOUBLE));
+        assertEquals(9007199254740992.0, values.get("code"));
+        assertFalse(values.containsKey("account"));
+    }
+
+    /** An exact double is the file column's value too, so the identity copy still prunes on it. */
+    public void testAliasIdentityValuesCopiesAnExactDouble() {
+        PartitionSpec spec = PartitionSpec.parse("code=account");
+        Map<String, Object> values = new HashMap<>();
+        values.put("code", 10.0);
+        spec.aliasIdentityValues(values, StoragePath.of("s3://bucket/code=10/a.parquet"), Map.of("code", DataType.DOUBLE));
+        assertEquals(10.0, values.get("account"));
+    }
+
+    /** A template path has no {@code key=} segment. The typed value is still the file column's. */
+    public void testAliasIdentityValuesCopiesDoubleWhenPathHasNoHiveKey() {
+        PartitionSpec spec = PartitionSpec.parse("code=account");
+        Map<String, Object> values = new HashMap<>();
+        values.put("code", 10.0);
+        spec.aliasIdentityValues(values, StoragePath.of("s3://bucket/10/a.parquet"), Map.of("code", DataType.DOUBLE));
+        assertEquals(10.0, values.get("account"));
     }
 
     public void testIdentityOnTimestampWarns() {

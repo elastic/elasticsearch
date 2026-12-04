@@ -83,6 +83,27 @@ public class PartitionValueMatcherTests extends ESTestCase {
         assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, hints, DataType.DOUBLE));
     }
 
+    /**
+     * {@code code:double} rounds {@code 9007199254740993} onto {@code 9007199254740992}, so the virtual column is not
+     * greater. An identity bind of that key onto a file column must not use the rounded value: the file's long still is.
+     */
+    public void testIdentityBindDoesNotPruneOnALossyDeclaredDouble() {
+        List<String> values = List.of("9007199254740993", "1");
+        long bound = 9007199254740992L;
+        List<PartitionFilterHint> virtual = List.of(hint("code", Operator.GREATER_THAN, bound));
+        List<PartitionFilterHint> file = List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(bound)));
+        assertArrayEquals(new boolean[] { false, false }, PartitionValueMatcher.matchesFolders(values, virtual, DataType.DOUBLE));
+        assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, file, DataType.DOUBLE));
+        assertTrue(PartitionValueMatcher.keepsIsolated("9007199254740993", file, DataType.DOUBLE));
+        assertFalse(
+            PartitionValueMatcher.keepsIsolated(
+                "4",
+                List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(5))),
+                DataType.DOUBLE
+            )
+        );
+    }
+
     /** {@code partition_spec} projects plain integer INs on its keys: every declarable type either decides them right or keeps. */
     public void testDeclaredTypesAgainstPartitionSpecHints() {
         List<String> values = List.of("2024", "2023");

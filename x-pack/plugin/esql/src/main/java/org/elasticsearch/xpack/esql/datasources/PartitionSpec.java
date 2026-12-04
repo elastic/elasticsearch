@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Bou
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Operator;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.PartitionFilterHint;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -1123,7 +1124,9 @@ public final class PartitionSpec {
                 projected.add(hint);
             } else {
                 for (Field remap : remaps) {
-                    projected.add(new PartitionFilterHint(remap.key(), hint.operator(), hint.values()));
+                    // The path key carries the hint, but it stays a file-column comparison: a lossy declared type
+                    // types the virtual column and must not exclude the file.
+                    projected.add(PartitionFilterHint.identityBind(remap.key(), hint.operator(), hint.values()));
                 }
             }
         }
@@ -1230,8 +1233,21 @@ public final class PartitionSpec {
      * not the file column: {@code code:integer} on {@code code=2147483648} with {@code code=account} must not
      * certify {@code account} null and drop the file for {@code IS NOT NULL}. The failed cast and a real null
      * share one cell, so neither is copied; the file column stays absent and the bind is unknown for pruning.
+     * <p>
+     * A declared {@code double} that rounds the folder text is the same kind of lie. {@code code:double} on
+     * {@code code=9007199254740993} stores {@code 9007199254740992.0}; copying that onto {@code account} makes
+     * {@code account > 9007199254740992} false while the file's long is still greater. The virtual column keeps
+     * the double. The file column is left absent unless {@code path} shows the double holds the folder text exactly.
      */
     public void aliasIdentityValues(Map<String, Object> partitionValues) {
+        aliasIdentityValues(partitionValues, null, Map.of());
+    }
+
+    /**
+     * {@link #aliasIdentityValues(Map)} with the file path and the types those values were cast under, so a
+     * precision-losing double is not copied onto the bound file column.
+     */
+    public void aliasIdentityValues(Map<String, Object> partitionValues, @Nullable StoragePath path, Map<String, DataType> columnTypes) {
         if (isEmpty() || partitionValues == null || partitionValues.isEmpty()) {
             return;
         }
@@ -1243,10 +1259,34 @@ public final class PartitionSpec {
                 continue;
             }
             Object value = partitionValues.get(field.key());
-            if (value != null) {
-                partitionValues.put(field.column(), value);
+            if (value == null) {
+                continue;
+            }
+            // No Hive key= segment (a template path): the folder text is not here, so keep the typed value.
+            // A token the double cannot hold is the virtual column only and must not be copied.
+            if (path != null && columnTypes != null && columnTypes.get(field.key()) == DataType.DOUBLE) {
+                String raw = folderToken(path, field.key());
+                if (raw != null && PartitionValueMatcher.doubleHolds(raw) == false) {
+                    continue;
+                }
+            }
+            partitionValues.put(field.column(), value);
+        }
+    }
+
+    /** The decoded folder token of {@code key}, or {@code null} when this path has no such segment. */
+    @Nullable
+    private static String folderToken(StoragePath path, String key) {
+        String rawPath = path.path();
+        if (rawPath == null) {
+            return null;
+        }
+        for (String segment : HivePartitionDetector.directorySegments(rawPath)) {
+            if (key.equals(PartitionValueMatcher.folderKey(segment))) {
+                return PartitionValueMatcher.folderValue(segment);
             }
         }
+        return null;
     }
 
     /**

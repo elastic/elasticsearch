@@ -10,13 +10,17 @@ package org.elasticsearch.xpack.esql.analysis;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
+import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.hamcrest.Matcher;
@@ -24,10 +28,12 @@ import org.hamcrest.Matcher;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldCapabilitiesIndexResponse;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldResponseMap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
@@ -339,5 +345,43 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
             assertThat(plan.output().getLast().dataType(), equalTo(DataType.IP));
             assertWarnings(warning(type, "foo", "IP"));
         }
+    }
+
+    /**
+     * {@code IS NOT NULL} of a cast is searched with {@code exists} on the field only if the cast has the values of the field. When
+     * the cast is {@code null} for a type of the union, its rows have the field but not the value, so they can't be found that way.
+     */
+    public void testIsNotNullOfCastThatIsNullForATypeIsNotPushedDown() {
+        assumeTrue("the cast is lenient", lenient());
+        assertThat(
+            isNotNullPushdown(analyzerWithUnion("ip", "keyword"), "FROM foo, bar | WHERE value::double IS NOT NULL | KEEP value | LIMIT 1"),
+            equalTo(TranslationAware.Translatable.NO)
+        );
+        assertWarnings(warning("ip", "foo", "DOUBLE"));
+        assertThat(
+            isNotNullPushdown(
+                analyzerWithUnion("long", "double"),
+                "FROM foo, bar | WHERE value::double IS NOT NULL | KEEP value | LIMIT 1"
+            ),
+            equalTo(TranslationAware.Translatable.YES)
+        );
+    }
+
+    private static TranslationAware.Translatable isNotNullPushdown(TestAnalyzer analyzer, String query) {
+        List<Filter> filters = analyzer.query(query).collect(Filter.class);
+        assertThat(filters, hasSize(1));
+        return as(filters.getFirst().condition(), IsNotNull.class).translatable(LucenePushdownPredicates.DEFAULT);
+    }
+
+    /**
+     * A union of {@code date} and {@code date_nanos} is resolved before the cast comes: the cast of it is lenient too, but it checks
+     * the other arguments in the same way.
+     */
+    public void testOptionsAreStillCheckedOfAUnionOfDates() {
+        assumeTrue("the cast is lenient", lenient());
+        analyzerWithUnion("date", "date_nanos").error(
+            "FROM foo, bar | EVAL x = TO_IP(value, {\"unknown\": \"x\"}) | LIMIT 1",
+            containsString("Invalid option [unknown]")
+        );
     }
 }

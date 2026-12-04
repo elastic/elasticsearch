@@ -144,10 +144,11 @@ public class IsNotNull extends UnaryScalarFunction
     @Override
     public Translatable translatable(LucenePushdownPredicates pushdownPredicates) {
         if (field() instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField union) {
-            // The implicit aggregate_metric_double conversions preserve missing fields as null, so IS NOT NULL can use exists.
-            return union.getUnmappedConversionExpression() == null && aggregateMetricDoubleImplicitCast(union)
-                ? Translatable.YES
-                : Translatable.NO;
+            // The implicit aggregate_metric_double conversions preserve missing fields as null, so IS NOT NULL can use exists. Not the
+            // conversions that are null for a type they don't accept: their rows have the field, but their value is null.
+            return union.getUnmappedConversionExpression() == null
+                && union.hasAlwaysNullConversions() == false
+                && aggregateMetricDoubleImplicitCast(union) ? Translatable.YES : Translatable.NO;
         }
         return IsNull.isTranslatable(field(), pushdownPredicates);
     }

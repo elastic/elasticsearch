@@ -3203,7 +3203,10 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         var plan = analyzer().addIndex(partialIpIndex()).statement(setUnmappedLoad(query));
         assertTrue(plan.resolved());
         assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.DOUBLE));
-        assertWarnings("Field [partial_ip] of type [ip] cannot be converted to [DOUBLE] and will be null where it has that type.");
+        assertWarnings(
+            "Field [partial_ip] of type [ip] cannot be converted to [DOUBLE] and will be null where it has that type.",
+            "Field [partial_ip] of type [keyword] cannot be converted to [DOUBLE] and will be null where it has that type."
+        );
     }
 
     private static EsIndex partialIpIndex() {

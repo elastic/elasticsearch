@@ -4973,6 +4973,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         );
                     }
                     if (lenient) {
+                        // The other arguments, like the options of TO_IP, are still checked: the conversion of a type it doesn't accept
+                        // is null, and substituting its surrogate below would drop them
+                        String invalidArguments = convertExpression.children().size() > 1
+                            ? invalidArgumentsWithoutInput(convertExpression)
+                            : null;
+                        if (invalidArguments != null) {
+                            return new UnresolvedAttribute(fa.source(), fa.name(), invalidArguments);
+                        }
                         warnUnconvertedMappedTypes(convert, fa, unionTypeEsField, supportedTypes, context);
                     }
 
@@ -4991,6 +4999,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             // At the moment this path is exercised by TO_DEGREES/TO_RADIANS for single-type PUNKs under LOAD.
                             // Function cannot consume keyword, so keep mapped branches and nullify unmapped ones. See #150378.
                             rewrapped = rewrapped.withPotentiallyUnmappedExpression(null);
+                            boolean mappedTypeIsNull = mappedTypes(unionTypeEsField).stream()
+                                .anyMatch(type -> supportedTypes.contains(type.widenSmallNumeric()) == false);
+                            if (lenient && mappedTypeIsNull) {
+                                // The cast already warns that a mapped type is null, as it does not accept it. Like it, the keyword
+                                // where the field is unmapped is null: say so too. (When the mapped types are accepted, the unmapped
+                                // ones are null without a warning, as they always were.)
+                                context.deferredHeaderWarnings()
+                                    .add(
+                                        Strings.format(
+                                            "Field [%s] of type [keyword] cannot be converted to [%s] "
+                                                + "and will be null where it has that type.",
+                                            fa.fieldName().string(),
+                                            convert.dataType().nameUpper()
+                                        )
+                                    );
+                            }
                         }
                     } else if (unmappedExpr != null) {
                         throw new IllegalStateException("Unexpected potentially unmapped expression for [" + fa.fieldName() + "]");

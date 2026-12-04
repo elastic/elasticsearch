@@ -57,6 +57,15 @@ setup:
   - match: { values: [ [ "lenient_keyword" ] ] }
 
 ---
+"is not null of a cast that is null in an index filters out its rows":
+  - do:
+      warnings_regex:
+        - "Field \\[value\\] of type \\[ip\\] in \\[lenient_ip\\] cannot be converted to \\[DOUBLE\\] and will be null in those indices\\."
+      esql.query:
+        body:
+          query: 'FROM lenient_ip, lenient_keyword METADATA _index | WHERE value::double IS NOT NULL | KEEP _index | LIMIT 10'
+  - match: { values: [ [ "lenient_keyword" ] ] }
+---
 "conversion function of a type one of the types doesn't convert":
   - do:
       warnings_regex:

@@ -3066,6 +3066,71 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         assertTrue(searchService.freeReaderContext(future.actionGet()));
     }
 
+    public void testRenewPointInTimeReader() throws Exception {
+        createIndex("index");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ShardSearchContextId id = openReaderContext(searchService, shardId);
+        try {
+            ReaderContext reader = searchService.findReaderContext(id, plainShardRequest(shardId), shardId);
+            assertTrue(searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5)));
+            assertThat(reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(5).millis()));
+            assertTrue(searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(2)));
+            assertThat("a renewal never shortens it", reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(5).millis()));
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueDays(365))
+            );
+
+            assertTrue(searchService.markContextAsRelocating(id));
+            assertFalse(
+                "a relocating reader can't be kept",
+                searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5))
+            );
+        } finally {
+            searchService.freeReaderContext(id);
+        }
+        assertFalse("the reader is gone", searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5)));
+    }
+
+    /**
+     * A renewal doesn't check who owns a scroll, so it must leave its reader alone.
+     */
+    public void testRenewIgnoresOtherReaders() {
+        createIndex("index");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ReaderContext reader = searchService.createOrGetReaderContext(new ShardScrollRequestTest(shardId), null);
+        try {
+            assertNotNull(reader.scrollContext());
+            assertFalse(searchService.renewPointInTimeReader(shardId, reader.id(), TimeValue.timeValueMinutes(5)));
+            assertThat(reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(1).millis()));
+        } finally {
+            searchService.freeReaderContext(reader.id());
+        }
+    }
+
+    /**
+     * Like a search, a renewal rejects a reader named under another shard.
+     */
+    public void testRenewRejectsReaderOfAnotherShard() throws Exception {
+        createIndex("index");
+        createIndex("other");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ShardSearchContextId id = openReaderContext(searchService, shardId);
+        try {
+            ShardId other = new ShardId(resolveIndex("other"), 0);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> searchService.renewPointInTimeReader(other, id, TimeValue.timeValueMinutes(5))
+            );
+            assertThat(e.getMessage(), equalTo("search context id is not valid"));
+        } finally {
+            searchService.freeReaderContext(id);
+        }
+    }
+
     public void testFindReaderContextRejectsMismatchedShard() {
         createIndex("index-a");
         createIndex("index-b");

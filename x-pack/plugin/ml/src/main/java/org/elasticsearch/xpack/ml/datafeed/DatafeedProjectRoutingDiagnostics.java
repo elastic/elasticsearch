@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.ml.datafeed;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.search.crossproject.NoMatchingProjectException;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 
 /**
  * Actionable user-facing messages when {@code project_routing} fails to resolve linked projects.
@@ -50,21 +51,14 @@ public final class DatafeedProjectRoutingDiagnostics {
     }
 
     private static String formatMessage(String datafeedId, NoMatchingProjectException cause, Action action) {
-        StringBuilder message = new StringBuilder();
-        if (action == Action.RUN) {
-            message.append("Datafeed [").append(datafeedId).append("] cannot search any project at run time.");
-        } else {
-            message.append("Cannot ").append(action.verb).append(" datafeed [").append(datafeedId).append("].");
-        }
-        message.append(" No project matches the search scope (").append(cause.getMessage()).append(").");
+        String opening = action == Action.RUN
+            ? Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_RUN_FAILED, datafeedId)
+            : Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_ACTION_FAILED, action.verb, datafeedId);
+        String reason = Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_NO_PROJECT_MATCHES, cause.getMessage());
         // The core resolver words a missing qualifier as "No such project: [alias]". Any other reason is an empty search scope.
-        if (cause.getMessage() != null && cause.getMessage().startsWith(NAMED_PROJECT_REASON_PREFIX)) {
-            message.append(
-                " Link the missing project in Elastic Cloud project settings, or correct the project name in the query or the indices."
-            );
-        } else {
-            message.append(" Correct the project routing that the search uses.");
-        }
-        return message.toString();
+        String remediation = cause.getMessage() != null && cause.getMessage().startsWith(NAMED_PROJECT_REASON_PREFIX)
+            ? Messages.DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT
+            : Messages.DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING;
+        return opening + " " + reason + " " + remediation;
     }
 }

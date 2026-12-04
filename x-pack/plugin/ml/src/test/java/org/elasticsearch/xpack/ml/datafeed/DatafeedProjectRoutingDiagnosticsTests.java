@@ -68,8 +68,8 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
                 equalTo(
                     "Cannot start datafeed [my-datafeed]. No project matches the search scope ("
                         + CAUSE_TEXT
-                        + "). Link the missing project in Elastic Cloud project settings, "
-                        + "or correct the project name in the query or the indices."
+                        + "). Link the missing project in Elastic Cloud project settings. "
+                        + "Or correct the project name in the query or the indices."
                 )
             );
             assertThat(enriched.getCause().getMessage(), equalTo(CAUSE_TEXT));
@@ -129,8 +129,8 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
             equalTo(
                 "Datafeed [my-datafeed] cannot search any project at run time. No project matches the search scope ("
                     + CAUSE_TEXT
-                    + "). Link the missing project in Elastic Cloud project settings, "
-                    + "or correct the project name in the query or the indices."
+                    + "). Link the missing project in Elastic Cloud project settings. "
+                    + "Or correct the project name in the query or the indices."
             )
         );
     }

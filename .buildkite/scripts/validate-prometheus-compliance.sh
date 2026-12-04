@@ -144,7 +144,7 @@ promcheck_run() {
   (( (statuses[0] == 0 || statuses[0] == 1) && statuses[1] == 0 && stderr_status == 0 ))
 }
 
-# Reject truncated/malformed logs and inconsistent counts before either caller reports a result.
+# Reject truncated/malformed logs and inconsistent counts before reporting a PR comparison.
 # Only a corpus with such cases reports not_runnable (queries its dataset cannot carry) and both_rejected (queries
 # Prometheus rejects and Elasticsearch refuses with a 4xx).
 promcheck_summary() {
@@ -536,7 +536,7 @@ run_oneshot() (
 # The scheduled mode records one real run without the PR comparison or comment workflow.
 # A subshell keeps the temporary directory available to its EXIT trap on failure.
 run_nightly() (
-  for var in PROMCHECK_RESULTS_NAMESPACE BUILDKITE_BUILD_ID; do
+  for var in PROMCHECK_RESULTS_NAMESPACE BUILDKITE_BUILD_NUMBER BUILDKITE_JOB_ID; do
     [[ -n "${!var:-}" ]] || { echo "$var must be set" >&2; exit 1; }
   done
   promcheck_configure
@@ -561,53 +561,28 @@ run_nightly() (
   echo "--- Downloading promcheck v$PROMCHECK_VER"
   promcheck_download "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz"
 
-  revision=$(git rev-parse HEAD)
-  started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  started_at=${BUILDKITE_BUILD_CREATED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
   echo "--- Running promcheck"
   promcheck_run "$PWD" "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz" "$OUTPUT_DIR/promcheck.log" \
     || { echo "promcheck failed to complete; see run artifacts" >&2; exit 1; }
-  promcheck_summary "$OUTPUT_DIR/promcheck.log" > "$OUTPUT_DIR/counts.json"
-  # Keep the case-based metrics on the corpus document for existing time series.
-  jq -n --slurpfile counts "$OUTPUT_DIR/counts.json" \
-    --arg timestamp "$started_at" --arg commit "$revision" --arg branch "${BUILDKITE_BRANCH:-}" \
-    --arg version "$PROMCHECK_VER" --arg corpus "$PROMCHECK_WORKLOAD" --arg namespace "$PROMCHECK_RESULTS_NAMESPACE" \
-    --arg build_id "$BUILDKITE_BUILD_ID" --arg build_url "${BUILDKITE_BUILD_URL:-}" \
-    --arg pipeline "${BUILDKITE_PIPELINE_SLUG:-elasticsearch-pull-request-validate-prometheus-compliance}" \
-    --argjson build_number "${BUILDKITE_BUILD_NUMBER:-0}" \
-    '$counts[0] as $c | {
-      "@timestamp": $timestamp, status: "ok", dataset: $corpus,
-      data_stream: {type: "synthetics", dataset: "promql.support", namespace: $namespace},
-      git: {commit: $commit, branch: $branch}, promcheck: {version: $version},
-      buildkite: {build_id: $build_id, build_number: $build_number, build_url: $build_url, pipeline: $pipeline},
-      compliance: {
-        input_total: $c.total, executed_total: $c.inspected, executed_success: $c.match,
-        executed_failure: $c.mismatch, executed_error: $c.errors,
-        executed_skip: ($c.response_filtered + $c.flaky), success_pct: ((1000 * $c.match / $c.total | round) / 10)
-      }}' > "$OUTPUT_DIR/result.json"
-
-  python3 "$(dirname "${BASH_SOURCE[0]}")/promcheck-coverage.py" \
-    "$OUTPUT_DIR" "${PROMCHECK_GROUP_BY:-}" > "$OUTPUT_DIR/documents.jsonl"
+  # Event types have different schemas (query.error is text, summary.error is a count).
+  # Keep each event intact under its type. A job ID identifies one execution, including retries.
+  jq -c --arg timestamp "$started_at" --arg run "$BUILDKITE_JOB_ID" --arg corpus "$PROMCHECK_WORKLOAD" \
+    --argjson build "$BUILDKITE_BUILD_NUMBER" '
+      {create: {_id: ($run + "-" + (input_line_number | tostring))}},
+      {"@timestamp": $timestamp, run_id: $run, dataset: $corpus, buildkite: {build_number: $build}, promcheck: {(.type): .}}
+    ' "$OUTPUT_DIR/promcheck.log" | split -l 1000 - "$work_dir/bulk-"
 
   echo "--- Indexing promcheck results"
-  # Overview stores compliance history in a data stream, which requires create operations.
-  # Stable build/workload/dashboard IDs allow a partially uploaded run to resume on retry.
-  while IFS= read -r document; do
-    document_id=$(jq -r --arg base "$BUILDKITE_BUILD_ID-$PROMCHECK_WORKLOAD" \
-      '($base + (if has("dashboard") then "-dashboard-" + .dashboard else "" end)) | @uri' \
-      <<< "$document")
-    document_file="$work_dir/document.json"
-    printf '%s\n' "$document" > "$document_file"
-    http_status=$(curl -sS --retry 3 --connect-timeout 30 --max-time 120 -X PUT \
-      -H "Authorization: ApiKey $PROMCHECK_RESULTS_API_KEY" -H 'Content-Type: application/json' \
-      --data-binary "@$document_file" -o "$OUTPUT_DIR/index-response.json" --write-out '%{http_code}' \
-      "${PROMCHECK_RESULTS_URL%/}/$PROMCHECK_RESULTS_INDEX/_create/$document_id")
-    case "$http_status" in
-      201) jq -e '.result == "created"' "$OUTPUT_DIR/index-response.json" >/dev/null ;;
-      409) jq -e '.error.type == "version_conflict_engine_exception"' "$OUTPUT_DIR/index-response.json" >/dev/null ;;
-      *) echo "Results upload failed (HTTP $http_status); see index-response.json" >&2; exit 1 ;;
-    esac
-  done < "$OUTPUT_DIR/documents.jsonl"
-  echo "Indexed $PROMCHECK_WORKLOAD results for $revision"
+  for batch in "$work_dir"/bulk-*; do
+    curl -fsS --retry 3 --connect-timeout 30 --max-time 120 \
+      -H "Authorization: ApiKey $PROMCHECK_RESULTS_API_KEY" -H 'Content-Type: application/x-ndjson' \
+      --data-binary "@$batch" -o "$OUTPUT_DIR/index-response.json" "${PROMCHECK_RESULTS_URL%/}/$PROMCHECK_RESULTS_INDEX/_bulk"
+    # Retrying the same bulk request can encounter records already created by its first attempt.
+    jq -e '.errors == false or (.errors == true and (.items | all(.create.status == 201 or
+      (.create.status == 409 and .create.error.type == "version_conflict_engine_exception"))))' \
+      "$OUTPUT_DIR/index-response.json" >/dev/null || { echo "Bulk upload failed; see index-response.json" >&2; exit 1; }
+  done
 )
 
 case "${1:-}" in

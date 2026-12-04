@@ -11,11 +11,14 @@ package org.elasticsearch.index.query;
 
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.TermInSetQuery;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.util.Accountable;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
@@ -455,6 +458,48 @@ public class BoolQueryBuilderTests extends AbstractQueryTestCase<BoolQueryBuilde
         assertEquals(Rewriteable.rewrite(boolQueryBuilder, createSearchExecutionContext()), expected);
     }
 
+    /**
+     * A {@code term} filter on a keyword field next to another required clause is built as a single-value {@code terms} query, which
+     * is a {@code TermInSetQuery} that skips segments where the term is absent. The builders and the rewritten query are unchanged,
+     * and boost is kept.
+     */
+    public void testTermFilterBuildsSingleValueTermsQuery() throws IOException {
+        BoolQueryBuilder bool = boolQuery().filter(termQuery(KEYWORD_FIELD_NAME, "absent").boost(2f))
+            .filter(new QueryStringQueryBuilder("*wildcard*").field(TEXT_FIELD_NAME));
+
+        BooleanQuery query = (BooleanQuery) bool.toQuery(createSearchExecutionContext());
+
+        Query termFilter = query.clauses().get(0).query();
+        assertThat(termFilter, instanceOf(BoostQuery.class));
+        assertThat(((BoostQuery) termFilter).getQuery(), instanceOf(TermInSetQuery.class));
+        assertThat(bool.filter().get(0), instanceOf(TermQueryBuilder.class));
+        assertThat(bool.rewrite(createSearchExecutionContext()).toQuery(createSearchExecutionContext()), equalTo(query));
+    }
+
+    /** Only keyword term filters with a required sibling are built as single-value terms queries. */
+    public void testTermFilterNotBuiltAsSingleValueTermsQuery() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        QueryBuilder sibling = new QueryStringQueryBuilder("*wildcard*").field(TEXT_FIELD_NAME);
+
+        // no sibling, so there is nothing to skip
+        BooleanQuery loneFilter = (BooleanQuery) boolQuery().filter(termQuery(KEYWORD_FIELD_NAME, "absent")).toQuery(context);
+        assertThat(loneFilter.clauses().get(0).query(), instanceOf(TermQuery.class));
+
+        // must clauses are scored and a TermInSetQuery is constant score
+        BooleanQuery must = (BooleanQuery) boolQuery().must(termQuery(KEYWORD_FIELD_NAME, "absent")).must(sibling).toQuery(context);
+        assertThat(must.clauses().get(0).query(), instanceOf(TermQuery.class));
+
+        // case insensitive term queries have no terms equivalent
+        BooleanQuery caseInsensitive = (BooleanQuery) boolQuery().filter(termQuery(KEYWORD_FIELD_NAME, "absent").caseInsensitive(true))
+            .filter(sibling)
+            .toQuery(context);
+        assertThat(caseInsensitive.clauses().get(0).query(), not(instanceOf(TermInSetQuery.class)));
+
+        // text fields are not keyword fields
+        BooleanQuery text = (BooleanQuery) boolQuery().filter(termQuery(TEXT_FIELD_NAME, "absent")).filter(sibling).toQuery(context);
+        assertThat(text.clauses().get(0).query(), instanceOf(TermQuery.class));
+    }
+
     public void testRewriteWithMatchNone() throws IOException {
         BoolQueryBuilder boolQueryBuilder = new BoolQueryBuilder();
         boolQueryBuilder.must(new WrapperQueryBuilder(new WrapperQueryBuilder(new MatchNoneQueryBuilder().toString()).toString()));
@@ -539,8 +584,11 @@ public class BoolQueryBuilderTests extends AbstractQueryTestCase<BoolQueryBuilde
         CircuitBreaker cb = createCircuitBreakerService();
         SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(), cb);
         try {
+            // a filter with a sibling is built as a single-value terms query, so the baseline is two identical filters rather than one
             long baselineSingle = cb.getUsed();
-            new BoolQueryBuilder().filter(new TermQueryBuilder(KEYWORD_FIELD_NAME, "value")).toQuery(context);
+            new BoolQueryBuilder().filter(new TermQueryBuilder(KEYWORD_FIELD_NAME, "value"))
+                .filter(new TermQueryBuilder(KEYWORD_FIELD_NAME, "value"))
+                .toQuery(context);
             long singleClauseDelta = cb.getUsed() - baselineSingle;
             context.releaseQueryConstructionMemory();
 

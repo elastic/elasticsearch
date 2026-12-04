@@ -1550,7 +1550,7 @@ public class LocalExecutionPlanner {
         SharedGlobalTopK.Supplier globalTopKSupplier = topCount > 0
             ? new SharedGlobalTopK.Supplier(blockFactory.breaker(), topCount, supplier)
             : null;
-        return new LuceneMinCompetitiveTimestampTopN(supplier, sortField.qualifiedName(), sortField.dataType(), globalTopKSupplier);
+        return new LuceneMinCompetitiveTimestampTopN(supplier, sortField.qualifiedName(), sortField.dataType(), globalTopKSupplier, false);
     }
 
     @Nullable
@@ -3546,14 +3546,56 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planTopNPreFilter(TopNPreFilterExec preFilter, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(preFilter.child(), context);
+        LuceneMinCompetitiveTimestampTopN minCompetitive = tryBuildLuceneMinCompetitivePreFilter(preFilter, context);
+        assert context.luceneMinCompetitivePilot.get() == null : "a top N can't share its bound through a pre-filter";
+        context.luceneMinCompetitivePilot.set(minCompetitive);
+        PhysicalOperation source;
+        try {
+            source = plan(preFilter.child(), context);
+        } finally {
+            context.luceneMinCompetitivePilot.set(null);
+        }
         ElementType keyType = PlannerUtils.toElementType(preFilter.key().dataType());
         int channel = getAttributeChannel(preFilter.key(), source.layout, "TOP N PRE-FILTER key must be an attribute");
         int limit = Math.toIntExact(((Number) Foldables.valueOf(context.foldCtx(), preFilter.limit())).longValue());
         return source.with(
-            new TopNPreFilterOperator.Factory(keyType, channel, preFilter.asc(), preFilter.nullsFirst(), limit),
+            new TopNPreFilterOperator.Factory(
+                keyType,
+                channel,
+                preFilter.asc(),
+                preFilter.nullsFirst(),
+                limit,
+                minCompetitive == null ? null : minCompetitive.supplier()
+            ),
             source.layout
         );
+    }
+
+    @Nullable
+    private static LuceneMinCompetitiveTimestampTopN tryBuildLuceneMinCompetitivePreFilter(
+        TopNPreFilterExec preFilter,
+        LocalExecutionPlannerContext context
+    ) {
+        if (context.plannerSettings().minCompetitiveTimestampOptimizationEnabled() == false
+            || preFilter.nullsFirst()
+            || preFilter.key() instanceof FieldAttribute == false
+            || preFilter.key().dataType() != DataType.LONG) {
+            return null;
+        }
+        EsQueryExec esQuery = findEsQueryExecForMinCompetitivePilot(preFilter.child());
+        if (esQuery == null
+            || (esQuery.sorts() != null && esQuery.sorts().isEmpty() == false)
+            || esQuery.queryBuilderAndTags().size() != 1) {
+            return null;
+        }
+        var keyConfig = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            preFilter.asc(),
+            preFilter.nullsFirst()
+        );
+        var supplier = new SharedMinCompetitive.Supplier(context.blockFactory.breaker(), List.of(keyConfig));
+        return new LuceneMinCompetitiveTimestampTopN(supplier, preFilter.key().qualifiedName(), DataType.LONG, null, true);
     }
 
     private PhysicalOperation planSparklineGenerateEmptyBuckets(

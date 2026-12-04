@@ -360,6 +360,10 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
         assertNoIndexSeries("max(vector(1)) + sum(vector(2))", constant(3));
         assertNoIndexSeries("vector(1) * scalar(sum(vector(500)))", constant(500));
         assertNoIndexSeries("count_values(\"v\", vector(7))", of("v", "7", 1));
+        assertNoIndexSeries("topk(1, vector(1))", constant(1));
+        assertNoIndexSeries("topk(0, vector(1))");
+        assertNoIndexSeries("bottomk(0.5, vector(1))");
+        assertNoIndexSeries("limitk(-1, vector(1))");
         assertNoIndexSeries("sum by (dst) (label_replace(vector(1), \"dst\", \"x\", \"\", \"\"))", of("dst", "x", 1));
         assertNoIndexSeries("nonexistent or vector(0)", constant(0));
         assertNoIndexSeries("nonexistent + vector(1)");

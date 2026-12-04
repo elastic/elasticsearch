@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.usage;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESSingleNodeTestCase;
@@ -26,6 +27,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * A node with the plugin enabled delivers usage to a Usage API over mutual TLS: the settings, the SSL profile of x-pack-core, the
@@ -109,6 +111,10 @@ public class UsageReportingSmokeTests extends ESSingleNodeTestCase {
         assertThat(((Number) usage.get("quantity")).longValue(), equalTo(5L));
         // the first window after the start of the node is shorter than the period, and the seconds are truncated
         assertThat(((Number) usage.get("period_seconds")).longValue(), greaterThanOrEqualTo(0L));
+        // two nodes must never report under the same id: the id of the record is built from the id of the source
+        String sourceId = HostedUsageRecordBuilder.SOURCE_ID_PREFIX + getInstanceFromNode(NodeEnvironment.class).nodeId();
+        assertThat(source.get("id"), equalTo(sourceId));
+        assertThat((String) record.get("id"), startsWith(sourceId + "_" + UsageTypes.EXTERNAL_SOURCES_CPU + "_"));
         assertThat(source.get("instance_group_id"), equalTo("fake-deployment"));
         assertThat(source.get("provider"), equalTo("aws"));
         assertThat(source.get("region"), equalTo("eu-west-1"));

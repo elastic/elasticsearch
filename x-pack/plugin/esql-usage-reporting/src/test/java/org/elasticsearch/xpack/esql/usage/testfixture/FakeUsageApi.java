@@ -266,7 +266,10 @@ public final class FakeUsageApi implements Closeable {
         this.behavior = Objects.requireNonNull(behavior);
     }
 
-    /** Queues behaviors that answer the next requests, one each, in order, before the default behavior applies again. */
+    /**
+     * Queues behaviors that answer the next requests, one each, in order, before the default behavior applies again. The order is that
+     * of the requests only for a client that sends them one at a time.
+     */
     public void enqueue(Behavior... behaviors) {
         Collections.addAll(oneShot, behaviors);
     }
@@ -369,8 +372,13 @@ public final class FakeUsageApi implements Closeable {
                 if (element instanceof Map<?, ?> map) {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> record = (Map<String, Object>) map;
+                    // a record without a string id has no id: the real API rejects it, and "null" must not look like one
+                    if (record.get("id") instanceof String id && id.isEmpty() == false) {
+                        ids.add(id);
+                    } else {
+                        throw new IllegalArgumentException("record without an id");
+                    }
                     records.add(record);
-                    ids.add(String.valueOf(record.get("id")));
                 } else {
                     throw new IllegalArgumentException("record is not an object");
                 }

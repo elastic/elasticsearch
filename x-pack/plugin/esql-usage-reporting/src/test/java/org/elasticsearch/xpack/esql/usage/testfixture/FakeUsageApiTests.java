@@ -20,24 +20,34 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.file.Path;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedKeyManager;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
@@ -64,10 +74,25 @@ public class FakeUsageApiTests extends ESTestCase {
 
     /** A client with the given identity, or with none; it trusts the CA of the fixture, as the plugin does through its settings. */
     private HttpClient client(Path certificate, Path key) throws Exception {
-        KeyManager[] keyManagers = certificate == null
-            ? null
-            : new KeyManager[] {
-                new PemKeyConfig(certificate.toString(), key.toString(), new char[0], certificate.getParent()).createKeyManager() };
+        return client(certificate, key, false);
+    }
+
+    /**
+     * @param ignoreIssuers whether the client offers its certificate although the server did not list its issuer among the ones it
+     *                      accepts. The default key manager of the JDK does not, and sends no certificate, so a certificate of an
+     *                      untrusted authority would never be put to the server.
+     */
+    private HttpClient client(Path certificate, Path key, boolean ignoreIssuers) throws Exception {
+        KeyManager[] keyManagers = null;
+        if (certificate != null) {
+            X509ExtendedKeyManager keyManager = new PemKeyConfig(
+                certificate.toString(),
+                key.toString(),
+                new char[0],
+                certificate.getParent()
+            ).createKeyManager();
+            keyManagers = new KeyManager[] { ignoreIssuers ? new IssuerBlindKeyManager(keyManager) : keyManager };
+        }
         var trust = new PemTrustConfig(List.of(api.certificateAuthority().toString()), api.certificateAuthority().getParent())
             .createTrustManager();
         SSLContext context = SSLContext.getInstance("TLS");
@@ -101,16 +126,61 @@ public class FakeUsageApiTests extends ESTestCase {
 
     public void testHandshakeFailsWithoutClientCertificate() throws Exception {
         try (HttpClient client = client(null, null)) {
-            expectThrows(IOException.class, () -> post(client, TWO_RECORDS));
+            expectConnectionFailure(() -> post(client, TWO_RECORDS));
         }
         assertThat("a client that fails the handshake never reaches the handler", api.requests(), empty());
     }
 
     public void testHandshakeFailsWithACertificateOfAnUntrustedAuthority() throws Exception {
-        try (HttpClient client = client(api.untrustedClientCertificate(), api.untrustedClientKey())) {
-            expectThrows(IOException.class, () -> post(client, TWO_RECORDS));
+        // the same certificate, offered to a server that trusts only the test CA, through a client that does offer it
+        try (HttpClient client = client(api.untrustedClientCertificate(), api.untrustedClientKey(), true)) {
+            expectConnectionFailure(() -> post(client, TWO_RECORDS));
         }
         assertThat(api.requests(), empty());
+    }
+
+    public void testTheClientThatOffersItsCertificateRegardlessOfTheIssuersSucceedsWithATrustedOne() throws Exception {
+        try (HttpClient client = client(api.clientCertificate(), api.clientKey(), true)) {
+            assertThat(post(client, TWO_RECORDS).statusCode(), equalTo(201));
+        }
+    }
+
+    public void testARecordWithoutAStringIdHasNoId() throws Exception {
+        try (HttpClient client = validClient()) {
+            assertThat(post(client, "[{\"usage\":{}}]").statusCode(), equalTo(201));
+            assertThat(post(client, "[{\"id\":null}]").statusCode(), equalTo(201));
+            assertThat(post(client, "[{\"id\":5}]").statusCode(), equalTo(201));
+            assertThat(post(client, "[{\"id\":\"\"}]").statusCode(), equalTo(201));
+        }
+        assertThat(api.requests(), hasSize(4));
+        assertThat("\"null\" must not look like an id", api.receivedRecordIds(), empty());
+        assertThat(api.acceptedRecordIds(), empty());
+    }
+
+    /** The fixture serves each request on its own thread, so that a handler that waits does not hold up the others. */
+    public void testASlowRequestDoesNotBlockOtherRequests() throws Exception {
+        api.setBehavior(
+            request -> request.recordIds().contains("slow")
+                ? new Reply(201, TimeValue.timeValueSeconds(30), false, true)
+                : Reply.status(201)
+        );
+        HttpClient client = validClient();
+        CompletableFuture<HttpResponse<String>> slow = null;
+        try {
+            HttpRequest slowRequest = HttpRequest.newBuilder(URI.create(api.url() + FakeUsageApi.PATH))
+                .POST(HttpRequest.BodyPublishers.ofString("[{\"id\":\"slow\"}]"))
+                .build();
+            slow = client.sendAsync(slowRequest, HttpResponse.BodyHandlers.ofString());
+            assertBusy(() -> assertThat(api.requests(), hasSize(1)));
+
+            assertThat(post(client, "[{\"id\":\"fast\"}]").statusCode(), equalTo(201));
+            assertThat("the slow request is still waiting", slow.isDone(), is(false));
+        } finally {
+            if (slow != null) {
+                slow.cancel(true);
+            }
+            client.shutdownNow();
+        }
     }
 
     public void testRecordsTheClientIdentityTheBodyAndTheRecordIds() throws Exception {
@@ -207,7 +277,7 @@ public class FakeUsageApiTests extends ESTestCase {
     public void testDroppedConnectionIsANetworkFailureAndTheServerKeepsServing() throws Exception {
         api.enqueue(Behavior.dropConnection());
         try (HttpClient client = validClient()) {
-            expectThrows(IOException.class, () -> post(client, TWO_RECORDS));
+            expectConnectionFailure(() -> post(client, TWO_RECORDS));
             assertThat(post(client, TWO_RECORDS).statusCode(), equalTo(201));
         }
         assertThat(api.requests(), hasSize(2));
@@ -217,7 +287,7 @@ public class FakeUsageApiTests extends ESTestCase {
     public void testAcceptThenDropStoresTheRecordsAlthoughTheClientSeesAFailure() throws Exception {
         api.enqueue(Behavior.acceptThenDropConnection());
         try (HttpClient client = validClient()) {
-            expectThrows(IOException.class, () -> post(client, TWO_RECORDS));
+            expectConnectionFailure(() -> post(client, TWO_RECORDS));
             assertThat("the client does not know that the batch is stored", api.acceptedRecordIds(), equalTo(List.of("r1", "r2")));
             assertThat(post(client, TWO_RECORDS).statusCode(), equalTo(201));
         }
@@ -259,5 +329,56 @@ public class FakeUsageApiTests extends ESTestCase {
         assertThat(settings.get(UsageReportingSettings.SSL_PREFIX + ".certificate"), containsString("client.crt"));
         assertThat(settings.get(UsageReportingSettings.SSL_PREFIX + ".key"), containsString("client.key"));
         assertThat(UsageReportingSettings.CLUSTER_ID.get(settings), equalTo("fake-cluster"));
+    }
+
+    /** A connection that fails, not one that is waited for until the request deadline: a hang is not a drop. */
+    private static IOException expectConnectionFailure(ThrowingRunnable request) {
+        IOException e = expectThrows(IOException.class, request);
+        assertThat(e, not(instanceOf(HttpTimeoutException.class)));
+        return e;
+    }
+
+    /** Offers its certificate whatever authorities the server says it accepts: see {@code client(Path, Path, boolean)}. */
+    private static final class IssuerBlindKeyManager extends X509ExtendedKeyManager {
+        private final X509ExtendedKeyManager delegate;
+
+        IssuerBlindKeyManager(X509ExtendedKeyManager delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public String[] getClientAliases(String keyType, Principal[] issuers) {
+            return delegate.getClientAliases(keyType, null);
+        }
+
+        @Override
+        public String chooseClientAlias(String[] keyTypes, Principal[] issuers, Socket socket) {
+            return delegate.chooseClientAlias(keyTypes, null, socket);
+        }
+
+        @Override
+        public String chooseEngineClientAlias(String[] keyTypes, Principal[] issuers, SSLEngine engine) {
+            return delegate.chooseEngineClientAlias(keyTypes, null, engine);
+        }
+
+        @Override
+        public String[] getServerAliases(String keyType, Principal[] issuers) {
+            return delegate.getServerAliases(keyType, issuers);
+        }
+
+        @Override
+        public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
+            return delegate.chooseServerAlias(keyType, issuers, socket);
+        }
+
+        @Override
+        public X509Certificate[] getCertificateChain(String alias) {
+            return delegate.getCertificateChain(alias);
+        }
+
+        @Override
+        public PrivateKey getPrivateKey(String alias) {
+            return delegate.getPrivateKey(alias);
+        }
     }
 }

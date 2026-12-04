@@ -34,7 +34,17 @@ import java.util.function.IntConsumer;
 /// [org.elasticsearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider] and
 /// `StatelessThrottlingConcurrentRecoveriesAllocationDecider`).
 ///
-/// TODO: register [#settings()] in `BUILT_IN_CLUSTER_SETTINGS` once DNRT is ready for stateful (elasticsearch-team#2805).
+/// #### ⚠ WARNING: DNRT is not yet ready for stateful
+///
+/// TODO: only register [#settings()] in `BUILT_IN_CLUSTER_SETTINGS` once DNRT is fully ready for stateful.
+/// See elasticsearch-team#5535 for the full list of blockers. Until they are resolved, `DataNodeRecoveryThrottlingSettingsTests`
+/// guards against registering these settings in stateful by mistake.
+///
+/// #### ⚠ WARNING: The master side throttling cannot yet be fully unbounded
+///
+/// A cluster state that assigns too many shards to a single node stalls that node's cluster state applier
+/// (elasticsearch-team#5797). Until that is resolved, `DataNodeRecoveryThrottlingSettingsTests` checks that the
+/// master-side recovery limits stay bounded by default.
 ///
 /// Target (incoming) and source (outgoing) recovery throttling each use distinct levers.
 ///

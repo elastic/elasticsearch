@@ -53,10 +53,13 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                     @Override
                     public boolean isAborted() {
                         try {
-                            return super.isAborted() || dir.sizeInBytes() >= abortAtSize;
+                            if (dir.sizeInBytes() >= abortAtSize) {
+                                setAborted();
+                            }
                         } catch (IOException e) {
                             throw new UncheckedIOException(e);
                         }
+                        return super.isAborted();
                     }
                 }));
 

@@ -43,6 +43,12 @@ A text file can be uncompressed or compressed with a codec identified by its fin
 
 Parquet declares compression internally for each column chunk and does not support whole-file compression. The supported internal codecs are `UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `GZIP`, `LZ4_RAW`, and legacy Hadoop-framed `LZ4` for reading.
 
+## NDJSON records
+
+An NDJSON file holds one JSON object on each line. A line ends at `\n`, `\r`, or `\r\n`, and blank lines are ignored. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` A line that isn't exactly one record is a malformed line. This covers a record that continues onto the next line, a line with two objects such as `{"id":1}{"id":2}`, and content after a record such as `{"id":1} x`. Each of these is handled by the dataset's [`error_mode`](esql-data-federation-dataset-settings.md#error-mode), like any other malformed line.
+
+A pretty-printed object, which spans several lines, is not one record per line. Each of its lines is read on its own and is malformed, so the file fails the query under `fail_fast` and loses those lines under `skip_row` and `null_field`. Write such a file with one object per line first, for example with `jq -c . pretty.json > records.ndjson`.
+
 ## Schema handling
 
 Parquet files include their schema in file metadata. {{es}} infers schemas for CSV, TSV, and NDJSON by sampling rows. Refer to [schema inference](esql-data-federation-schema.md) to learn how {{es}} reconciles schemas across multiple files.

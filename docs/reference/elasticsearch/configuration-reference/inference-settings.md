@@ -64,6 +64,23 @@ When a third-party service returns a transient failure code (for example, 429), 
 `xpack.inference.http.retry.timeout`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Specifies the maximum amount of time a request can be retried. Once the request exceeds this time, the request will no longer be retried and a failure will be returned. Defaults to 30 seconds (`30s`).
 
+### {{infer-cap}} HTTP Proxy settings [xpack-inference-http-proxy-settings]
+```{applies_to}
+stack: ga 9.7
+```
+
+If configured, {{infer}} API requests to external services, including the Elastic {{infer-cap}} Service, go through the proxy.
+
+The following requests do not use the proxy and are sent directly to the service:
+
+* Requests to obtain access tokens for the `googlevertexai` and `watsonxai` services.
+* Requests to obtain access tokens for the `azureopenai` service when it is configured to use OAuth2 client credentials.
+
+`xpack.inference.http.proxy.host`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the address of the proxy server to use to connect to inference services. The proxy is always connected to over plain HTTP, and HTTPS connections to inference services are tunneled through it using `CONNECT`. Proxies that must be connected to over TLS (HTTPS proxies) are not supported.
+
+`xpack.inference.http.proxy.port`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the port of the proxy server. Defaults to `80`.
 
 ## {{infer-cap}} API Input text [xpack-inference-input-text]
 

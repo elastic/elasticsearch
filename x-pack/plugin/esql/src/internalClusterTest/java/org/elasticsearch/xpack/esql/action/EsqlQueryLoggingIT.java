@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.View;
@@ -56,6 +57,9 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_PARAMS;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
 import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageFailure;
@@ -65,7 +69,9 @@ import static org.elasticsearch.test.ActivityLoggingUtils.getMessageField;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -136,6 +142,16 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             () -> run(PreparedEsqlQueryRequest.analyzeOnly(parser.parse(failing, new QueryParams(), inferenceSettings), failing))
         );
         assertNull(appender.getLastEventAndReset());
+    }
+
+    /** A request refused before its query has an execution info is logged with just the error. */
+    public void testLoggingRefusedRequest() {
+        String query = "FROM test | LIMIT 1";
+        EsqlQueryRequest request = syncEsqlQueryRequest(query).includeCCSMetadata(true).includeExecutionMetadata(true);
+        expectThrows(VerificationException.class, () -> run(request));
+        var message = getMessageData(appender.getLastEventAndReset());
+        assertMessageFailure(message, EsqlCaptureContext.TYPE, query, VerificationException.class, "include_ccs_metadata");
+        assertThat(message, not(hasKey(EsqlLogProducer.DATASETS_FIELD)));
     }
 
     public void testLoggingParseFailure() {
@@ -274,6 +290,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         int numDocs = setupIndex("logged-view-source", "192.168.0.1");
         createView("nullifying_view", "SET unmapped_fields=\"nullify\"; SET wildcards_match_views=true; FROM logged-view-source");
         createView("plain_view", "FROM logged-view-source");
+        createView("outer_view", "FROM plain_view");
         try {
             String query = SET_SETTINGS + "FROM nullifying_view, plain_view | LIMIT 100";
             try (var resp = run(query)) {
@@ -295,22 +312,52 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                         )
                     )
                 );
+                assertThat(
+                    (String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD),
+                    arrayContaining("nullifying_view", "plain_view")
+                );
             }
 
             try (var resp = run("FROM plain_view | LIMIT 100")) {
                 var event = appender.getLastEventAndReset();
                 var viewSettings = (Map<String, Object>) getMessageField(event, EsqlLogProducer.VIEW_SETTINGS_FIELD);
                 assertThat(viewSettings, equalTo(Map.of("plain_view", PLAIN_VIEW_SETTINGS)));
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), arrayContaining("plain_view"));
             }
+
+            // a nested view is logged with the view it reads, on the sync and the streaming path
+            try (var resp = run("FROM outer_view | LIMIT 100")) {
+                var event = appender.getLastEventAndReset();
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), arrayContaining("outer_view", "plain_view"));
+            }
+            StreamQueryTestUtils.executeStreamRequest(
+                client(),
+                syncEsqlQueryRequest("FROM outer_view | LIMIT 100"),
+                new StreamQueryTestUtils.CountingStreamSubscriber()
+            );
+            var streamed = appender.getLastEventAndReset();
+            assertThat((String[]) getMessageField(streamed, EsqlLogProducer.VIEWS_FIELD), arrayContaining("outer_view", "plain_view"));
 
             try (var resp = run("FROM logged-view-source | LIMIT 100")) {
                 var event = appender.getLastEventAndReset();
                 assertNull(getMessageField(event, EsqlLogProducer.VIEW_SETTINGS_FIELD));
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), emptyArray());
+            }
+
+            // a query rejected after its views resolved still logs them: exemplars do not support views
+            if (Build.current().isSnapshot()) {
+                expectThrows(VerificationException.class, () -> run("SET exemplars={\"limit\": 10}; FROM plain_view | LIMIT 100"));
+                var event = appender.getLastEventAndReset();
+                assertThat((String[]) getMessageField(event, EsqlLogProducer.VIEWS_FIELD), arrayContaining("plain_view"));
             }
         } finally {
             client().execute(
                 DeleteViewAction.INSTANCE,
-                new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "nullifying_view", "plain_view" })
+                new DeleteViewAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    new String[] { "outer_view", "nullifying_view", "plain_view" }
+                )
             ).actionGet(30, TimeUnit.SECONDS);
         }
     }
@@ -377,16 +424,17 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 "read_nanos",
                 "read_cpu_nanos",
                 "cpu_nanos",
-                "driver_nanos",
-                "search_load_nanos",
-                "search_cpu_nanos",
-                "search_waiting_nanos" }) {
+                "driver_nanos" }) {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
             }
+            for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+                assertTrue("Expected resource field present: " + key, message.containsKey(key));
+            }
+            assertPlanningAndSplitDiscoveryLogged(message);
             if (hits > 0) {
                 // the drivers that read the shards charged them
-                assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));
+                assertThat(Long.parseLong(message.get(QUERY_FIELD_RESOURCES_LOAD)), greaterThan(0L));
             }
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo(Long.toString(hits)));
             if (filter != null) {
@@ -406,6 +454,14 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, expectedException, expectedMessage);
         assertSettingsLogged(message, query);
+        assertWorkBeforeFailureLogged(message);
+    }
+
+    /** What a query that failed did before it failed. */
+    private static void assertWorkBeforeFailureLogged(Map<String, String> message) {
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + "cpu_nanos"));
+        assertThat(message, hasKey(EsqlLogProducer.DATASETS_FIELD));
     }
 
     private int setupIndex(String name, String prefix) {
@@ -542,6 +598,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(event);
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, VerificationException.class, "count(*)");
         assertSettingsLogged(message, query);
+        assertWorkBeforeFailureLogged(message);
     }
 
     private void assertStreamQuery(String query, long expectedHits) throws Exception {
@@ -584,12 +641,20 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             "bytes_read",
             "read_nanos",
             "cpu_nanos",
-            "driver_nanos",
-            "search_load_nanos",
-            "search_cpu_nanos",
-            "search_waiting_nanos" }) {
+            "driver_nanos" }) {
             String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
             assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
         }
+        for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+            assertTrue("Expected resource field present: " + key, message.containsKey(key));
+        }
+        assertPlanningAndSplitDiscoveryLogged(message);
+    }
+
+    /** Planning CPU is always logged; an index-only query discovers no splits, so it logs no split discovery. */
+    private static void assertPlanningAndSplitDiscoveryLogged(Map<String, String> message) {
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
+        assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY));
+        assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU));
     }
 }

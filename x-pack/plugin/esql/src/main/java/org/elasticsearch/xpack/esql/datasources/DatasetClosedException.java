@@ -29,8 +29,15 @@ public final class DatasetClosedException extends VerificationException {
     /** Metadata that marks a closed-dataset refusal raised on a data node; metadata crosses a node boundary, the class does not. */
     public static final String DATA_NODE_REFUSAL_METADATA_KEY = "es.dataset_closed";
 
+    private final String dataset;
+
     public DatasetClosedException(String dataset) {
         super("dataset [{}] is closed", dataset);
+        this.dataset = dataset;
+    }
+
+    public String dataset() {
+        return dataset;
     }
 
     /** The refusal of a data node, for a dataset of a data source that is closed on its cluster state. */

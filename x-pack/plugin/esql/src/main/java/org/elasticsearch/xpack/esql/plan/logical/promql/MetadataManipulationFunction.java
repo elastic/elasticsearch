@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -201,9 +202,14 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         );
         boolean concrete = child().output().stream().noneMatch(a -> MetadataAttribute.isTimeSeriesAttributeName(a.name()));
         String name = TranslationContext.mapFinite(destination());
-        // The destination may name a label the series hold: one the child outputs, a relabel below included, or a stored one.
+        // The destination may name a label the series hold: one the child outputs, a relabel below included, a stored one, or
+        // one a node below wrote into the label container that a without(...) above it carries on unnamed. The metric name of
+        // a union of different metrics is one too, where no source stores it: each branch writes its own.
         boolean overwrites = child().output().stream().anyMatch(label -> TranslationContext.mapFinite(label).equals(name))
-            || concrete == false && context.cmd().child().output().stream().anyMatch(field -> PromqlLabels.labelName(field).equals(name));
+            || LabelMatcher.NAME.equals(name) && PromqlCommand.holdsUnionOfMetrics(child())
+            || concrete == false
+                && (context.cmd().child().output().stream().anyMatch(field -> PromqlLabels.labelName(field).equals(name))
+                    || PromqlCommand.mayPackLabel(child(), name));
         if (context.enableTsMetaFunctions() && concrete == false) {
             childRequired = union(childRequired, TranslationSchema.open());
         }

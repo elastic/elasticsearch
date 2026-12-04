@@ -411,6 +411,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
     }
 
+    /**
+     * Whether the metric name may be all that keeps two series of the result apart before it drops the name: the match lists
+     * {@code __name__}, or an operand holds a union of different metrics, each branch's series with its own name.
+     */
+    private boolean namesKeepSeriesApart() {
+        return listsMetricName() || PromqlCommand.holdsUnionOfMetrics(left()) || PromqlCommand.holdsUnionOfMetrics(right());
+    }
+
     private boolean listsMetricName() {
         return match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME);
     }
@@ -859,10 +867,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                     List.of(labelsAlias.toAttribute()),
                     TranslationContext.DUPLICATE_MATCH
                 );
-            } else if (dropMetricName && listsMetricName()) {
-                // A match on __name__ pairs the series of each metric with its own, and the result drops the name it matched
-                // on: the pairs of two metrics alike in the labels the result keeps leave one label set twice, which
-                // Prometheus fails.
+            } else if (dropMetricName && namesKeepSeriesApart()) {
+                // A match on __name__ pairs the series of each metric with its own, and an operand holding a union of metrics
+                // carries one name per branch: a result dropping the name can leave one label set twice, which Prometheus
+                // fails.
                 plan = TranslationContext.uniqueSeries(
                     cmd.source(),
                     plan,
@@ -1227,7 +1235,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         List<Alias> nullFills = defined(output);
         LogicalPlan plan = join;
         boolean groupMatch = match.grouping() != Joining.NONE;
-        if ((groupMatch || dropMetricName && listsMetricName()) && context.enableTsMetaFunctions()) {
+        if ((groupMatch || dropMetricName && namesKeepSeriesApart()) && context.enableTsMetaFunctions()) {
             // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels over
             // the many side's can leave two many side series with the same labels. A match on __name__ pairs each metric's
             // series with its own, and a result dropping the name it matched on can leave one label set twice too. The check

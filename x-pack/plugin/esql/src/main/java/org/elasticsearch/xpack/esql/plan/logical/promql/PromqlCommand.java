@@ -770,7 +770,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                 // A destination written with the prefix of the stored labels names the label without it, and the result would
                 // show it under the written name: where the operand may hold that label, the query has to name it.
                 String written = relabel.destination().name();
-                if (written.equals(destination) == false && (overwritesLabel(relabel, destination) || storesLabel(destination))) {
+                if (written.equals(destination) == false
+                    && (overwritesLabel(relabel, destination) || storesLabel(destination) || mayPackLabel(relabel.child(), destination))) {
                     failures.add(
                         fail(
                             relabel,
@@ -913,7 +914,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * operands: where that name reaches {@code operand}, the branches' names do too; a node that drops the name, as an
      * aggregate or {@code abs} does, keeps them from it.
      */
-    private static boolean holdsUnionOfMetrics(LogicalPlan operand) {
+    public static boolean holdsUnionOfMetrics(LogicalPlan operand) {
         return PromqlLabels.metricName(operand) == null
             && PromqlLabels.metricName(operand.transformUp(VectorBinarySet.class, PromqlCommand::namedOperand)) != null;
     }
@@ -1242,6 +1243,31 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     private static boolean hasConcreteLabels(LogicalPlan plan) {
         return plan.output().stream().noneMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
+    }
+
+    /**
+     * Whether the label container of {@code operand} may hold {@code label} that no column of its output lists: a node of the
+     * operand names it, as a relabel writing it does, and the operand keeps its labels packed, where a {@code without(...)}
+     * aggregation above that node carries the label on without naming it.
+     */
+    public static boolean mayPackLabel(LogicalPlan operand, String label) {
+        return hasConcreteLabels(operand) == false && operand.anyMatch(node -> namesLabel(node, label));
+    }
+
+    /**
+     * Whether {@code node} names {@code label} among the labels of its result. An aggregate grouping {@code by (__name__)}
+     * does whether or not the source maps the label: where the metric is a field the grouping reads no name and leaves it out
+     * of its output, while Prometheus groups by the name every series has.
+     */
+    private static boolean namesLabel(LogicalPlan node, String label) {
+        List<Attribute> labels = new ArrayList<>(node.output());
+        if (node instanceof AcrossSeriesAggregate aggregate && aggregate.grouping() == AcrossSeriesAggregate.Grouping.BY) {
+            labels.addAll(aggregate.groupings());
+        }
+        if (node instanceof CountValuesAggregate countValues) {
+            labels.add(countValues.valueLabel());
+        }
+        return labels.stream().anyMatch(attribute -> label.equals(PromqlLabels.labelName(attribute)));
     }
 
     /**

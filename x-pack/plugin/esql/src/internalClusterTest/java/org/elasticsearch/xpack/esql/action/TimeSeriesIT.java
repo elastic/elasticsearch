@@ -1695,7 +1695,17 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         )) {
             assertPromqlColumns(index, kept, "host", List.of(List.of(1.0, "h-a"), List.of(3.0, "h-b")));
         }
+        // A label a relabel below a without() wrote is held in the label container, which no output column lists.
+        assertPromqlColumns(
+            index,
+            "label_replace(sum without (host) (label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\")), \"tier\", \"t-$1\", \"tier\","
+                + " \"(.*)\")",
+            "tier",
+            List.of(List.of(1.0, "t-a"), List.of(3.0, "t-b"))
+        );
         for (String merging : List.of(
+            "label_replace(sum without (host) (label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\")), \"tier\", \"same\", \"\", \"\")",
+            "label_join(abs(sum without (host) (label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\"))), \"tier\", \"-\", \"region\")",
             "label_replace(sum by (host) (tx), \"host\", \"x\", \"host\", \".*\")",
             "sum by (region) (label_replace(tx, \"host\", \"x\", \"host\", \".*\"))",
             "label_replace(sum without (cluster) (tx), \"host\", \"x\", \"host\", \".*\")",
@@ -1714,6 +1724,45 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             "tier",
             List.of(List.of(1.0, "t-a"), List.of(3.0, "t-b"))
         );
+
+        // The source stores no name, yet the series of a union of two metrics carry one each: a relabel onto __name__ over it
+        // can leave a series of tx and one of rx alike, which Prometheus fails. Over one metric the series stay apart.
+        String metrics = "promql-relabel-overwrite-metrics";
+        assertAcked(
+            indicesAdmin().prepareCreate(metrics)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge",
+                    "rx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        indexPromqlSample(metrics, "cluster", "prod", "host", "a", "tx", 1.0, "rx", 3.0);
+        refresh(metrics);
+        String union = "tx or on (__name__) rx";
+        for (String merging : List.of(
+            "label_replace(" + union + ", \"__name__\", \"same\", \"\", \"\")",
+            "sum by (cluster) (label_replace(" + union + ", \"__name__\", \"same\", \"\", \"\"))",
+            "count(label_replace(" + union + ", \"__name__\", \"same\", \"\", \"\"))",
+            "label_join(" + union + ", \"__name__\", \"-\", \"cluster\")"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(metrics, merging)));
+            assertThat(merging, error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertPromqlColumns(metrics, "label_replace(tx, \"__name__\", \"same\", \"\", \"\")", "__name__", List.of(List.of(1.0, "same")));
     }
 
     /**
@@ -1850,7 +1899,11 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             "ceil" + metrics,
             metrics + " * 2",
             "-" + metrics,
-            "sum without (host) (abs" + metrics + ")"
+            "sum without (host) (abs" + metrics + ")",
+            // the operator joins its operands here: the join drops the name of the union's series
+            metrics + " > bool 0",
+            "clamp_min(" + metrics + ", 0)",
+            "abs(" + metrics + " and on (cluster, host) tx)"
         )) {
             var duplicate = expectThrows(Exception.class, () -> run(promqlQuery(fields, dropping)));
             assertThat(dropping, duplicate.getMessage(), containsString("vector cannot contain metrics with the same labelset"));

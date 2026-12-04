@@ -1233,6 +1233,13 @@ public class PromqlVerifierTests extends ESTestCase {
             tsdb.error(query, containsString("destination [labels.host] in call to function ["));
             tsdb.error(query, containsString("] names the label [host] of its operand, write it as [host]"));
         }
+        // A label a relabel below a without() wrote is one the operand holds in its label container, though no output lists it.
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(sum without (pod) "
+                + "(label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\")),"
+                + " \"labels.dst\", \"x\", \"\", \"\")",
+            containsString("destination [labels.dst] in call to function [label_replace] names the label [dst] of its operand")
+        );
         // Under a `by(...)` the label is grouped on under the name the grouping gives it, as without the label container
         // functions, and a prefixed name no label has is a new label.
         assertTrue(

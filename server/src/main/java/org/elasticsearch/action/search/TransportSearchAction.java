@@ -2822,6 +2822,35 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         String[] concreteIndices,
         boolean shouldSort
     ) {
+        return getLocalShardsIterator(
+            projectState,
+            searchRequest,
+            clusterAlias,
+            indicesAndAliases,
+            concreteIndices,
+            responseCollectorService,
+            searchTransportService.getPendingSearchRequests(),
+            shouldSort
+        );
+    }
+
+    /**
+     * Like {@link #getLocalShardsIterator(ProjectState, SearchRequest, String, Set, String[], boolean)}, but adaptive replica
+     * selection ranks the copies of each shard by {@code collector} and {@code pendingRequests} instead of by the statistics of
+     * {@code _search}.
+     *
+     * @param pendingRequests the requests in flight per node id, a copy that the ranking changes
+     */
+    List<SearchShardIterator> getLocalShardsIterator(
+        ProjectState projectState,
+        SearchRequest searchRequest,
+        String clusterAlias,
+        Set<ResolvedExpression> indicesAndAliases,
+        String[] concreteIndices,
+        ResponseCollectorService collector,
+        Map<String, Long> pendingRequests,
+        boolean shouldSort
+    ) {
         concreteIndices = ignoreBlockedIndices(projectState, concreteIndices);
         concreteIndices = ignoreIndicesWithoutSlices(projectState, searchRequest, concreteIndices);
         var routingMap = indexNameExpressionResolver.resolveSearchRouting(
@@ -2830,15 +2859,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest.indices()
         );
         List<SearchShardRouting> shardRoutings = clusterService.operationRouting()
-            .searchShards(
-                projectState,
-                concreteIndices,
-                routingMap,
-                searchRequest.preference(),
-                responseCollectorService,
-                searchTransportService.getPendingSearchRequests(),
-                shouldSort
-            );
+            .searchShards(projectState, concreteIndices, routingMap, searchRequest.preference(), collector, pendingRequests, shouldSort);
         final Map<String, OriginalIndices> originalIndices = buildPerIndexOriginalIndices(
             projectState,
             indicesAndAliases,

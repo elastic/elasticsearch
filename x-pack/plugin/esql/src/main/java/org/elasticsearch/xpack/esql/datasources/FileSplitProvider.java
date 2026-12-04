@@ -1191,6 +1191,10 @@ public class FileSplitProvider implements SplitProvider {
                     pageFiles.fileCount()
                 )
             );
+            // Page FileLists from fileListOf/truncatedFileListOf carry no partitionMetadata. Calling
+            // warnIfPartitionValuesDoNotFit would treat that absence as "listing agrees with none".
+            // Paging is already declined when schema partitionInfo is present, so this is unreachable
+            // unless a later change pages a hive layout. Keep the call for that day; skip null metadata.
             if (pageFiles.partitionMetadata() != null && pageFiles.partitionMetadata().isEmpty() == false) {
                 discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
             }
@@ -1416,10 +1420,12 @@ public class FileSplitProvider implements SplitProvider {
         }
         if (handedContext.resume() != null || (handedContext.pagedListing() && listingShapeAllowsPaging(handedContext))) {
             requestedExecutor.execute(ActionRunnable.wrap(listener, l -> {
+                SplitDiscoveryResult result;
                 try {
-                    l.onResponse(listAndPlanOnePage(handedContext));
+                    result = listAndPlanOnePage(handedContext);
                 } catch (PagedListingUnsupported e) {
                     discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
+                    return;
                 } catch (RuntimeException e) {
                     if (handedContext.resume() != null || shouldRelistStaleObject(handedContext, e) == false) {
                         throw e;
@@ -1432,7 +1438,9 @@ public class FileSplitProvider implements SplitProvider {
                     );
                     invalidateListingsFor(handedContext);
                     discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, l);
+                    return;
                 }
+                l.onResponse(result);
             }));
             return;
         }

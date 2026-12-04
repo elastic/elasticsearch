@@ -2,9 +2,9 @@
 
 cd .buildkite
 
-# Node.js 24 requires glibc >= 2.25. Older Linux platforms tested in
-# maintenance branches (e.g. RHEL 7, OracleLinux 7, SLES 12) ship with
-# glibc 2.17; the node binary exits immediately with missing-symbol errors
+# Node.js 24 requires glibc >= 2.28. Older Linux platforms tested in
+# maintenance branches (e.g. RHEL 7, OracleLinux 7, SLES 12, Amazon Linux 2) ship with
+# glibc 2.17 to 2.26; the node binary exits immediately with missing-symbol errors
 # on those systems, which would abort the pre-command hook. Detect this
 # early and skip node/pnpm setup so the packaging steps can still run
 # (smart retry is simply unavailable on those platforms).
@@ -49,8 +49,8 @@ if ! command -v choco > /dev/null; then
     if [[ "$_glibc" =~ ^([0-9]+)\.([0-9]+) ]]; then
       _major=${BASH_REMATCH[1]}
       _minor=${BASH_REMATCH[2]}
-      if [[ "$_major" -lt 2 ]] || [[ "$_major" -eq 2 && "$_minor" -lt 25 ]]; then
-        echo "Skipping Node.js setup: glibc ${_glibc} < 2.25 (Node.js 24 requires glibc >= 2.25)"
+      if [[ "$_major" -lt 2 ]] || [[ "$_major" -eq 2 && "$_minor" -lt 28 ]]; then
+        echo "Skipping Node.js setup: glibc ${_glibc} < 2.28 (Node.js 24 requires glibc >= 2.28)"
         export SKIP_NODE_SETUP=true
       fi
     else

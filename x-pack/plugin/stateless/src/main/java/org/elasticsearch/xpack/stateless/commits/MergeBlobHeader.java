@@ -55,8 +55,9 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 /// +--------+-----------------------------+--------------------------------------------+
 /// ```
 ///
-/// - The content is made of the files, back to back from its start and in the order of `files`, so the header only has their lengths. A
-///   merge blob is self-contained: its files are all in its own content, and the header cannot refer to another blob.
+/// - The content is made of the files, back to back from its start, sorted by length with the smallest first, which is the order of
+///   `files`. The header only has their lengths. A merge blob is self-contained: its files are all in its own content, and the header
+///   cannot refer to another blob.
 /// - The replicated bytes are copies of ranges of the content, so that the headers and footers of large files can be read from the first
 ///   cache region of the blob, see [InternalFilesReplicatedRanges] and [BlobFileRanges]. The copies follow one another in the order of the
 ///   ranges.

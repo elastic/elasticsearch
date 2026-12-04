@@ -203,7 +203,7 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left (pod) "
                 + "sum by (cluster, pod) (network.eth0.rx{pod=\"one\"}) * 100)",
-            "input must not have duplicates"
+            "multiple matches for labels: grouping labels must ensure unique matches"
         );
     }
 

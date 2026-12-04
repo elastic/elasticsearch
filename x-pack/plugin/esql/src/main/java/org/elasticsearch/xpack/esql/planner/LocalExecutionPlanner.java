@@ -2047,7 +2047,10 @@ public class LocalExecutionPlanner {
             return source.with(new DistinctByOperator.OrdinalIntKeyFactory(key.channel(), distinctBy.failOnDuplicate()), source.layout);
         }
         if (keyType == ElementType.BYTES_REF) {
-            return source.with(new DistinctByOperator.BytesRefKeyFactory(key.channel(), distinctBy.failOnDuplicate()), source.layout);
+            return source.with(
+                new DistinctByOperator.BytesRefKeyFactory(key.channel(), distinctBy.failOnDuplicate(), distinctBy.duplicateMessage()),
+                source.layout
+            );
         }
         throw new IllegalStateException("distinct-by requires an integer or bytes key, got [" + distinctBy.key() + "]");
     }

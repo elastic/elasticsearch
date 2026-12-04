@@ -171,7 +171,7 @@ public class MapperUtils {
         }
 
         if (p instanceof DistinctBy distinct) {
-            return new DistinctByExec(distinct.source(), child, distinct.key(), distinct.failOnDuplicate());
+            return new DistinctByExec(distinct.source(), child, distinct.key(), distinct.failOnDuplicate(), distinct.duplicateMessage());
         }
 
         if (p instanceof InsertEmptyBuckets insertEmptyBuckets) {

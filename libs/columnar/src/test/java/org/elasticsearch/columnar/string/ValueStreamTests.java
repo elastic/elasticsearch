@@ -20,6 +20,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
+
 /**
  * The byte sequence a string column stores its values in, on its own: whatever is written reads back, at
  * every block layout and every bit width a packed length takes.
@@ -111,6 +114,58 @@ public class ValueStreamTests extends ESTestCase {
     public void testValueLargerThanAChunk() throws IOException {
         final List<BytesRef> values = values(between(4, 30), 600, 1200);
         assertRoundTrip(values, randomFrom(8, 32, 128), randomChunkCodec(), 256);
+    }
+
+    public void testBlockBuffersAreReleasedAfterAnOutlierBlock() throws IOException {
+        final int perBlock = 8;
+        final boolean runs = randomBoolean();
+        // Two runs of equal values when asked for runs, otherwise all distinct and packed.
+        final int valuesPerRun = runs ? perBlock / 2 : 1;
+        final List<BytesRef> outlier = new ArrayList<>();
+        for (int i = 0; i < perBlock; i += valuesPerRun) {
+            final BytesRef value = new BytesRef(Character.toString((char) ('a' + i)).repeat(between(300_000, 400_000)));
+            for (int r = 0; r < valuesPerRun; r++) {
+                outlier.add(value);
+            }
+        }
+        final List<BytesRef> small = values(perBlock, 1, 20);
+        final List<BytesRef> all = new ArrayList<>(outlier);
+        all.addAll(small);
+
+        try (Directory dir = newDirectory()) {
+            final ValueStream.Metadata metadata;
+            try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
+                final ValueStream.Writer writer = new ValueStream.Writer(
+                    randomChunkCodec(),
+                    ChunkBounds.ofBytes(64 * 1024),
+                    perBlock,
+                    out.outputs()
+                );
+                for (int i = 0; i < perBlock - 1; i++) {
+                    writer.add(outlier.get(i));
+                }
+                assertThat("the block is buffered whole", writer.retainedBytes(), greaterThan((long) ValueStream.RETAINED_BLOCK_BYTES));
+                writer.add(outlier.get(perBlock - 1));
+                assertThat(
+                    "the outlier block is let go",
+                    writer.retainedBytes(),
+                    lessThanOrEqualTo((long) ValueStream.RETAINED_BLOCK_BYTES)
+                );
+                for (BytesRef value : small) {
+                    writer.add(value);
+                }
+                assertThat(writer.retainedBytes(), lessThanOrEqualTo((long) ValueStream.RETAINED_BLOCK_BYTES));
+                metadata = writer.finish();
+            }
+            try (ColumnTestFiles.Inputs in = ColumnTestFiles.open(dir, FILE, SEGMENT_ID)) {
+                final ValueStream.Reader reader = metadata.open(in.inputs());
+                final BytesRef read = new BytesRef();
+                for (int i = 0; i < all.size(); i++) {
+                    reader.get(i, read);
+                    assertEquals("at " + i, all.get(i), read);
+                }
+            }
+        }
     }
 
     private static List<BytesRef> values(int count, int minLength, int maxLength) {
